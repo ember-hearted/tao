@@ -11,13 +11,10 @@ from typing import cast
 import pytest
 
 from agent.agent import ManualAbort
+from agent.general import GeneralAgent
 from agent.permissions import Permissions
-from ai.message import JsonValue, TextContent, ToolCall
-from ai.providers.faux import FauxStep, FauxStream
-from ai.tool import ToolContext, ToolResult
-from runtime.general import GeneralAgent
-from runtime.profile import AgentProfile
-from runtime.schedule import (
+from agent.profile import AgentProfile
+from agent.schedule import (
     ScheduleCreateTool,
     ScheduledTask,
     ScheduleEditTool,
@@ -27,7 +24,10 @@ from runtime.schedule import (
     ScheduleViewTool,
     cron_next,
 )
-from runtime.session import SessionStore
+from agent.session import SessionStore
+from ai.message import JsonValue, TextContent, ToolCall
+from ai.providers.faux import FauxStep, FauxStream
+from ai.tool import ToolContext, ToolResult
 
 
 class _Clock:
@@ -241,8 +241,8 @@ def test_schedule_tools_bind_current_session_id(tmp_path: Path) -> None:
 
 
 def test_schedule_create_uses_current_session_id_on_first_run(tmp_path: Path) -> None:
-    session_path = tmp_path / ".learn" / "sessions" / "20260101-000000.jsonl"
-    service = ScheduleService(tmp_path / ".learn" / "schedule.json")
+    session_path = tmp_path / ".tao" / "sessions" / "20260101-000000.jsonl"
+    service = ScheduleService(tmp_path / ".tao" / "schedule.json")
     call = ToolCall(
         id="call-1",
         name="schedule_create",

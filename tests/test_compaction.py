@@ -15,6 +15,22 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
+from agent.compaction import (
+    CHARS_PER_TOKEN,
+    ESTIMATED_IMAGE_CHARS,
+    SummaryOutcome,
+    default_summarizer,
+    estimate_tokens,
+    keep_start_index,
+    llm_summarizer,
+    plan_compaction,
+    should_compact,
+)
+from agent.entry import CompactionEntry
+from agent.projection import SurfaceEntry
+from agent.runtime import Runtime as Agent
+from agent.runtime import _memory_compaction_span
+from agent.session import SessionStore
 from ai.event import AgentEvent
 from ai.message import (
     AssistantMessage,
@@ -29,22 +45,6 @@ from ai.message import (
 )
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamRequest
-from runtime.compaction import (
-    CHARS_PER_TOKEN,
-    ESTIMATED_IMAGE_CHARS,
-    SummaryOutcome,
-    default_summarizer,
-    estimate_tokens,
-    keep_start_index,
-    llm_summarizer,
-    plan_compaction,
-    should_compact,
-)
-from runtime.entry import CompactionEntry
-from runtime.projection import SurfaceEntry
-from runtime.runtime import Runtime as Agent
-from runtime.runtime import _memory_compaction_span
-from runtime.session import SessionStore
 
 
 def fixed_clock(start: int = 1_000) -> Callable[[], int]:

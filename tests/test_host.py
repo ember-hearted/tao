@@ -9,15 +9,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
+from agent.im import ImInbound
+from agent.profile import AgentProfile
+from agent.runtime import Runtime
+from agent.session import SessionStore
 from ai.message import Message, TextContent
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamFn
 from app.host import AgentHost
 from app.web.handlers import WebApp
-from runtime.im import ImInbound
-from runtime.profile import AgentProfile
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
 
 
 def _profile() -> AgentProfile:
@@ -77,7 +77,7 @@ def test_schedule_delivery_creates_new_session_and_persists(tmp_path: Path) -> N
 
 def test_schedule_delivery_finds_bound_session_by_id(tmp_path: Path) -> None:
     host = _host(tmp_path, [FauxStep(text="提醒已收到")])
-    session_path = tmp_path / ".learn" / "sessions" / "renamed.jsonl"
+    session_path = tmp_path / ".tao" / "sessions" / "renamed.jsonl"
     seeded = SessionStore(session_path, cwd=str(tmp_path))
     seeded.append_custom("seed")
     header = seeded.header
@@ -107,7 +107,7 @@ def test_schedule_delivery_finds_bound_session_by_id(tmp_path: Path) -> None:
 
 
 def test_im_inbound_runs_session_and_keeps_assistant_text_private(tmp_path: Path) -> None:
-    root = tmp_path / ".learn" / "im"
+    root = tmp_path / ".tao" / "im"
     host = _host(tmp_path, [FauxStep(text="私有回复")])
 
     async def scenario() -> None:
@@ -141,7 +141,7 @@ def test_im_inbound_can_publish_with_im_send_tool(tmp_path: Path) -> None:
         await host.im.ingest(ImInbound(chat="team", text="请回复", sender="alice"))
 
     asyncio.run(scenario())
-    root = tmp_path / ".learn" / "im"
+    root = tmp_path / ".tao" / "im"
     outbox = (root / "outbox.jsonl").read_text(encoding="utf-8")
     assert "公开回复" in outbox
     assert "已发送" not in outbox
@@ -173,7 +173,7 @@ def test_host_background_loop_delivers_schedule_and_im(tmp_path: Path) -> None:
             timing={"kind": "after", "after_seconds": 1},
             target={"kind": "new_once"},
         )
-        inbox_root = tmp_path / ".learn" / "im"
+        inbox_root = tmp_path / ".tao" / "im"
         inbox_root.mkdir(parents=True, exist_ok=True)
         (inbox_root / "inbox.jsonl").write_text(
             json.dumps({"chat": "team", "sender": "alice", "text": "在吗"}, ensure_ascii=False)

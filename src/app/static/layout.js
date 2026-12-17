@@ -11,7 +11,7 @@
   const thread = document.getElementById("chat");
   if (!stage || !scroll || !thread) return;
 
-  const KEY = "learn.chat.width";
+  const KEY = "tao.chat.width";
   const MIN = 640;
   const DEFAULT = 760;
   const EDGE = 176;

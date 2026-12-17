@@ -1,8 +1,8 @@
 """领域 agent 的发现与通用 agent 的装配入口.
 
-内置领域 agent 只有 coding; 外部领域 agent 可以传文件/目录路径, 或在
+内置领域 agent 只有 default; 外部领域 agent 可以传文件/目录路径, 或在
 工作区 .agents/agents/<名字>.py 与 ~/.agents/agents/<名字>.py 提供模块.
-装配的通用能力都在 runtime.general.GeneralAgent 里, 本文件只做路径解析与
+装配的通用能力都在 agent.general.GeneralAgent 里, 本文件只做路径解析与
 选项合并.
 """
 
@@ -11,26 +11,26 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from agent.general import ConfirmTool, GeneralAgent, StreamFor
+from agent.im import ImService
 from agent.permissions import ApprovalMode
+from agent.profile import AgentProfile, ProfileError, load_profile
+from agent.schedule import ScheduleService
+from agent.session import SessionStore
+from agent.skills import SkillCatalog
 from ai.stream import StreamFn
-from runtime.general import ConfirmTool, GeneralAgent, StreamFor
-from runtime.im import ImService
-from runtime.profile import AgentProfile, ProfileError, load_profile
-from runtime.schedule import ScheduleService
-from runtime.session import SessionStore
-from runtime.skills import SkillCatalog
 
-from .profiles.coding import build_profile as build_coding_profile
+from .profiles.default import build_profile as build_default_profile
 from .skills import resolve_skills
 
 _BUILTIN_PROFILES: Mapping[str, Callable[[], AgentProfile]] = {
-    "coding": build_coding_profile,
+    "default": build_default_profile,
 }
 
 
 def resolve_profile(name: str | None, cwd: str = ".") -> AgentProfile:
     """按内置名, 文件/目录路径, 或 .agents/agents/<名字>.py 找到领域声明."""
-    requested = "coding" if name is None or not name.strip() else name.strip()
+    requested = "default" if name is None or not name.strip() else name.strip()
     builtin = _BUILTIN_PROFILES.get(requested)
     if builtin is not None:
         return builtin()

@@ -4,7 +4,7 @@
 的 /quit 先中止当前轮再退出. 写与执行类工具执行前问一次 [y/N], 默认拒绝, 回答
 与插话共用同一条输入队列. 扩展命令用 /commands 列出, /cmd <名字> [参数] 执行.
 /settings 显示当前 provider/model/thinking, 并可在空闲时换档位或换模型; 运行中
-不接受改设置. 缺省每次新建 cwd/.learn/sessions/YYYYMMDD-HHMMSS.jsonl;
+不接受改设置. 缺省每次新建 cwd/.tao/sessions/YYYYMMDD-HHMMSS.jsonl;
 --continue 续最近一个会话文件, --session 用显式路径, --new 也是新建.
 EOF 退出.
 """
@@ -22,28 +22,28 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, TextIO
 
+from agent.general import ConfirmTool
+from agent.im import ImService
 from agent.loop import BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult
 from agent.permissions import ApprovalMode
+from agent.profile import AgentProfile
+from agent.runtime import Runtime
+from agent.schedule import ScheduleService
+from agent.session import SessionStore
+from agent.skills import SkillCatalog
 from ai.event import AgentEvent, MessageUpdate
 from ai.message import JsonValue
 from ai.providers.config import ProviderError
 from ai.providers.registry import create_stream
 from ai.stream import StreamFn
 from ai.tool import AbortHandle, Tool
-from runtime.general import ConfirmTool
-from runtime.im import ImService
-from runtime.profile import AgentProfile
-from runtime.runtime import Runtime
-from runtime.schedule import ScheduleService
-from runtime.session import SessionStore
-from runtime.skills import SkillCatalog
 
 from .agents import build_general_agent, resolve_agent_skills, resolve_profile
 from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _ThinkingLine, _write_event
 
-SESSIONS_DIR = Path(".learn") / "sessions"
+SESSIONS_DIR = Path(".tao") / "sessions"
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
 # 会话文件名里的时间戳; 同秒重名加 -1, -2 后缀. 旧 live.jsonl 不匹配.
 _STAMP_NAME = re.compile(r"(\d{8}-\d{6})(?:-\d+)?\.jsonl")
@@ -112,11 +112,11 @@ class ReplOptions:
 
     provider: str
     model: str
-    # 领域 agent: 内置名 (coding) 或外部声明路径.
-    agent: str = "coding"
+    # 领域 agent: 内置名 (default) 或外部声明路径.
+    agent: str = "default"
     # 显式会话路径, 优先级最高; None 表示按下面两个开关挑.
     session_path: str | None = None
-    # 续 .learn/sessions 下最近一个会话文件; 与显式路径, new_session 互斥.
+    # 续 .tao/sessions 下最近一个会话文件; 与显式路径, new_session 互斥.
     continue_latest: bool = False
     # 显式新建时间戳文件; 缺省也新建, 所以它只影响可读性, 不改变结果.
     new_session: bool = False

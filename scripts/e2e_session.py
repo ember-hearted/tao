@@ -9,12 +9,12 @@ from __future__ import annotations
 import asyncio
 import sys
 
+from agent.runtime import Runtime as Agent
+from agent.session import SessionStore
 from ai.event import AgentEvent, MessageEnd, MessageStart, MessageUpdate
 from ai.providers.registry import create_stream
 from app.credentials import credentials_env
 from app.main import resolve_model_selection
-from runtime.runtime import Runtime as Agent
-from runtime.session import SessionStore
 
 PROVIDER, MODEL = resolve_model_selection(None, None)
 

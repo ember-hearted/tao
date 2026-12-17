@@ -1,4 +1,4 @@
-"""领域工具实现与注册表. 契约在 `ai.tool`, 这里只放读写执行的领域工具."""
+"""工作区工具与注册表. 契约在 `ai.tool`, 这里放读写、搜索与命令执行."""
 
 from .bash import BashTool
 from .edit import EditTool

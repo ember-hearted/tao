@@ -1,6 +1,6 @@
 """Web 外壳自检: 静态页, 命令表, SSE 流, chat/steer/abort/settings 与 CLI.
 
-跑法 (在 learn 目录下): uv run pytest tests/test_web_server.py -q --no-cov
+跑法 (在仓库根目录): uv run pytest tests/test_web_server.py -q --no-cov
 """
 
 from __future__ import annotations
@@ -23,7 +23,12 @@ from typing import ClassVar, Literal, cast
 from unittest import mock
 from urllib.parse import quote
 
+from agent.general import GeneralAgent
 from agent.permissions import Permissions
+from agent.profile import AgentProfile
+from agent.runtime import Runtime
+from agent.schedule import ScheduleService
+from agent.session import SessionStore
 from ai.event import AgentEvent, AgentStart
 from ai.message import (
     AssistantMessage,
@@ -61,11 +66,6 @@ from app.web import (
     WebServer,
     run_web,
 )
-from runtime.general import GeneralAgent
-from runtime.profile import AgentProfile
-from runtime.runtime import Runtime
-from runtime.schedule import ScheduleService
-from runtime.session import SessionStore
 
 SKILL_SOURCE = """---
 name: demo
@@ -80,7 +80,7 @@ from __future__ import annotations
 
 import asyncio
 
-from runtime.extensions import ExtensionAPI, RegisteredCommand
+from agent.extensions import ExtensionAPI, RegisteredCommand
 
 
 def ping(args: str) -> str:
@@ -502,7 +502,7 @@ class OverviewTest(ServerTest):
 
     def test_overview_reads_general_agent_state(self) -> None:
         session_path = self.root / "overview.jsonl"
-        schedule = ScheduleService(self.root / ".learn" / "schedule.json")
+        schedule = ScheduleService(self.root / ".tao" / "schedule.json")
 
         def factory(_provider: str, _model: str) -> StreamFn:
             return cast(StreamFn, FauxStream([FauxStep(text="子代理完成")]))
@@ -552,12 +552,12 @@ class OverviewTest(ServerTest):
         self.assertEqual(payload["profile"], "kb")
 
     def test_overview_marks_schedule_target_scope(self) -> None:
-        session_path = self.root / ".learn" / "sessions" / "current.jsonl"
+        session_path = self.root / ".tao" / "sessions" / "current.jsonl"
         seed = SessionStore(session_path, cwd=str(self.root))
         seed.append_custom("seed")
         header = seed.header
         assert header is not None
-        schedule = ScheduleService(self.root / ".learn" / "schedule.json")
+        schedule = ScheduleService(self.root / ".tao" / "schedule.json")
         agent = GeneralAgent(
             profile=AgentProfile(name="kb", system="你是助手."),
             stream=cast(StreamFn, FauxStream([])),
@@ -731,7 +731,7 @@ class RoutingTest(ServerTest):
         app.rename_session.return_value = {"current": None, "sessions": []}
         app.delete_session.return_value = {"current": None, "sessions": []}
         overview_payload: dict[str, object] = {
-            "workspace": {"name": "learn", "path": "."},
+            "workspace": {"name": "tao", "path": "."},
             "profile": "",
             "session_id": None,
             "running": False,
@@ -1285,7 +1285,7 @@ class ModelsConfigTest(ServerTest):
         super().setUp()
         self.models_file = self.root / "models.json"
         self.models_file.write_text('{"providers": {}}', encoding="utf-8")
-        patcher = mock.patch.dict(os.environ, {"LEARN_MODELS_FILE": str(self.models_file)})
+        patcher = mock.patch.dict(os.environ, {"TAO_MODELS_FILE": str(self.models_file)})
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -1746,7 +1746,7 @@ class SessionTestCase(ServerTest):
 
     def setUp(self) -> None:
         super().setUp()
-        self.sessions_dir = self.root / ".learn" / "sessions"
+        self.sessions_dir = self.root / ".tao" / "sessions"
         self.sessions_dir.mkdir(parents=True)
         self.initial = self.sessions_dir / "20261211-100000.jsonl"
         self.initial.touch()

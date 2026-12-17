@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+from agent.runtime import Runtime as Agent
 from ai.event import (
     AgentEvent,
     MessageEnd,
@@ -22,9 +23,8 @@ from ai.message import TextContent
 from ai.providers.registry import create_stream
 from app.credentials import credentials_env
 from app.main import resolve_model_selection
-from coding.tools.read import ReadTool
-from coding.tools.registry import ToolRegistry
-from runtime.runtime import Runtime as Agent
+from workspace.tools.read import ReadTool
+from workspace.tools.registry import ToolRegistry
 
 PROVIDER, MODEL = resolve_model_selection(None, None)
 WORKSPACE = Path(__file__).resolve().parent.parent

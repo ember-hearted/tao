@@ -8,13 +8,13 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from agent.projection import AdapterDefaults, RequestHeader, SessionView
+from agent.runtime import Runtime
+from agent.session import SessionStore
 from ai.event import AgentEvent
 from ai.message import AssistantMessage, SystemMessage, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamFn
-from runtime.projection import AdapterDefaults, RequestHeader, SessionView
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
 
 
 async def collect(events: AsyncIterator[AgentEvent]) -> list[AgentEvent]:

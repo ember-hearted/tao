@@ -1,6 +1,6 @@
 """扩展宿主自检: 加载, 收集, 钩子合成与端到端验收.
 
-跑法 (在 learn 目录下): `uv run pytest tests/test_extensions.py -q -o addopts=""`.
+跑法 (在仓库根目录): `uv run pytest tests/test_extensions.py -q -o addopts=""`.
 
 覆盖点:
 1. 工具, 命令, 钩子与 send_message 被收集, 下划线开头的文件被跳过.
@@ -25,6 +25,12 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import cast
 
+from agent import ManualAbort
+from agent.extensions import (
+    ExtensionRegistry,
+    RegisteredCommand,
+    load_extensions,
+)
 from agent.loop import (
     AfterToolCallContext,
     AfterToolCallHook,
@@ -45,6 +51,7 @@ from agent.loop import (
     TurnUpdate,
     run_loop,
 )
+from agent.runtime import Runtime as Agent
 from ai.event import AgentEvent, ToolExecutionEnd
 from ai.message import (
     AssistantMessage,
@@ -58,13 +65,6 @@ from ai.message import (
 )
 from ai.providers.faux import FauxStep, FauxStream
 from ai.tool import ToolResult
-from runtime import ManualAbort
-from runtime.extensions import (
-    ExtensionRegistry,
-    RegisteredCommand,
-    load_extensions,
-)
-from runtime.runtime import Runtime as Agent
 
 # 好扩展: 注册一个工具, 一条命令, 一个 to_llm 钩子, 并发一条消息.
 GOOD_SOURCE = """
@@ -72,7 +72,7 @@ from __future__ import annotations
 
 from ai.message import JsonValue, Message, TextContent, UserMessage
 from ai.tool import JsonSchemaObject, ToolContext, ToolResult, ToolUpdate
-from runtime.extensions import ExtensionAPI, RegisteredCommand
+from agent.extensions import ExtensionAPI, RegisteredCommand
 
 
 class UpperTool:
@@ -126,7 +126,7 @@ from __future__ import annotations
 
 from agent.loop import BeforeToolCallContext, BeforeToolCallResult
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def guard(context: BeforeToolCallContext, signal: AbortHandle) -> BeforeToolCallResult | None:
@@ -145,7 +145,7 @@ from __future__ import annotations
 
 from ai.message import Message, UserMessage
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def to_llm(messages: list[Message]) -> list[Message]:
@@ -167,7 +167,7 @@ from __future__ import annotations
 
 from ai.message import Message, UserMessage
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 async def to_llm(messages: list[Message]) -> list[Message]:
@@ -189,7 +189,7 @@ from __future__ import annotations
 
 from agent.loop import BeforeToolCallContext, BeforeToolCallResult
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def block(context: BeforeToolCallContext, signal: AbortHandle) -> BeforeToolCallResult:
@@ -206,7 +206,7 @@ from __future__ import annotations
 
 from agent.loop import BeforeToolCallContext, BeforeToolCallResult
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def block(context: BeforeToolCallContext, signal: AbortHandle) -> BeforeToolCallResult:
@@ -223,7 +223,7 @@ from __future__ import annotations
 
 from agent.loop import BeforeToolCallContext, BeforeToolCallResult
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def allow(context: BeforeToolCallContext, signal: AbortHandle) -> BeforeToolCallResult | None:
@@ -240,7 +240,7 @@ from __future__ import annotations
 
 from agent.loop import AfterToolCallContext, AfterToolCallResult
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def add_details(context: AfterToolCallContext, signal: AbortHandle) -> AfterToolCallResult:
@@ -258,7 +258,7 @@ from __future__ import annotations
 from agent.loop import AfterToolCallContext, AfterToolCallResult
 from ai.message import TextContent
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def replace_content(context: AfterToolCallContext, signal: AbortHandle) -> AfterToolCallResult:
@@ -275,7 +275,7 @@ from __future__ import annotations
 
 from agent.loop import RequestContext, RequestUpdate
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def set_model(context: RequestContext, signal: AbortHandle) -> RequestUpdate:
@@ -293,7 +293,7 @@ from __future__ import annotations
 from agent.loop import RequestContext, RequestUpdate
 from ai.message import UserMessage
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def add_messages(context: RequestContext, signal: AbortHandle) -> RequestUpdate:
@@ -312,7 +312,7 @@ from __future__ import annotations
 
 from agent.loop import TurnContext, TurnDecision, TurnUpdate
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def set_model(context: TurnContext) -> TurnUpdate:
@@ -336,7 +336,7 @@ from __future__ import annotations
 from agent.loop import TurnContext, TurnDecision, TurnUpdate
 from ai.message import UserMessage
 from ai.tool import AbortHandle
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def add_messages(context: TurnContext) -> TurnUpdate:
@@ -355,7 +355,7 @@ def activate(api: ExtensionAPI) -> None:
 """
 
 BAD_SOURCE = """
-from runtime.extensions import ExtensionAPI
+from agent.extensions import ExtensionAPI
 
 
 def activate(api: ExtensionAPI) -> None:
@@ -364,8 +364,8 @@ def activate(api: ExtensionAPI) -> None:
 
 # 注册工具之后才抛错. 半截注册必须被丢掉.
 PARTIAL_SOURCE = """
-from coding.tools.read import ReadTool
-from runtime.extensions import ExtensionAPI
+from workspace.tools.read import ReadTool
+from agent.extensions import ExtensionAPI
 
 
 def activate(api: ExtensionAPI) -> None:

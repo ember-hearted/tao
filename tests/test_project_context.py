@@ -14,16 +14,16 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ai.event import AgentEvent
-from ai.message import Message, UserMessage
-from ai.providers.faux import FauxStep, FauxStream
-from runtime.prompt import (
+from agent.prompt import (
     PROJECT_CONTEXT_NONE_HASH,
     project_context_bundle,
     project_context_hash,
 )
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
+from agent.runtime import Runtime
+from agent.session import SessionStore
+from ai.event import AgentEvent
+from ai.message import Message, UserMessage
+from ai.providers.faux import FauxStep, FauxStream
 
 
 def fixed_clock(start: int = 1_000) -> Callable[[], int]:

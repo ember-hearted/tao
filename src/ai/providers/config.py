@@ -1,5 +1,5 @@
 """供应商配置表. 配置来自 models.json: 包内 models.json 是内置表,
-~/.learn/models.json (可用 LEARN_MODELS_FILE 指向别的文件) 按 id 覆盖内置表.
+~/.tao/models.json (可用 TAO_MODELS_FILE 指向别的文件) 按 id 覆盖内置表.
 
 兼容 OpenAI chat completions 的端点只在 JSON 里加一项, 不改 Python.
 不兼容的协议才需要新适配器, 注册在 registry.py.
@@ -22,7 +22,7 @@ Protocol = Literal["openai"]
 InputModality = Literal["text", "image"]
 
 BUILTIN_MODELS_FILE = Path(__file__).with_name("models.json")
-MODELS_FILE_ENV = "LEARN_MODELS_FILE"
+MODELS_FILE_ENV = "TAO_MODELS_FILE"
 DEFAULT_CONTEXT_WINDOW = 128_000
 DEFAULT_MAX_OUTPUT = 16_384
 
@@ -164,11 +164,11 @@ class ProviderConfig:
 
 
 def user_models_path() -> Path:
-    """用户级 models.json 的保存位置; 默认 ~/.learn/models.json, 可用 LEARN_MODELS_FILE 覆盖."""
+    """用户级 models.json 的保存位置; 默认 ~/.tao/models.json, 可用 TAO_MODELS_FILE 覆盖."""
     override = os.environ.get(MODELS_FILE_ENV)
     if override is not None and override.strip():
         return Path(override.strip()).expanduser()
-    return Path.home() / ".learn" / "models.json"
+    return Path.home() / ".tao" / "models.json"
 
 
 def models_file_path() -> Path | None:
@@ -191,8 +191,8 @@ def builtin_providers() -> dict[str, ProviderConfig]:
 def load_providers(path: Path | None = None) -> dict[str, ProviderConfig]:
     """读内置 models.json, 再叠加用户级 models.json.
 
-    内置表在包内 models.json; 用户文件默认 ~/.learn/models.json, 可用
-    LEARN_MODELS_FILE 指定. 供应商按 id 覆盖, 模型按 id 覆盖且未写的字段沿用旧值.
+    内置表在包内 models.json; 用户文件默认 ~/.tao/models.json, 可用
+    TAO_MODELS_FILE 指定. 供应商按 id 覆盖, 模型按 id 覆盖且未写的字段沿用旧值.
     """
     providers = builtin_providers()
     user_path = models_file_path() if path is None else path

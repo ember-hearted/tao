@@ -12,20 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
-from ai.message import (
-    AssistantMessage,
-    ImageContent,
-    JsonValue,
-    SystemMessage,
-    TextContent,
-    ToolCall,
-    ToolResultMessage,
-    Usage,
-    UserMessage,
-    message_to_dict,
-)
-from ai.tool import JsonSchemaObject, ToolDeclaration
-from runtime.entry import (
+from agent.entry import (
     CURRENT_SESSION_VERSION,
     ENTRY_KINDS,
     EVENT_TYPES,
@@ -39,7 +26,20 @@ from runtime.entry import (
     entry_to_dict,
     event_to_entry,
 )
-from runtime.session import SessionError, SessionStore
+from agent.session import SessionError, SessionStore
+from ai.message import (
+    AssistantMessage,
+    ImageContent,
+    JsonValue,
+    SystemMessage,
+    TextContent,
+    ToolCall,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+    message_to_dict,
+)
+from ai.tool import JsonSchemaObject, ToolDeclaration
 
 
 def read_tool() -> ToolDeclaration:

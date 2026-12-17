@@ -1,5 +1,5 @@
 /*
- * markdown.js 的行为测试. 跑法: node --test tests/js/
+ * markdown.js 的行为测试. 跑法: node --test tests/js/*.js
  *
  * 断言用户看见的结果: 生成的 HTML 里没有残留的强调标记, 换行按
  * CommonMark 口径合并, 代码围栏内的内容原样保留.

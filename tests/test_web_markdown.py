@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -19,8 +20,10 @@ NODE = shutil.which("node")
 @unittest.skipIf(NODE is None, "本机没有 node, 跳过前端渲染测试")
 class MarkdownRenderTest(unittest.TestCase):
     def test_markdown_suite_passes(self) -> None:
+        scripts = sorted(ROOT.joinpath("tests", "js").glob("*.js"))
+        self.assertTrue(scripts, "tests/js 下应有前端测试")
         result = subprocess.run(
-            [str(NODE), "--test", "tests/js/"],
+            [str(NODE), "--test", *(os.fspath(path) for path in scripts)],
             cwd=ROOT,
             capture_output=True,
             text=True,

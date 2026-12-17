@@ -11,7 +11,7 @@
    能力归属: MCP 与扩展同属对外接入面, 归 A9; 上下文插件跟写工具一档, 归 A5;
    多代理工具跟 Agent 编排一档, 归 A10。
 3. 只改 tests/ 不拦, 打印一条提示: 测试数变化时同步当前的数字。
-4. 显式豁免: 环境变量 LEARN_DOCS_SKIP 写原因, 至少 5 个字符;
+4. 显式豁免: 环境变量 TAO_DOCS_SKIP 写原因, 至少 5 个字符;
    空值与太短的原因都不算豁免。
 
 跑法:
@@ -31,7 +31,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-SKIP_ENV = "LEARN_DOCS_SKIP"
+SKIP_ENV = "TAO_DOCS_SKIP"
 SKIP_MIN_LENGTH = 5
 
 CODE_PREFIX = "src/"
@@ -47,28 +47,30 @@ DOC_FILES: frozenset[str] = frozenset({"README.md", "AGENTS.md"})
 PHASE_DOC_MAP: tuple[tuple[str, str], ...] = (
     ("src/ai/providers/", "docs/A2.md"),
     ("src/ai/", "docs/A0.md"),
-    ("src/agent/", "docs/A1.md"),
-    ("src/runtime/extensions/", "docs/A9.md"),
-    ("src/runtime/skills/", "docs/A9.md"),
-    ("src/runtime/mcp/", "docs/A9.md"),
-    ("src/runtime/plugins/", "docs/A5.md"),
-    ("src/runtime/multiagent/", "docs/A10.md"),
-    ("src/runtime/agents.py", "docs/A10.md"),
-    ("src/runtime/team.py", "docs/A10.md"),
-    ("src/runtime/im/", "docs/A11.md"),
-    ("src/runtime/schedule/", "docs/A11.md"),
-    ("src/runtime/profile.py", "docs/A11.md"),
-    ("src/runtime/general.py", "docs/A11.md"),
-    ("src/runtime/prompt.py", "docs/A6.md"),
-    ("src/runtime/compaction.py", "docs/A7.md"),
-    ("src/runtime/", "docs/A4.md"),
-    ("src/coding/tools/read.py", "docs/A3.md"),
-    ("src/coding/tools/write.py", "docs/A5.md"),
-    ("src/coding/tools/edit.py", "docs/A5.md"),
-    ("src/coding/tools/bash.py", "docs/A5.md"),
-    ("src/coding/tools/file_lock.py", "docs/A5.md"),
-    ("src/coding/tools/", "docs/A3.md"),
-    ("src/coding/", "docs/A3.md"),
+    ("src/agent/loop.py", "docs/A1.md"),
+    ("src/agent/agent.py", "docs/A1.md"),
+    ("src/agent/permissions.py", "docs/A1.md"),
+    ("src/agent/extensions/", "docs/A9.md"),
+    ("src/agent/skills/", "docs/A9.md"),
+    ("src/agent/mcp/", "docs/A9.md"),
+    ("src/agent/plugins/", "docs/A5.md"),
+    ("src/agent/multiagent/", "docs/A10.md"),
+    ("src/agent/agents.py", "docs/A10.md"),
+    ("src/agent/team.py", "docs/A10.md"),
+    ("src/agent/im/", "docs/A11.md"),
+    ("src/agent/schedule/", "docs/A11.md"),
+    ("src/agent/profile.py", "docs/A11.md"),
+    ("src/agent/general.py", "docs/A11.md"),
+    ("src/agent/prompt.py", "docs/A6.md"),
+    ("src/agent/compaction.py", "docs/A7.md"),
+    ("src/agent/", "docs/A4.md"),
+    ("src/workspace/tools/read.py", "docs/A3.md"),
+    ("src/workspace/tools/write.py", "docs/A5.md"),
+    ("src/workspace/tools/edit.py", "docs/A5.md"),
+    ("src/workspace/tools/bash.py", "docs/A5.md"),
+    ("src/workspace/tools/file_lock.py", "docs/A5.md"),
+    ("src/workspace/tools/", "docs/A3.md"),
+    ("src/workspace/", "docs/A3.md"),
     ("src/app/host.py", "docs/A11.md"),
     ("src/app/agents.py", "docs/A11.md"),
     ("src/app/profiles/", "docs/A11.md"),

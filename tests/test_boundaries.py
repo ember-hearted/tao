@@ -1,16 +1,16 @@
-"""五包边界钉子: 用 ast 真扫源码, 防止分层回潮.
+"""四包边界钉子: 用 ast 真扫源码, 防止分层回潮.
 
-只允许 ai <- agent <- runtime 与 ai <- agent <- coding, app 坐在四层之上:
-- ai 不能导入 agent, runtime 或 coding
-- agent 不能导入 runtime 或 coding
-- runtime 不能导入 coding
-- coding 的 domain 模块 (tools/plugins/mcp) 不能导入 runtime
-- coding 只依赖 ai 与 agent, 不导入 runtime; 通用 agent 门面在 runtime.general
-- app 允许导入 ai, agent, runtime 与 coding
+只允许 ai <- agent 与 ai <- workspace, app 坐在三层之上:
+- ai 不能导入 agent, workspace 或 app
+- agent 不能导入 workspace 或 app
+- workspace 只依赖 ai
+- app 允许导入 ai, agent 与 workspace
 - 反向导入 app 从其它包不允许
 - 跨包只准用公开名: 不能从别的包导入下划线开头的模块或符号
 
-扫描对象是 src 下五个包的全部 .py 文件, 不维护模块清单.
+agent 包内部再分一层: loop.py、agent.py、permissions.py 只做循环与权限,
+只允许相对导入彼此, 不导入会话、投影或 GeneralAgent. 扫描对象是 src 下
+四个包的全部 .py 文件, 不维护模块清单.
 """
 
 from __future__ import annotations
@@ -24,18 +24,18 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOTS = {
     "ai": REPO_ROOT / "src" / "ai",
     "agent": REPO_ROOT / "src" / "agent",
-    "runtime": REPO_ROOT / "src" / "runtime",
-    "coding": REPO_ROOT / "src" / "coding",
+    "workspace": REPO_ROOT / "src" / "workspace",
     "app": REPO_ROOT / "src" / "app",
 }
 ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
     "ai": frozenset(),
     "agent": frozenset({"ai"}),
-    "runtime": frozenset({"ai", "agent"}),
-    "coding": frozenset({"ai", "agent"}),
-    "app": frozenset({"ai", "agent", "runtime", "coding"}),
+    "workspace": frozenset({"ai"}),
+    "app": frozenset({"ai", "agent", "workspace"}),
 }
-# 没有产品门面例外: coding 的任何文件都不能导入 runtime 或 app.
+# 循环三件只允许相对导入彼此, 不能碰到同包的会话与装配模块.
+_LOOP_MODULES = ("agent.py", "loop.py", "permissions.py")
+_LOOP_RELATIVE = frozenset({".loop", ".permissions"})
 PRODUCT_FACADE_IMPORTS: dict[Path, frozenset[str]] = {}
 
 
@@ -106,6 +106,28 @@ def test_layering_only_allows_downward_imports(package: str) -> None:
         and module.split(".")[0] not in _allowed_for(package, path)
     ]
     assert not offenses, f"{package} 出现越层导入:\n" + "\n".join(offenses)
+
+
+def test_loop_modules_do_not_import_the_session_runtime() -> None:
+    offenses: list[str] = []
+    root = PACKAGE_ROOTS["agent"]
+    for name in _LOOP_MODULES:
+        path = root / name
+        for node in ast.walk(_parse(path)):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] == "agent":
+                        offenses.append(f"{name}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0 and node.module and node.module.split(".")[0] == "agent":
+                    offenses.append(f"{name}: from {node.module} import ...")
+                elif node.level == 1:
+                    relative = "." + (node.module or "")
+                    if relative not in _LOOP_RELATIVE:
+                        offenses.append(f"{name}: from {relative} import ...")
+                elif node.level > 1:
+                    offenses.append(f"{name}: relative import level {node.level}")
+    assert not offenses, "循环模块越进了会话运行时:\n" + "\n".join(offenses)
 
 
 def test_cross_package_imports_use_public_names() -> None:

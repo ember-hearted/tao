@@ -1,7 +1,7 @@
-"""SSE 传输层与 learn/v1 线协议自检: 帧格式, id 分配, 十种事件的映射与协议注册表.
+"""SSE 传输层与 tao/v1 线协议自检: 帧格式, id 分配, 十种事件的映射与协议注册表.
 
 前两组用 ai.sse 的通用协议与缓冲, 后两组用 app.web.formats 的具体线协议.
-跑法 (在 learn 目录下): uv run pytest tests/test_sse.py -q --no-cov
+跑法 (在仓库根目录): uv run pytest tests/test_sse.py -q --no-cov
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from ai.tool import ToolResult
 from app.web import formats
 from app.web.formats import (
     DEFAULT_FORMAT,
-    LearnTranslator,
+    TaoTranslator,
     WireFormat,
     create_format,
     format_names,
@@ -86,7 +86,7 @@ class FrameTest(unittest.TestCase):
 
 class TranslatorTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.translator = LearnTranslator()
+        self.translator = TaoTranslator()
 
     def test_agent_and_turn_start(self) -> None:
         self.assertEqual(self.translator.translate(AgentStart()).type, "agent_start")
@@ -209,7 +209,7 @@ class RegistryTest(unittest.TestCase):
         self.assertIn(DEFAULT_FORMAT, format_names())
         wire_format = create_format(DEFAULT_FORMAT)
         self.assertEqual(wire_format.name, DEFAULT_FORMAT)
-        self.assertIsInstance(wire_format.translator, LearnTranslator)
+        self.assertIsInstance(wire_format.translator, TaoTranslator)
         self.assertIsInstance(wire_format.formatter, SseJsonFormatter)
 
     def test_unknown_format_lists_available_names(self) -> None:
@@ -222,7 +222,7 @@ class RegistryTest(unittest.TestCase):
         def factory() -> WireFormat:
             return WireFormat(
                 name="test-format",
-                translator=LearnTranslator(),
+                translator=TaoTranslator(),
                 formatter=SseJsonFormatter(),
             )
 

@@ -22,7 +22,7 @@ from .catalog import SkillCatalog
 
 
 def _text_result(text: str, *, is_error: bool = False) -> ToolResult:
-    """技能工具只产出文本结果. 不依赖 coding 层的结果构造器."""
+    """技能工具只产出文本结果. 不依赖 workspace 包的结果构造器."""
     return ToolResult(content=[TextContent(text=text)], is_error=is_error)
 
 

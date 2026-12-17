@@ -18,13 +18,13 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from agent.permissions import ApprovalMode
+from agent.session import SessionStore
 from ai.message import AssistantMessage, TextContent, ToolCall, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamRequest
 from app.main import DEFAULT_MODEL, DEFAULT_PROVIDER, build_parser, main
 from app.print_mode import PrintOptions
 from app.repl import ReplOptions, _new_session_path, run_repl
-from runtime.session import SessionStore
 
 
 def scripted_input(lines: list[str]) -> tuple[Callable[[str], str], list[str]]:
@@ -95,7 +95,7 @@ class ReplTest(unittest.TestCase):
 
     def session_files(self) -> list[Path]:
         """临时目录里落下的会话文件, 按文件名排序."""
-        return sorted((self.root / ".learn" / "sessions").glob("*.jsonl"))
+        return sorted((self.root / ".tao" / "sessions").glob("*.jsonl"))
 
     def execute(
         self,
@@ -200,7 +200,7 @@ class ReplTest(unittest.TestCase):
         )
 
     def test_continue_resumes_the_latest_session_file(self) -> None:
-        directory = self.root / ".learn" / "sessions"
+        directory = self.root / ".tao" / "sessions"
         older = directory / "20200101-000000.jsonl"
         newer = directory / "20200102-000000.jsonl"
         for path, question in ((older, "旧问"), (newer, "新问")):
@@ -226,7 +226,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(old_texts, ["旧问"])
 
     def test_continue_accepts_the_old_live_jsonl(self) -> None:
-        live = self.root / ".learn" / "sessions" / "live.jsonl"
+        live = self.root / ".tao" / "sessions" / "live.jsonl"
         self.execute(
             self.options(session_path=str(live)),
             ["旧问", "/quit"],
@@ -250,7 +250,7 @@ class ReplTest(unittest.TestCase):
         self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}(?:-\d+)?\.jsonl$")
 
     def test_continue_with_an_empty_sessions_dir_creates_a_file(self) -> None:
-        (self.root / ".learn" / "sessions").mkdir(parents=True)
+        (self.root / ".tao" / "sessions").mkdir(parents=True)
         stream = FauxStream([FauxStep(text="新会话")])
         code, out, _, _ = self.execute(
             self.options(continue_latest=True), ["你好", "/quit"], stream
@@ -261,7 +261,7 @@ class ReplTest(unittest.TestCase):
         self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}(?:-\d+)?\.jsonl$")
 
     def test_explicit_session_path_wins_over_continue(self) -> None:
-        directory = self.root / ".learn" / "sessions"
+        directory = self.root / ".tao" / "sessions"
         directory.mkdir(parents=True)
         existing = directory / "20200101-000000.jsonl"
         existing.touch()
@@ -301,7 +301,7 @@ class ReplTest(unittest.TestCase):
         )
         self.assertEqual(first[0], 0)
         self.assertEqual(second[0], 0)
-        sessions = sorted((self.root / ".learn" / "sessions").glob("*.jsonl"))
+        sessions = sorted((self.root / ".tao" / "sessions").glob("*.jsonl"))
         self.assertEqual(len(sessions), 2)
         self.assertNotEqual(sessions[0], sessions[1])
         self.assertNotIn("live.jsonl", [path.name for path in sessions])

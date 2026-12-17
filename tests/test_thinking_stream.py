@@ -1,6 +1,6 @@
 """CoT 流式链路自检: faux -> 循环 -> Runtime -> 外壳.
 
-跑法(在 learn 目录下):
+跑法(在仓库根目录):
 
     uv run pytest tests/test_thinking_stream.py -q --no-cov
 
@@ -22,7 +22,10 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from agent import ManualAbort
 from agent.loop import LoopConfig, PendingMessages, run_loop
+from agent.runtime import Runtime
+from agent.session import SessionStore
 from ai.event import AgentEvent, MessageEnd, MessageUpdate
 from ai.message import (
     AssistantMessage,
@@ -34,9 +37,6 @@ from ai.message import (
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamDone, StreamRequest, ThinkingDelta
 from app.print_mode import PrintOptions, run_print
-from runtime import ManualAbort
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
 
 
 def fixed_clock(start: int = 1_000, step: int = 1) -> Callable[[], int]:

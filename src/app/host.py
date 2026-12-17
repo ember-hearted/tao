@@ -14,14 +14,14 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from agent.general import GeneralAgent
+from agent.im import FileImAdapter, ImMessage, ImService
 from agent.permissions import ApprovalMode
+from agent.profile import AgentProfile
+from agent.schedule import ScheduledTask, ScheduleService
+from agent.session import SessionError, SessionStore
+from agent.skills import SkillCatalog
 from ai.stream import StreamFn
-from runtime.general import GeneralAgent
-from runtime.im import FileImAdapter, ImMessage, ImService
-from runtime.profile import AgentProfile
-from runtime.schedule import ScheduledTask, ScheduleService
-from runtime.session import SessionError, SessionStore
-from runtime.skills import SkillCatalog
 
 from .agents import build_general_agent
 
@@ -55,7 +55,7 @@ class AgentHost:
         self.skills = skills
         self.thinking = thinking
         self._stream_factory = stream_factory
-        root = Path(cwd).resolve() / ".learn"
+        root = Path(cwd).resolve() / ".tao"
         self.schedule = ScheduleService(root / "schedule.json")
         self.im_root = root / "im"
         self.im = ImService(self.im_root)
@@ -85,7 +85,7 @@ class AgentHost:
         await self.im.start()
         self._schedule_task = asyncio.create_task(
             self.schedule.run_forever(self._deliver_schedule),
-            name="learn-schedule",
+            name="tao-schedule",
         )
 
     async def stop(self) -> None:
@@ -112,7 +112,7 @@ class AgentHost:
     def _new_session_path(self, cwd: str | None, prefix: str) -> Path:
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
         token = secrets.token_hex(3)
-        directory = self._base(cwd) / ".learn" / "sessions"
+        directory = self._base(cwd) / ".tao" / "sessions"
         directory.mkdir(parents=True, exist_ok=True)
         return directory / f"{prefix}-{stamp}-{token}.jsonl"
 
@@ -125,7 +125,7 @@ class AgentHost:
     def _find_session_path(self, session_id: str, cwd: str | None) -> Path:
         """按会话 header id 找回已有会话文件; 会话改名后仍能命中."""
         base = self._base(cwd)
-        directory = base / ".learn" / "sessions"
+        directory = base / ".tao" / "sessions"
         if not directory.is_dir():
             raise RuntimeError(f"找不到会话 id={session_id}: 会话目录不存在")
         candidates = sorted(

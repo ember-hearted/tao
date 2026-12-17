@@ -17,7 +17,7 @@
 同一 id 以后写为准; 依赖缺失或成环的日志拒绝恢复. 事件名字在 entry.py 的
 EVENT_TYPES 里登记.
 
-工具在 runtime/multiagent/team_task.py, 只按结构协议调用本模块, 不导入本模块实现.
+工具在 agent/multiagent/team_task.py, 只按结构协议调用本模块, 不导入本模块实现.
 """
 
 from __future__ import annotations

@@ -16,6 +16,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
+from agent.entry import (
+    ENTRY_KINDS,
+    CustomEntry,
+    Event,
+    ModelChangeEntry,
+    Replace,
+    SessionEntry,
+)
+from agent.projection import SessionView
+from agent.session import SessionError, SessionStore
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -29,16 +39,6 @@ from ai.message import (
     message_to_dict,
 )
 from ai.tool import JsonSchemaObject, ToolDeclaration
-from runtime.entry import (
-    ENTRY_KINDS,
-    CustomEntry,
-    Event,
-    ModelChangeEntry,
-    Replace,
-    SessionEntry,
-)
-from runtime.projection import SessionView
-from runtime.session import SessionError, SessionStore
 
 
 def read_tool() -> ToolDeclaration:
@@ -772,7 +772,7 @@ class ProcessBoundaryTest(unittest.TestCase):
             path = str(Path(tmp) / "cross.jsonl")
             write_code = (
                 "import sys\n"
-                "from runtime.session import SessionStore\n"
+                "from agent.session import SessionStore\n"
                 "from ai.message import UserMessage\n"
                 "store = SessionStore(sys.argv[1], cwd='C:/repo')\n"
                 "store.append_message(UserMessage(content='跨进程', timestamp=1))\n"
@@ -780,7 +780,7 @@ class ProcessBoundaryTest(unittest.TestCase):
             )
             read_code = (
                 "import sys\n"
-                "from runtime.session import SessionStore\n"
+                "from agent.session import SessionStore\n"
                 "store = SessionStore(sys.argv[1], cwd='C:/repo')\n"
                 "messages = store.messages()\n"
                 "print(len(messages), messages[0].content)\n"

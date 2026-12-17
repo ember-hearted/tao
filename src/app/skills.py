@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from runtime.skills import SkillCatalog, load_skills
+from agent.skills import SkillCatalog, load_skills
 
 
 def resolve_skills(

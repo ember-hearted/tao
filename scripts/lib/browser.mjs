@@ -133,7 +133,7 @@ export async function waitUntil(cdp, expression, timeoutMs, label) {
 export async function launchPage({ url, edgePath, readyExpression, readyTimeoutMs = 10000 }) {
   const browser = findBrowser(edgePath);
   if (!browser) throw new Error("找不到 Edge/Chrome; 用 --edge 指定");
-  const dir = await mkdtemp(path.join(tmpdir(), "learn-browser-"));
+  const dir = await mkdtemp(path.join(tmpdir(), "tao-browser-"));
   const edge = spawn(
     browser,
     [

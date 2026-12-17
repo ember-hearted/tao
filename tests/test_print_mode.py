@@ -16,11 +16,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from agent.permissions import ApprovalMode
+from agent.session import SessionStore
 from ai.message import ToolCall
 from ai.providers.faux import FauxStep, FauxStream
 from app.credentials import credentials_env, load_refs
 from app.print_mode import PrintOptions, run_print
-from runtime.session import SessionStore
 
 EXTENSION_SOURCE = '''"""冒烟扩展: 只注册一个只读工具."""
 
@@ -287,7 +287,7 @@ class PrintModeTest(unittest.TestCase):
 
     def test_credentials_env_merges_refs(self) -> None:
         path = self.root / "creds.yaml"
-        path.write_text("refs:\n  LEARN_TEST_KEY: value\n", encoding="utf-8")
+        path.write_text("refs:\n  TAO_TEST_KEY: value\n", encoding="utf-8")
         previous = os.environ.get("DSH_CREDENTIALS")
         os.environ["DSH_CREDENTIALS"] = str(path)
         try:
@@ -297,5 +297,5 @@ class PrintModeTest(unittest.TestCase):
                 os.environ.pop("DSH_CREDENTIALS", None)
             else:
                 os.environ["DSH_CREDENTIALS"] = previous
-        self.assertEqual(env["LEARN_TEST_KEY"], "value")
+        self.assertEqual(env["TAO_TEST_KEY"], "value")
         self.assertIn("DSH_CREDENTIALS", env)

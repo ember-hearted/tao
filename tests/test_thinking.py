@@ -24,6 +24,9 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from agent.agent import Agent
+from agent.projection import RequestHeader
+from agent.runtime import Runtime
+from agent.session import SessionStore
 from ai.event import AgentEvent
 from ai.message import Message, UserMessage
 from ai.providers.config import Compat, ModelInfo, ProviderError
@@ -33,9 +36,6 @@ from ai.stream import StreamFn, StreamRequest
 from app.main import build_parser, main
 from app.print_mode import PrintOptions
 from app.repl import ReplOptions
-from runtime.projection import RequestHeader
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
 
 
 async def collect(events: AsyncIterator[AgentEvent]) -> list[AgentEvent]:

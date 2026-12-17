@@ -1,0 +1,31 @@
+"""内置默认 profile: 声明工作区读写、搜索与命令工具, 通用能力由 GeneralAgent 装配."""
+
+from __future__ import annotations
+
+from agent.profile import AgentProfile
+from workspace.tools.bash import BashTool
+from workspace.tools.edit import EditTool
+from workspace.tools.find import FindTool
+from workspace.tools.grep import GrepTool
+from workspace.tools.ls import LsTool
+from workspace.tools.read import ReadTool
+from workspace.tools.write import WriteTool
+
+
+def build_profile() -> AgentProfile:
+    return AgentProfile(
+        name="default",
+        description="通用工作区: 读写文件, 执行命令与搜索内容.",
+        tools=(
+            ReadTool(),
+            BashTool(),
+            EditTool(),
+            WriteTool(),
+            GrepTool(),
+            FindTool(),
+            LsTool(),
+        ),
+    )
+
+
+__all__ = ("build_profile",)

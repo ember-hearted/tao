@@ -1,6 +1,6 @@
 """A0 形状自检。
 
-跑法(在 learn 目录下)。
+跑法(在仓库根目录)。
 
     uv run pytest tests/test_shapes.py -q
 
@@ -23,6 +23,22 @@ import unittest
 from collections.abc import Callable
 from typing import Any, Literal
 
+from agent.entry import (
+    ENTRY_KINDS,
+    BranchSummaryEntry,
+    CompactionEntry,
+    ContextEditEntry,
+    CustomEntry,
+    CustomMessageEntry,
+    LabelEntry,
+    MessageEntry,
+    ModelChangeEntry,
+    SessionHeader,
+    SessionInfoEntry,
+    ThinkingLevelChangeEntry,
+    UsageEntry,
+    entry_from_dict,
+)
 from ai.event import (
     EVENT_TYPES,
     AgentEnd,
@@ -60,22 +76,6 @@ from ai.tool import (
     ToolContext,
     ToolDeclaration,
     ToolResult,
-)
-from runtime.entry import (
-    ENTRY_KINDS,
-    BranchSummaryEntry,
-    CompactionEntry,
-    ContextEditEntry,
-    CustomEntry,
-    CustomMessageEntry,
-    LabelEntry,
-    MessageEntry,
-    ModelChangeEntry,
-    SessionHeader,
-    SessionInfoEntry,
-    ThinkingLevelChangeEntry,
-    UsageEntry,
-    entry_from_dict,
 )
 
 # ---- 样本 ----

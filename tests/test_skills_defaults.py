@@ -1,7 +1,7 @@
 """技能默认发现的三个外壳自检.
 
 临时 cwd 里放 .agents/skills/demo/SKILL.md, 全局技能根重定向到空的临时目录.
-覆盖六类: 默认发现进 Runtime 与提示; .learn/skills 不再是默认根; 显式根覆盖
+覆盖六类: 默认发现进 Runtime 与提示; .tao/skills 不是默认根; 显式根覆盖
 默认; 显式空序列不发现; serve 的 /api/commands; print 与 run 的 skill 工具
 真的能取正文.
 跑法: uv run pytest tests/test_skills_defaults.py -q --no-cov
@@ -21,6 +21,8 @@ from tempfile import TemporaryDirectory
 from typing import ClassVar, cast
 from unittest import mock
 
+from agent.runtime import Runtime
+from agent.skills import SkillCatalog, load_skills
 from ai.message import JsonValue, SystemMessage, TextContent, ToolCall, ToolResultMessage
 from ai.providers.faux import FauxStep, FauxStream
 from app.main import main
@@ -28,8 +30,6 @@ from app.print_mode import PrintOptions, run_print
 from app.repl import ReplOptions, run_repl
 from app.skills import resolve_skills
 from app.web import ServeOptions, WebApp, WebServer, run_web
-from runtime.runtime import Runtime
-from runtime.skills import SkillCatalog, load_skills
 
 SKILL_BODY = "第一步: 先备份, 再发布."
 EXPLICIT_BODY = "显式根正文."
@@ -75,7 +75,7 @@ class SkillsDefaultsCase(unittest.TestCase):
         self.cwd.mkdir()
         self.global_skills = root / "global-skills"
         self.global_skills.mkdir()
-        patcher = mock.patch("runtime.skills.catalog.GLOBAL_SKILLS_DIR", self.global_skills)
+        patcher = mock.patch("agent.skills.catalog.GLOBAL_SKILLS_DIR", self.global_skills)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -101,9 +101,9 @@ class SkillsDefaultsCase(unittest.TestCase):
         """cwd/.agents/skills 放默认技能 demo."""
         return self.write_skill(self.cwd / ".agents" / "skills")
 
-    def legacy_learn_skills(self) -> Path:
-        """旧默认根 cwd/.learn/skills; 现在不该被默认发现."""
-        return self.write_skill(self.cwd / ".learn" / "skills")
+    def data_dir_skills(self) -> Path:
+        """数据目录 cwd/.tao/skills 不是默认技能根."""
+        return self.write_skill(self.cwd / ".tao" / "skills")
 
     def explicit_skills(self) -> Path:
         """默认根之外的显式技能根."""
@@ -249,15 +249,15 @@ class DefaultDiscoveryTest(SkillsDefaultsCase):
         self.assertIn("demo", catalog.by_name)
         self.assertIn("/skill:demo", [entry.name for entry in app.commands()])
 
-    def test_learn_skills_are_not_a_default_root(self) -> None:
-        self.legacy_learn_skills()
+    def test_data_dir_skills_are_not_a_default_root(self) -> None:
+        self.data_dir_skills()
         stream = FauxStream([FauxStep(text="好")])
         code, _, _ = self.execute_print(self.print_options(), stream)
         self.assertEqual(code, 0)
         self.assertNotIn("demo", self.skills_text(self.surface(stream)[1]))
 
-    def test_serve_does_not_discover_learn_skills(self) -> None:
-        self.legacy_learn_skills()
+    def test_serve_does_not_discover_data_dir_skills(self) -> None:
+        self.data_dir_skills()
         app = self.serve_app()
         catalog = app.runtime.skills
         if catalog is None:

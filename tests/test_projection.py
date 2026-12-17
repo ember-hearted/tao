@@ -12,6 +12,20 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
+from agent.entry import Append, Event, Replace
+from agent.projection import (
+    AdapterDefaults,
+    HeaderReason,
+    ProjectionError,
+    ProjectionRegistry,
+    RequestHeader,
+    RequestHeaderProjection,
+    SessionView,
+    SurfaceEntry,
+    SurfaceProjection,
+    SurfaceState,
+)
+from agent.session import SessionStore
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -26,20 +40,6 @@ from ai.message import (
     message_to_dict,
 )
 from ai.tool import JsonSchemaObject, ToolDeclaration
-from runtime.entry import Append, Event, Replace
-from runtime.projection import (
-    AdapterDefaults,
-    HeaderReason,
-    ProjectionError,
-    ProjectionRegistry,
-    RequestHeader,
-    RequestHeaderProjection,
-    SessionView,
-    SurfaceEntry,
-    SurfaceProjection,
-    SurfaceState,
-)
-from runtime.session import SessionStore
 
 
 def read_tool() -> ToolDeclaration:

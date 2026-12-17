@@ -11,7 +11,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
+from agent.extensions import ExtensionRegistry
+from agent.general import ConfirmTool, GeneralAgent
+from agent.im import FileImAdapter, ImService
 from agent.permissions import Permissions
+from agent.profile import AgentProfile
+from agent.runtime import Runtime
+from agent.schedule import ScheduleService
 from ai.message import JsonValue, Message, SystemMessage, TextContent, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.tool import (
@@ -25,12 +31,6 @@ from ai.tool import (
 )
 from app.agents import resolve_profile
 from app.print_mode import PrintOptions, run_print
-from runtime.extensions import ExtensionRegistry
-from runtime.general import ConfirmTool, GeneralAgent
-from runtime.im import FileImAdapter, ImService
-from runtime.profile import AgentProfile
-from runtime.runtime import Runtime
-from runtime.schedule import ScheduleService
 
 
 class EchoTool:
@@ -93,7 +93,7 @@ def _profile(
     tools: Sequence[EchoTool] = (EchoTool(),),
     approvals: dict[str, Literal["allow", "ask", "deny"]] | None = None,
 ) -> AgentProfile:
-    from runtime.profile import ToolApproval
+    from agent.profile import ToolApproval
 
     typed_approvals: dict[str, ToolApproval] = {} if approvals is None else approvals
     return AgentProfile(name="kb", system=system, tools=tools, approvals=typed_approvals)
@@ -134,7 +134,7 @@ def _extension_dir(tmp_path: Path) -> Path:
         "from __future__ import annotations\n"
         "from ai.message import JsonValue\n"
         "from ai.tool import JsonSchemaObject, ToolContext, ToolResult, ToolUpdate, make_result\n"
-        "from runtime.extensions import ExtensionAPI\n"
+        "from agent.extensions import ExtensionAPI\n"
         "class UpperTool:\n"
         "    name = 'upper'\n"
         "    label = '大写'\n"
@@ -309,13 +309,13 @@ def test_general_agent_enables_compaction_from_model_config(tmp_path: Path) -> N
     assert configured._context_window == 128000
 
 
-def test_external_profile_runs_through_print_without_coding_tools(tmp_path: Path) -> None:
+def test_external_profile_runs_through_print_without_workspace_tools(tmp_path: Path) -> None:
     module = tmp_path / "kb_agent.py"
     module.write_text(
         "from __future__ import annotations\n"
         "from ai.message import JsonValue\n"
         "from ai.tool import JsonSchemaObject, ToolContext, ToolResult, ToolUpdate, make_result\n"
-        "from runtime.profile import AgentProfile\n"
+        "from agent.profile import AgentProfile\n"
         "class KbTool:\n"
         "    name = 'kb_lookup'\n"
         "    label = '查库'\n"
@@ -378,7 +378,7 @@ def test_resolve_profile_finds_workspace_agents_dir(tmp_path: Path) -> None:
     agents = tmp_path / ".agents" / "agents"
     agents.mkdir(parents=True)
     (agents / "mini.py").write_text(
-        "from runtime.profile import AgentProfile\n"
+        "from agent.profile import AgentProfile\n"
         "profile = AgentProfile(name='mini', system='迷你助手')\n",
         encoding="utf-8",
     )

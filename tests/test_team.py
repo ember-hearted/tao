@@ -4,7 +4,7 @@
 依赖成环拒绝、墓碑删除、max_tasks 上限、事件持久化与冷重载、默认关闭;
 外加写域重叠警告、任务快照字段与工具层的参数/结果形状.
 
-跑法(在 learn 目录下):
+跑法(在仓库根目录):
 
     uv run pytest tests/test_team.py -q --no-cov
 """
@@ -20,11 +20,8 @@ from tempfile import TemporaryDirectory
 from typing import cast
 
 from agent.agent import ManualAbort
-from ai.message import JsonValue, TextContent
-from ai.tool import Tool, ToolContext, ToolResult
-from coding.tools.registry import ToolRegistry
-from runtime.entry import EVENT_TYPES, Event
-from runtime.multiagent import (
+from agent.entry import EVENT_TYPES, Event
+from agent.multiagent import (
     TeamTaskAddTool,
     TeamTaskClaimTool,
     TeamTaskCompleteTool,
@@ -33,8 +30,8 @@ from runtime.multiagent import (
     TeamTaskReleaseTool,
     TeamTaskReopenTool,
 )
-from runtime.session import SessionStore
-from runtime.team import (
+from agent.session import SessionStore
+from agent.team import (
     MAX_TASKS,
     TeamBoard,
     TeamBoardError,
@@ -44,6 +41,9 @@ from runtime.team import (
     task_event,
     tasks_from_events,
 )
+from ai.message import JsonValue, TextContent
+from ai.tool import Tool, ToolContext, ToolResult
+from workspace.tools.registry import ToolRegistry
 
 SCOUT = "lead/scout"
 WORKER = "lead/worker"
@@ -710,8 +710,8 @@ class DisabledTest(unittest.TestCase):
 
 class ScopeWarningTest(TeamTestCase):
     def test_claim_warns_on_overlapping_write_scopes(self) -> None:
-        first = self.add("一", task_id="a", write_scopes=("src/runtime",))
-        second = self.add("二", task_id="b", write_scopes=("src/runtime/team.py",))
+        first = self.add("一", task_id="a", write_scopes=("src/agent",))
+        second = self.add("二", task_id="b", write_scopes=("src/agent/team.py",))
         claimed(self.board, first, SCOUT)
 
         claim = claimed(self.board, second, WORKER)
@@ -721,7 +721,7 @@ class ScopeWarningTest(TeamTestCase):
     def test_non_overlapping_and_finished_tasks_do_not_warn(self) -> None:
         first = self.add("一", task_id="a", write_scopes=("src/",))
         second = self.add("二", task_id="b", write_scopes=("docs/",))
-        third = self.add("三", task_id="c", write_scopes=("src/runtime/team.py",))
+        third = self.add("三", task_id="c", write_scopes=("src/agent/team.py",))
         fourth = self.add("四", task_id="d", write_scopes=("src/other.py",))
 
         claim = claimed(self.board, first, SCOUT)
@@ -734,8 +734,8 @@ class ScopeWarningTest(TeamTestCase):
         self.assertEqual(claimed(self.board, fourth, SCOUT).overlaps, ())
 
     def test_scope_paths_are_normalized_before_comparing(self) -> None:
-        first = self.add("一", task_id="a", write_scopes=("src\\runtime\\",))
-        second = self.add("二", task_id="b", write_scopes=("src/runtime/team.py",))
+        first = self.add("一", task_id="a", write_scopes=("src\\agent\\",))
+        second = self.add("二", task_id="b", write_scopes=("src/agent/team.py",))
         claimed(self.board, first, SCOUT)
         self.assertEqual(claimed(self.board, second, WORKER).overlaps, ("a",))
 

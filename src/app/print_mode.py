@@ -1,7 +1,7 @@
 """一次性打印模式. 订阅 Runtime 事件, 文本写 out, 思考与工具状态写 err.
 
 不做交互界面, 也不在运行中插入消息; 只把一次 run 的结果按顺序放出来.
-默认领域 agent 是内置 coding profile (read/write/edit/bash/grep/find/ls);
+默认领域 agent 是内置 default profile (read/write/edit/bash/grep/find/ls);
 --agent 可换成外部领域声明. 通用能力 (上下文, 会话, 技能, 压缩, 子代理,
 任务板, 定时任务, IM, 权限) 由 GeneralAgent 统一装配. 打印模式没有确认通道,
 所以按类别触发的 ask 在这里等同于 allow; 领域声明为 ask 的工具仍会被拒绝.
@@ -16,13 +16,13 @@ from pathlib import Path
 from typing import TextIO
 
 from agent.permissions import ApprovalMode
+from agent.session import SessionStore
+from agent.skills import SkillCatalog
 from ai.event import AgentEvent, MessageEnd, MessageUpdate, ToolExecutionEnd, ToolExecutionStart
 from ai.message import AssistantMessage
 from ai.providers.config import ProviderError
 from ai.providers.registry import create_stream
 from ai.stream import StreamFn
-from runtime.session import SessionStore
-from runtime.skills import SkillCatalog
 
 from .agents import build_general_agent, resolve_agent_skills, resolve_profile
 from .credentials import credentials_env
@@ -35,8 +35,8 @@ class PrintOptions:
 
     provider: str
     model: str
-    # 领域 agent: 内置名 (coding) 或外部声明路径.
-    agent: str = "coding"
+    # 领域 agent: 内置名 (default) 或外部声明路径.
+    agent: str = "default"
     prompt: str | None = None
     # 思考档位. None 表示不指定, 由供应商默认值决定.
     thinking: str | None = None

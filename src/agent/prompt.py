@@ -35,17 +35,17 @@ class ToolLike(Protocol):
 
 
 DEFAULT_PREAMBLE = (
-    "你是一个运行在 learn 运行时之上的通用 agent. "
+    "你是一个运行在 tao 运行时之上的通用 agent. "
     "用工具读文件、执行命令、搜索内容, 先看清现状再动手, 做完说清改了什么."
 )
 DEFAULT_DOCS = (
     "<docs>\n"
-    "learn 文档 (只在用户问 harness 本身时才读, 例如 SDK、扩展、技能、MCP、会话格式):\n"
+    "tao 文档 (只在用户问这个 agent 本身时才读, 例如扩展、技能、MCP、会话格式):\n"
     "- 主文档: docs/README.md\n"
-    "- 阶段单篇: docs/A0.md 至 docs/A10.md\n"
+    "- 阶段单篇: docs/A0.md 至 docs/A11.md\n"
     "- 内部细节: docs/internals/\n"
     "- 这些相对路径都相对仓库根, 不是当前工作目录\n"
-    "- 改 harness 之前先完整读相关文档, 并顺着交叉引用继续读\n"
+    "- 改 tao 之前先完整读相关文档, 并顺着交叉引用继续读\n"
     "</docs>"
 )
 # 本包所在的仓库根. 只有工作区落在它里面时, 上面的 docs 段才有意义.
@@ -53,9 +53,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _repo_docs_section(cwd: str) -> str:
-    """工作区在 learn 仓库内才带 harness 文档段.
+    """工作区在 tao 仓库内才带文档段.
 
-    换到别的项目当通用 agent 时, learn 自己的 docs/ 是噪音, 不发.
+    换到别的项目当通用 agent 时, tao 自己的 docs/ 是噪音, 不发.
     """
     try:
         inside = Path(cwd).resolve().is_relative_to(_REPO_ROOT)
@@ -75,7 +75,7 @@ _SKILLS_HINT = "任务与某个技能的描述相符时, 用 skill 工具按名�
 
 PROJECT_CONTEXT_FILE = "AGENTS.md"
 PROJECT_CONTEXT_LIMIT = 32_000
-GLOBAL_CONTEXT_DIR = Path.home() / ".learn"
+GLOBAL_CONTEXT_DIR = Path.home() / ".tao"
 PROJECT_CONTEXT_KIND = "project-context"
 # 没有项目上下文文件时的指纹. 注入的 removal 通知也带这个值, 便于回放识别.
 PROJECT_CONTEXT_NONE_HASH = "none"

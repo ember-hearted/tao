@@ -16,4 +16,4 @@ def _isolate_user_models_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(provider_config, "BUILTIN_MODELS_FILE", FIXTURE_MODELS)
     path = tmp_path / "models.json"
     path.write_text('{"providers": {}}', encoding="utf-8")
-    monkeypatch.setenv("LEARN_MODELS_FILE", str(path))
+    monkeypatch.setenv("TAO_MODELS_FILE", str(path))

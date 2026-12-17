@@ -16,8 +16,11 @@ from tempfile import TemporaryDirectory
 from typing import cast
 from unittest import mock
 
+from agent import ManualAbort
 from agent.loop import BeforeToolCallContext, BeforeToolCallResult
 from agent.permissions import ApprovalMode
+from agent.projection import RequestHeader
+from agent.session import SessionStore
 from ai.message import (
     TextContent,
     ToolCall,
@@ -39,9 +42,6 @@ from app.repl import (
     _preview_args,
     run_repl,
 )
-from runtime import ManualAbort
-from runtime.projection import RequestHeader
-from runtime.session import SessionStore
 
 EXTENSION_SOURCE = """
 from __future__ import annotations
@@ -50,7 +50,7 @@ import asyncio
 
 from ai.message import JsonValue, TextContent
 from ai.tool import JsonSchemaObject, ToolContext, ToolResult, ToolUpdate
-from runtime.extensions import ExtensionAPI, RegisteredCommand
+from agent.extensions import ExtensionAPI, RegisteredCommand
 
 
 class SlowTool:

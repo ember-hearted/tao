@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 
 from ai.message import ImageContent, JsonValue, TextContent
 from ai.tool import ToolContext, ToolResult
-from coding.tools.read import (
+from workspace.tools.read import (
     MAX_IMAGE_BYTES,
     ReadOperations,
     ReadTool,
@@ -24,7 +24,7 @@ from coding.tools.read import (
     _select_from_stream,
     _ToolFailure,
 )
-from coding.tools.truncate import DEFAULT_MAX_BYTES
+from workspace.tools.truncate import DEFAULT_MAX_BYTES
 
 
 class Abort:
@@ -230,7 +230,7 @@ class ReadToolTest(unittest.TestCase):
 
 class TruncateTest(unittest.TestCase):
     def test_no_truncation(self) -> None:
-        from coding.tools.truncate import truncate_head
+        from workspace.tools.truncate import truncate_head
 
         result = truncate_head("a\nb\nc\n")
         self.assertFalse(result.truncated)
@@ -238,7 +238,7 @@ class TruncateTest(unittest.TestCase):
         self.assertEqual(result.content, "a\nb\nc\n")
 
     def test_line_limit(self) -> None:
-        from coding.tools.truncate import truncate_head
+        from workspace.tools.truncate import truncate_head
 
         result = truncate_head("\n".join(["x"] * 5), max_lines=2)
         self.assertTrue(result.truncated)
@@ -247,7 +247,7 @@ class TruncateTest(unittest.TestCase):
         self.assertEqual(result.content, "x\nx")
 
     def test_byte_limit_and_first_line(self) -> None:
-        from coding.tools.truncate import truncate_head
+        from workspace.tools.truncate import truncate_head
 
         result = truncate_head("x" * 100, max_bytes=50)
         self.assertTrue(result.first_line_exceeds_limit)
@@ -255,21 +255,21 @@ class TruncateTest(unittest.TestCase):
         self.assertEqual(result.truncated_by, "bytes")
 
     def test_multibyte_bytes_counted(self) -> None:
-        from coding.tools.truncate import truncate_head
+        from workspace.tools.truncate import truncate_head
 
         result = truncate_head("中" * 100, max_bytes=250)
         self.assertEqual(result.total_bytes, 300)
         self.assertTrue(result.first_line_exceeds_limit)
 
     def test_tail_bytes_utf8_boundary(self) -> None:
-        from coding.tools.truncate import _tail_bytes
+        from workspace.tools.truncate import _tail_bytes
 
         self.assertEqual(_tail_bytes("中", 5), "中")
         self.assertEqual(_tail_bytes("中", 2), "")
         self.assertEqual(_tail_bytes("a中", 3), "中")
 
     def test_tail_truncation_line_partial(self) -> None:
-        from coding.tools.truncate import truncate_tail
+        from workspace.tools.truncate import truncate_tail
 
         result = truncate_tail("a\n" + "x" * 100, max_lines=10, max_bytes=60)
         self.assertTrue(result.truncated)
@@ -278,7 +278,7 @@ class TruncateTest(unittest.TestCase):
         self.assertEqual(result.output_lines, 1)
 
     def test_tail_truncation_kept_bytes_boundary(self) -> None:
-        from coding.tools.truncate import truncate_tail
+        from workspace.tools.truncate import truncate_tail
 
         result = truncate_tail("x" * 100 + "\nshort", max_lines=10, max_bytes=60)
         self.assertTrue(result.truncated)
@@ -287,7 +287,7 @@ class TruncateTest(unittest.TestCase):
         self.assertFalse(result.last_line_partial)
 
     def test_empty_content(self) -> None:
-        from coding.tools.truncate import truncate_head, truncate_tail
+        from workspace.tools.truncate import truncate_head, truncate_tail
 
         head = truncate_head("")
         tail = truncate_tail("")
@@ -297,7 +297,7 @@ class TruncateTest(unittest.TestCase):
         self.assertEqual(tail.content, "")
 
     def test_exactly_at_limit(self) -> None:
-        from coding.tools.truncate import truncate_head, truncate_tail
+        from workspace.tools.truncate import truncate_head, truncate_tail
 
         head = truncate_head("a\nb\n", max_lines=2, max_bytes=4)
         tail = truncate_tail("a\nb\n", max_lines=2, max_bytes=4)
@@ -307,7 +307,7 @@ class TruncateTest(unittest.TestCase):
         self.assertEqual(tail.content, "a\nb\n")
 
     def test_format_size(self) -> None:
-        from coding.tools.truncate import format_size
+        from workspace.tools.truncate import format_size
 
         self.assertEqual(format_size(12), "12B")
         self.assertEqual(format_size(51200), "50.0KB")
@@ -316,58 +316,62 @@ class TruncateTest(unittest.TestCase):
 
 class PathsTest(unittest.TestCase):
     def test_at_prefix_and_unicode_space(self) -> None:
-        from coding.tools.paths import resolve_to_cwd
+        from workspace.tools.paths import resolve_to_cwd
 
         resolved = resolve_to_cwd("@a\u00a0b.txt", "C:/base")
         self.assertTrue(resolved.endswith("a b.txt"))
         self.assertNotIn("@", resolved)
 
     def test_tilde_expansion(self) -> None:
-        from coding.tools.paths import normalize_path
+        from workspace.tools.paths import normalize_path
 
         resolved = normalize_path("~/x", home_dir="C:/home/me")
         self.assertTrue(resolved.endswith("x"))
         self.assertIn("me", resolved)
 
     def test_windows_shell_path(self) -> None:
-        from coding.tools.paths import normalize_windows_shell_path
+        from workspace.tools.paths import normalize_windows_shell_path
 
         self.assertEqual(normalize_windows_shell_path("/c/src/a.py"), "C:\\src\\a.py")
 
     def test_file_url(self) -> None:
-        from coding.tools.paths import normalize_path
+        from workspace.tools.paths import normalize_path
 
         self.assertTrue(normalize_path("file:///C:/x/a%20b.txt").endswith("a b.txt"))
 
     def test_windows_shell_path_non_match(self) -> None:
-        from coding.tools.paths import normalize_windows_shell_path
+        from workspace.tools.paths import normalize_windows_shell_path
 
         self.assertEqual(normalize_windows_shell_path("/not-a-drive"), "/not-a-drive")
 
     def test_tilde_root(self) -> None:
-        from coding.tools.paths import normalize_path
+        from workspace.tools.paths import normalize_path
 
         self.assertEqual(normalize_path("~", home_dir="C:/home/me"), "C:/home/me")
 
     def test_resolve_absolute_path(self) -> None:
-        from coding.tools.paths import resolve_path
+        from workspace.tools.paths import resolve_path
 
         resolved = resolve_path("C:/abs/x.txt", "C:/base")
-        self.assertEqual(resolved, os.path.normpath("C:/abs/x.txt"))
+        if os.name == "nt":
+            self.assertEqual(resolved, os.path.normpath("C:/abs/x.txt"))
+        else:
+            # 盘符路径在 POSIX 上不是绝对路径, 会接到 base 后面.
+            self.assertEqual(resolved, os.path.normpath("C:/base/C:/abs/x.txt"))
 
     def test_expand_path_file_url(self) -> None:
-        from coding.tools.paths import expand_path
+        from workspace.tools.paths import expand_path
 
         self.assertTrue(expand_path("file:///C:/x/a%20b.txt").endswith("a b.txt"))
 
     def test_resolve_dotdot_relative(self) -> None:
-        from coding.tools.paths import resolve_to_cwd
+        from workspace.tools.paths import resolve_to_cwd
 
         resolved = resolve_to_cwd("a/../b.txt", "C:/base")
         self.assertEqual(resolved, os.path.normpath("C:/base/b.txt"))
 
     def test_resolve_read_path_variant_exists(self) -> None:
-        from coding.tools.paths import resolve_read_path
+        from workspace.tools.paths import resolve_read_path
 
         with TemporaryDirectory() as root:
             target = Path(root) / "x\u2019.txt"

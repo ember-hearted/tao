@@ -2,11 +2,12 @@
 
 一个领域 agent 只声明自己的业务系统提示, 工具与按工具的审批要求; 通用能力
 (扩展, 技能, 上下文, 会话, 压缩, 任务板, 子代理, 定时任务, IM 等) 由
-GeneralAgent 装配, 领域文件不需要改 runtime 或外壳.
+GeneralAgent 装配, 领域文件不需要改运行时或外壳.
 
 外部领域 agent 是一个 Python 文件 (或含 agent.py 的目录), 定义
-build_profile() 或 profile = AgentProfile(...). 文件只允许依赖 ai 与 runtime
-的公开接口, 不能反向导入 app 或某个具体产品.
+build_profile() 或 profile = AgentProfile(...). 文件只允许依赖 ai 与 agent
+的公开接口, 不能反向导入 app 或 workspace.
+
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from ai.tool import Tool
 type ToolApproval = Literal["allow", "ask", "deny"]
 TOOL_APPROVALS: tuple[ToolApproval, ...] = ("allow", "ask", "deny")
 
-_MODULE_PREFIX = "learn_profile_"
+_MODULE_PREFIX = "tao_profile_"
 _counter = itertools.count(1)
 
 

@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from agent.runtime import Runtime as Agent
 from ai.event import AgentEvent, MessageEnd, ToolExecutionEnd
 from ai.message import (
     AssistantMessage,
@@ -28,9 +29,6 @@ from ai.message import (
 )
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamDone
-from coding.tools.read import ReadTool
-from coding.tools.registry import ToolRegistry
-from runtime.runtime import Runtime as Agent
 from tests.test_provider import (
     as_dict,
     as_list,
@@ -40,6 +38,8 @@ from tests.test_provider import (
     request_for,
     stream_for,
 )
+from workspace.tools.read import ReadTool
+from workspace.tools.registry import ToolRegistry
 
 
 def fixed_clock(start: int = 1_000) -> Callable[[], int]:

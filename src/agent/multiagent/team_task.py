@@ -24,15 +24,15 @@ from ai.tool import (
     make_result,
 )
 
-# 任务状态. 与 runtime.team 的 TeamTaskStatus 形状相同, 靠结构对上, 不直接导入.
+# 任务状态. 与 agent.team 的 TeamTaskStatus 形状相同, 靠结构对上, 不直接导入.
 type TeamTaskStatus = Literal["pending", "in_progress", "completed", "retired"]
 
-# 根代理保留名. 与 runtime.agents 的 LEAD_NAME 同值, 只用于重派的自述默认值.
+# 根代理保留名. 与 agent.agents 的 LEAD_NAME 同值, 只用于重派的自述默认值.
 _LEAD_NAME = "lead"
 
 
 class TeamTaskShape(Protocol):
-    """工具需要的任务快照形状. 实现由 runtime.team.TeamTask 提供."""
+    """工具需要的任务快照形状. 实现由 agent.team.TeamTask 提供."""
 
     @property
     def id(self) -> str: ...
@@ -57,7 +57,7 @@ class TeamTaskShape(Protocol):
 
 
 class TeamClaimShape(Protocol):
-    """工具需要的领取结果形状. 实现由 runtime.team.TeamClaim 提供."""
+    """工具需要的领取结果形状. 实现由 agent.team.TeamClaim 提供."""
 
     @property
     def task(self) -> TeamTaskShape: ...

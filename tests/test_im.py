@@ -10,9 +10,7 @@ from typing import cast
 import pytest
 
 from agent.agent import ManualAbort
-from ai.message import JsonValue, TextContent
-from ai.tool import ToolContext, ToolResult
-from runtime.im import (
+from agent.im import (
     FileImAdapter,
     ImError,
     ImHistoryTool,
@@ -23,6 +21,8 @@ from runtime.im import (
     ImSendTool,
     ImService,
 )
+from ai.message import JsonValue, TextContent
+from ai.tool import ToolContext, ToolResult
 
 
 def test_ingest_persists_binds_and_calls_handler(tmp_path: Path) -> None:

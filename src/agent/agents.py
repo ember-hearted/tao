@@ -15,7 +15,7 @@ SubagentManager 把注册表接上后台执行: 用 asyncio task 跑子 Runtime,
 失败与中止都收尾, 向父会话追加一条 user 角色通知并唤醒父的 wait_for_idle.
 管理器另外提供三件事: send_message 按忙闲投递消息, list_agents 给出表格行,
 wait_agent 等收尾; 已收尾或离线登记的子代理按描述符冷恢复 Runtime 再投递.
-三个工具在 runtime/multiagent/send_message.py, list_agents.py 与 wait_agent.py,
+三个工具在 agent/multiagent/send_message.py, list_agents.py 与 wait_agent.py,
 只按结构协议调用本模块的管理器. 不做 team 与界面.
 """
 

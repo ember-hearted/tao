@@ -8,7 +8,7 @@
 5. 收尾通知去重与活跃名额;
 6. 三个工具的协议面: 参数校验, 错误结果与结构化输出.
 
-跑法(在 learn 目录下):
+跑法(在仓库根目录):
 
     uv run pytest tests/test_subagent_tools.py -q --no-cov
 """
@@ -23,7 +23,27 @@ from tempfile import TemporaryDirectory
 from typing import Literal, cast
 
 from agent.agent import ManualAbort
+from agent.agents import (
+    AgentDescriptor,
+    AgentHandle,
+    AgentInfo,
+    AgentPreset,
+    AgentRegistry,
+    AgentRegistryError,
+    AgentScope,
+    AgentWaitInfo,
+    SubagentManager,
+)
+from agent.multiagent import (
+    AgentRow,
+    AgentWaitRow,
+    ListAgentsTool,
+    SendMessageTool,
+    WaitAgentTool,
+)
 from agent.permissions import Permissions
+from agent.runtime import Runtime
+from agent.session import SessionStore
 from ai.message import (
     JsonValue,
     Message,
@@ -42,26 +62,6 @@ from ai.tool import (
     ToolResult,
     ToolUpdate,
 )
-from runtime.agents import (
-    AgentDescriptor,
-    AgentHandle,
-    AgentInfo,
-    AgentPreset,
-    AgentRegistry,
-    AgentRegistryError,
-    AgentScope,
-    AgentWaitInfo,
-    SubagentManager,
-)
-from runtime.multiagent import (
-    AgentRow,
-    AgentWaitRow,
-    ListAgentsTool,
-    SendMessageTool,
-    WaitAgentTool,
-)
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
 
 
 class RaisingLister:
