@@ -16,6 +16,18 @@ def build_profile() -> AgentProfile:
     return AgentProfile(
         name="default",
         description="通用工作区: 读写文件, 执行命令与搜索内容.",
+        approvals={
+            "read": "allow",
+            "ls": "allow",
+            "grep": "allow",
+            "find": "allow",
+            "skill": "allow",
+            "job_list": "allow",
+            "job_output": "allow",
+            "dispatch_task": "allow",
+            "list_agents": "allow",
+            "team_task_list": "allow",
+        },
         tools=(
             ReadTool(),
             BashTool(),

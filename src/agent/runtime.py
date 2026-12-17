@@ -29,9 +29,10 @@ from agent.loop import (
     StreamResolution,
     ToLlmHook,
     ToolExecutionMode,
+    ToolRunner,
     TransformContextHook,
 )
-from agent.permissions import Permissions
+from agent.permissions import ApprovalMode, Permissions
 from ai.event import AgentEvent, MessageEnd
 from ai.message import (
     AssistantMessage,
@@ -308,6 +309,7 @@ class Runtime:
         finish_turn: FinishTurnHook | None = None,
         before_tool_call: BeforeToolCallHook | None = None,
         after_tool_call: AfterToolCallHook | None = None,
+        tool_runner: ToolRunner | None = None,
         tool_execution: ToolExecutionMode = "parallel",
         max_parallel_tool_calls: int = 8,
         queue_mode: QueueMode = "all",
@@ -343,7 +345,7 @@ class Runtime:
         if thinking_level is None and session is not None:
             thinking_level = session.last_thinking_level()
         self._thinking_level = thinking_level
-        self._permissions = permissions or Permissions()
+        self._permissions = permissions or Permissions(mode="read-only")
         self._context_window = context_window
         self._compact_threshold = compact_threshold
         self._keep_ratio = keep_ratio
@@ -451,6 +453,7 @@ class Runtime:
             now_ms=self._now_ms,
             session_id=self._session_id,
             permissions=self._permissions,
+            tool_runner=tool_runner,
             tool_execution=self._tool_execution,
             max_parallel_tool_calls=self._max_parallel_tool_calls,
             queue_mode=self._queue_mode,
@@ -493,6 +496,14 @@ class Runtime:
     def error_message(self) -> str | None:
         """最近一次失败或中止的助手轮次的错误文本; 没有则为 None."""
         return self._agent.error_message
+
+    @property
+    def tool_labels(self) -> dict[str, str]:
+        return {name: tool.label for name, tool in self._tools.items() if tool.label != name}
+
+    @property
+    def approval_mode(self) -> ApprovalMode:
+        return self._permissions.mode
 
     @property
     def thinking_level(self) -> str | None:

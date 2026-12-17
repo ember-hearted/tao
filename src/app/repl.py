@@ -4,7 +4,7 @@
 的 /quit 先中止当前轮再退出. 写与执行类工具执行前问一次 [y/N], 默认拒绝, 回答
 与插话共用同一条输入队列. 扩展命令用 /commands 列出, /cmd <名字> [参数] 执行.
 /settings 显示当前 provider/model/thinking, 并可在空闲时换档位或换模型; 运行中
-不接受改设置. 缺省每次新建 cwd/.tao/sessions/YYYYMMDD-HHMMSS.jsonl;
+不接受改设置. 缺省每次新建 ~/.tao/sessions/YYYYMMDD-HHMMSS-<会话 id>.jsonl;
 --continue 续最近一个会话文件, --session 用显式路径, --new 也是新建.
 EOF 退出.
 """
@@ -17,41 +17,47 @@ import json
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, TextIO
 
-from agent.general import ConfirmTool
+from agent.ask_user import Interaction, Question
+from agent.general import GeneralAgent
 from agent.im import ImService
-from agent.loop import BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
-from agent.session import SessionStore
+from agent.session import (
+    JsonlBackend,
+    SessionBackend,
+    SessionError,
+    SessionStore,
+    new_session_id,
+)
 from agent.skills import SkillCatalog
 from ai.event import AgentEvent, MessageUpdate
 from ai.message import JsonValue
 from ai.providers.config import ProviderError
 from ai.providers.registry import create_stream
 from ai.stream import StreamFn
-from ai.tool import AbortHandle, Tool
 
-from .agents import build_general_agent, resolve_agent_skills, resolve_profile
+from .agents import (
+    build_general_agent,
+    resolve_agent_skills,
+    resolve_profile,
+    write_extension_errors,
+)
 from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _ThinkingLine, _write_event
 
-SESSIONS_DIR = Path(".tao") / "sessions"
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
-# 会话文件名里的时间戳; 同秒重名加 -1, -2 后缀. 旧 live.jsonl 不匹配.
-_STAMP_NAME = re.compile(r"(\d{8}-\d{6})(?:-\d+)?\.jsonl")
+# 会话文件名: 时间戳, 可选完整会话 id (新文件必有), 旧文件同秒重名还有 -1, -2 后缀.
+_STAMP_NAME = re.compile(r"(\d{8}-\d{6})(?:-[0-9a-f]{32})?(?:-\d+)?\.jsonl")
 _QUIT = frozenset({"/quit", "/exit", "exit"})
 _YES = frozenset({"y", "yes"})
-# 要先问一句的工具类别. read 不问, 写与执行都问.
-_CONFIRM_CATEGORIES = frozenset({"write", "exec"})
-_ARGS_PREVIEW = 200
 # /settings 与命令行 --thinking 共用的档位. 每一档实际发什么参数由供应商映射表决定.
 THINKING_LEVELS = ("off", "low", "medium", "high")
 # 按 (provider, model) 造一条流; /settings model 用它验证目标并取新流.
@@ -103,8 +109,8 @@ _HELP = (
     "  /quit               退出; /exit 与 exit 同效\n"
     "  Ctrl+C              中止当前轮; 连按两次退出\n"
     "空行忽略; 输入一行文字即发送一轮.\n"
-    "运行中再输入一行是插话 (steering); --approval ask (默认) 时写与执行类"
-    "工具执行前会问 [y/N], allow 不问, read-only 只给只读工具.\n"
+    "运行中输入是插话; 提问时输入回答或 /skip 跳过。\n"
+    "需要审批时会问 [y/N], 输入 y 仅允许本次, 回车拒绝。\n"
     "运行中不接受 /settings, 等这一轮结束再改.\n"
 )
 
@@ -147,9 +153,10 @@ class ReplOptions:
     provider: str
     model: str
     # 领域 agent: 内置名 (default) 或外部声明路径.
-    agent: str = "default"
+    agent: str | AgentProfile = "default"
     # 显式会话路径, 优先级最高; None 表示按下面两个开关挑.
     session_path: str | None = None
+    session_backend: SessionBackend = field(default_factory=JsonlBackend)
     # 续 .tao/sessions 下最近一个会话文件; 与显式路径, new_session 互斥.
     continue_latest: bool = False
     # 显式新建时间戳文件; 缺省也新建, 所以它只影响可读性, 不改变结果.
@@ -215,7 +222,10 @@ class _InputPump:
 class _ConfirmGate:
     """一次待回答的确认. 回答由输入分派循环从同一条输入队列交进来."""
 
-    def __init__(self) -> None:
+    def __init__(self, err: TextIO, cwd: str) -> None:
+        self.cwd = cwd
+        self.enabled = True
+        self.err = err
         self._answer: asyncio.Future[str] | None = None
         self._wakeup: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
@@ -228,56 +238,56 @@ class _ConfirmGate:
         """有新确认请求时完成; 输入分派循环靠它开始读下一行."""
         return self._wakeup
 
-    def ask(self) -> asyncio.Future[str]:
+    async def ask(self) -> str:
         """登记一次等待. 同一时刻只有一个工具准备阶段在等."""
+        if not self.enabled or self.pending:
+            raise RuntimeError("当前终端无法接收回答")
         answer = asyncio.get_running_loop().create_future()
         self._answer = answer
         if not self._wakeup.done():
             self._wakeup.set_result(None)
-        return answer
+        try:
+            return await answer
+        finally:
+            self._answer = None
+            self._wakeup = asyncio.get_running_loop().create_future()
 
     def answer(self, text: str) -> None:
         if not self.pending:
             return
         assert self._answer is not None
         self._answer.set_result(text)
-        self._wakeup = asyncio.get_running_loop().create_future()
 
     def deny(self) -> None:
         """没人会再回答时按拒绝收尾, 让钩子不悬着."""
-        self.answer("n")
+        self.answer("/skip")
 
+    async def confirm(self, name: str, args: dict[str, JsonValue]) -> bool:
+        self.err.write(f"[confirm] {name} {json.dumps(args, ensure_ascii=False)}\n")
+        self.err.write(f"工作目录: {self.cwd}\n[y/N] ")
+        self.err.flush()
+        allowed = (await self.ask()).strip().lower() in _YES
+        self.err.write("(allow)\n" if allowed else "(deny)\n")
+        self.err.flush()
+        return allowed
 
-def _preview_args(args: dict[str, JsonValue]) -> str:
-    """一行参数预览; 太长截断. 只用于确认提示, 不发模型."""
-    text = json.dumps(args, ensure_ascii=False, sort_keys=True)
-    if len(text) > _ARGS_PREVIEW:
-        return f"{text[:_ARGS_PREVIEW]}..."
-    return text
-
-
-def _confirm_hook(tools: Mapping[str, Tool], gate: _ConfirmGate, err: TextIO) -> BeforeToolCallHook:
-    """写与执行类工具执行前问 [y/N]; 只读工具直接放行."""
-
-    async def confirm(
-        context: BeforeToolCallContext, signal: AbortHandle
-    ) -> BeforeToolCallResult | None:
-        del signal
-        tool = tools.get(context.tool_call.name)
-        if tool is None or tool.category not in _CONFIRM_CATEGORIES:
-            return None
-        err.write(f"[confirm] {tool.name} {_preview_args(context.args)}\n[y/N] ")
-        err.flush()
-        answer = await gate.ask()
-        if answer.strip().lower() in _YES:
-            err.write("(allow)\n")
-            err.flush()
-            return None
-        err.write("(deny)\n")
-        err.flush()
-        return BeforeToolCallResult(block=True, reason=f"用户拒绝对 {tool.name} 的执行")
-
-    return confirm
+    async def ask_user(self, question: Question) -> str | None:
+        self.err.write(f"[提问] {json.dumps(question.text, ensure_ascii=False)}\n")
+        for i, option in enumerate(question.options, 1):
+            self.err.write(f"  {i}. {json.dumps(option, ensure_ascii=False)}\n")
+        prompt = "输入选项序号" if question.options else "输入回答"
+        while True:
+            self.err.write(f"{prompt}, /skip 跳过: ")
+            self.err.flush()
+            answer = await self.ask()
+            if answer == "/skip" or not self.enabled:
+                return None
+            if not question.options and answer:
+                return answer
+            for i, option in enumerate(question.options, 1):
+                if answer == str(i):
+                    return option
+            self.err.write("回答无效, 请重试。\n")
 
 
 def _describe_commands(runtime: Runtime, out: TextIO) -> None:
@@ -477,7 +487,7 @@ async def _supervise(
     runtime: Runtime,
     settings: _Settings,
     pump: _InputPump,
-    gate: _ConfirmGate | None,
+    gate: _ConfirmGate,
     started: asyncio.Future[None],
     *,
     interrupted: bool,
@@ -489,12 +499,10 @@ async def _supervise(
     while True:
         if line_event is not None:
             await asyncio.wait([run_task, line_event], return_when=asyncio.FIRST_COMPLETED)
-        elif gate is not None:
+        else:
             await asyncio.wait(
                 [run_task, started, gate.wakeup], return_when=asyncio.FIRST_COMPLETED
             )
-        else:
-            await asyncio.wait([run_task, started], return_when=asyncio.FIRST_COMPLETED)
         # 一轮已经结束就先收轮: 同时到的行留给下一轮, 不丢也不当插话.
         if run_task.done():
             return _finished(run_task.result(), interrupted=interrupted, err=err)
@@ -505,29 +513,26 @@ async def _supervise(
         pump.ack()
         line_event = None
         if isinstance(event, _Eof):
-            # 输入读到底: 有确认在等就按拒绝收尾并中止, 否则让这一轮自己跑完再退出.
-            if gate is not None and gate.pending:
+            gate.enabled = False
+            if gate.pending:
                 gate.deny()
                 await runtime.abort()
             await run_task
             return _TurnOutcome(interrupted=interrupted, exit=True, reported=False)
         if isinstance(event, _Interrupt):
-            if gate is not None:
-                gate.deny()
+            gate.deny()
             await runtime.abort()
             await run_task
             return _finished(False, interrupted=interrupted, err=err)
         text = event.text.strip()
-        if not text:
-            continue
-        # 有待回答的确认时, 这一行是回答, 不是插话; /quit 仍然优先.
-        if gate is not None and gate.pending and text not in _QUIT:
+        if gate.pending and text not in _QUIT:
             gate.answer(text)
+            continue
+        if not text:
             continue
         action = await _dispatch(text, runtime, settings, out, err)
         if action == "quit":
-            if gate is not None:
-                gate.deny()
+            gate.deny()
             await runtime.abort()
             await run_task
             return _TurnOutcome(interrupted=interrupted, exit=True, reported=False)
@@ -537,67 +542,81 @@ async def _supervise(
             err.flush()
 
 
-def _new_session_path(directory: Path, stamp: str, *, avoid: Path | None = None) -> str:
-    """时间戳文件名; 同秒重名时加 -1, -2 后缀, 不覆盖旧文件.
+def _new_session_path(
+    directory: Path, stamp: str, *, avoid: Path | None = None, backend: SessionBackend | None = None
+) -> str:
+    """时间戳加会话 id 文件名; 不覆盖旧文件, 不落到 avoid 上.
 
-    avoid 是还没落盘的当前会话路径: 删掉它之后不能又生成同名文件.
+    avoid 是还没落盘的当前会话路径, 切换时不能生成同名文件.
     """
     avoid_path = None if avoid is None else avoid.resolve()
-    candidate = directory / f"{stamp}.jsonl"
-    suffix = 1
-    while candidate.exists() or (avoid_path is not None and candidate.resolve() == avoid_path):
-        candidate = directory / f"{stamp}-{suffix}.jsonl"
-        suffix += 1
-    return str(candidate)
+    exists = backend.exists if backend is not None else Path.exists
+    while True:
+        candidate = directory / f"{stamp}-{new_session_id()}.jsonl"
+        if not exists(candidate) and (avoid_path is None or candidate.resolve() != avoid_path):
+            return str(candidate)
 
 
-def _session_stamp(path: Path) -> str:
-    """会话的排序时间: 文件名里的时间戳; 没有时间戳的旧文件用最后修改时间."""
-    match = _STAMP_NAME.fullmatch(path.name)
-    if match is not None:
-        return match.group(1)
-    return datetime.fromtimestamp(path.stat().st_mtime).strftime(_STAMP_FORMAT)
+def _latest_session_path(backend: SessionBackend) -> Path | None:
+    candidates: list[tuple[str, float, Path]] = []
+    for mtime, name, path, _ in backend.files():
+        match = _STAMP_NAME.fullmatch(name)
+        stamp = match.group(1) if match else datetime.fromtimestamp(mtime).strftime(_STAMP_FORMAT)
+        candidates.append((stamp, mtime, path))
+    return max(candidates)[2] if candidates else None
 
 
-def _latest_session_path(directory: Path) -> Path | None:
-    """目录里最近一个会话文件; 目录不存在或没有会话文件时返回 None.
+def _session_is_empty(path: Path, backend: SessionBackend, cwd: str = "") -> bool:
+    """会话尚无对话消息: 文件不存在、0 字节或只有系统提示与元数据都算空."""
+    if not backend.exists(path):
+        return True
+    try:
+        return SessionStore(path, cwd=cwd, backend=backend).is_empty()
+    except (SessionError, OSError, ValueError):
+        return False
 
-    先按文件名时间戳排; 同一秒的多个文件按最后修改时间, 再按文件名定序.
-    没有时间戳的旧文件 (如 live.jsonl) 用最后修改时间参与比较, 所以目录里只有
-    旧文件时 --continue 也能接上.
-    """
-    if not directory.is_dir():
-        return None
-    candidates = [path for path in directory.glob("*.jsonl") if path.is_file()]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda path: (_session_stamp(path), path.stat().st_mtime, path.name))
+
+def _find_empty_session(backend: SessionBackend, *, exclude: Path | None = None) -> Path | None:
+    """最近的一个未归档空会话; exclude 通常是当前会话."""
+    excluded = None if exclude is None else exclude.resolve()
+    files = sorted(backend.files(archived=False), key=lambda item: (item[0], item[1]), reverse=True)
+    for _mtime, _name, path, size in files:
+        if excluded is not None and path.resolve() == excluded:
+            continue
+        if size == 0 or _session_is_empty(path, backend):
+            return path
+    return None
 
 
 def _session_path(options: ReplOptions) -> str:
-    """显式路径优先; 其次 --continue 的最近文件; 其余都新建时间戳文件."""
+    """显式路径优先; 其次 --continue 的最近文件; 否则优先复用空会话, 没有才新建."""
     if options.session_path is not None:
         return options.session_path
-    directory = Path(options.cwd) / SESSIONS_DIR
+    directory = options.session_backend.directory
     if options.continue_latest:
-        latest = _latest_session_path(directory)
+        latest = _latest_session_path(options.session_backend)
         if latest is not None:
             return str(latest)
-    return _new_session_path(directory, datetime.now().strftime(_STAMP_FORMAT))
+    empty = None if options.new_session else _find_empty_session(options.session_backend)
+    if empty is not None:
+        return str(empty)
+    return _new_session_path(
+        directory, datetime.now().strftime(_STAMP_FORMAT), backend=options.session_backend
+    )
 
 
 def _build_runtime(
     options: ReplOptions,
     stream: StreamFn,
     *,
-    gate: _ConfirmGate | None = None,
-    err: TextIO = sys.stderr,
+    interaction: Interaction | None = None,
     stream_factory: StreamFactory | None = None,
     schedule: ScheduleService | None = None,
     im: ImService | None = None,
     profile: AgentProfile | None = None,
     resolved_skills: SkillCatalog | None = None,
-) -> Runtime:
+    default_thinking: str | None = None,
+) -> GeneralAgent:
     """组装领域 agent 与默认会话; 通用能力由 GeneralAgent 统一接管."""
     profile = profile if profile is not None else resolve_profile(options.agent, options.cwd)
     skills = (
@@ -605,7 +624,10 @@ def _build_runtime(
         if resolved_skills is not None
         else resolve_agent_skills(profile, options.skills, cwd=options.cwd)
     )
-    confirm = None if gate is None else _confirm_callback(gate, err)
+    session = SessionStore(_session_path(options), cwd=options.cwd, backend=options.session_backend)
+    thinking = options.thinking
+    if thinking is None and default_thinking is not None:
+        thinking = session.last_thinking_level() or default_thinking
     return build_general_agent(
         profile=profile,
         stream=stream,
@@ -616,31 +638,13 @@ def _build_runtime(
         approval=options.approval,
         extensions=options.extensions,
         skills=skills,
-        thinking=options.thinking,
-        session=SessionStore(_session_path(options), cwd=options.cwd),
-        confirm=confirm,
+        thinking=thinking,
+        session=session,
+        interaction=interaction,
         stream_factory=stream_factory,
         schedule=schedule,
         im=im,
     )
-
-
-def _confirm_callback(gate: _ConfirmGate, err: TextIO) -> ConfirmTool:
-    """把确认门的回答转成 GeneralAgent 需要的确认回调."""
-
-    async def confirm(name: str, args: dict[str, JsonValue]) -> bool:
-        err.write(f"[confirm] {name} {_preview_args(args)}\n[y/N] ")
-        err.flush()
-        answer = await gate.ask()
-        if answer.strip().lower() in _YES:
-            err.write("(allow)\n")
-            err.flush()
-            return True
-        err.write("(deny)\n")
-        err.flush()
-        return False
-
-    return confirm
 
 
 def _create_stream_factory(env: Mapping[str, str], timeout: float) -> StreamFactory:
@@ -666,12 +670,7 @@ async def run_repl(
     if stream is None:
         if factory is None:
             if env is None:
-                try:
-                    env = credentials_env()
-                except SystemExit as error:
-                    err.write(f"{error}\n")
-                    err.flush()
-                    return 2
+                env = credentials_env(required=False)
             factory = _create_stream_factory(env, options.timeout)
         try:
             stream = factory(options.provider, options.model)
@@ -681,10 +680,11 @@ async def run_repl(
             return 2
 
     settings = _Settings(provider=options.provider, model=options.model, factory=factory)
-    gate = _ConfirmGate() if options.approval == "ask" else None
+    gate = _ConfirmGate(err, options.cwd)
     profile = resolve_profile(options.agent, options.cwd)
     skills = resolve_agent_skills(profile, options.skills, cwd=options.cwd)
     host = AgentHost(
+        session_backend=options.session_backend,
         profile=profile,
         provider=options.provider,
         model=options.model,
@@ -699,14 +699,14 @@ async def run_repl(
     runtime = _build_runtime(
         options,
         stream,
-        gate=gate,
-        err=err,
+        interaction=gate,
         stream_factory=factory,
         schedule=host.schedule,
         im=host.im,
         profile=profile,
         resolved_skills=skills,
     )
+    write_extension_errors(runtime, err)
     pump = _InputPump(input_fn)
     interrupted = False
     started_host = False
@@ -757,6 +757,7 @@ async def run_repl(
             if outcome.exit:
                 break
     finally:
+        await runtime.close()
         if started_host:
             await host.stop()
     return 0

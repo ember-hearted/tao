@@ -64,6 +64,9 @@
       <symbol id="i-stop" viewBox="0 0 24 24">
         <rect x="7" y="7" width="10" height="10" rx="1.6" fill="currentColor" />
       </symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24">
+        <path d="M12 3 4 6v5c0 5 3.5 8 8 10 4.5-2 8-5 8-10V6Z M9 12l2 2 4-4" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round" />
+      </symbol>
       <symbol id="i-chevron" viewBox="0 0 24 24">
         <path d="M6.5 9.5 12 15l5.5-5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
       </symbol>
@@ -114,11 +117,31 @@
           <path d="M8.5 7H17v8.5" />
         </g>
       </symbol>
+      <symbol id="i-arrow-down" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 5v14" />
+          <path d="M6.5 13.5 12 19l5.5-5.5" />
+        </g>
+      </symbol>
+      <symbol id="i-tau" viewBox="0 0 12 12">
+        <path fill="currentColor" d="M3 1h8v2H5v2H1V3h2Z" />
+        <path fill="currentColor" d="M5 3h2v8H5Z" />
+        <path fill="currentColor" d="M9 7h2v4H7V9h2Z" />
+      </symbol>
       <symbol id="i-edit" viewBox="0 0 24 24">
         <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <path d="M4.5 19.5h4l10-10a2.1 2.1 0 0 0-3-3l-10 10v3Z" />
           <path d="M13 6.5l4.5 4.5" />
         </g>
+      </symbol>
+      <symbol id="i-archive" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round">
+          <rect x="3" y="4" width="18" height="4" rx="1" />
+          <path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4" />
+        </g>
+      </symbol>
+      <symbol id="i-restore" viewBox="0 0 24 24">
+        <path d="M4 10h10a6 6 0 0 1 0 12h-2M9 5l-5 5 5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
       </symbol>
       <symbol id="i-trash" viewBox="0 0 24 24">
         <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -164,6 +187,18 @@
       <symbol id="i-check" viewBox="0 0 24 24">
         <path d="m5.5 12.5 4.2 4.2 8.8-9.4" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
       </symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="8.5" y="8.5" width="11" height="11" rx="2" />
+          <path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" />
+        </g>
+      </symbol>
+      <symbol id="i-pin" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M9.5 4.5h5l-.8 4.2 3.1 3.1v1.7h-9.6v-1.7l3.1-3.1z" />
+          <path d="M12 13.5v6" />
+        </g>
+      </symbol>
       <symbol id="i-alert" viewBox="0 0 24 24">
         <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="8.2" />
@@ -183,19 +218,25 @@
             <span class="brand__name">tao</span>
             <span class="brand__tag">web</span>
           </a>
-          <button
-            class="icon-btn sidebar__collapse"
-            id="sidebar-collapse"
-            type="button"
-            aria-label="收起会话栏"
-            aria-controls="sidebar"
-            title="收起会话栏"
-          >
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-panel" /></svg>
-          </button>
-          <button class="icon-btn sidebar__close" id="sidebar-close" type="button" aria-label="关闭会话栏">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg>
-          </button>
+          <div class="sidebar__head-actions">
+            <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="切换主题" data-tip="切换主题">
+              <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-moon" /></svg>
+              <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sun" /></svg>
+            </button>
+            <button
+              class="icon-btn sidebar__collapse"
+              id="sidebar-collapse"
+              type="button"
+              aria-label="收起会话栏"
+              aria-controls="sidebar"
+              data-tip="收起会话栏"
+            >
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-panel" /></svg>
+            </button>
+            <button class="icon-btn sidebar__close" id="sidebar-close" type="button" aria-label="关闭会话栏">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg>
+            </button>
+          </div>
         </div>
 
         <div class="sidebar__actions">
@@ -212,7 +253,10 @@
         </div>
 
         <div class="sidebar__list-head">
-          <p class="sidebar__heading" id="sessions-heading">会话</p>
+          <div class="session-filters" role="group" aria-label="会话筛选">
+            <button id="sessions-heading" type="button" aria-pressed="true" aria-controls="session-list">会话</button>
+            <button id="sessions-archived" type="button" aria-pressed="false" aria-controls="session-list">已归档</button>
+          </div>
           <span class="sidebar__count" id="session-count">0</span>
         </div>
 
@@ -224,22 +268,26 @@
         <div class="sidebar__foot">
           <div class="side-note">
             <span class="side-note__label">当前会话文件</span>
-            <span class="side-note__path" id="session-current" title="当前会话文件">未命名会话</span>
+            <span
+              class="side-note__path"
+              id="session-current"
+              role="button"
+              tabindex="0"
+              data-tip="当前会话文件"
+            >未命名会话</span>
           </div>
           <button
             class="icon-btn sidebar__gear"
             id="models-settings-button"
             type="button"
-            aria-label="模型配置"
+            aria-label="设置"
             aria-haspopup="dialog"
-            aria-controls="models-panel"
-            title="模型配置"
+            aria-controls="settings-panel"
+            data-tip="设置"
           >
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gear" /></svg>
           </button>
         </div>
-
-        <select id="session-select" class="visually-hidden" tabindex="-1" aria-hidden="true"></select>
       </aside>
 
       <div class="scrim" id="scrim" hidden></div>
@@ -257,16 +305,24 @@
             >
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-panel" /></svg>
             </button>
-            <div class="stage__title">
-              <h1 id="session-title">新会话</h1>
-              <p class="stage__sub" id="session-sub">正在读取会话…</p>
-            </div>
+            <button
+              class="icon-btn theme-toggle"
+              id="theme-toggle-top"
+              type="button"
+              aria-label="切换主题"
+              data-tip="切换主题"
+            >
+              <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-moon" /></svg>
+              <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sun" /></svg>
+            </button>
+            <button type="button" id="back-to-lead" hidden aria-label="返回主会话" data-tip="返回主会话 (Esc)">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>主会话
+            </button>
+            <button class="picker agent-picker" id="agent-picker" type="button" role="combobox" aria-expanded="false" aria-label="切换代理会话" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-users" /></svg>
+            </button>
           </div>
           <div class="stage__head-right">
-            <span class="status" id="status" data-state="idle" role="status" aria-live="polite">
-              <i aria-hidden="true"></i>
-              <span id="status-text">连接中</span>
-            </span>
             <button
               class="icon-btn activity-button"
               id="activity-button"
@@ -275,23 +331,21 @@
               aria-haspopup="dialog"
               aria-controls="activity-panel"
               aria-expanded="false"
-              title="会话概览：子代理、定时任务与任务树"
+              data-tip="会话概览：子代理、定时任务与任务树"
             >
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-overview" /></svg>
               <span class="activity-button__dot" id="activity-dot" hidden></span>
-            </button>
-            <button class="icon-btn theme-toggle" id="theme-toggle" type="button" aria-label="切换主题" title="切换主题">
-              <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-moon" /></svg>
-              <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sun" /></svg>
             </button>
             <button
               class="model-chip"
               id="settings-button"
               type="button"
-              aria-label="模型与思考设置"
+              aria-label="切换模型和思考模式"
               aria-haspopup="dialog"
-              aria-controls="settings-panel"
-              title="模型与思考设置"
+              aria-controls="model-menu"
+              aria-expanded="false"
+              data-state="idle"
+              data-tip="切换模型与思考模式"
             >
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-spark" /></svg>
               <span class="model-chip__name" id="model-name">读取模型…</span>
@@ -302,71 +356,46 @@
         </header>
 
         <div class="stage__body" id="thread-scroll">
-          <section class="welcome" id="welcome" aria-labelledby="welcome-title">
-            <div class="welcome__inner">
-              <p class="welcome__eyebrow">
-                <span class="dot" aria-hidden="true"></span>
-                tao agent · 本地工作区
-              </p>
-              <h2 class="welcome__title" id="welcome-title">今天想做什么？</h2>
-              <p class="welcome__lead">它会读你的仓库、改文件、跑命令。每一步都留在这条对话里，会话保存在本机。</p>
-              <div class="prompts" role="group" aria-label="起手示例">
-                <button
-                  class="prompt"
-                  type="button"
-                  data-prompt="读一遍这个仓库，按 AGENTS.md 说明它的分层和入口。"
-                >
-                  <span class="prompt__title">读一遍仓库</span>
-                  <span class="prompt__desc">从 AGENTS.md 和目录结构开始</span>
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow" /></svg>
-                </button>
-                <button
-                  class="prompt"
-                  type="button"
-                  data-prompt="我有一个 bug，先复现再修："
-                >
-                  <span class="prompt__title">修一个 bug</span>
-                  <span class="prompt__desc">给出文件、现象和复现步骤</span>
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow" /></svg>
-                </button>
-                <button
-                  class="prompt"
-                  type="button"
-                  data-prompt="先跑一遍现有测试，找出没有覆盖的分支，补一条用例。"
-                >
-                  <span class="prompt__title">补一条测试</span>
-                  <span class="prompt__desc">先跑一遍，再补缺失的用例</span>
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow" /></svg>
-                </button>
-                <button
-                  class="prompt"
-                  type="button"
-                  data-prompt="解释这段代码怎么工作，给出调用链和关键分支："
-                >
-                  <span class="prompt__title">解释一段代码</span>
-                  <span class="prompt__desc">贴文件路径，问清它怎么工作</span>
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow" /></svg>
-                </button>
-              </div>
-              <p class="welcome__hint">
-                会话保存在本机 <code>.tao/sessions</code>。输入 <code>/</code> 打开命令与技能。
-              </p>
-            </div>
-          </section>
-
           <div class="thread" id="chat" aria-live="polite" aria-label="对话记录"></div>
+          <div class="thread is-history" id="agent-chat" aria-label="子代理对话记录" hidden></div>
           <noscript>
             <p class="noscript">这个页面需要 JavaScript 才能连接本地的会话与事件流。</p>
           </noscript>
         </div>
 
-        <button class="scroll-bottom hidden" id="scroll-bottom" type="button" aria-label="回到底部">
-          回到底部
-        </button>
+        <nav class="message-nav" id="message-nav" aria-label="我的消息" hidden><div class="message-nav__list"></div></nav>
 
         <footer class="composer">
           <div class="composer__inner">
+            <button class="scroll-bottom hidden" id="scroll-bottom" type="button" aria-label="回到底部" data-tip="回到底部">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow-down" /></svg>
+            </button>
             <div id="slash-menu" class="slash hidden" role="listbox" aria-label="命令与技能"></div>
+            <form class="interaction" id="interaction" hidden aria-labelledby="interaction-title">
+              <div class="interaction__body">
+                <h3 id="interaction-title" aria-live="polite"></h3>
+                <div id="interaction-fields"></div>
+              </div>
+              <div class="interaction__actions">
+                <span id="interaction-status" role="status"></span>
+                <button type="button" id="interaction-dismiss"></button>
+                <button type="submit" id="interaction-submit"></button>
+              </div>
+            </form>
+            <div class="mode-rail" role="group" aria-label="快捷模式">
+              <button class="mode-switch" id="management-mode" type="button" role="switch" aria-checked="false" disabled
+                data-tip="超管模式：主代理对齐需求、拆分任务，子代理执行并回报">
+                <span class="mode-switch__track" aria-hidden="true"></span>超管模式
+              </button>
+              <button class="mode-switch" id="brief-mode" type="button" role="switch" aria-checked="false" disabled
+                data-tip="人话模式：少术语、先结论、短句配小图，只影响主代理回复">
+                <span class="mode-switch__track" aria-hidden="true"></span>人话模式
+              </button>
+              <div class="mode-more-wrap" id="mode-more-wrap" hidden>
+                <button class="mode-more" id="mode-more" type="button" aria-expanded="false" aria-controls="mode-more-menu" data-tip="更多快捷模式">…</button>
+                <div class="mode-more__menu" id="mode-more-menu" hidden></div>
+              </div>
+            </div>
             <div class="composer__box">
               <label class="visually-hidden" for="input">消息</label>
               <textarea
@@ -376,106 +405,187 @@
                 aria-controls="slash-menu"
                 aria-expanded="false"
                 autocomplete="off"
-                placeholder="输入消息，Enter 发送"
+                placeholder="输入消息"
               ></textarea>
               <div class="composer__attachments" id="attachments" hidden aria-live="polite"></div>
-              <div class="composer__foot">
-                <p class="composer__hint" id="composer-hint">
-                  Enter 发送 · Shift+Enter 换行 · <kbd>/</kbd> 命令 · 可粘贴或拖入图片
-                </p>
-                <div class="composer__actions">
-                  <input
-                    id="image-input"
-                    class="visually-hidden"
-                    type="file"
-                    accept="image/png,image/jpeg,image/gif,image/webp"
-                    multiple
-                    tabindex="-1"
-                    aria-hidden="true"
-                  />
-                  <button class="composer__slash" id="attach-button" type="button" aria-label="添加图片" title="添加图片">
-                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-image" /></svg>
-                  </button>
-                  <button class="composer__slash" id="slash-button" type="button" aria-label="打开命令菜单" aria-controls="slash-menu" aria-expanded="false">
-                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-slash" /></svg>
-                  </button>
-                  <button class="send" id="send" type="button" aria-label="发送消息" title="发送消息">
-                    <svg class="icon send__go" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-send" /></svg>
-                    <svg class="icon send__stop" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-stop" /></svg>
-                  </button>
-                </div>
+            </div>
+            <div class="composer__foot">
+              <button type="button" id="approval" class="picker approval-picker" role="combobox" aria-label="当前会话审批模式" aria-expanded="false" disabled>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-shield" /></svg>
+              </button>
+              <p class="composer__hint" id="composer-hint">
+                Enter 发送 · Shift+Enter 换行 · <kbd>/</kbd> 命令
+              </p>
+              <div class="composer__actions">
+                <input
+                  id="image-input"
+                  class="visually-hidden"
+                  type="file"
+                  accept="image/png,image/jpeg,image/gif,image/webp"
+                  multiple
+                  tabindex="-1"
+                  aria-hidden="true"
+                />
+                <button class="composer__slash" id="attach-button" type="button" aria-label="添加图片" data-tip="添加图片">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-image" /></svg>
+                </button>
+                <button class="composer__slash" id="slash-button" type="button" aria-label="打开命令菜单" aria-controls="slash-menu" aria-expanded="false">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-slash" /></svg>
+                </button>
+                <button class="send" id="send" type="button" aria-label="发送消息" data-tip="发送消息">
+                  <svg class="icon send__go" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-send" /></svg>
+                  <svg class="icon send__stop" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-stop" /></svg>
+                </button>
               </div>
             </div>
           </div>
+        </footer>
+        <footer id="agent-readonly" hidden>
+          <span id="agent-progress" role="status"></span>
+          <span>只读 · 返回主会话后可发送消息</span>
         </footer>
       </main>
     </div>
 
     <div class="toasts" id="toasts"></div>
+    <div class="tip" id="tip" role="tooltip" hidden></div>
 
-    <dialog class="settings" id="settings-panel" aria-labelledby="settings-title">
-      <div class="settings__head">
-        <div>
-          <p class="settings__eyebrow">运行设置</p>
-          <h2 id="settings-title">模型与思考</h2>
+    <div class="model-menu" id="model-menu" role="dialog" aria-label="切换模型与思考模式" hidden>
+      <div class="model-menu__group">
+        <p class="model-menu__title">模型</p>
+        <div class="model-menu__providers" id="model-menu-providers" role="group" aria-label="供应商" hidden></div>
+        <input
+          class="model-menu__search"
+          id="model-menu-search"
+          type="text"
+          placeholder="搜索模型"
+          aria-label="搜索模型"
+          autocomplete="off"
+          spellcheck="false"
+          hidden
+        />
+        <div class="model-menu__list" id="model-menu-models" role="group" aria-label="模型"></div>
+      </div>
+      <div class="model-menu__group">
+        <p class="model-menu__title">思考档位</p>
+        <div class="model-menu__thinking" id="model-menu-thinking" role="group" aria-label="思考档位"></div>
+      </div>
+      <p class="model-menu__error" id="model-menu-error" role="status"></p>
+    </div>
+
+    <dialog class="settings settings--page" id="settings-panel" aria-labelledby="settings-title">
+      <aside class="settings__side">
+        <div class="settings__menu" role="tablist" aria-label="设置分类" aria-orientation="vertical">
+          <button
+            class="settings__menu-item"
+            id="settings-tab-general"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="settings-pane-general"
+            tabindex="0"
+            data-settings-tab="general"
+          >
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gear" /></svg>
+            <span>常规</span>
+          </button>
+          <button
+            class="settings__menu-item"
+            id="settings-tab-models"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="settings-pane-models"
+            tabindex="-1"
+            data-settings-tab="models"
+          >
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-spark" /></svg>
+            <span>模型</span>
+          </button>
         </div>
-        <button class="icon-btn" id="settings-close" type="button" aria-label="关闭设置">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg>
-        </button>
-      </div>
+      </aside>
 
-      <div class="field">
-        <label for="provider">provider</label>
-        <select id="provider"></select>
-      </div>
-      <div class="field">
-        <label for="model">model</label>
-        <select id="model"></select>
-      </div>
-      <div class="field">
-        <label for="thinking">思考档位</label>
-        <select id="thinking">
-          <option value="">未指定</option>
-          <option value="off">off</option>
-          <option value="low">low</option>
-          <option value="medium">medium</option>
-          <option value="high">high</option>
-        </select>
-        <p class="field__note">off 关闭思考，low / medium / high 逐级加深。</p>
-      </div>
-
-      <p class="settings__error" id="settings-error" role="status"></p>
-      <div class="settings__actions">
-        <button class="btn btn--ghost" id="settings-cancel" type="button">取消</button>
-        <button class="btn btn--primary" id="settings-save" type="button">保存</button>
-      </div>
-    </dialog>
-
-    <dialog class="settings settings--models" id="models-panel" aria-labelledby="models-title">
-      <div class="settings__head">
-        <div>
-          <p class="settings__eyebrow">模型配置</p>
-          <h2 id="models-title">模型</h2>
+      <div class="settings__main">
+        <div class="settings__head">
+          <div>
+            <p class="settings__eyebrow">设置</p>
+            <h2 id="settings-title">常规</h2>
+          </div>
+          <button class="icon-btn" id="settings-close" type="button" aria-label="关闭设置">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg>
+          </button>
         </div>
-        <button class="icon-btn" id="models-close" type="button" aria-label="关闭模型配置">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg>
-        </button>
-      </div>
 
-      <div class="field">
-        <label for="models-provider">provider</label>
-        <select id="models-provider"></select>
-      </div>
-      <div class="models-list" id="models-list"></div>
-      <button class="btn models-add" id="models-add" type="button">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-plus" /></svg>
-        <span>添加模型</span>
-      </button>
-      <p class="field__note models-note" id="models-file"></p>
-      <p class="settings__error" id="models-error" role="status"></p>
-      <div class="settings__actions">
-        <button class="btn btn--ghost" id="models-cancel" type="button">取消</button>
-        <button class="btn btn--primary" id="models-save" type="button">保存</button>
+        <div class="settings__body">
+          <section
+            class="settings-pane"
+            id="settings-pane-general"
+            role="tabpanel"
+            aria-labelledby="settings-tab-general"
+            tabindex="0"
+          >
+            <div class="field">
+              <label for="process-view">思考与工具调用</label>
+              <button id="process-view" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+              <p class="field__note">简洁合并为一行，标准分组展示工具。</p>
+            </div>
+            <div class="field">
+              <label for="default-approval">默认审批模式</label>
+              <button id="default-approval" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+              <p class="field__note" id="approval-note"></p>
+            </div>
+            <div class="field">
+              <label for="sse-format">默认 SSE 格式</label>
+              <button id="sse-format" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+              <p class="field__note">用于新接入的客户端。此网页始终使用 tao/v1。</p>
+            </div>
+          </section>
+
+          <section
+            class="settings-pane"
+            id="settings-pane-models"
+            role="tabpanel"
+            aria-labelledby="settings-tab-models"
+            tabindex="0"
+            hidden
+          >
+            <div class="settings__section">
+              <p class="settings__section-title">当前模型</p>
+              <div class="settings__pair">
+                <div class="field">
+                  <label for="provider">provider</label>
+                  <button id="provider" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                </div>
+                <div class="field">
+                  <label for="model">model</label>
+                  <button id="model" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="thinking">思考档位</label>
+                <button id="thinking" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                <p class="field__note">off 关闭思考，low / medium / high 逐级加深。</p>
+              </div>
+            </div>
+            <div class="settings__section">
+              <div class="settings__section-head">
+                <p class="settings__section-title">模型配置</p>
+                <button class="btn btn--ghost models-add-provider" id="models-add-provider" type="button">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-plus" /></svg>
+                  <span>添加供应商</span>
+                </button>
+              </div>
+              <div class="providers-list" id="providers-list"></div>
+              <p class="field__note models-note" id="models-file"></p>
+            </div>
+          </section>
+        </div>
+
+        <p class="settings__error" id="settings-error" role="status"></p>
+        <div class="settings__actions">
+          <button class="btn btn--ghost" id="settings-cancel" type="button">取消</button>
+          <button class="btn btn--primary" id="settings-save" type="button">保存</button>
+        </div>
       </div>
     </dialog>
 
@@ -485,9 +595,21 @@
           <p class="activity__eyebrow">会话概览</p>
           <h2 id="activity-title">运行现场</h2>
         </div>
-        <button class="icon-btn" id="activity-close" type="button" aria-label="关闭会话概览">
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg>
-        </button>
+        <div class="activity__tools">
+          <button
+            class="icon-btn activity__pin"
+            id="activity-pin"
+            type="button"
+            aria-label="钉住会话概览"
+            aria-pressed="false"
+            data-tip="钉住面板，保持可见"
+          >
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-pin" /></svg>
+          </button>
+          <button class="icon-btn" id="activity-close" type="button" aria-label="关闭会话概览">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg>
+          </button>
+        </div>
       </header>
       <div class="activity__context">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-folder" /></svg>
@@ -548,6 +670,19 @@
         <span class="activity__stamp" id="activity-updated" role="status" aria-live="polite">正在读取…</span>
         <button class="activity__refresh" id="activity-refresh" type="button">刷新</button>
       </footer>
+    </dialog>
+
+    <dialog class="settings child-dialog" id="child-dialog" aria-labelledby="child-title">
+      <div class="settings__head">
+        <div>
+          <p class="settings__eyebrow" id="preview-kind">已归档 · 只读</p>
+          <h2 id="child-title"></h2>
+        </div>
+        <button class="icon-btn" type="button" id="child-close" aria-label="关闭会话预览">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg>
+        </button>
+      </div>
+      <div id="child-messages" class="child-messages"></div>
     </dialog>
 
     <dialog class="lightbox" id="image-lightbox" aria-label="查看图片">

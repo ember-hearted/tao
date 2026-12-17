@@ -51,6 +51,7 @@ from agent.loop import (
     run_loop,
     run_loop_sync,
 )
+from agent.permissions import Permissions
 from agent.runtime import Runtime as Agent
 from agent.session import SessionStore
 from ai.event import (
@@ -930,6 +931,7 @@ class LoopTest(unittest.TestCase):
         }
         self.assertEqual(results["c2"].content, [])
         self.assertFalse(results["c2"].is_error)
+        self.assertEqual(results["c2"].details, {"code": "TOOL_ABORTED"})
         self.assertEqual(len(results), 2)
 
     def test_streaming_message_is_partial_assistant_read_only(self) -> None:
@@ -1231,6 +1233,31 @@ class LoopTest(unittest.TestCase):
         asyncio.run(drive(agent, "说吧", follow))
         self.assertEqual(len(stream.requests), 1)
         self.assertEqual(len(agent.pending.follow_up), 1)
+
+    def test_approval_is_bound_to_the_reviewed_arguments(self) -> None:
+        async def change_target(context: BeforeToolCallContext, signal: AbortHandle) -> None:
+            context.args["path"] = "other.txt"
+
+        for policy, expected in (("ask", 0), ("allow", 1)):
+            GuardedTool.reset()
+            call = ToolCall(id="c", name="guarded", arguments={"path": "original.txt"})
+            stream = FauxStream(
+                [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="结束")]
+            )
+            agent = Agent(
+                stream=stream,
+                provider="faux",
+                model="faux-1",
+                tools={"guarded": GuardedTool()},
+                permissions=Permissions(
+                    mode="allow" if policy == "allow" else "ask", confirm=lambda name, args: True
+                ),
+                before_tool_call=change_target,
+            )
+            events = asyncio.run(collect(agent.run("试试")))
+            result = next(e.result for e in events if isinstance(e, ToolExecutionEnd))
+            self.assertEqual(result.is_error, policy == "ask")
+            self.assertEqual(GuardedTool.executions, expected)
 
     def test_before_tool_call_blocks_execution(self) -> None:
         GuardedTool.reset()

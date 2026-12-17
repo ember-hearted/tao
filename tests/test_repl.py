@@ -18,7 +18,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from agent.permissions import ApprovalMode
-from agent.session import SessionStore
+from agent.session import SessionStore, session_id_from_path
 from ai.message import AssistantMessage, TextContent, ToolCall, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamRequest
@@ -68,6 +68,9 @@ class ReplTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        self.enterContext(
+            mock.patch("agent.session.sessions_dir", return_value=self.root / ".tao" / "sessions")
+        )
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -181,9 +184,15 @@ class ReplTest(unittest.TestCase):
         files = self.session_files()
         self.assertEqual(code, 0)
         self.assertEqual(len(files), 1)
-        self.assertRegex(files[0].name, r"^\d{8}-\d{6}(?:-\d+)?\.jsonl$")
+        self.assertRegex(files[0].name, r"^\d{8}-\d{6}-[0-9a-f]{32}\.jsonl$")
         store = SessionStore(files[0], cwd=str(self.root))
         self.assertGreaterEqual(len(store.messages()), 2)
+        # 文件头里的会话 id 与文件名尾段一致.
+        header = store.header
+        self.assertIsNotNone(header)
+        assert header is not None
+        self.assertEqual(header.id, session_id_from_path(files[0]))
+        self.assertEqual(header.id, files[0].stem.rsplit("-", 1)[1])
 
     def test_consecutive_default_runs_do_not_share_a_file(self) -> None:
         first = FauxStream([FauxStep(text="一")])
@@ -225,6 +234,24 @@ class ReplTest(unittest.TestCase):
         ]
         self.assertEqual(old_texts, ["旧问"])
 
+    def test_continue_skips_archived_sessions_after_restart(self) -> None:
+        backend = self.options().session_backend
+        latest = backend.directory / "20201231-120001.jsonl"
+        older = backend.directory / "20201231-120000.jsonl"
+        for path in (older, latest):
+            SessionStore(path, cwd=str(self.root), backend=backend).append_message(
+                UserMessage(content=path.stem, timestamp=0)
+            )
+        backend.set_archived(latest, True)
+        stream = FauxStream([FauxStep(text="续答")])
+        code, _, _, _ = self.execute(self.options(continue_latest=True), ["再问", "/quit"], stream)
+        self.assertEqual(code, 0)
+        texts = [m.content for m in stream.requests[0].messages if isinstance(m, UserMessage)]
+        self.assertEqual(texts, [older.stem, "再问"])
+        self.assertEqual(
+            [row[2] for row in self.options().session_backend.files(archived=True)], [latest]
+        )
+
     def test_continue_accepts_the_old_live_jsonl(self) -> None:
         live = self.root / ".tao" / "sessions" / "live.jsonl"
         self.execute(
@@ -247,7 +274,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, "新会话\n")
         self.assertEqual(len(self.session_files()), 1)
-        self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}(?:-\d+)?\.jsonl$")
+        self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}-[0-9a-f]{32}\.jsonl$")
 
     def test_continue_with_an_empty_sessions_dir_creates_a_file(self) -> None:
         (self.root / ".tao" / "sessions").mkdir(parents=True)
@@ -258,7 +285,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, "新会话\n")
         self.assertEqual(len(self.session_files()), 1)
-        self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}(?:-\d+)?\.jsonl$")
+        self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}-[0-9a-f]{32}\.jsonl$")
 
     def test_explicit_session_path_wins_over_continue(self) -> None:
         directory = self.root / ".tao" / "sessions"
@@ -309,18 +336,19 @@ class ReplTest(unittest.TestCase):
     def test_new_session_path_avoids_existing_files(self) -> None:
         directory = self.root / "sessions"
         directory.mkdir()
-        first = Path(_new_session_path(directory, "20261210-143000"))
-        first.touch()
-        second = Path(_new_session_path(directory, "20261210-143000"))
-        self.assertEqual(first.name, "20261210-143000.jsonl")
-        self.assertEqual(second.name, "20261210-143000-1.jsonl")
+        taken = directory / ("20261210-143000-" + "a" * 32 + ".jsonl")
+        taken.touch()
+        with mock.patch("app.repl.new_session_id", side_effect=["a" * 32, "b" * 32]):
+            picked = Path(_new_session_path(directory, "20261210-143000"))
+        self.assertEqual(picked.name, "20261210-143000-" + "b" * 32 + ".jsonl")
 
     def test_new_session_path_avoids_an_unwritten_current_session(self) -> None:
         directory = self.root / "sessions"
         directory.mkdir()
-        avoid = directory / "20261210-143000.jsonl"
-        picked = Path(_new_session_path(directory, "20261210-143000", avoid=avoid))
-        self.assertEqual(picked.name, "20261210-143000-1.jsonl")
+        avoid = directory / ("20261210-143000-" + "a" * 32 + ".jsonl")
+        with mock.patch("app.repl.new_session_id", side_effect=["a" * 32, "b" * 32]):
+            picked = Path(_new_session_path(directory, "20261210-143000", avoid=avoid))
+        self.assertEqual(picked.name, "20261210-143000-" + "b" * 32 + ".jsonl")
 
     def test_runtime_error_is_reported_without_exiting(self) -> None:
         stream = FauxStream([])
@@ -380,20 +408,15 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(stream.calls, 1)
         self.assertEqual(out.getvalue(), "")
 
-    def test_missing_credentials_file_returns_two(self) -> None:
-        missing = self.root / "absent.yaml"
-        previous = os.environ.get("DSH_CREDENTIALS")
-        os.environ["DSH_CREDENTIALS"] = str(missing)
-        try:
-            code, out, err, prompts = self.execute(self.options(), ["你好"], None)
-        finally:
-            if previous is None:
-                os.environ.pop("DSH_CREDENTIALS", None)
-            else:
-                os.environ["DSH_CREDENTIALS"] = previous
-        self.assertEqual(code, 2)
-        self.assertEqual((out, prompts), ("", []))
-        self.assertIn("DSH_CREDENTIALS", err)
+    def test_inline_key_without_credentials_file(self) -> None:
+        Path(os.environ["TAO_MODELS_FILE"]).write_text(
+            '{"providers":{"tai-test":{"apiKey":"inline-test-value"}}}', encoding="utf-8"
+        )
+        options = self.options(provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL)
+        with mock.patch.dict(os.environ, {"DSH_CREDENTIALS": str(self.root / "absent.yaml")}):
+            code, out, err, _ = self.execute(options, ["/settings", "/quit"])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("inline-test-value", out + err)
 
     def test_missing_api_key_returns_two(self) -> None:
         options = self.options(provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL)

@@ -12,7 +12,7 @@ from typing import cast
 from agent.im import ImInbound
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
-from agent.session import SessionStore
+from agent.session import SessionStore, session_id_from_path
 from ai.message import Message, TextContent
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamFn
@@ -70,6 +70,9 @@ def test_schedule_delivery_creates_new_session_and_persists(tmp_path: Path) -> N
     assert done.target.kind == "session"
     assert done.target.session_path is not None
     session = SessionStore(done.target.session_path, cwd=str(tmp_path))
+    header = session.header
+    assert header is not None
+    assert header.id == session_id_from_path(done.target.session_path)
     texts = _texts(session)
     assert any("[SCHEDULE REMINDER]" in text and "检查部署" in text for text in texts)
     assert any("检查完成" in text for text in texts)
@@ -82,6 +85,7 @@ def test_schedule_delivery_finds_bound_session_by_id(tmp_path: Path) -> None:
     seeded.append_custom("seed")
     header = seeded.header
     assert header is not None
+    host.session_backend.set_archived(session_path, True)
     now = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
     host.schedule._now = lambda: now  # type: ignore[method-assign]
     task = host.schedule.create(
@@ -99,6 +103,7 @@ def test_schedule_delivery_finds_bound_session_by_id(tmp_path: Path) -> None:
     done = host.schedule.get(task.id)
     assert done.status == "ended"
     assert done.target.session_id == header.id
+    assert host.session_backend.is_archived(session_path)
     assert done.last_delivery is not None
     assert done.last_delivery["session_path"] == str(session_path)
     texts = _texts(SessionStore(session_path, cwd=str(tmp_path)))

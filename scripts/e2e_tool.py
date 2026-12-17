@@ -2,7 +2,7 @@
 
 跑法: `just e2e-tool` 或 `uv run python scripts/e2e_tool.py`.
 
-密钥从 `~/.dsh/.credentials.yaml` 的 `refs` 段读, 只注入进程, 不打印也不落盘.
+鉴权沿用模型配置, 不打印密钥.
 """
 
 from __future__ import annotations

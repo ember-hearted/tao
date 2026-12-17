@@ -25,7 +25,7 @@ from agent.entry import (
     SessionEntry,
 )
 from agent.projection import SessionView
-from agent.session import SessionError, SessionStore
+from agent.session import SessionError, SessionStore, new_session_id, session_id_from_path
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -457,6 +457,65 @@ class SessionStoreTest(unittest.TestCase):
         self.assertEqual(change.provider, "prov")
         self.assertEqual(store.last_model(), ("prov", "model-1"))
         self.assertIsNone(store.last_model(first.id))
+
+    def test_new_session_id_links_file_name_and_header(self) -> None:
+        ident = new_session_id()
+        self.assertRegex(ident, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(ident, new_session_id())
+
+        path = self.root / f"20261210-143000-{ident}.jsonl"
+        store = SessionStore(path, cwd="C:/repo")
+        store.append_message(UserMessage(content="hi", timestamp=1))
+        header = store.header
+        assert header is not None
+        self.assertEqual(header.id, ident)
+        self.assertEqual(header.id, session_id_from_path(path))
+
+    def test_old_file_name_keeps_a_random_session_id(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="hi", timestamp=1))
+        header = store.header
+        assert header is not None
+        self.assertIsNone(session_id_from_path(self.path))
+        self.assertRegex(header.id, r"^[0-9a-f]{32}$")
+
+    def test_fork_and_child_paths_carry_their_own_session_id(self) -> None:
+        store = self.store()
+        first = store.append_message(UserMessage(content="a", timestamp=1))
+        forked = store.fork(first.id)
+        forked_header = forked.header
+        assert forked_header is not None
+        self.assertEqual(forked_header.id, session_id_from_path(forked.path))
+        self.assertNotEqual(forked_header.id, store.header.id if store.header else "")
+
+        child_path = store.child_path()
+        self.assertEqual(session_id_from_path(child_path), child_path.stem)
+        self.assertRegex(child_path.stem, r"^[0-9a-f]{32}$")
+
+    def test_session_id_from_path_accepts_known_name_shapes(self) -> None:
+        ident = "a" * 32
+        for name in (
+            f"20261210-143000-{ident}.jsonl",
+            f"s.fork-{ident}.jsonl",
+            f"s.scout-{ident}.jsonl",
+            f"schedule-sch-1-20261210-143000-{ident}.jsonl",
+            f"children/{ident}.jsonl",
+            f"{ident}.jsonl",
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(session_id_from_path(name), ident)
+
+    def test_session_id_from_path_rejects_names_without_tail_id(self) -> None:
+        for name in (
+            "20261210-143000.jsonl",
+            "20261210-143000-1.jsonl",
+            "renamed.jsonl",
+            "s.jsonl",
+            f"{'a' * 31}.jsonl",
+            f"{'a' * 33}.jsonl",
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(session_id_from_path(name))
 
 
 class CorruptFileTest(unittest.TestCase):

@@ -37,6 +37,7 @@ from ai.tool import (
     make_result,
 )
 
+from .file_io import run_file_operation
 from .find import compile_search_glob, relative_display_path
 from .ignore import WalkAborted, check_abort, iter_files
 from .paths import resolve_to_cwd
@@ -81,6 +82,7 @@ class GrepTool:
     """在文件内容里搜模式, 给带行号的可读结果."""
 
     name = "grep"
+    timeout_seconds = 30.0
     label = "grep"
     description = (
         "按模式搜索文件内容, 命中行按 file:line: 文本 返回. 尊重 .gitignore. "
@@ -144,7 +146,9 @@ class GrepTool:
         context: ToolContext,
         on_update: ToolUpdate | None = None,
     ) -> ToolResult:
-        del tool_call_id, on_update
+        return await run_file_operation(self._grep, params, context)
+
+    def _grep(self, params: dict[str, JsonValue], context: ToolContext) -> ToolResult:
         raw_pattern = params.get("pattern")
         if not isinstance(raw_pattern, str) or not raw_pattern:
             return _error("pattern 必须是非空字符串")

@@ -15,6 +15,7 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from agent.permissions import Permissions
 from ai.message import JsonValue, TextContent
@@ -66,6 +67,14 @@ class WriteEditTest(unittest.TestCase):
         self.assertFalse(result.is_error)
         self.assertEqual(result_text(result), "Successfully wrote to sub/a.txt")
         self.assertEqual((self.root / "sub" / "a.txt").read_text(encoding="utf-8"), "hello")
+
+    def test_write_replace_failure_keeps_original(self) -> None:
+        path = self.root / "original.txt"
+        path.write_bytes(b"old")
+        with patch("os.replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+            run_tool(WriteTool(), str(self.root), path=path.name, content="changed")
+        self.assertEqual(path.read_bytes(), b"old")
+        self.assertEqual(list(self.root.iterdir()), [path])
 
     def test_write_structured_content(self) -> None:
         result = run_tool(WriteTool(), str(self.root), path="a.txt", content="abc")
@@ -350,6 +359,10 @@ class BashTest(unittest.TestCase):
         self.assertIn("3000", text)
         details = result.details
         assert isinstance(details, dict)
+        structured = result.structured_content
+        assert isinstance(structured, dict)
+        self.assertTrue(structured["truncated"])
+        self.assertNotEqual(structured["output"], Path(str(details["fullOutputPath"])).read_text())
         path = details.get("fullOutputPath")
         self.assertIsInstance(path, str)
         assert isinstance(path, str)
@@ -423,6 +436,25 @@ class BashTest(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             run_tool(BashTool(), str(self.root), command="echo hi", aborted=True)
         self.assertEqual(str(caught.exception), "Operation aborted")
+
+    def test_abort_from_event_loop_stops_before_side_effect(self) -> None:
+        async def run() -> None:
+            signal = Abort()
+            context = ToolContext(cwd=str(self.root), signal=signal)
+            asyncio.get_running_loop().call_later(0.05, setattr, signal, "aborted", True)
+            with self.assertRaisesRegex(RuntimeError, "Command aborted"):
+                await BashTool().execute("c", {"command": "sleep 0.4; echo late > late"}, context)
+            await asyncio.sleep(0.5)
+            self.assertFalse((self.root / "late").exists())
+
+        asyncio.run(run())
+
+    def test_default_deadline_and_capped_override(self) -> None:
+        tool = BashTool(execution_timeout=0.1, max_execution_timeout=0.2)
+        with self.assertRaisesRegex(RuntimeError, "Command timed out 0.1 seconds"):
+            run_tool(tool, str(self.root), command="sleep 2")
+        with self.assertRaisesRegex(RuntimeError, "Command timed out 0.2 seconds"):
+            run_tool(tool, str(self.root), command="sleep 2", timeout=999)
 
     def test_abort_mid_run_kills_process(self) -> None:
         signal = Abort()

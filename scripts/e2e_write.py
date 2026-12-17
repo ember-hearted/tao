@@ -1,7 +1,7 @@
 """真模型写类工具 e2e. 让模型自己走 write -> edit -> bash 三步.
 
 跑法: `just e2e-write`.
-工作目录是临时目录, 不污染仓库. 密钥只从凭据文件的 refs 段注入进程.
+工作目录是临时目录, 不污染仓库. 鉴权沿用模型配置.
 """
 
 from __future__ import annotations

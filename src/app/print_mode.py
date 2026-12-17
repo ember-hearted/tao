@@ -4,19 +4,20 @@
 默认领域 agent 是内置 default profile (read/write/edit/bash/grep/find/ls);
 --agent 可换成外部领域声明. 通用能力 (上下文, 会话, 技能, 压缩, 子代理,
 任务板, 定时任务, IM, 权限) 由 GeneralAgent 统一装配. 打印模式没有确认通道,
-所以按类别触发的 ask 在这里等同于 allow; 领域声明为 ask 的工具仍会被拒绝.
+所以需要确认的工具不会执行.
 """
 
 from __future__ import annotations
 
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TextIO
 
 from agent.permissions import ApprovalMode
-from agent.session import SessionStore
+from agent.profile import AgentProfile
+from agent.session import JsonlBackend, SessionBackend, SessionStore
 from agent.skills import SkillCatalog
 from ai.event import AgentEvent, MessageEnd, MessageUpdate, ToolExecutionEnd, ToolExecutionStart
 from ai.message import AssistantMessage
@@ -24,7 +25,12 @@ from ai.providers.config import ProviderError
 from ai.providers.registry import create_stream
 from ai.stream import StreamFn
 
-from .agents import build_general_agent, resolve_agent_skills, resolve_profile
+from .agents import (
+    build_general_agent,
+    resolve_agent_skills,
+    resolve_profile,
+    write_extension_errors,
+)
 from .credentials import credentials_env
 from .host import AgentHost
 
@@ -36,14 +42,15 @@ class PrintOptions:
     provider: str
     model: str
     # 领域 agent: 内置名 (default) 或外部声明路径.
-    agent: str = "default"
+    agent: str | AgentProfile = "default"
     prompt: str | None = None
     # 思考档位. None 表示不指定, 由供应商默认值决定.
     thinking: str | None = None
     session_path: str | None = None
+    session_backend: SessionBackend = field(default_factory=JsonlBackend)
     cwd: str = "."
     system: str = ""
-    # 写与执行的审批方式. 打印模式没有确认通道, ask 与 allow 等价.
+    # 写与执行的审批方式. 打印模式没有确认通道, ask 会拒绝调用.
     approval: ApprovalMode = "ask"
     extensions: tuple[str, ...] = ()
     # 已加载的技能目录, 技能根目录序列, 或 None 表示按默认根发现.
@@ -119,12 +126,7 @@ async def run_print(
 
     if stream is None:
         if env is None:
-            try:
-                env = credentials_env()
-            except SystemExit as error:
-                err.write(f"{error}\n")
-                err.flush()
-                return 2
+            env = credentials_env(required=False)
         try:
             stream = create_stream(
                 provider=options.provider,
@@ -140,6 +142,7 @@ async def run_print(
     profile = resolve_profile(options.agent, options.cwd)
     skills = resolve_agent_skills(profile, options.skills, cwd=options.cwd)
     host = AgentHost(
+        session_backend=options.session_backend,
         profile=profile,
         provider=options.provider,
         model=options.model,
@@ -150,11 +153,7 @@ async def run_print(
         skills=skills,
         thinking=options.thinking,
     )
-    session = (
-        SessionStore(options.session_path, cwd=options.cwd)
-        if options.session_path is not None
-        else None
-    )
+    session = SessionStore(options.session_path, cwd=options.cwd, backend=options.session_backend)
     runtime = build_general_agent(
         profile=profile,
         stream=stream,
@@ -170,10 +169,14 @@ async def run_print(
         schedule=host.schedule,
         im=host.im,
     )
+    write_extension_errors(runtime, err)
 
     thinking = _ThinkingLine(err)
-    async for event in runtime.run(prompt):
-        _write_event(event, out, err, thinking)
+    try:
+        async for event in runtime.run(prompt):
+            _write_event(event, out, err, thinking)
+    finally:
+        await runtime.close()
 
     if runtime.error_message is not None:
         err.write(f"{runtime.error_message}\n")

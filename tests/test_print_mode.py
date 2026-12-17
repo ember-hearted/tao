@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import sys
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 from agent.permissions import ApprovalMode
 from agent.session import SessionStore
@@ -171,6 +173,15 @@ class PrintModeTest(unittest.TestCase):
         self.assertIn("[tool] write ok\n", err)
         self.assertIn("[tool] edit ok\n", err)
 
+    def test_default_ask_cannot_write_without_confirmation(self) -> None:
+        target = self.root / "blocked.txt"
+        call = ToolCall(id="write1", name="write", arguments={"path": str(target), "content": "x"})
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="ok")]
+        )
+        self.run_print(self.options(), stream)
+        self.assertFalse(target.exists())
+
     def test_default_ask_registers_all_seven_tools(self) -> None:
         stream = FauxStream([FauxStep(text="ok")])
         code, _, _ = self.run_print(self.options(), stream)
@@ -262,20 +273,27 @@ class PrintModeTest(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertIn("缺少 API 密钥", err)
 
-    def test_missing_credentials_file_returns_two(self) -> None:
-        missing = self.root / "absent.yaml"
-        previous = os.environ.get("DSH_CREDENTIALS")
-        os.environ["DSH_CREDENTIALS"] = str(missing)
-        try:
-            code, out, err = self.run_print(self.options())
-        finally:
-            if previous is None:
-                os.environ.pop("DSH_CREDENTIALS", None)
-            else:
-                os.environ["DSH_CREDENTIALS"] = previous
-        self.assertEqual(code, 2)
-        self.assertEqual(out, "")
-        self.assertIn("DSH_CREDENTIALS", err)
+    def test_inline_key_without_credentials_file(self) -> None:
+        from tests.test_provider import fake_server, sse
+
+        chunks = sse([{"choices": [{"delta": {"content": "ready"}, "finish_reason": "stop"}]}])
+        with (
+            fake_server(chunks=chunks) as upstream,
+            mock.patch.dict(os.environ, {"DSH_CREDENTIALS": str(self.root / "absent.yaml")}),
+        ):
+            config = {"baseUrl": upstream.base_url, "apiKey": "inline-test-value"}
+            Path(os.environ["TAO_MODELS_FILE"]).write_text(
+                json.dumps({"providers": {"tai-test": config}}), encoding="utf-8"
+            )
+            options = PrintOptions(
+                provider="tai-test",
+                model="deepseek-v4.1-flash-1017",
+                prompt="你好",
+                cwd=str(self.root),
+            )
+            code, out, err = self.run_print(options)
+            self.assertEqual((code, out, err), (0, "ready\n", ""))
+            self.assertEqual(upstream.auths, ["Bearer inline-test-value"])
 
     def test_load_refs_reads_refs_section_only(self) -> None:
         path = self.root / "creds.yaml"

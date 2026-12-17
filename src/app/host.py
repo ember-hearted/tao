@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import secrets
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +18,13 @@ from agent.im import FileImAdapter, ImMessage, ImService
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
 from agent.schedule import ScheduledTask, ScheduleService
-from agent.session import SessionError, SessionStore
+from agent.session import (
+    JsonlBackend,
+    SessionBackend,
+    SessionError,
+    SessionStore,
+    new_session_id,
+)
 from agent.skills import SkillCatalog
 from ai.stream import StreamFn
 
@@ -44,8 +49,10 @@ class AgentHost:
         skills: SkillCatalog | None = None,
         thinking: str | None = None,
         stream_factory: StreamFactory | None = None,
+        session_backend: SessionBackend | None = None,
     ) -> None:
         self.profile = profile
+        self.session_backend = session_backend or JsonlBackend()
         self.provider = provider
         self.model = model
         self.cwd = cwd
@@ -58,7 +65,7 @@ class AgentHost:
         root = Path(cwd).resolve() / ".tao"
         self.schedule = ScheduleService(root / "schedule.json")
         self.im_root = root / "im"
-        self.im = ImService(self.im_root)
+        self.im = ImService(self.im_root, session_dir=self.session_backend.directory)
         self.im.register_adapter(FileImAdapter(self.im_root), default=True)
         self.im.set_inbound_handler(self._on_im_message)
         self._locks: dict[str, asyncio.Lock] = {}
@@ -82,11 +89,12 @@ class AgentHost:
         if self._stream_factory is None:
             raise RuntimeError("AgentHost 没有流工厂, 不能后台投递")
         self._started = True
-        await self.im.start()
-        self._schedule_task = asyncio.create_task(
-            self.schedule.run_forever(self._deliver_schedule),
-            name="tao-schedule",
-        )
+        if self.profile.im:
+            await self.im.start()
+        if self.profile.schedule:
+            self._schedule_task = asyncio.create_task(
+                self.schedule.run_forever(self._deliver_schedule), name="tao-schedule"
+            )
 
     async def stop(self) -> None:
         """停止后台任务并取消调度循环; 可重复调用."""
@@ -99,7 +107,8 @@ class AgentHost:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await task
-        await self.im.stop()
+        if self.profile.im:
+            await self.im.stop()
 
     # ---- 会话 ----
 
@@ -111,10 +120,9 @@ class AgentHost:
 
     def _new_session_path(self, cwd: str | None, prefix: str) -> Path:
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        token = secrets.token_hex(3)
-        directory = self._base(cwd) / ".tao" / "sessions"
+        directory = self.session_backend.directory
         directory.mkdir(parents=True, exist_ok=True)
-        return directory / f"{prefix}-{stamp}-{token}.jsonl"
+        return directory / f"{prefix}-{stamp}-{new_session_id()}.jsonl"
 
     def _resolve_session_path(self, raw: str, cwd: str | None) -> Path:
         path = Path(raw)
@@ -125,17 +133,9 @@ class AgentHost:
     def _find_session_path(self, session_id: str, cwd: str | None) -> Path:
         """按会话 header id 找回已有会话文件; 会话改名后仍能命中."""
         base = self._base(cwd)
-        directory = base / ".tao" / "sessions"
-        if not directory.is_dir():
-            raise RuntimeError(f"找不到会话 id={session_id}: 会话目录不存在")
-        candidates = sorted(
-            directory.glob("*.jsonl"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-        for path in candidates:
+        for _, _, path, _ in sorted(self.session_backend.files(archived=None), reverse=True):
             try:
-                header = SessionStore(path, cwd=str(base)).header
+                header = SessionStore(path, cwd=str(base), backend=self.session_backend).header
             except (OSError, SessionError):
                 continue
             if header is not None and header.id == session_id:
@@ -151,8 +151,11 @@ class AgentHost:
             self._locks[key] = lock
         async with lock:
             runtime = self._build_runtime(session_path)
-            async for _event in runtime.run(text):
-                pass
+            try:
+                async for _event in runtime.run(text):
+                    pass
+            finally:
+                await runtime.close()
             if runtime.error_message is not None:
                 self.last_error = runtime.error_message
 
@@ -171,7 +174,7 @@ class AgentHost:
             extensions=self.extensions,
             skills=self.skills,
             thinking=self.thinking,
-            session=SessionStore(session_path, cwd=self.cwd),
+            session=SessionStore(session_path, cwd=self.cwd, backend=self.session_backend),
             stream_factory=self._stream_factory,
             schedule=self.schedule,
             im=self.im,

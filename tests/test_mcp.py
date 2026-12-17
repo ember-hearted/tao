@@ -18,6 +18,8 @@ from agent.mcp import (
     ClientInfo,
     McpClient,
     McpError,
+    McpServer,
+    McpServers,
     McpTool,
     McpToolGroup,
     ToolSpec,
@@ -73,6 +75,13 @@ class McpClientTest(unittest.TestCase):
             client_info=CLIENT_INFO,
         )
         return client
+
+    def test_configured_stdio(self) -> None:
+        config = McpServer(command=sys.executable, args=(str(FIXTURE),))
+        with McpServers({"local": config}) as servers:
+            tool = servers.tools["local.normalize"]
+            self.assertEqual(result_text(run_tool(tool, {"text": " Hello "})), "normalized: Hello")
+            self.assertEqual(tool.category, "exec")
 
     def test_initialize_handshake(self) -> None:
         client = self.start()

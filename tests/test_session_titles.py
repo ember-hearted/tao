@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from typing import cast
 
 from agent.runtime import Runtime
-from agent.session import SessionStore
+from agent.session import JsonlBackend, SessionStore
 from agent.titles import normalize_title, session_title, title_from_entries
 from ai.message import ImageContent, JsonValue, SystemMessage, UserMessage
 from ai.providers.faux import FauxStream
@@ -133,6 +133,7 @@ class SessionListTitleTest(unittest.TestCase):
             model="faux-1",
             cwd=str(self.root),
             session_path=str(unwritten),
+            session_backend=JsonlBackend(self.sessions_dir),
         )
         self.addCleanup(app.close)
         payload = app.sessions()

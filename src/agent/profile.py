@@ -19,15 +19,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import Literal
 
 from ai.tool import Tool
+
+from .jobs import JobPolicy
+from .permissions import ToolApproval as ToolApproval
 
 # 领域声明的工具审批要求:
 # - allow: 直接执行, 绕过按类别触发的确认;
 # - ask: 执行前必须得到确认, 没有确认通道的外壳直接拒绝;
 # - deny: 永远拒绝.
-type ToolApproval = Literal["allow", "ask", "deny"]
 TOOL_APPROVALS: tuple[ToolApproval, ...] = ("allow", "ask", "deny")
 
 _MODULE_PREFIX = "tao_profile_"
@@ -60,6 +61,12 @@ class AgentProfile:
     approvals: Mapping[str, ToolApproval] = field(default_factory=_empty_approvals)
     skills: Sequence[str | Path] | None = None
     extensions: Sequence[str | Path] = ()
+    subagents: bool = True
+    team: bool = True
+    schedule: bool = True
+    im: bool = True
+    mcp: bool = True
+    jobs: JobPolicy | None = field(default_factory=JobPolicy)
 
     def __post_init__(self) -> None:
         if not self.name.strip():

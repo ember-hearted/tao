@@ -9,21 +9,31 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import io
 import threading
 from collections.abc import Callable, Coroutine, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Protocol, TypeVar
+from typing import Literal, Protocol, TypeVar, cast
 
+from agent.agents import AgentRegistryError
+from agent.extensions import QuickActionContext
 from agent.general import GeneralAgent
 from agent.permissions import ApprovalMode
+from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleTarget
-from agent.session import SessionStore
+from agent.session import (
+    JsonlBackend,
+    SessionBackend,
+    SessionError,
+    SessionStore,
+    session_id_from_path,
+)
 from agent.skills import SkillCatalog
-from agent.titles import session_title
+from agent.titles import session_title, title_from_entries
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -37,19 +47,24 @@ from ai.message import (
     UserMessage,
 )
 from ai.providers.config import ProviderError, find_model, find_provider
-from ai.sse import DEFAULT_BUFFER_SIZE, EventBuffer, WireEvent
+from ai.relay import RelayEncoder, tool_metrics
+from ai.sse import DEFAULT_BUFFER_SIZE, EventBuffer, EventRelay, WireEvent
+from ai.stream import StreamFn
 
 from ..repl import (
     _STAMP_FORMAT,
     _STAMP_NAME,
-    SESSIONS_DIR,
     THINKING_LEVELS,
     ReplOptions,
     StreamFactory,
+    _find_empty_session,
     _new_session_path,
     _run_extension_command,
+    _session_is_empty,
 )
-from .formats import DEFAULT_FORMAT, WireFormat, create_format
+from ..settings import approval_mode, save_defaults
+from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
+from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
 from .models_config import save as save_models_config
 
@@ -98,7 +113,7 @@ class ServeOptions:
     provider: str
     model: str
     # 领域 agent: 内置名 (default) 或外部声明路径.
-    agent: str = "default"
+    agent: str | AgentProfile = "default"
     host: str = HOST
     port: int = DEFAULT_PORT
     session_path: str | None = None
@@ -107,17 +122,17 @@ class ServeOptions:
     cwd: str = "."
     system: str = ""
     thinking: str | None = None
-    # 写与执行的审批方式. Web 外壳没有确认通道, ask 在建 Runtime 前退化成 allow.
+    session_backend: SessionBackend = field(default_factory=JsonlBackend)
     approval: ApprovalMode = "ask"
+    approval_locked: bool = False
     extensions: tuple[str, ...] = ()
     # 已加载的技能目录, 技能根目录序列, 或 None 表示按默认根发现.
     skills: SkillCatalog | Sequence[str | Path] | None = None
     timeout: float = 60.0
     format_name: str = DEFAULT_FORMAT
+    relay: EventRelay | None = None
 
     def repl_options(self) -> ReplOptions:
-        """转成 Runtime 装配用的选项. Web 外壳没有写/执行确认, ask 退化成 allow."""
-        approval: ApprovalMode = "allow" if self.approval == "ask" else self.approval
         return ReplOptions(
             agent=self.agent,
             provider=self.provider,
@@ -128,7 +143,8 @@ class ServeOptions:
             cwd=self.cwd,
             system=self.system,
             thinking=self.thinking,
-            approval=approval,
+            approval=self.approval,
+            session_backend=self.session_backend,
             extensions=self.extensions,
             skills=self.skills,
             timeout=self.timeout,
@@ -147,6 +163,7 @@ class SessionSwitch:
     model: str
     thinking: str | None
     skills: SkillCatalog | None
+    approval: ApprovalMode = "ask"
 
 
 # 按 (provider, model, thinking, skills, path) 重建一个 Runtime; 由 run_web 提供.
@@ -230,12 +247,28 @@ def _session_file_name(raw: JsonValue) -> str:
     return name + _SESSION_SUFFIX
 
 
-def _session_list_title(path: Path) -> str | None:
+def _session_list_title(path: Path, backend: SessionBackend) -> str | None:
     """会话列表标题。手动改名后的文件名优先, 时间戳文件再看会话内容。"""
     if _STAMP_NAME.fullmatch(path.name) is None:
         return path.stem
-    title = session_title(path)
+    title = (
+        session_title(path)
+        if isinstance(backend, JsonlBackend)
+        else title_from_entries(SessionStore(path, cwd=str(path.parent), backend=backend).entries())
+    )
     return None if title is None else title.text
+
+
+def _session_list_id(path: Path, backend: SessionBackend) -> str | None:
+    """会话列表 ID: 文件名尾段有会话 id 就直接用, 改名或旧文件读文件头。"""
+    ident = session_id_from_path(path)
+    if ident is not None:
+        return ident
+    try:
+        header = SessionStore(path, cwd=str(path.parent), backend=backend).header
+    except (OSError, SessionError):
+        return None
+    return None if header is None else header.id
 
 
 class WebRequestError(Exception):
@@ -303,12 +336,15 @@ def _history_message(message: Message) -> dict[str, JsonValue] | None:
                     if isinstance(block, ThinkingContent)
                 ),
                 "tool_calls": _tool_calls(message),
+                **({"stopped": True} if message.stop_reason == "aborted" else {}),
                 "timestamp": message.timestamp,
             }
         case ToolResultMessage():
             return {
                 "role": "tool",
                 "tool_call_id": message.tool_call_id,
+                "name": message.tool_name,
+                **tool_metrics(message),
                 "text": _joined_text(message.content),
                 "is_error": message.is_error,
                 "timestamp": message.timestamp,
@@ -369,10 +405,14 @@ class WebApp:
         format_name: str = DEFAULT_FORMAT,
         static_dir: Path | None = None,
         buffer_size: int = DEFAULT_BUFFER_SIZE,
+        relay: EventRelay | None = None,
         cwd: str = ".",
         session_path: str | None = None,
         session_builder: SessionBuilder | None = None,
+        approval_locked: bool = False,
+        session_backend: SessionBackend | None = None,
         services: BackgroundServices | None = None,
+        interaction: WebInteraction | None = None,
     ) -> None:
         self.runtime = runtime
         self.provider = provider
@@ -380,7 +420,12 @@ class WebApp:
         self.cwd = cwd
         # 当前会话文件; None 表示这个 WebApp 不知道会话落点, 只用于测试装配.
         self.session_path = session_path
-        self.events = EventBuffer(buffer_size)
+        self.session_backend = session_backend or JsonlBackend()
+        self.events: EventRelay = relay if relay is not None else EventBuffer(buffer_size)
+        if isinstance(runtime, GeneralAgent):
+            runtime.relay = self.events
+            runtime.set_idle_results_hook(self._request_wake)
+        self._encoder = RelayEncoder()
         # 静态页仍在 app 包下, 这里只存路径; 移动 static 属于另一条改动.
         self.static_dir = (
             static_dir if static_dir is not None else Path(__file__).parent.parent / "static"
@@ -388,11 +433,15 @@ class WebApp:
         self.default_format = create_format(format_name)
         self._factory = stream_factory
         self._session_builder = session_builder
+        self._default_approval: ApprovalMode = runtime.approval_mode
+        self._approval_locked = approval_locked or session_builder is None
         self._services = services
+        self._interaction = interaction or WebInteraction()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._turn: asyncio.Task[None] | None = None
         self._running = False
+        self._wake_pending = False
         self._closed = False
         self._start_loop()
         if services is not None and self._loop is not None:
@@ -426,10 +475,18 @@ class WebApp:
         if self._closed:
             return
         self._closed = True
-        self.events.close()
         loop, thread = self._loop, self._thread
+        if isinstance(self.runtime, GeneralAgent):
+            self.runtime.set_idle_results_hook(None)
         if loop is None or thread is None:
+            self.events.close()
             return
+        if loop.is_running():
+            loop.call_soon_threadsafe(self._interaction.stop)
+        if isinstance(self.runtime, GeneralAgent) and loop.is_running():
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(self.runtime.close(), loop).result(timeout=5.0)
+        self.events.close()
         services = self._services
         self._services = None
         if services is not None and loop.is_running():
@@ -466,34 +523,31 @@ class WebApp:
 
     @property
     def _sessions_dir(self) -> Path:
-        return (Path(self.cwd) / SESSIONS_DIR).resolve()
+        return self.session_backend.directory
 
-    def sessions(self) -> dict[str, JsonValue]:
-        """当前会话与 sessions 目录里的 .jsonl 会话文件, 最近的在前."""
-        current = None if self.session_path is None else str(Path(self.session_path).resolve())
-        files: list[tuple[float, str, Path, int]] = []
-        directory = self._sessions_dir
-        if directory.is_dir():
-            for path in directory.glob(f"*{_SESSION_SUFFIX}"):
-                try:
-                    if not path.is_file():
-                        continue
-                    stat = path.stat()
-                except OSError:
-                    continue
-                files.append((stat.st_mtime, path.name, path, stat.st_size))
+    def sessions(self, *, archived: bool = False) -> dict[str, JsonValue]:
+        """按归档状态列出会话, 最近的在前。"""
+        current_path = self._session_file()
+        current = str(current_path) if current_path is not None else None
+        files = self.session_backend.files(archived=archived)
         rows: list[JsonValue] = []
-        current_path = None if current is None else Path(current)
-        if current_path is not None and all(path != current_path for _, _, path, _ in files):
+        if (
+            not archived
+            and current_path is not None
+            and all(path != current_path for _, _, path, _ in files)
+            and not self.session_backend.is_archived(current_path)
+        ):
             # 新会话尚未写入第一行时磁盘上还没有文件, 但当前会话仍应出现在列表里.
             stamp = datetime.now().astimezone().isoformat(timespec="seconds")
             rows.append(
                 {
                     "path": current,
-                    "name": Path(str(current)).name,
+                    "name": current_path.name,
+                    "id": session_id_from_path(current_path),
                     "title": None,
                     "updated_at": stamp,
                     "bytes": 0,
+                    "empty": True,
                     "current": True,
                 }
             )
@@ -505,9 +559,11 @@ class WebApp:
                 {
                     "path": str(path),
                     "name": name,
-                    "title": _session_list_title(path),
+                    "id": _session_list_id(path, self.session_backend),
+                    "title": _session_list_title(path, self.session_backend),
                     "updated_at": stamp,
                     "bytes": size,
+                    "empty": _session_is_empty(path, self.session_backend, self.cwd),
                     "current": current_path is not None and path == current_path,
                 }
             )
@@ -575,6 +631,8 @@ class WebApp:
                         "preset": info.preset,
                         "session_path": info.session_path,
                         "active": info.active,
+                        "queued": info.queued,
+                        "forked_from": info.forked_from,
                     }
                 )
             if self.runtime.schedule is not None:
@@ -588,7 +646,11 @@ class WebApp:
                 task.to_payload() for task in self.runtime.team_board.list(include_retired=False)
             )
         workspace = Path(self.cwd).resolve()
+        pending = self._interaction.pending
         return {
+            "pending_interaction": pending.payload()
+            if pending and not pending.answer.done()
+            else None,
             "workspace": {
                 "name": workspace.name or str(workspace),
                 "path": str(workspace),
@@ -596,10 +658,28 @@ class WebApp:
             "profile": profile,
             "session_id": session_id,
             "running": self._running,
+            "jobs": self.runtime.jobs.listing() if isinstance(self.runtime, GeneralAgent) else [],
             "subagents": subagents,
             "schedule": scheduled,
             "tasks": tasks,
             "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+
+    def child_history(self, name: str | None) -> dict[str, JsonValue]:
+        return self._submit(self._child_history(name))
+
+    async def _child_history(self, name: str | None) -> dict[str, JsonValue]:
+        if not name or not isinstance(self.runtime, GeneralAgent):
+            raise WebRequestError(400, "需要当前会话的子代理全名")
+        manager = self.runtime.subagent_manager
+        try:
+            messages = manager.history(name)
+        except AgentRegistryError as error:
+            raise WebRequestError(404, str(error)) from error
+        return {
+            "name": name,
+            "messages": _history_messages(messages),
+            "running": name in manager.running,
         }
 
     def close_tasks(self) -> dict[str, JsonValue]:
@@ -638,8 +718,8 @@ class WebApp:
 
     async def _rename_session(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         source = self._session_path_from(payload)
-        if not source.is_file():
-            raise WebRequestError(400, "空会话还没有落盘, 先发一条消息或直接删除")
+        if not self.session_backend.exists(source):
+            raise WebRequestError(400, "空会话还没有落盘, 先发一条消息或直接归档")
         target = source.with_name(_session_file_name(payload.get("name")))
         # 只有完全同名才是 no-op; Windows 上 resolve() 会折叠大小写,
         # 用它判 no-op 会把"只改大小写"的改名静默吃掉.
@@ -650,7 +730,7 @@ class WebApp:
         # 当前会话还没落盘时它的路径不出现在 exists() 里; 撞名会静默接管那份历史.
         if current is not None and target.resolve() == current and not _same_file(source, target):
             raise WebRequestError(409, f"已经有同名会话: {target.name}")
-        if target.exists() and not _same_file(source, target):
+        if self.session_backend.exists(target) and not _same_file(source, target):
             raise WebRequestError(409, f"已经有同名会话: {target.name}")
         if is_current:
             if self._running:
@@ -658,65 +738,103 @@ class WebApp:
             if self._session_builder is None:
                 raise WebRequestError(400, "没有可用的会话装配器, 不能重命名当前会话")
         try:
-            source.rename(target)
+            self.session_backend.rename(source, target)
         except OSError as error:
             raise WebRequestError(400, f"重命名失败: {error}") from error
         if not is_current:
             return self.sessions()
         try:
-            runtime = self._rebuilt_runtime(str(target), failure="重命名后重开会话失败")
+            runtime = self._rebuilt_runtime(
+                str(target), failure="重命名后重开会话失败", approval=self.runtime.approval_mode
+            )
         except WebRequestError as error:
             try:
-                target.rename(source)
+                self.session_backend.rename(target, source)
             except OSError as rollback:
                 raise WebRequestError(500, f"{error}; 回滚文件名失败: {rollback}") from error
             raise
-        self.runtime = runtime
-        self.session_path = str(target)
+        await self._replace_runtime(runtime, str(target))
         self._publish(
             WireEvent(type="session_changed", data={"path": str(target), "name": target.name})
         )
         return self.sessions()
 
-    def delete_session(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        """删除会话文件, 返回删完的会话列表.
+    def archive_session(
+        self, payload: dict[str, JsonValue], *, archived: bool
+    ) -> dict[str, JsonValue]:
+        return self._submit(self._archive_session(payload, archived=archived))
 
-        删当前会话时先建好新 Runtime 再删文件: 删失败就原样保留当前会话,
-        不会出现"服务端已切走、旧文件还在"的半换状态.
-        """
-        return self._submit(self._delete_session(payload))
-
-    async def _delete_session(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        source = self._session_path_from(payload)
-        current = None if self.session_path is None else Path(self.session_path).resolve()
-        if current != source:
-            try:
-                source.unlink(missing_ok=True)
-            except OSError as error:
-                raise WebRequestError(400, f"删除失败: {error}") from error
+    async def _archive_session(
+        self, payload: dict[str, JsonValue], *, archived: bool
+    ) -> dict[str, JsonValue]:
+        source = self._session_path_from(payload, allow_archived=True)
+        backend = self.session_backend
+        if backend.is_archived(source) == archived:
             return self.sessions()
-        if self._running:
-            raise WebRequestError(409, "运行中不能删除当前会话; 等这一轮结束再试")
-        if self._session_builder is None:
-            raise WebRequestError(400, "没有可用的会话装配器, 不能删除当前会话")
-        directory = self._sessions_dir
-        directory.mkdir(parents=True, exist_ok=True)
-        target = _new_session_path(directory, datetime.now().strftime(_STAMP_FORMAT), avoid=current)
-        runtime = self._rebuilt_runtime(target, failure="切换会话失败")
+        is_current = source == self._session_file()
+        if archived and is_current and self._running:
+            raise WebRequestError(409, "运行中不能归档当前会话; 等这一轮结束再试")
+        if archived and _session_is_empty(source, backend, self.cwd):
+            raise WebRequestError(400, "空会话无需归档; 切换到其他会话时会自动关闭")
+        replacement = None
+        if archived and is_current:
+            reused = _find_empty_session(backend, exclude=source)
+            if reused is not None:
+                with contextlib.suppress(OSError):
+                    backend.discard(reused)
+                target = str(reused)
+            else:
+                target = _new_session_path(
+                    self._sessions_dir,
+                    datetime.now().strftime(_STAMP_FORMAT),
+                    avoid=source,
+                    backend=backend,
+                )
+            replacement = (target, self._rebuilt_runtime(target, failure="切换会话失败"))
         try:
-            source.unlink(missing_ok=True)
+            if not backend.exists(source):
+                backend.touch(source)
+            backend.set_archived(source, archived)
         except OSError as error:
-            raise WebRequestError(400, f"删除失败: {error}") from error
-        with contextlib.suppress(OSError):
-            Path(target).touch(exist_ok=True)
-        self.runtime = runtime
-        self.session_path = target
-        self._publish(
-            WireEvent(type="session_changed", data={"path": target, "name": Path(target).name})
-        )
+            if replacement and isinstance(replacement[1], GeneralAgent):
+                await replacement[1].close()
+            raise WebRequestError(400, f"更新归档状态失败: {error}") from error
+        if replacement is not None:
+            target, runtime = replacement
+            with contextlib.suppress(OSError):
+                backend.touch(Path(target))
+            await self._replace_runtime(runtime, target)
+            self._discard_empty_sessions(keep=Path(target))
+            self._publish(
+                WireEvent(type="session_changed", data={"path": target, "name": Path(target).name})
+            )
         return self.sessions()
 
-    def _rebuilt_runtime(self, path: str, *, failure: str) -> Runtime:
+    def _discard_empty_sessions(self, *, keep: Path | None = None) -> None:
+        """关闭未归档空会话; 空会话是临时草稿, 切换会话时自动丢弃."""
+        keep_path = None if keep is None else keep.resolve()
+        backend = self.session_backend
+        for _mtime, _name, path, _size in backend.files(archived=False):
+            resolved = path.resolve()
+            if keep_path is not None and resolved == keep_path:
+                continue
+            if _session_is_empty(resolved, backend, self.cwd):
+                with contextlib.suppress(OSError):
+                    backend.discard(resolved)
+
+    async def _replace_runtime(self, runtime: Runtime, path: str) -> None:
+        previous = self.runtime
+        if isinstance(previous, GeneralAgent) and previous is not runtime:
+            previous.set_idle_results_hook(None)
+            await previous.close()
+        self.runtime = runtime
+        self.session_path = path
+        if isinstance(runtime, GeneralAgent):
+            runtime.set_idle_results_hook(self._request_wake)
+
+    def _rebuilt_runtime(
+        self, path: str, *, failure: str, approval: ApprovalMode | None = None
+    ) -> Runtime:
         """按 (provider, model, thinking, skills) 在 path 上重开 Runtime."""
         builder = self._session_builder
         if builder is None:
@@ -727,9 +845,13 @@ class WebApp:
             model=self.model,
             thinking=self.runtime.thinking_level,
             skills=self.runtime.skills,
+            approval=approval or self._default_approval,
         )
         try:
-            return builder(switch)
+            runtime = builder(switch)
+            if isinstance(runtime, GeneralAgent):
+                runtime.relay = self.events
+            return runtime
         except Exception as error:  # 装配器是外部实现, 失败只报一行
             raise WebRequestError(400, f"{failure}: {error}") from error
 
@@ -740,29 +862,48 @@ class WebApp:
 
         新 Runtime 沿用当前 provider/model/thinking 与已加载的技能目录; 工具开关
         与扩展目录来自 run_web 装配时的选项, 由 session_builder 负责.
+        新会话优先复用已有空会话, 不重复创建空文件.
         """
         if self._running:
             raise WebRequestError(409, "运行中不能切换会话; 等这一轮结束再试")
         if new:
             directory = self._sessions_dir
-            directory.mkdir(parents=True, exist_ok=True)
-            avoid = None if self.session_path is None else Path(self.session_path).resolve()
-            target = _new_session_path(
-                directory, datetime.now().strftime(_STAMP_FORMAT), avoid=avoid
-            )
+            current = self._session_file()
+            if current is not None and _session_is_empty(current, self.session_backend, self.cwd):
+                target_path = current
+            else:
+                reused = _find_empty_session(self.session_backend, exclude=current)
+                target_path = (
+                    reused
+                    if reused is not None
+                    else Path(
+                        _new_session_path(
+                            directory,
+                            datetime.now().strftime(_STAMP_FORMAT),
+                            avoid=current,
+                            backend=self.session_backend,
+                        )
+                    )
+                )
+            target = str(target_path)
+            # 新会话总是从空文件开始, 清掉空会话里残留的系统提示/元数据.
+            with contextlib.suppress(OSError):
+                self.session_backend.discard(Path(target))
         else:
             target = str(self._session_path_from(payload))
         runtime = self._rebuilt_runtime(target, failure="切换会话失败")
-        self.runtime = runtime
-        self.session_path = target
+        await self._replace_runtime(runtime, target)
         if new:
-            Path(target).touch(exist_ok=True)
+            self.session_backend.touch(Path(target))
+        self._discard_empty_sessions(keep=Path(target))
         self._publish(
             WireEvent(type="session_changed", data={"path": target, "name": Path(target).name})
         )
         return self.sessions()
 
-    def _session_path_from(self, payload: dict[str, JsonValue]) -> Path:
+    def _session_path_from(
+        self, payload: dict[str, JsonValue], *, allow_archived: bool = False
+    ) -> Path:
         """校验 open 的 path: 必须是 sessions 目录内的 .jsonl 文件."""
         raw = payload.get("path")
         if not isinstance(raw, str) or not raw.strip():
@@ -775,11 +916,15 @@ class WebApp:
         except OSError as error:
             raise WebRequestError(400, f"path 解析失败: {error}") from error
         directory = self._sessions_dir
+        if resolved.is_relative_to(directory / "children"):
+            raise WebRequestError(400, "子代理会话请从会话概览只读查看")
         if not resolved.is_relative_to(directory):
             raise WebRequestError(400, f"path 必须在 {directory} 之内")
         if resolved.suffix.lower() != _SESSION_SUFFIX:
             raise WebRequestError(400, f"只能打开 {_SESSION_SUFFIX} 会话文件")
-        if not resolved.is_file():
+        if not allow_archived and self.session_backend.is_archived(resolved):
+            raise WebRequestError(409, "请先恢复已归档的会话")
+        if not self.session_backend.exists(resolved):
             current = None if self.session_path is None else Path(self.session_path).resolve()
             if current is not None and resolved == current:
                 # 当前新会话还没有写入任何消息, 文件尚未创建; 切回它视为成功.
@@ -789,16 +934,31 @@ class WebApp:
 
     def history(self, raw_path: str | None = None) -> dict[str, JsonValue]:
         """回放当前或指定会话文件的消息. 当前会话尚未落盘时返回空历史."""
+        return self._submit(self._history(raw_path))
+
+    async def _history(self, raw_path: str | None) -> dict[str, JsonValue]:
         if raw_path is None:
             if self.session_path is None:
                 return {"path": None, "messages": [], "last_event_id": self.events.latest_id}
             target = Path(self.session_path).resolve()
         else:
-            target = self._session_path_from({"path": raw_path})
+            target = self._session_path_from({"path": raw_path}, allow_archived=True)
         messages: list[JsonValue] = []
-        if target.is_file():
-            messages = _history_messages(SessionStore(target, cwd=self.cwd).messages())
-        return {"path": str(target), "messages": messages, "last_event_id": self.events.latest_id}
+        if self.session_backend.exists(target):
+            messages = _history_messages(
+                SessionStore(target, cwd=self.cwd, backend=self.session_backend).messages()
+            )
+        history: dict[str, JsonValue] = {
+            "path": str(target),
+            "messages": messages,
+            "last_event_id": self.events.latest_id,
+        }
+        history["tool_labels"] = dict(self.runtime.tool_labels)
+        if self._running and target == self._session_file():
+            history["running"] = True
+            if draft := self.events.draft():
+                history["draft"] = dict(draft)
+        return history
 
     # ---- 命令与技能 ----
 
@@ -864,7 +1024,9 @@ class WebApp:
 
     # ---- 一轮对话 ----
 
-    def chat(self, text: str, images: Sequence[ImageContent] = ()) -> dict[str, JsonValue]:
+    def chat(
+        self, text: str, images: Sequence[ImageContent] = (), *, interactive: bool = False
+    ) -> dict[str, JsonValue]:
         """处理一条输入: 内置命令, 扩展命令或技能展开后开一轮.
 
         带图时只走普通一轮: 文本块在前, 图片块随后. 已登记为只收文本的模型直接
@@ -886,7 +1048,7 @@ class WebApp:
                     f"当前模型 {self.provider}/{self.model} 不支持图片输入; "
                     "换一个支持图片输入的模型, 或去掉图片",
                 )
-            self._submit(self._start_turn(_turn_content(message, images)))
+            self._submit(self._start_turn(_turn_content(message, images), interactive))
             return {"ok": True}
         if (
             message in ("/help", "/commands", "/quit")
@@ -897,7 +1059,9 @@ class WebApp:
         if message == "/cmd" or message.startswith("/cmd "):
             return {"ok": True, "output": self._submit(self._run_command(message))}
         skill_prompt = self._expand_skill(message)
-        self._submit(self._start_turn(skill_prompt if skill_prompt is not None else message))
+        self._submit(
+            self._start_turn(skill_prompt if skill_prompt is not None else message, interactive)
+        )
         return {"ok": True}
 
     async def _run_command(self, text: str) -> str:
@@ -907,21 +1071,44 @@ class WebApp:
         await _run_extension_command(self.runtime, text, out, err)
         return (out.getvalue() + err.getvalue()).strip()
 
-    async def _start_turn(self, prompt: str | list[TextContent | ImageContent]) -> None:
+    def _request_wake(self) -> None:
+        """空闲时收到超管模式子代理结果: 排一轮新运行处理通知, 不阻塞子代理收尾."""
+        if self._closed or self._wake_pending:
+            return
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        self._wake_pending = True
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(self._start_wake)
+
+    def _start_wake(self) -> None:
+        self._wake_pending = False
+        if self._closed or self._running:
+            return
+        self._running = True
+        self._turn = asyncio.create_task(self._drive(None))
+
+    async def _start_turn(
+        self, prompt: str | list[TextContent | ImageContent] | None, interactive: bool
+    ) -> None:
         if self._running:
             raise WebRequestError(409, "已有运行中的轮次; 用 /api/steer 插话")
         self._running = True
+        self._interaction.enabled = interactive
         self._turn = asyncio.create_task(self._drive(prompt))
 
-    async def _drive(self, prompt: str | list[TextContent | ImageContent]) -> None:
+    async def _drive(self, prompt: str | list[TextContent | ImageContent] | None) -> None:
         """跑一轮并逐条发布线事件. 每次发布让出一次事件循环, 好让插话与中止落地."""
         try:
             async for event in self.runtime.run(prompt):
-                self._publish(self.default_format.translator.translate(event))
+                if not isinstance(self.runtime, GeneralAgent):
+                    self._publish(self._encoder.encode(event, self.runtime.session_id))
                 await asyncio.sleep(0)
         except Exception as error:  # 外壳兜底: 单轮异常不能让 Web 线程静默死掉
             self._publish(WireEvent(type="run_error", data={"message": str(error)}))
         finally:
+            self._interaction.stop()
             self._running = False
             self._turn = None
             message = self.runtime.error_message
@@ -933,6 +1120,24 @@ class WebApp:
             self.events.publish(event)
 
     # ---- 插话与中止 ----
+
+    def respond(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        self._submit(self._respond(payload))
+        return {"ok": True}
+
+    async def _respond(self, payload: dict[str, JsonValue]) -> None:
+        pending = self._interaction.pending
+        if (
+            pending is None
+            or pending.answer.done()
+            or payload.get("session_id") != self.runtime.session_id
+            or payload.get("request_id") != pending.id
+        ):
+            raise WebRequestError(409, "请求已结束或会话已切换")
+        try:
+            pending.resolve(payload)
+        except ValueError as error:
+            raise WebRequestError(400, str(error)) from error
 
     def steer(self, text: str) -> dict[str, JsonValue]:
         self._submit(self._steer(text.strip()))
@@ -948,8 +1153,16 @@ class WebApp:
         return {"ok": True}
 
     async def _abort(self) -> None:
+        if (
+            not self._running
+            and isinstance(self.runtime, GeneralAgent)
+            and self.runtime.jobs.running
+        ):
+            await self.runtime.jobs.cancel_all()
+            return
         if not self._running:
             raise WebRequestError(409, "当前没有运行中的轮次")
+        self._interaction.stop()
         await self.runtime.abort()
 
     # ---- 设置 ----
@@ -1002,14 +1215,101 @@ class WebApp:
             "provider": self.provider,
             "model": self.model,
             "thinking": self.runtime.thinking_level,
+            "format": self.default_format.name,
+            "formats": list(format_names()),
+            "approval": self.runtime.approval_mode,
+            "default_approval": self._default_approval,
+            "approval_locked": self._approval_locked,
+            "tool_labels": dict(self.runtime.tool_labels),
+            "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
+            "management_available": isinstance(self.runtime, GeneralAgent)
+            and self.runtime.management_available,
+            "brief": isinstance(self.runtime, GeneralAgent) and self.runtime.brief,
+            "brief_available": isinstance(self.runtime, GeneralAgent),
+            "quick_actions": self._quick_actions_payload(),
         }
+
+    def _quick_actions_payload(self) -> list[JsonValue]:
+        runtime = self.runtime
+        registry = runtime.extensions
+        if registry is None:
+            return []
+        rows: list[JsonValue] = []
+        for action in registry.quick_actions().values():
+            active = (
+                runtime.quick_action_active(action.id)
+                if isinstance(runtime, GeneralAgent) and action.kind == "switch"
+                else False
+            )
+            rows.append(
+                {
+                    "id": action.id,
+                    "label": action.label,
+                    "description": action.description,
+                    "icon": action.icon,
+                    "kind": action.kind,
+                    "active": active,
+                }
+            )
+        return rows
 
     def update_settings(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._update_settings(payload))
 
     async def _update_settings(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if not payload:
+            return self.settings()
         if self._running:
             raise WebRequestError(409, "运行中不能改设置; 等这一轮结束再试")
+        if "approval" in payload or "default_approval" in payload:
+            if self._approval_locked:
+                raise WebRequestError(403, "审批模式已由启动配置锁定")
+            try:
+                default = approval_mode(payload.get("default_approval", self._default_approval))
+                mode = approval_mode(payload.get("approval", self.runtime.approval_mode))
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+            if "approval" in payload:
+                if len(payload) != 1 or self.session_path is None:
+                    raise WebRequestError(400, "当前会话审批模式需要单独提交")
+                if mode == self.runtime.approval_mode:
+                    return self.settings()
+                if isinstance(self.runtime, GeneralAgent) and (
+                    self.runtime.subagent_manager.running or self.runtime.jobs.running
+                ):
+                    raise WebRequestError(409, "请等待子代理和后台任务结束再切换审批模式")
+                runtime = self._rebuilt_runtime(
+                    self.session_path, failure="切换审批模式失败", approval=mode
+                )
+                await self._replace_runtime(runtime, self.session_path)
+                return self.settings()
+        else:
+            default = self._default_approval
+        if "management" in payload:
+            enabled = payload["management"]
+            if not isinstance(enabled, bool) or len(payload) != 1:
+                raise WebRequestError(400, "management 需要单独提交布尔值")
+            if not isinstance(self.runtime, GeneralAgent):
+                raise WebRequestError(400, "当前代理不支持超管模式")
+            try:
+                self.runtime.set_management(enabled)
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+            return self.settings()
+        if "brief" in payload:
+            enabled = payload["brief"]
+            if not isinstance(enabled, bool) or len(payload) != 1:
+                raise WebRequestError(400, "brief 需要单独提交布尔值")
+            if not isinstance(self.runtime, GeneralAgent):
+                raise WebRequestError(400, "当前代理不支持人话模式")
+            try:
+                self.runtime.set_brief(enabled)
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+            return self.settings()
+        wire = payload.get("format", self.default_format.name)
+        if not isinstance(wire, str) or wire not in format_names():
+            raise WebRequestError(400, "未知 SSE 格式")
         raw_thinking = payload.get("thinking")
         level: str | None = None
         if raw_thinking is not None:
@@ -1029,27 +1329,136 @@ class WebApp:
             if not provider or not model:
                 raise WebRequestError(400, "provider 与 model 必须是非空字符串")
             target = (provider, model)
-        if target is not None:
-            await self._switch_model(*target)
+        change_format = wire != self.default_format.name
+        change_approval = default != self._default_approval
+        stream = self._model_stream(*target) if target is not None else None
+        if change_format or change_approval:
+            try:
+                save_defaults(
+                    wire=wire if change_format else None,
+                    approval=default if change_approval else None,
+                )
+            except (OSError, ValueError) as error:
+                raise WebRequestError(400, str(error)) from error
+            self._default_approval = default
+            if change_format:
+                self.default_format = create_format(wire)
+        if target is not None and stream is not None:
+            self.runtime.set_model(*target)
+            self.runtime.set_stream(stream)
+            self.provider, self.model = target
         if level is not None:
             self.runtime.set_thinking_level(level)
         return self.settings()
 
-    async def _switch_model(self, provider: str, model: str) -> None:
+    # ---- 快捷动作 ----
+
+    def run_quick_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        """执行一个扩展注册的快捷动作, 返回前端效果与更新后的设置."""
+        return self._submit(self._run_quick_action(payload))
+
+    async def _run_quick_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if self._running:
+            raise WebRequestError(409, "运行中不能使用快捷动作; 等这一轮结束再试")
+        if set(payload) - {"id", "enabled"}:
+            raise WebRequestError(400, "快捷动作只接受 id 与可选的 enabled")
+        raw_id = payload.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise WebRequestError(400, "id 必须是非空字符串")
+        action_id = raw_id.strip()
+        runtime = self.runtime
+        registry = runtime.extensions
+        action = None if registry is None else registry.quick_actions().get(action_id)
+        if action is None or registry is None:
+            raise WebRequestError(404, f"未知快捷动作: {action_id}")
+        assert registry is not None
+        general = runtime if isinstance(runtime, GeneralAgent) else None
+        raw_enabled = payload.get("enabled")
+        target = False
+        if action.kind == "switch":
+            if general is None:
+                raise WebRequestError(400, "当前代理不支持快捷开关")
+            if raw_enabled is None:
+                target = not general.quick_action_active(action.id)
+            elif isinstance(raw_enabled, bool):
+                target = raw_enabled
+            else:
+                raise WebRequestError(400, "enabled 必须是布尔值")
+        elif raw_enabled is not None:
+            raise WebRequestError(400, "只有 switch 快捷动作接受 enabled")
+        sends: list[str] = []
+        ctx: QuickActionContext | None = None
+
+        async def run_command(name: str, args: str) -> str | None:
+            command = registry.commands().get(name)
+            if command is None:
+                raise ValueError(f"未知命令: {name}")
+            outcome = command.handler(args)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            return outcome if isinstance(outcome, str) else None
+
+        async def set_model(provider: str, model: str) -> None:
+            target_provider, target_model = provider.strip(), model.strip()
+            if not target_provider or not target_model:
+                raise ValueError("provider 与 model 必须是非空字符串")
+            stream = self._model_stream(target_provider, target_model)
+            if stream is not None:
+                runtime.set_model(target_provider, target_model)
+                runtime.set_stream(stream)
+                self.provider, self.model = target_provider, target_model
+                if ctx is not None:
+                    ctx.provider, ctx.model = target_provider, target_model
+
+        def send_message(text: str) -> None:
+            normalized = text.strip()
+            if not normalized:
+                raise ValueError("send_message 文本不能为空")
+            sends.append(normalized)
+
+        ctx = QuickActionContext(
+            id=action.id,
+            active=target,
+            cwd=self.cwd,
+            session_id=runtime.session_id,
+            provider=self.provider,
+            model=self.model,
+            run_command=run_command,
+            set_model=set_model,
+            send_message=send_message,
+        )
+        output: str | None = None
+        if action.handler is not None:
+            try:
+                raw_result: object = cast(object, action.handler(ctx))
+                if inspect.isawaitable(raw_result):
+                    raw_result = await raw_result
+            except WebRequestError:
+                raise
+            except Exception as error:
+                raise WebRequestError(400, f"快捷动作 {action.id} 失败: {error}") from error
+            if raw_result is not None and not isinstance(raw_result, str):
+                raise WebRequestError(400, f"快捷动作 {action.id} 返回值必须是字符串或 None")
+            output = raw_result
+        if action.kind == "switch":
+            assert general is not None
+            try:
+                general.set_quick_action_active(action.id, target)
+            except (ValueError, SessionError) as error:
+                raise WebRequestError(400, str(error)) from error
+        return {"ok": True, "output": output, "send": list(sends), "settings": self.settings()}
+
+    def _model_stream(self, provider: str, model: str) -> StreamFn | None:
         """先用工厂造新流, 成功才动 Runtime; 失败保留当前模型与流."""
         if provider == self.provider and model == self.model:
-            return
+            return None
         factory = self._factory
         if factory is None:
             raise WebRequestError(400, "没有可用的流工厂, 不能切换模型")
         try:
-            stream = factory(provider, model)
+            return factory(provider, model)
         except Exception as error:  # 工厂是外部实现, 失败只报一行
             raise WebRequestError(400, f"切换模型失败: {error}") from error
-        self.runtime.set_model(provider, model)
-        self.runtime.set_stream(stream)
-        self.provider = provider
-        self.model = model
 
     # ---- 出口 ----
 

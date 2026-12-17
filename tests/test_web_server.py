@@ -12,11 +12,12 @@ import http.client
 import io
 import json
 import os
+import re
 import textwrap
 import threading
 import time
 import unittest
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import ClassVar, Literal, cast
@@ -28,7 +29,7 @@ from agent.permissions import Permissions
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
-from agent.session import SessionStore
+from agent.session import JsonlBackend, SessionStore, session_id_from_path
 from ai.event import AgentEvent, AgentStart
 from ai.message import (
     AssistantMessage,
@@ -44,7 +45,7 @@ from ai.message import (
 )
 from ai.providers.config import ProviderError, find_model, find_provider
 from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamFn
+from ai.stream import StreamChunk, StreamFn, StreamRequest
 from ai.tool import (
     ConstrainedSampling,
     JsonSchemaObject,
@@ -55,6 +56,7 @@ from ai.tool import (
     ToolUpdate,
 )
 from app.main import DEFAULT_MODEL, DEFAULT_PROVIDER, main
+from app.profiles.default import build_profile
 from app.repl import StreamFactory
 from app.web import (
     DEFAULT_FORMAT,
@@ -137,7 +139,7 @@ class EventStream:
     def __init__(
         self,
         server: WebServer,
-        path: str = "/api/events",
+        path: str = "/api/events?format=tao/v1",
         headers: Mapping[str, str] | None = None,
     ) -> None:
         self._connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10.0)
@@ -239,6 +241,9 @@ class ServerTest(unittest.TestCase):
         self._tmp = TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
+        self.enterContext(
+            mock.patch("agent.session.sessions_dir", return_value=self.root / ".tao" / "sessions")
+        )
 
     def write_skill(self) -> Path:
         path = self.root / "skills" / "demo" / "SKILL.md"
@@ -344,6 +349,44 @@ class ServerTest(unittest.TestCase):
         return self.runtime(stream, tools={"slow": SlowTool(delay)}), stream
 
 
+def test_web_forbids_native_dropdowns() -> None:
+    root = Path(__file__).resolve().parents[1] / "src/app/static"
+    native = re.compile(
+        r"<\s*(?:select|datalist|option)(?=[\s/>])|<input\b[^>]*\slist\s*="
+        r"""|\bcreateElement(?:NS\s*\([^,]+,|\s*\()\s*['"`](?:select|datalist|option)['"`]"""
+        r"|\bnew\s+Option\s*\(",
+        re.IGNORECASE,
+    )
+    violations: list[str] = []
+    for path in root.rglob("*"):
+        if path.suffix not in {".html", ".js", ".mjs"}:
+            continue
+        source = path.read_text(encoding="utf-8")
+        for match in native.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            violations.append(f"{path.relative_to(root)}:{line}: {match.group()}")
+    assert not violations, "下拉框请使用页面内的 picker:\n" + "\n".join(violations)
+
+
+def test_web_forbids_native_title_tooltips() -> None:
+    root = Path(__file__).resolve().parents[1] / "src/app/static"
+    native = re.compile(
+        r"<[a-zA-Z][^>]*\s+title\s*="
+        r"|\.title\s*=(?!=)"
+        r"""|setAttribute\(\s*['"]title['"]""",
+        re.IGNORECASE,
+    )
+    violations: list[str] = []
+    for path in root.rglob("*"):
+        if path.suffix not in {".html", ".js", ".mjs"}:
+            continue
+        source = path.read_text(encoding="utf-8")
+        for match in native.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            violations.append(f"{path.relative_to(root)}:{line}: {match.group()}")
+    assert not violations, "悬停提示请使用 data-tip:\n" + "\n".join(violations)
+
+
 class StaticTest(ServerTest):
     def test_index_is_served(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -358,7 +401,7 @@ class StaticTest(ServerTest):
         server = self.start(self.runtime(FauxStream([])))
         status, _, body = self.request(server, "GET", "/")
         self.assertEqual(status, 200)
-        for marker in (b'id="session-select"', b'id="session-new"', b'id="session-current"'):
+        for marker in (b'id="session-list"', b'id="session-new"', b'id="session-current"'):
             self.assertIn(marker, body)
 
     def test_index_has_model_selects_gear_and_config_dialog(self) -> None:
@@ -366,24 +409,50 @@ class StaticTest(ServerTest):
         status, _, body = self.request(server, "GET", "/")
         self.assertEqual(status, 200)
         for marker in (
-            b'<select id="provider">',
-            b'<select id="model">',
+            b'id="provider" role="combobox"',
+            b'id="model" role="combobox"',
+            b'id="thinking" role="combobox"',
+            b'id="sse-format" role="combobox"',
+            b'id="default-approval" role="combobox"',
+            b'id="process-view" role="combobox"',
             b'id="models-settings-button"',
             b'href="#i-gear"',
-            b'id="models-panel"',
-            b'id="models-list"',
+            b'id="settings-button"',
+            b'aria-controls="model-menu"',
+            b'id="model-menu"',
+            b'id="model-menu-providers"',
+            b'id="model-menu-search"',
+            b'id="model-menu-models"',
+            b'id="model-menu-thinking"',
+            b'id="settings-panel"',
+            b'id="settings-tab-general"',
+            b'id="settings-tab-models"',
+            b'id="settings-pane-general"',
+            b'id="settings-pane-models"',
+            b'data-settings-tab="general"',
+            b'data-settings-tab="models"',
+            b'id="providers-list"',
+            b'id="models-add-provider"',
         ):
             self.assertIn(marker, body)
+        self.assertNotIn(b'id="models-panel"', body)
+        self.assertNotIn(b'id="models-provider"', body)
+        self.assertNotIn(b'id="models-list"', body)
+        self.assertIn('placeholder="输入消息"'.encode(), body)
+        self.assertNotIn(b'id="session-title"', body)
+        self.assertNotIn(b'id="mode-team"', body)
 
     def test_javascript_talks_to_the_models_api(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
         status, _, body = self.request(server, "GET", "/app.js")
         self.assertEqual(status, 200)
         self.assertIn(b"/api/models", body)
-        self.assertIn(b"models-panel", body)
+        self.assertIn(b"settings-panel", body)
+        self.assertIn(b"data-settings-tab", body)
         status, _, body = self.request(server, "GET", "/style.css")
         self.assertEqual(status, 200)
         self.assertIn(b".model-card", body)
+        self.assertIn(b".provider-card", body)
 
     def test_javascript_talks_to_the_sessions_api(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -407,6 +476,7 @@ class StaticTest(ServerTest):
         for marker in (
             b'id="activity-button"',
             b'id="activity-panel"',
+            b'id="activity-pin"',
             b'id="activity-tab-subagents"',
             b'id="activity-tab-schedule"',
             b'id="activity-tab-tasks"',
@@ -435,8 +505,34 @@ class StaticTest(ServerTest):
         self.assertIn(b".activity-tab", body)
         self.assertIn(b".task-tree", body)
         self.assertIn(b".task-tree-bar__close", body)
+        self.assertIn(b".task-card", body)
+        self.assertIn(b".task-lane", body)
         self.assertIn(b".schedule-group", body)
         self.assertNotIn(b".panel-row__close", body)
+
+    def test_mode_rail_uses_fixed_row_with_overflow_menu(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        status, _, body = self.request(server, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'id="mode-more-wrap"', body)
+        self.assertIn(b'id="mode-more-menu"', body)
+        self.assertIn(b'id="management-mode"', body)
+        self.assertIn(b'id="brief-mode"', body)
+        self.assertNotIn(b"mode-rail-track", body)
+        self.assertNotIn(b"mode-rail__track", body)
+        status, _, body = self.request(server, "GET", "/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"layoutModeRail", body)
+        self.assertIn(b"syncQuickActions", body)
+        self.assertIn(b'matchMedia("(max-width: 640px)")', body)
+        self.assertNotIn(b"syncModeRail", body)
+        self.assertNotIn(b"modeRailTrack", body)
+        status, _, body = self.request(server, "GET", "/style.css")
+        self.assertEqual(status, 200)
+        self.assertIn(b".mode-more__menu", body)
+        self.assertNotIn(b".mode-rail__track", body)
+        self.assertNotIn(b"mode-rail-sheen", body)
+        self.assertNotIn(b"mode-rail-bg", body)
 
     def test_transient_tips_use_toasts_not_chat_notices(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -534,6 +630,10 @@ class OverviewTest(ServerTest):
         app = WebApp(agent, provider="faux", model="faux-1", cwd=str(self.root))
         try:
             payload = app.overview()
+            child = app.child_history("lead/scout")
+            self.assertIn("调研", str(child["messages"]))
+            self.assertFalse(child["running"])
+            self.assertIs(app.runtime, agent)
         finally:
             app.close()
         subagents = cast(list[JsonValue], payload["subagents"])
@@ -729,7 +829,7 @@ class RoutingTest(ServerTest):
         app.open_session.return_value = {"current": None, "sessions": []}
         app.new_session.return_value = {"current": None, "sessions": []}
         app.rename_session.return_value = {"current": None, "sessions": []}
-        app.delete_session.return_value = {"current": None, "sessions": []}
+        app.archive_session.return_value = {"current": None, "sessions": []}
         overview_payload: dict[str, object] = {
             "workspace": {"name": "tao", "path": "."},
             "profile": "",
@@ -779,7 +879,7 @@ class RoutingTest(ServerTest):
                 mock.call.open_session({"path": "x"}),
                 mock.call.new_session(),
                 mock.call.rename_session({"path": "x", "name": "新名"}),
-                mock.call.delete_session({"path": "x"}),
+                mock.call.archive_session({"path": "x"}, archived=True),
             ]
         )
         self.assertEqual(len(app.method_calls), 15)
@@ -787,6 +887,31 @@ class RoutingTest(ServerTest):
 
 
 class ChatTest(ServerTest):
+    def test_ag_ui_and_tao_replay_the_same_turn(self) -> None:
+        server = self.start(self.runtime(FauxStream([FauxStep(text="你好")])))
+        self.post_json(server, "/api/chat", {"text": "问"})
+        events = EventStream(server, "/api/events")
+        self.addCleanup(events.close)
+        end = event_data(events.wait("RUN_FINISHED"))
+        start = event_data(events.wait("RUN_STARTED"))
+        self.assertEqual(end["runId"], start["runId"])
+        self.assertEqual(
+            event_data(events.wait("TEXT_MESSAGE_START"))["messageId"],
+            event_data(events.wait("TEXT_MESSAGE_END"))["messageId"],
+        )
+        self.assertEqual(
+            "".join(
+                str(event_data(e)["delta"])
+                for e in events.snapshot()
+                if e["event"] == "TEXT_MESSAGE_CONTENT"
+            ),
+            "你好",
+        )
+        tao = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(tao.close)
+        tao.wait("agent_end")
+        self.assertEqual(text_deltas(tao.snapshot()), "你好")
+
     def test_chat_streams_text_updates_and_agent_end(self) -> None:
         stream = FauxStream([FauxStep(thinking="想", text="你好")])
         server = self.start(self.runtime(stream))
@@ -1215,6 +1340,19 @@ class SettingsTest(ServerTest):
 
         self.factory = factory
 
+    def test_format_persists_without_exposing_other_settings(self) -> None:
+        from app.settings import load_settings, settings_file
+
+        settings_file().write_text('{"database":"private"}', encoding="utf-8")
+        server = self.start(self.runtime(FauxStream([])))
+        status, data = self.post_json(server, "/api/settings", {"format": "tao/v1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["format"], "tao/v1")
+        self.assertNotIn("database", data)
+        self.assertEqual(load_settings(), {"format": "tao/v1", "database": "private"})
+        self.assertEqual(self.post_json(server, "/api/settings", {"format": "bad"})[0], 400)
+        self.assertEqual(load_settings()["format"], "tao/v1")
+
     def test_show_and_change_thinking(self) -> None:
         server = self.start(self.runtime(FauxStream([])), stream_factory=self.factory)
         status, payload = self.post_json(server, "/api/settings", {})
@@ -1279,6 +1417,15 @@ class SettingsTest(ServerTest):
         self.assertIn("运行中", cast(str, payload["error"]))
         self.post_json(server, "/api/abort")
 
+    def test_brief_requires_general_agent(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        payload = self.post_json(server, "/api/settings", {})[1]
+        self.assertIs(payload["brief"], False)
+        self.assertIs(payload["brief_available"], False)
+        status, error = self.post_json(server, "/api/settings", {"brief": True})
+        self.assertEqual(status, 400)
+        self.assertIn("不支持人话模式", cast(str, error["error"]))
+
 
 class ModelsConfigTest(ServerTest):
     def setUp(self) -> None:
@@ -1338,6 +1485,364 @@ class ModelsConfigTest(ServerTest):
         self.assertEqual(model["input"], ["text", "image"])
         self.assertTrue(cast(bool, model["reasoning"]))
         self.assertIsNone(model["name"])
+
+    def test_catalog_includes_provider_metadata_without_leaking_key(self) -> None:
+        self.write_models(
+            {
+                "mycompat": {
+                    "baseUrl": "https://api.example.com/v1",
+                    "api": "openai-completions",
+                    "apiKey": "sk-secret-value",
+                    "models": [{"id": "m1"}],
+                }
+            }
+        )
+        server = self.start(self.runtime(FauxStream([])))
+
+        status, _, raw = self.request(server, "GET", "/api/models")
+
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"sk-secret-value", raw)
+        data = json.loads(raw)
+        providers = {item["id"]: item for item in data["providers"]}
+        self.assertEqual(providers["tai-test"]["base_url"], "https://tai.it.taikang.com/v1")
+        self.assertEqual(providers["tai-test"]["api_key_env"], "TAI_TEST_API_KEY")
+        self.assertIs(providers["tai-test"]["has_api_key"], True)
+        self.assertIs(providers["tai-test"]["builtin"], True)
+        self.assertEqual(providers["ollama"]["base_url"], "http://127.0.0.1:11434/v1")
+        self.assertIsNone(providers["ollama"]["api_key_env"])
+        self.assertIs(providers["ollama"]["has_api_key"], False)
+        self.assertIs(providers["ollama"]["builtin"], True)
+        self.assertEqual(providers["mycompat"]["base_url"], "https://api.example.com/v1")
+        self.assertIsNone(providers["mycompat"]["api_key_env"])
+        self.assertIs(providers["mycompat"]["has_api_key"], True)
+        self.assertIs(providers["mycompat"]["builtin"], False)
+
+    def test_create_provider_writes_provider_entry_and_models(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        payload: dict[str, object] = {
+            "providers": [
+                {
+                    "id": "mynew",
+                    "base_url": "https://new.example/v1",
+                    "api_key": "sk-new-secret",
+                    "models": [
+                        {
+                            "id": "new-model",
+                            "name": "新模型",
+                            "context_window": 32_000,
+                            "max_output": 4_096,
+                            "input": ["text", "image"],
+                            "reasoning": True,
+                        }
+                    ],
+                }
+            ]
+        }
+
+        status, raw = self.post(server, "/api/models", payload)
+
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"sk-new-secret", raw)
+        data = json.loads(raw)
+        created = next(item for item in data["providers"] if item["id"] == "mynew")
+        self.assertEqual(created["base_url"], "https://new.example/v1")
+        self.assertIsNone(created["api_key_env"])
+        self.assertIs(created["has_api_key"], True)
+        self.assertIs(created["builtin"], False)
+        model = next(item for item in created["models"] if item["id"] == "new-model")
+        self.assertEqual(model["name"], "新模型")
+        self.assertEqual(model["context_window"], 32_000)
+        self.assertEqual(model["max_output"], 4_096)
+        self.assertEqual(model["input"], ["text", "image"])
+        self.assertIs(model["reasoning"], True)
+
+        document = self.user_document()
+        providers_doc = cast("dict[str, object]", document["providers"])
+        mynew_doc = cast("dict[str, object]", providers_doc["mynew"])
+        self.assertEqual(mynew_doc["baseUrl"], "https://new.example/v1")
+        self.assertEqual(mynew_doc["api"], "openai-completions")
+        self.assertEqual(mynew_doc["apiKey"], "sk-new-secret")
+        entries = cast("list[dict[str, object]]", mynew_doc["models"])
+        self.assertEqual([entry["id"] for entry in entries], ["new-model"])
+        self.assertEqual(entries[0]["contextWindow"], 32_000)
+        self.assertEqual(entries[0]["maxTokens"], 4_096)
+        self.assertEqual(entries[0]["input"], ["text", "image"])
+        self.assertIsNotNone(entries[0]["thinkingLevelMap"])
+
+        config = find_provider("mynew")
+        self.assertEqual(config.base_url, "https://new.example/v1")
+        self.assertEqual(config.api_key, "sk-new-secret")
+        self.assertEqual([item.id for item in config.models], ["new-model"])
+
+    def test_create_provider_without_api_key_omits_field(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        payload: dict[str, object] = {
+            "providers": [
+                {
+                    "id": "local",
+                    "base_url": "http://127.0.0.1:9000/v1",
+                    "models": [
+                        {
+                            "id": "local-model",
+                            "name": None,
+                            "context_window": 128_000,
+                            "max_output": 16_384,
+                            "input": ["text"],
+                            "reasoning": False,
+                        }
+                    ],
+                }
+            ]
+        }
+
+        status, data = self.post_json(server, "/api/models", payload)
+
+        self.assertEqual(status, 200)
+        created = next(
+            item
+            for item in cast("list[dict[str, object]]", data["providers"])
+            if item["id"] == "local"
+        )
+        self.assertIsNone(created["api_key_env"])
+        self.assertIs(created["has_api_key"], False)
+        self.assertIs(created["builtin"], False)
+        providers_doc = cast("dict[str, object]", self.user_document()["providers"])
+        local_doc = cast("dict[str, object]", providers_doc["local"])
+        self.assertNotIn("apiKey", local_doc)
+        self.assertEqual(local_doc["api"], "openai-completions")
+
+    def test_create_provider_rejects_missing_base_url_or_models(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        before = self.models_file.read_text(encoding="utf-8")
+        good_model: dict[str, object] = {
+            "id": "m1",
+            "name": None,
+            "context_window": 128_000,
+            "max_output": 16_384,
+            "input": ["text"],
+            "reasoning": False,
+        }
+        cases: list[dict[str, object]] = [
+            {"providers": [{"id": "nobase", "models": [good_model]}]},
+            {"providers": [{"id": "emptybase", "base_url": " ", "models": [good_model]}]},
+            {"providers": [{"id": "nomodels", "base_url": "https://x.example/v1", "models": []}]},
+            {
+                "providers": [
+                    {
+                        "id": "badkey",
+                        "base_url": "https://x.example/v1",
+                        "api_key": "!cmd",
+                        "models": [good_model],
+                    }
+                ]
+            },
+            {
+                "providers": [
+                    {
+                        "id": "emptykey",
+                        "base_url": "https://x.example/v1",
+                        "api_key": " ",
+                        "models": [good_model],
+                    }
+                ]
+            },
+            {
+                "providers": [
+                    {
+                        "id": "badkeytype",
+                        "base_url": "https://x.example/v1",
+                        "api_key": 3,
+                        "models": [good_model],
+                    }
+                ]
+            },
+        ]
+        for payload in cases:
+            status, response = self.post_json(server, "/api/models", payload)
+            self.assertEqual(status, 400, payload)
+            self.assertIn("error", response)
+        self.assertEqual(self.models_file.read_text(encoding="utf-8"), before)
+
+    def test_update_existing_provider_base_url_and_api_key(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        providers = self.catalog_providers(server)
+        tai = self.provider_from(providers, "tai-test")
+        models = self.models_from(tai)
+
+        status, data = self.post_json(
+            server,
+            "/api/models",
+            {
+                "providers": [
+                    {
+                        "id": "tai-test",
+                        "base_url": "https://proxy.example/v1",
+                        "api_key": "$NEW_KEY",
+                        "models": models,
+                    }
+                ]
+            },
+        )
+
+        self.assertEqual(status, 200)
+        providers_doc = cast("dict[str, object]", self.user_document()["providers"])
+        tai_doc = cast("dict[str, object]", providers_doc["tai-test"])
+        self.assertEqual(tai_doc["baseUrl"], "https://proxy.example/v1")
+        self.assertEqual(tai_doc["apiKey"], "$NEW_KEY")
+        rows = cast("list[dict[str, object]]", data["providers"])
+        updated = self.provider_from(rows, "tai-test")
+        self.assertEqual(updated["base_url"], "https://proxy.example/v1")
+        self.assertEqual(updated["api_key_env"], "NEW_KEY")
+        self.assertIs(updated["has_api_key"], True)
+        self.assertIs(updated["builtin"], True)
+
+    def test_unchanged_provider_metadata_is_not_written(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        providers = self.catalog_providers(server)
+        deepseek = self.provider_from(providers, "deepseek")
+        models = self.models_from(deepseek)
+
+        status, _ = self.post_json(
+            server,
+            "/api/models",
+            {
+                "providers": [
+                    {
+                        "id": "deepseek",
+                        "base_url": deepseek["base_url"],
+                        "models": models,
+                    }
+                ]
+            },
+        )
+
+        self.assertEqual(status, 200)
+        providers_doc = cast("dict[str, object]", self.user_document()["providers"])
+        deepseek_doc = cast("dict[str, object]", providers_doc["deepseek"])
+        self.assertNotIn("baseUrl", deepseek_doc)
+        self.assertNotIn("apiKey", deepseek_doc)
+
+    def test_existing_provider_api_key_null_clears_inherited_key(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        providers = self.catalog_providers(server)
+        deepseek = self.provider_from(providers, "deepseek")
+        models = self.models_from(deepseek)
+
+        status, data = self.post_json(
+            server,
+            "/api/models",
+            {"providers": [{"id": "deepseek", "api_key": None, "models": models}]},
+        )
+
+        self.assertEqual(status, 200)
+        providers_doc = cast("dict[str, object]", self.user_document()["providers"])
+        deepseek_doc = cast("dict[str, object]", providers_doc["deepseek"])
+        self.assertIn("apiKey", deepseek_doc)
+        self.assertIsNone(deepseek_doc["apiKey"])
+        updated = self.provider_from(cast("list[dict[str, object]]", data["providers"]), "deepseek")
+        self.assertIsNone(updated["api_key_env"])
+        self.assertIs(updated["has_api_key"], False)
+        self.assertIsNone(find_provider("deepseek").key_env)
+
+    def test_catalog_providers_can_be_posted_back_unchanged(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        providers = self.catalog_providers(server)
+
+        status, data = self.post_json(server, "/api/models", {"providers": providers})
+
+        self.assertEqual(status, 200)
+        self.assertEqual(data["providers"], providers)
+
+    def test_remove_custom_provider(self) -> None:
+        self.write_models(
+            {
+                "mycompat": {
+                    "baseUrl": "https://api.example.com/v1",
+                    "api": "openai-completions",
+                    "models": [{"id": "a"}],
+                }
+            }
+        )
+        server = self.start(self.runtime(FauxStream([])))
+
+        status, data = self.post_json(
+            server,
+            "/api/models",
+            {"providers": [], "removed_providers": ["mycompat"]},
+        )
+
+        self.assertEqual(status, 200)
+        rows = cast("list[dict[str, object]]", data["providers"])
+        ids = [item["id"] for item in rows]
+        self.assertNotIn("mycompat", ids)
+        self.assertIn("tai-test", ids)
+        providers_doc = cast("dict[str, object]", self.user_document()["providers"])
+        self.assertNotIn("mycompat", providers_doc)
+        with self.assertRaises(ProviderError):
+            find_provider("mycompat")
+
+    def test_remove_provider_rejects_builtin_unknown_and_conflicts(self) -> None:
+        self.write_models(
+            {
+                "mycompat": {
+                    "baseUrl": "https://api.example.com/v1",
+                    "api": "openai-completions",
+                    "models": [{"id": "a"}],
+                }
+            }
+        )
+        server = self.start(self.runtime(FauxStream([])))
+        before = self.models_file.read_text(encoding="utf-8")
+        providers = self.catalog_providers(server)
+        tai_models = self.models_from(self.provider_from(providers, "tai-test"))
+        cases: list[dict[str, object]] = [
+            {"providers": [], "removed_providers": ["deepseek"]},
+            {"providers": [], "removed_providers": ["nope"]},
+            {
+                "providers": [{"id": "tai-test", "models": tai_models}],
+                "removed_providers": ["tai-test"],
+            },
+            {"providers": [], "removed_providers": "nope"},
+            {"providers": [], "removed_providers": [""]},
+            {"providers": [], "removed_providers": ["mycompat", "mycompat"]},
+        ]
+        for payload in cases:
+            status, response = self.post_json(server, "/api/models", payload)
+            self.assertEqual(status, 400, payload)
+            self.assertIn("error", response)
+        self.assertEqual(self.models_file.read_text(encoding="utf-8"), before)
+
+    def test_remove_current_provider_is_rejected(self) -> None:
+        self.write_models(
+            {
+                "mycompat": {
+                    "baseUrl": "https://api.example.com/v1",
+                    "api": "openai-completions",
+                    "models": [{"id": "a"}],
+                }
+            }
+        )
+        runtime = Runtime(
+            stream=FauxStream([]),
+            provider="mycompat",
+            model="a",
+            cwd=str(self.root),
+        )
+        app = WebApp(runtime, provider="mycompat", model="a", cwd=str(self.root))
+        self.addCleanup(app.close)
+        server = self.start_app(app)
+        before = self.models_file.read_text(encoding="utf-8")
+
+        status, payload = self.post_json(
+            server,
+            "/api/models",
+            {"providers": [], "removed_providers": ["mycompat"]},
+        )
+
+        self.assertEqual(status, 400)
+        self.assertIn("当前正在使用", cast(str, payload["error"]))
+        self.assertEqual(self.models_file.read_text(encoding="utf-8"), before)
 
     def test_save_updates_model_and_preserves_provider_fields(self) -> None:
         self.write_models(
@@ -1647,7 +2152,7 @@ class EventsTest(ServerTest):
         middle = cast(int, end["id"])
         first.close()
 
-        second = EventStream(server, f"/api/events?since={middle}")
+        second = EventStream(server, f"/api/events?since={middle}&format=tao/v1")
         self.addCleanup(second.close)
         self.post_json(server, "/api/chat", {"text": "第二问"})
         second.wait("agent_end")
@@ -1853,12 +2358,53 @@ class SessionsTest(SessionTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(opened["current"], current)
 
+    def test_sessions_rows_carry_the_session_id(self) -> None:
+        other = self.write_session("20261211-110000.jsonl", "旧")
+        server = self.start_with_sessions()
+        status, payload = self.get_json(server, "/api/sessions")
+        self.assertEqual(status, 200)
+        rows = [
+            cast(dict[str, JsonValue], row)
+            for row in cast(list[JsonValue], payload["sessions"])
+            if isinstance(row, dict)
+        ]
+        other_row = next(row for row in rows if row["path"] == str(other.resolve()))
+        header = SessionStore(other, cwd=str(self.root)).header
+        assert header is not None
+        self.assertEqual(other_row["id"], header.id)
+        # 旧时间戳空文件既没有文件名尾段 id, 也没有文件头.
+        current_row = next(row for row in rows if row["current"])
+        self.assertIsNone(current_row["id"])
+
+    def test_new_session_file_name_carries_header_session_id(self) -> None:
+        server = self.start_with_sessions(new=True)
+        status, listed = self.get_json(server, "/api/sessions")
+        self.assertEqual(status, 200)
+        current = Path(cast(str, listed["current"]))
+        self.assertRegex(current.name, r"^\d{8}-\d{6}-[0-9a-f]{32}\.jsonl$")
+        ident = session_id_from_path(current)
+        self.assertIsNotNone(ident)
+        rows = [
+            cast(dict[str, JsonValue], row)
+            for row in cast(list[JsonValue], listed["sessions"])
+            if isinstance(row, dict)
+        ]
+        current_row = next(row for row in rows if row["current"])
+        self.assertEqual(current_row["id"], ident)
+        # 落盘后的文件头 id 与文件名尾段一致.
+        SessionStore(current, cwd=str(self.root)).append_message(
+            UserMessage(content="你好", timestamp=0)
+        )
+        header = SessionStore(current, cwd=str(self.root)).header
+        assert header is not None
+        self.assertEqual(header.id, ident)
+
     def test_sessions_without_a_directory_is_empty(self) -> None:
         app = WebApp(
             self.runtime(FauxStream([])),
             provider="faux",
             model="faux-1",
-            cwd=str(self.root / "absent"),
+            session_backend=JsonlBackend(self.root / "absent"),
         )
         self.addCleanup(app.close)
         server = self.serve(app)
@@ -1904,22 +2450,60 @@ class SessionsTest(SessionTestCase):
         self.assertEqual((server.app.provider, server.app.model), ("faux", "faux-1"))
         self.assertIn("/skill:demo", [entry.name for entry in server.app.commands()])
 
-    def test_new_creates_a_different_file_without_deleting_the_old(self) -> None:
+    def test_new_reuses_empty_current_session(self) -> None:
+        server = self.start_with_sessions()
+        original = str(self.initial.resolve())
+        before = sorted(self.sessions_dir.glob("*.jsonl"))
+        status, payload = self.post_json(server, "/api/sessions/new", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["current"], original)
+        self.assertEqual(sorted(self.sessions_dir.glob("*.jsonl")), before)
+        rows = [
+            cast(dict[str, JsonValue], row) for row in cast(list[JsonValue], payload["sessions"])
+        ]
+        self.assertEqual([cast(str, row["path"]) for row in rows], [original])
+
+    def test_new_reuses_another_empty_session_before_creating(self) -> None:
+        SessionStore(self.initial, cwd=str(self.root)).append_message(
+            UserMessage(content="旧问题", timestamp=0)
+        )
+        other = self.sessions_dir / "20261211-110000.jsonl"
+        SessionStore(other, cwd=str(self.root)).append_model_change("faux", "faux-1")
+        server = self.start_with_sessions()
+        status, payload = self.post_json(server, "/api/sessions/new", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["current"], str(other.resolve()))
+        self.assertEqual(
+            sorted(path.name for path in self.sessions_dir.glob("*.jsonl")),
+            sorted([self.initial.name, other.name]),
+        )
+
+    def test_new_creates_one_empty_session_then_reuses_it(self) -> None:
+        SessionStore(self.initial, cwd=str(self.root)).append_message(
+            UserMessage(content="旧问题", timestamp=0)
+        )
         server = self.start_with_sessions()
         original = str(self.initial.resolve())
         status, payload = self.post_json(server, "/api/sessions/new", {})
         self.assertEqual(status, 200)
-        current = cast(str, payload["current"])
-        self.assertNotEqual(current, original)
-        self.assertEqual(Path(current).parent, self.sessions_dir.resolve())
-        self.assertTrue(Path(current).is_file())
+        created = cast(str, payload["current"])
+        self.assertNotEqual(created, original)
+        self.assertEqual(Path(created).parent, self.sessions_dir.resolve())
+        self.assertTrue(Path(created).is_file())
         self.assertTrue(self.initial.is_file())
         rows = [
             cast(dict[str, JsonValue], row) for row in cast(list[JsonValue], payload["sessions"])
         ]
         paths = [cast(str, row["path"]) for row in rows]
-        self.assertIn(current, paths)
+        self.assertIn(created, paths)
         self.assertIn(original, paths)
+        status, again = self.post_json(server, "/api/sessions/new", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(again["current"], created)
+        self.assertEqual(
+            sorted(path.name for path in self.sessions_dir.glob("*.jsonl")),
+            sorted([self.initial.name, Path(created).name]),
+        )
 
     def test_open_and_new_are_conflicts_while_a_turn_runs(self) -> None:
         server = self.start_with_sessions()
@@ -1997,10 +2581,11 @@ class SessionsTest(SessionTestCase):
 
 
 class SessionActionsTest(SessionTestCase):
-    """会话改名与删除: 只动 sessions 目录里的文件, 当前会话要跟着走."""
+    """会话改名、归档与恢复。"""
 
-    def session_names(self, server: WebServer) -> list[str]:
-        status, payload = self.get_json(server, "/api/sessions")
+    def session_names(self, server: WebServer, *, archived: bool = False) -> list[str]:
+        url = "/api/sessions?archived=1" if archived else "/api/sessions"
+        status, payload = self.get_json(server, url)
         self.assertEqual(status, 200)
         rows = cast(list[JsonValue], payload["sessions"])
         return [cast(str, cast(dict[str, JsonValue], row)["name"]) for row in rows]
@@ -2164,16 +2749,26 @@ class SessionActionsTest(SessionTestCase):
         _, history = self.get_json(server, "/api/history")
         self.assertEqual(history["messages"], [])
 
-    def test_delete_current_keeps_state_when_unlink_fails(self) -> None:
+    def fill_initial(self) -> None:
+        SessionStore(self.initial, cwd=str(self.root)).append_message(
+            UserMessage(content="旧问题", timestamp=0)
+        )
+
+    def test_archive_current_keeps_state_when_archive_fails(self) -> None:
+        self.fill_initial()
         server = self.start_with_sessions()
-        with mock.patch.object(Path, "unlink", side_effect=PermissionError("只读")):
-            status, _ = self.post_json(server, "/api/sessions/delete", {"path": str(self.initial)})
+        with mock.patch.object(
+            server.app.session_backend, "set_archived", side_effect=PermissionError("只读")
+        ):
+            status, _ = self.post_json(server, "/api/sessions/archive", {"path": str(self.initial)})
         self.assertEqual(status, 400)
         self.assertTrue(self.initial.exists())
         _, listed = self.get_json(server, "/api/sessions")
         self.assertEqual(listed["current"], str(self.initial.resolve()))
 
-    def test_delete_current_keeps_the_file_when_the_builder_fails(self) -> None:
+    def test_archive_current_keeps_the_file_when_the_builder_fails(self) -> None:
+        self.fill_initial()
+
         def broken(target: SessionSwitch) -> Runtime:
             del target
             raise RuntimeError("装配炸了")
@@ -2188,7 +2783,7 @@ class SessionActionsTest(SessionTestCase):
         )
         self.addCleanup(app.close)
         server = self.serve(app)
-        status, _ = self.post_json(server, "/api/sessions/delete", {"path": str(self.initial)})
+        status, _ = self.post_json(server, "/api/sessions/archive", {"path": str(self.initial)})
         self.assertEqual(status, 400)
         self.assertTrue(self.initial.exists())
         self.assertEqual(app.session_path, str(self.initial))
@@ -2203,43 +2798,90 @@ class SessionActionsTest(SessionTestCase):
         self.assertEqual(status, 400)
         self.assertTrue(outside.exists())
 
-    def test_delete_removes_the_file(self) -> None:
+    def test_archive_preserves_history_and_restore_is_idempotent(self) -> None:
         other = self.write_session("20261211-110000.jsonl")
+        before = other.read_bytes()
         server = self.start_with_sessions()
-        status, _ = self.post_json(server, "/api/sessions/delete", {"path": str(other)})
+        path = {"path": str(other)}
+        for action in ("delete", "archive"):
+            status, payload = self.post_json(server, f"/api/sessions/{action}", path)
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["current"], str(self.initial))
+            self.assertEqual(other.read_bytes(), before)
+            self.assertNotIn(other.name, self.session_names(server))
+            self.assertEqual(self.session_names(server, archived=True), [other.name])
+        self.assertEqual(self.post_json(server, "/api/sessions/open", path)[0], 409)
+        self.assertEqual(
+            self.post_json(server, "/api/sessions/rename", {**path, "name": "改名"})[0], 409
+        )
+        status, history = self.get_json(server, f"/api/history?path={quote(str(other))}")
         self.assertEqual(status, 200)
-        self.assertFalse(other.exists())
-        self.assertNotIn(other.name, self.session_names(server))
+        self.assertIn("旧问题", str(history["messages"]))
+        for _ in range(2):
+            self.assertEqual(self.post_json(server, "/api/sessions/restore", path)[0], 200)
+            self.assertIn(other.name, self.session_names(server))
+            self.assertEqual(self.session_names(server, archived=True), [])
+        self.assertEqual(self.post_json(server, "/api/sessions/open", path)[0], 200)
+        self.assertEqual(other.read_bytes(), before)
 
-    def test_delete_current_switches_to_a_new_session(self) -> None:
+    def test_archive_current_switches_to_a_new_session(self) -> None:
+        self.fill_initial()
         server = self.start_with_sessions()
         status, payload = self.post_json(
-            server, "/api/sessions/delete", {"path": str(self.initial)}
+            server, "/api/sessions/archive", {"path": str(self.initial)}
         )
         self.assertEqual(status, 200)
-        self.assertFalse(self.initial.exists())
+        self.assertTrue(self.initial.exists())
+        self.assertEqual(self.session_names(server, archived=True), [self.initial.name])
         current = cast(str, payload["current"])
         self.assertNotEqual(current, str(self.initial.resolve()))
         self.assertTrue(Path(current).is_file())
 
-    def test_delete_an_unwritten_current_session_is_ok(self) -> None:
-        server = self.start_with_sessions(new=True)
+    def test_archive_empty_sessions_is_rejected(self) -> None:
+        server = self.start_with_sessions()
+        original = str(self.initial.resolve())
+        status, payload = self.post_json(server, "/api/sessions/archive", {"path": original})
+        self.assertEqual(status, 400)
+        self.assertIn("空会话", cast(str, payload["error"]))
+        self.assertTrue(self.initial.exists())
         _, listed = self.get_json(server, "/api/sessions")
+        self.assertEqual(listed["current"], original)
+        self.assertEqual(self.session_names(server, archived=True), [])
+        self.assertEqual(
+            sorted(path.name for path in self.sessions_dir.glob("*.jsonl")),
+            [self.initial.name],
+        )
+        unwritten = self.start_with_sessions(new=True)
+        _, listed = self.get_json(unwritten, "/api/sessions")
         current = cast(str, listed["current"])
         self.assertFalse(Path(current).exists())
-        status, payload = self.post_json(server, "/api/sessions/delete", {"path": current})
-        self.assertEqual(status, 200)
-        self.assertNotEqual(payload["current"], current)
+        status, _ = self.post_json(unwritten, "/api/sessions/archive", {"path": current})
+        self.assertEqual(status, 400)
+        self.assertFalse(Path(current).exists())
+        self.assertEqual(self.session_names(unwritten, archived=True), [])
 
-    def test_delete_rejects_paths_outside_the_sessions_dir(self) -> None:
+    def test_open_closes_empty_current_session(self) -> None:
+        other = self.write_session("20261211-110000.jsonl", "旧问题")
+        stale = self.sessions_dir / "20261211-100001.jsonl"
+        stale.touch()
+        server = self.start_with_sessions()
+        status, payload = self.post_json(server, "/api/sessions/open", {"path": str(other)})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["current"], str(other.resolve()))
+        self.assertFalse(self.initial.exists())
+        self.assertFalse(stale.exists())
+        self.assertTrue(other.exists())
+        self.assertEqual(self.session_names(server), [other.name])
+
+    def test_archive_rejects_paths_outside_the_sessions_dir(self) -> None:
         outside = self.root / "notes.jsonl"
         outside.write_text("", encoding="utf-8")
         server = self.start_with_sessions()
-        status, _ = self.post_json(server, "/api/sessions/delete", {"path": str(outside)})
+        status, _ = self.post_json(server, "/api/sessions/archive", {"path": str(outside)})
         self.assertEqual(status, 400)
         self.assertTrue(outside.exists())
 
-    def test_running_current_session_rejects_rename_and_delete(self) -> None:
+    def test_running_current_session_rejects_rename_and_archive(self) -> None:
         runtime = self.runtime(self.slow_stream(), tools={"slow": SlowTool(0.4)})
         app = WebApp(
             runtime,
@@ -2255,11 +2897,11 @@ class SessionActionsTest(SessionTestCase):
         rename_status, _ = self.post_json(
             server, "/api/sessions/rename", {"path": str(self.initial), "name": "新名"}
         )
-        delete_status, _ = self.post_json(
-            server, "/api/sessions/delete", {"path": str(self.initial)}
+        archive_status, _ = self.post_json(
+            server, "/api/sessions/archive", {"path": str(self.initial)}
         )
         self.assertEqual(rename_status, 409)
-        self.assertEqual(delete_status, 409)
+        self.assertEqual(archive_status, 409)
         self.assertTrue(self.initial.exists())
         self.post_json(server, "/api/abort", {})
 
@@ -2319,6 +2961,7 @@ class HistoryTest(SessionTestCase):
             {
                 "role": "tool",
                 "tool_call_id": "call-1",
+                "name": "read",
                 "text": "文件内容",
                 "is_error": False,
                 "timestamp": 3,
@@ -2371,6 +3014,8 @@ class HistoryTest(SessionTestCase):
             ToolResultMessage(
                 tool_call_id="call-gone",
                 tool_name="bash",
+                duration_ms=320,
+                details={"code": "TOOL_ABORTED", "private": "not public"},
                 content=[TextContent(text="失败")],
                 is_error=True,
                 timestamp=3,
@@ -2385,6 +3030,9 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(rows[0]["text"], "第一段第二段")
         self.assertEqual(rows[1]["tool_calls"], [])
         self.assertIs(rows[2]["is_error"], True)
+        self.assertEqual(rows[2]["duration_ms"], 320)
+        self.assertIs(rows[2]["stopped"], True)
+        self.assertNotIn("details", rows[2])
 
     def test_history_without_path_uses_the_current_file(self) -> None:
         self.write_session(self.initial.name, "当前问题")
@@ -2504,6 +3152,134 @@ class FakeWebServer:
 
 
 class RunWebTest(ServerTest):
+    def interactive_server(self, *batches: tuple[ToolCall, ...]) -> WebServer:
+        steps = [FauxStep(tool_calls=calls, stop_reason="toolUse") for calls in batches]
+        stream = FauxStream([*steps, FauxStep(text="done")])
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        with mock.patch("app.web.server.WebServer", KeepOpenServer):
+            self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
+        return self.start_app(KeepOpenServer.instances[-1].app)
+
+    def pending(self, server: WebServer, kind: str) -> dict[str, JsonValue]:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            status, overview = self.get_json(server, "/api/overview")
+            self.assertEqual(status, 200)
+            item = overview.get("pending_interaction")
+            if isinstance(item, dict):
+                self.assertEqual(item["kind"], kind)
+                return {**item, "session_id": overview["session_id"]}
+            if not overview["running"]:
+                break
+            time.sleep(0.01)
+        self.fail(f"没有收到 {kind}")
+
+    def test_web_question_cannot_approve_writes(self) -> None:
+        target = self.root / "approval.txt"
+        q = ToolCall(
+            id="q", name="ask_user", arguments={"question": "包含明细?", "options": ["yes", "no"]}
+        )
+        args: dict[str, JsonValue] = {"path": target.name, "content": "approved"}
+        w = ToolCall(id="w", name="write", arguments=args)
+        w2 = ToolCall(id="w2", name="write", arguments={**args, "content": "overwritten"})
+        server = self.interactive_server((q,), (w,), (w2,))
+        for mode in ("read-only", "ask"):
+            self.assertEqual(self.post(server, "/api/settings", {"approval": mode})[0], 200)
+        events = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(events.close)
+        self.assertEqual(
+            self.post(server, "/api/chat", {"text": "报告", "interactive": True})[0], 200
+        )
+        url = "/api/interactions/respond"
+        question = self.pending(server, "question")
+        self.assertEqual(question["options"], ["yes", "no"])
+
+        def reply(item: dict[str, JsonValue], action: str, **extra: str) -> int:
+            return self.post(
+                server,
+                url,
+                {
+                    "session_id": item["session_id"],
+                    "request_id": item["request_id"],
+                    "action": action,
+                    **extra,
+                },
+            )[0]
+
+        self.assertEqual(reply(question, "allow_once"), 400)
+        self.assertEqual(reply(question, "answer", answer="invalid"), 400)
+        self.assertEqual(reply(question, "answer", answer="yes"), 200)
+        approval = self.pending(server, "approval")
+        self.assertEqual(approval["tool"], "write")
+        self.assertEqual(approval["arguments"], args)
+        self.assertFalse(target.exists())
+        self.assertEqual(reply(approval, "answer", answer="yes"), 400)
+        self.assertEqual(reply(approval, "allow_once", session_id="other"), 409)
+        self.assertEqual(
+            self.request(server, "POST", url, b"{}", {"Origin": "https://other.test"})[0], 403
+        )
+        self.assertEqual(reply(approval, "allow_once"), 200)
+        again = self.pending(server, "approval")
+        self.assertEqual(reply(approval, "allow_once"), 409)
+        self.assertEqual(reply(again, "deny"), 200)
+        events.wait("agent_end")
+        self.assertEqual(target.read_text(encoding="utf-8"), "approved")
+        self.assertIsNone(self.get_json(server, "/api/overview")[1]["pending_interaction"])
+        self.assertEqual(server.app.runtime.approval_mode, "ask")
+
+    def test_web_interaction_ends_with_the_turn(self) -> None:
+        call = ToolCall(id="q", name="ask_user", arguments={"question": "给谁看?"})
+        write = ToolCall(id="w", name="write", arguments={"path": "later.txt", "content": "x"})
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=(call,), stop_reason="toolUse"),
+                FauxStep(text="done"),
+                FauxStep(tool_calls=(write,), stop_reason="toolUse"),
+                FauxStep(text="done"),
+            ]
+        )
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        with mock.patch("app.web.server.WebServer", KeepOpenServer):
+            self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
+        server = self.start_app(KeepOpenServer.instances[-1].app)
+        events = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(events.close)
+        self.post(server, "/api/chat", {"text": "提问", "interactive": True})
+        question = self.pending(server, "question")
+        response = {
+            "session_id": question["session_id"],
+            "request_id": question["request_id"],
+            "action": "skip",
+        }
+        self.assertEqual(self.post(server, "/api/interactions/respond", response)[0], 200)
+        last = events.wait("agent_end")["id"]
+        result = next(m for m in stream.requests[1].messages if isinstance(m, ToolResultMessage))
+        self.assertEqual(result.details, {"status": "skipped"})
+        later = EventStream(server, f"/api/events?format=tao/v1&since={last}")
+        self.addCleanup(later.close)
+        self.assertEqual(self.post(server, "/api/chat", {"text": "写入"})[0], 200)
+        later.wait("agent_end")
+        self.assertIn("ask_user", [tool.name for tool in stream.requests[0].tools])
+        self.assertNotIn("ask_user", [tool.name for tool in stream.requests[2].tools])
+        self.assertFalse((self.root / "later.txt").exists())
+
+    def test_web_abort_while_awaiting_approval(self) -> None:
+        call = ToolCall(id="w", name="write", arguments={"path": "late.txt", "content": "x"})
+        server = self.interactive_server((call,))
+        events = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(events.close)
+        self.post(server, "/api/chat", {"text": "写", "interactive": True})
+        approval = self.pending(server, "approval")
+        self.assertEqual(self.post(server, "/api/abort")[0], 200)
+        events.wait("agent_end")
+        late = {
+            "session_id": approval["session_id"],
+            "request_id": approval["request_id"],
+            "action": "allow_once",
+        }
+        self.assertEqual(self.post(server, "/api/interactions/respond", late)[0], 409)
+        self.assertFalse((self.root / "late.txt").exists())
+
     def test_run_web_builds_the_app_and_serves(self) -> None:
         FakeWebServer.instances.clear()
         out = io.StringIO()
@@ -2517,28 +3293,293 @@ class RunWebTest(ServerTest):
         self.assertEqual(len(FakeWebServer.instances), 1)
         self.assertTrue(FakeWebServer.instances[0].served)
 
-    def test_run_web_reports_missing_credentials(self) -> None:
-        missing = self.root / "absent.yaml"
+    def start_without_credentials(self, env: Mapping[str, str] | None = None) -> WebServer:
+        KeepOpenServer.instances.clear()
         err = io.StringIO()
-        with mock.patch.dict(os.environ, {"DSH_CREDENTIALS": str(missing)}):
-            code = run_web(
-                ServeOptions(provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL, cwd=str(self.root)),
-                out=io.StringIO(),
-                err=err,
-            )
-        self.assertEqual(code, 2)
-        self.assertIn("DSH_CREDENTIALS", err.getvalue())
+        options = ServeOptions(provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL, cwd=str(self.root))
+        with mock.patch("app.web.server.WebServer", KeepOpenServer):
+            code = run_web(options, env=env, out=io.StringIO(), err=err)
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(err.getvalue(), "")
+        return self.start_app(KeepOpenServer.instances[0].app)
 
-    def test_run_web_reports_missing_api_key(self) -> None:
-        err = io.StringIO()
-        code = run_web(
-            ServeOptions(provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL, cwd=str(self.root)),
-            env={},
-            out=io.StringIO(),
-            err=err,
+    def test_management_results_wake_a_new_turn(self) -> None:
+        session_path = self.root / "sessions" / "lead.jsonl"
+        release = threading.Event()
+        child_calls = 0
+
+        def child_stream(request: StreamRequest) -> Iterator[StreamChunk]:
+            nonlocal child_calls
+            child_calls += 1
+            assert release.wait(5)
+            yield from FauxStream([FauxStep(text="evidence-a")])(request)
+
+        dispatch = ToolCall(
+            id="d1", name="dispatch_task", arguments={"name": "ui", "task": "piece-a"}
         )
-        self.assertEqual(code, 2)
-        self.assertIn("API 密钥", err.getvalue())
+        parent_stream = FauxStream(
+            [
+                FauxStep(tool_calls=(dispatch,), stop_reason="toolUse"),
+                FauxStep(text="已派发"),
+                FauxStep(text="收到结果"),
+            ]
+        )
+        agent = GeneralAgent(
+            profile=build_profile(),
+            stream=parent_stream,
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            session=SessionStore(session_path, cwd=str(self.root)),
+            stream_factory=lambda _provider, _model: child_stream,
+        )
+        agent.set_management(True)
+        app = WebApp(
+            agent,
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            session_path=str(session_path),
+        )
+        self.addCleanup(app.close)
+        server = self.start_app(app)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.addCleanup(release.set)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "验收"})[0], 200)
+        events.wait("agent_end", timeout=3)
+        self.assertFalse(release.is_set())
+        self.assertEqual(len(parent_stream.requests), 2)
+        self.assertNotIn("source=subagent", str(parent_stream.requests[1].messages))
+        self.assertTrue(agent.subagent_manager.running)
+        release.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and events.names().count("agent_end") < 2:
+            time.sleep(0.02)
+        self.assertGreaterEqual(events.names().count("agent_end"), 2)
+        self.assertEqual(len(parent_stream.requests), 3)
+        notices = [
+            message.content
+            for message in parent_stream.requests[2].messages
+            if isinstance(message, UserMessage)
+            and isinstance(message.content, str)
+            and message.content.startswith("source=subagent")
+        ]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("evidence-a", notices[0])
+        self.assertEqual(child_calls, 1)
+
+    def test_approval_switch_rebuilds_tools_and_preserves_history(self) -> None:
+        from app.settings import load_settings, settings_file
+
+        settings_file().write_text('{"database":"private"}', encoding="utf-8")
+        server = self.start_without_credentials(env={})
+        url = "/api/settings"
+        self.assertEqual(self.post_json(server, url, {})[1]["approval"], "ask")
+        self.assertEqual(self.post_json(server, url, {"management": True})[0], 200)
+        path = server.app.session_path
+        history = self.get_json(server, "/api/history")[1]["messages"]
+        status, data = self.post_json(server, url, {"approval": "read-only"})
+        self.assertEqual(status, 200)
+        self.assertFalse(data["management_available"])
+        self.assertFalse(data["management"])
+        self.assertEqual(data["default_approval"], "ask")
+        self.assertNotIn("write", cast(GeneralAgent, server.app.runtime).tool_names)
+        self.assertNotIn("approval", load_settings())
+        self.assertEqual(self.post_json(server, url, {"approval": "allow"})[0], 200)
+        self.assertIn("write", cast(GeneralAgent, server.app.runtime).tool_names)
+        self.assertEqual(server.app.runtime.approval_mode, "allow")
+        self.assertEqual(server.app.session_path, path)
+        self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], history)
+        for invalid in (True, None, "invalid"):
+            self.assertEqual(self.post_json(server, url, {"approval": invalid})[0], 400)
+            self.assertEqual(self.post_json(server, url, {"default_approval": invalid})[0], 400)
+        status, data = self.post_json(server, url, {"default_approval": "read-only"})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["approval"], "allow")
+        self.assertEqual(load_settings(), {"database": "private", "approval": "read-only"})
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        self.assertEqual(server.app.runtime.approval_mode, "read-only")
+        self.assertNotIn("bash", cast(GeneralAgent, server.app.runtime).tool_names)
+
+    def test_approval_switch_controls_real_write_calls(self) -> None:
+        target = self.root / "approved.txt"
+        steps: list[FauxStep] = []
+        for mode in ("ask", "allow", "read-only"):
+            call = ToolCall(id=mode, name="write", arguments={"path": str(target), "content": mode})
+            steps.extend(
+                [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")]
+            )
+        stream = FauxStream(steps)
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        with mock.patch("app.web.server.WebServer", KeepOpenServer):
+            self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
+        server = self.start_app(KeepOpenServer.instances[-1].app)
+        cursor = "0"
+        for mode in ("ask", "allow", "read-only"):
+            self.assertEqual(self.post_json(server, "/api/settings", {"approval": mode})[0], 200)
+            events = EventStream(server, f"/api/events?format=tao/v1&since={cursor}")
+            self.addCleanup(events.close)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": mode})[0], 200)
+            cursor = str(events.wait("agent_end")["id"])
+            if mode == "ask":
+                self.assertFalse(target.exists())
+            else:
+                self.assertEqual(target.read_text(encoding="utf-8"), "allow")
+
+    def test_explicit_approval_locks_web_and_config_supplies_default(self) -> None:
+        from app.settings import settings_file
+
+        settings_file().write_text('{"approval":"allow"}', encoding="utf-8")
+        with mock.patch("app.main.run_web", return_value=0) as serve:
+            self.assertEqual(main(["serve"]), 0)
+            self.assertEqual(serve.call_args.args[0].approval, "allow")
+            self.assertEqual(main(["serve", "--approval", "read-only"]), 0)
+            options = serve.call_args.args[0]
+        self.assertTrue(options.approval_locked)
+        with mock.patch("app.web.server.WebServer", KeepOpenServer):
+            self.assertEqual(run_web(options, env={}, out=io.StringIO()), 0)
+        server = self.start_app(KeepOpenServer.instances[-1].app)
+        self.assertEqual(server.app.runtime.approval_mode, "read-only")
+        for field in ("approval", "default_approval"):
+            self.assertEqual(self.post_json(server, "/api/settings", {field: "allow"})[0], 403)
+
+    def test_management_is_per_session_and_child_history_is_read_only(self) -> None:
+        server = self.start_without_credentials(env={})
+        settings = "/api/settings"
+        self.assertIs(self.post_json(server, settings, {})[1]["management"], False)
+        self.assertEqual(self.post_json(server, settings, {"management": "false"})[0], 400)
+        self.assertIs(self.post_json(server, settings, {"management": True})[1]["management"], True)
+        path = self.get_json(server, "/api/sessions")[1]["current"]
+        SessionStore(str(path), cwd=str(self.root)).append_message(
+            UserMessage(content="旧问题", timestamp=0)
+        )
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["management"], False)
+        self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["management"], True)
+        for name in ("lead", "../lead.jsonl", "lead/missing"):
+            self.assertEqual(self.get_json(server, f"/api/subagents/history?name={name}")[0], 404)
+
+    def test_brief_is_per_session_and_survives_read_only(self) -> None:
+        server = self.start_without_credentials(env={})
+        settings = "/api/settings"
+        initial = self.post_json(server, settings, {})[1]
+        self.assertIs(initial["brief"], False)
+        self.assertIs(initial["brief_available"], True)
+        for invalid in ("true", None, 1):
+            self.assertEqual(self.post_json(server, settings, {"brief": invalid})[0], 400)
+        self.assertEqual(
+            self.post_json(server, settings, {"brief": True, "management": False})[0], 400
+        )
+        self.assertIs(self.post_json(server, settings, {"brief": True})[1]["brief"], True)
+        path = self.get_json(server, "/api/sessions")[1]["current"]
+        self.assertEqual(self.post_json(server, settings, {"approval": "read-only"})[0], 200)
+        restricted = self.post_json(server, settings, {})[1]
+        self.assertIs(restricted["brief"], True)
+        self.assertIs(restricted["brief_available"], True)
+        self.assertEqual(self.post_json(server, settings, {"approval": "ask"})[0], 200)
+        SessionStore(str(path), cwd=str(self.root)).append_message(
+            UserMessage(content="旧问题", timestamp=0)
+        )
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["brief"], False)
+        self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["brief"], True)
+
+    def test_web_defaults_to_high_and_respects_saved_and_explicit_thinking(self) -> None:
+        path = self.root / "thinking.jsonl"
+
+        def start(thinking: str | None = None) -> str | None:
+            options = ServeOptions(
+                provider="faux",
+                model="faux-1",
+                cwd=str(self.root),
+                session_path=str(path),
+                thinking=thinking,
+            )
+            with mock.patch("app.web.server.WebServer", FakeWebServer):
+                self.assertEqual(run_web(options, stream=FauxStream([]), out=io.StringIO()), 0)
+            return FakeWebServer.instances[-1].app.runtime.thinking_level
+
+        self.assertEqual(start(), "high")
+        SessionStore(path, cwd=str(self.root)).append_thinking_level_change("low")
+        self.assertEqual(start(), "low")
+        self.assertEqual(start("off"), "off")
+
+    def test_serve_without_key_allows_model_edits_and_session_switch(self) -> None:
+        server = self.start_without_credentials(env={})
+        status, data = self.get_json(server, "/api/models")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            self.post_json(server, "/api/models", {"providers": data["providers"]})[0], 200
+        )
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        status, _ = self.post_json(
+            server, "/api/settings", {"provider": "deepseek", "model": "deepseek-chat"}
+        )
+        self.assertEqual(status, 200)
+        status, _ = self.post_json(
+            server, "/api/settings", {"provider": "deepseek", "model": "invalid"}
+        )
+        self.assertEqual(status, 400)
+
+    def test_web_reloads_inline_key_without_exposing_it_in_models(self) -> None:
+        from tests.test_provider import fake_server, sse
+
+        chunks = sse([{"choices": [{"delta": {"content": "ready"}, "finish_reason": "stop"}]}])
+        with fake_server(chunks=chunks) as upstream:
+            server = self.start_without_credentials(env={"TAI_TEST_API_KEY": "old-env"})
+            config = {"baseUrl": upstream.base_url, "apiKey": "inline-test-value"}
+            Path(os.environ["TAO_MODELS_FILE"]).write_text(
+                json.dumps({"providers": {DEFAULT_PROVIDER: config}}), encoding="utf-8"
+            )
+            status, data = self.get_json(server, "/api/models")
+            self.assertEqual(status, 200)
+            self.assertNotIn("inline-test-value", str(data))
+            status, saved = self.post_json(server, "/api/models", {"providers": data["providers"]})
+            self.assertEqual(status, 200)
+            self.assertNotIn("inline-test-value", str(saved))
+            events = EventStream(server)
+            self.addCleanup(events.close)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": "hello"})[0], 200)
+            events.wait("agent_end")
+            self.assertEqual(upstream.auths, ["Bearer inline-test-value"])
+            self.assertNotIn("inline-test-value", str(events.snapshot()))
+
+    def test_missing_key_only_fails_chat_and_credentials_reload(self) -> None:
+        from tests.test_provider import fake_server, sse
+
+        credentials = self.root / "missing.yaml"
+        chunks = sse([{"choices": [{"delta": {"content": "ready"}, "finish_reason": "stop"}]}])
+        with (
+            fake_server(chunks=chunks) as upstream,
+            mock.patch.dict(
+                os.environ,
+                {
+                    "DSH_CREDENTIALS": str(credentials),
+                    "TAI_TEST_API_KEY": "",
+                },
+            ),
+        ):
+            Path(os.environ["TAO_MODELS_FILE"]).write_text(
+                json.dumps({"providers": {DEFAULT_PROVIDER: {"baseUrl": upstream.base_url}}}),
+                encoding="utf-8",
+            )
+            server = self.start_without_credentials()
+            events = EventStream(server)
+            self.addCleanup(events.close)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": "first"})[0], 200)
+            error = events.wait("run_error")
+            self.assertIn("TAI_TEST_API_KEY", str(event_data(error)))
+            self.assertEqual(upstream.auths, [])
+            credentials.write_text("refs:\n  TAI_TEST_API_KEY: test-only\n", encoding="utf-8")
+            retry = EventStream(server, f"/api/events?format=tao/v1&since={error['id']}")
+            self.addCleanup(retry.close)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": "again"})[0], 200)
+            retry.wait("agent_end")
+            self.assertEqual(text_deltas(retry.snapshot()), "ready")
+            self.assertEqual(upstream.auths, ["Bearer test-only"])
 
     def test_run_web_reports_bind_failure(self) -> None:
         class BrokenServer:
@@ -2616,8 +3657,7 @@ class CliTest(unittest.TestCase):
             provider="faux", model="faux-1", session_path="x.jsonl"
         ).repl_options()
         self.assertEqual(options.session_path, "x.jsonl")
-        # Web 没有确认通道, 默认 ask 在转给 REPL 前退化成 allow.
-        self.assertEqual(options.approval, "allow")
+        self.assertEqual(options.approval, "ask")
 
     def test_serve_options_keep_read_only(self) -> None:
         options = ServeOptions(provider="faux", model="faux-1", approval="read-only").repl_options()

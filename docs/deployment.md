@@ -1,0 +1,102 @@
+# 部署领域 Agent
+
+把下面的文件放在工作区 .agents/agents/reports.py。用 `tao run --agent reports` 在终端运行，或用 `tao serve --agent reports` 启动本机 Web 服务。插件目录里的 Python 文件通过 `activate(api)` 注册工具、命令、提示段或循环钩子，写法见 [扩展开发手册](extensions.md)。只加载可信的 Python 代码。
+
+~~~python
+from pathlib import Path
+from agent.profile import AgentProfile
+
+profile = AgentProfile(
+    name="reports",
+    system="你是报表助手。只依据查询结果回答。",
+    tools=(),
+    approvals={"lookup": "allow", "publish": "ask"},
+    extensions=(Path(__file__).parent / "reports_plugins",),
+    skills=(),
+    subagents=False,
+    team=False,
+    im=False,
+    schedule=False,
+    mcp=False,
+)
+~~~
+
+`--system` 覆盖业务提示。GeneralAgent 和应用默认 `ask`，未声明的工具需要确认。内置 default 显式允许 read、ls、grep、find 和 skill。REPL 和内置 Web 页面可以逐次确认。外部 API 客户端按[交互协议](internals/ask-user.md)显式启用。print、后台任务和未启用交互的请求会拒绝需确认的调用。按名 deny 始终生效。read-only 禁止写入和执行。不要把未加鉴权的 Web 服务直接暴露到公网。
+
+## 审批模式
+
+`print`、`run`、`serve` 按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。可选 `ask`、`read-only`、`allow`。显式传入启动参数时，Web 不能更改审批策略。服务器部署可用 `--approval read-only` 固定只读。
+
+Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认值到 `~/.tao/settings.json`，不改变当前会话或已启动的后台宿主。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。设置为 `allow` 会允许未单独限制的工具写文件和执行命令，不能替代沙箱。
+
+## 存储和中继
+
+不需要配置即可使用内存中继和 `~/.tao/sessions/*.jsonl`。旧目录可以用 `--sessions-dir .tao/sessions` 指定，不会搬迁或删除旧记录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL。不同工作区需要隔离时请分别指定 sessions-dir，否则会共享历史和续跑列表。
+
+以下是 `~/.tao/settings.json` 的服务器示例。命令行参数优先。运行 `uv run --extra server python -m app.main serve` 可加载可选依赖。环境变量请在服务进程中配置。
+
+~~~json
+{
+  "approval": "ask",
+  "session_backend": "postgres",
+  "database": "${TAO_PG_DSN}",
+  "relay": "redis",
+  "redis_url": "${TAO_REDIS_URL}",
+  "redis_prefix": "reports-prod",
+  "format": "ag-ui",
+  "mcpServers": {
+    "local": {"command": "python", "args": ["server.py"], "disabled": true},
+    "reports": {"type": "streamable-http", "url": "https://example.org/mcp", "headers": {"Authorization": "Bearer ${REPORT_TOKEN}"}}
+  }
+}
+~~~
+
+`--relay redis --redis-url ... --redis-prefix ...` 选择 Redis。每个独立事件源使用不同前缀。Stream 用 XADD 保存最近的帧，Hash 保存当前消息的文本和思考草稿。消息结束时清除，异常退出时一小时过期。Redis 不代替会话库，也不负责协调多进程对同一会话的写入。
+
+网页设置中的默认 SSE 格式对新连接生效。外部客户端用 `GET /api/events`，显式选择格式可用 `?format=ag-ui` 或 `?format=tao/v1`。内置网页使用后者。重连时 Last-Event-ID 优先于 since。此处提供 AG-UI 事件编码，不是完整的 AG-UI RunAgent HTTP 服务。
+
+## 嵌入和 MCP
+
+`GeneralAgent(..., session_backend=SQLiteBackend("tao.db"), relay=EventBuffer())` 新建持久会话。续跑时改传 `session=SessionStore(path, cwd=cwd, backend=backend)`。接口在 `agent.session.SessionBackend` 和 `ai.sse.EventRelay`。SQL 实现在 `agent.sql_sessions`，Redis 在 `ai.redis_relay.RedisRelay`。直接构造 GeneralAgent 时不传会话或后端仍可纯内存运行。
+
+MCP 支持 stdio、streamable-http 或 http、sse 和兼容 ws。HTTP 和 SSE 支持 headers。命令行用 `--no-mcp` 禁用。MCP 工具名为 `服务器名.工具名`，按执行类审批。宿主可以用 `with McpServers(config) as servers:` 管理连接，传给 `GeneralAgent(..., mcp=servers)`。通过 `servers.clients[name]` 调用 list_resources、list_resource_templates、read_resource、list_prompts 和 get_prompt。远端资源和提示不会自动拼入系统提示。
+
+## 工具等待和后台任务
+
+在 `~/.tao/settings.json` 的顶层加入 `tools`。以下是默认值，时间按秒计算。CLI 的 `--timeout` 只用于模型请求。
+
+~~~json
+{
+  "tools": {
+    "bash": {
+      "yield_timeout": 10,
+      "execution_timeout": 300,
+      "max_execution_timeout": 1800,
+      "kill_grace_period": 3,
+      "auto_background": true,
+      "max_background_jobs": 8
+    },
+    "read": {"timeout": 15},
+    "ls": {"timeout": 15},
+    "write": {"timeout": 30},
+    "edit": {"timeout": 30},
+    "find": {"timeout": 30},
+    "grep": {"timeout": 30},
+    "mcp": {"timeout": 60}
+  }
+}
+~~~
+
+GeneralAgent 中的 Bash 等待超过 yield_timeout 时返回 job_id 和已有输出。命令只启动一次，执行期限从最初启动算起。工具参数 timeout 可改执行期限，超过 max_execution_timeout 时按上限执行。run_in_background=true 立即返回任务编号。auto_background=false 关闭自动转后台，但不禁用显式后台执行。直接调用 BashTool 时没有任务管理器，只执行前台命令，仍受执行期限限制。
+
+- job_list 列出当前 Agent 的作业。job_output 传 job_id 获取最近输出。wait=true 最多等待 30 秒，等待超时返回 running，命令继续执行。job_kill 终止指定任务。三者都受权限策略约束。
+- 未领取的结果在下一次模型请求前通知一次。空闲时不会为了通知而单独启动模型请求。Web 的 /api/overview 返回 jobs，/api/abort 可停止当前运行和后台任务。
+- 任务只存在于当前 Agent 的事件循环中，不写进会话数据库。Web 切换会话、REPL 退出、print 或后台投递结束时取消未完成作业。嵌入方在同一事件循环中调用 await agent.close()。一次性宿主应在结束前收取结果。
+- 用 AgentProfile(jobs=None) 禁用后台任务。自定义异步工具显式声明 supports_background=True 才能转后台。未声明 timeout_seconds 的普通工具默认 300 秒。可用 tools 下的同名 timeout 覆盖。MCP 的远程请求还受服务器配置的超时约束，停止本地等待不保证远端停止。
+- 普通工具使用协作式取消。插件不可在事件循环中同步阻塞。文件工具将阻塞操作移到工作线程，写入和编辑在替换文件前检查取消信号，不会转成后台作业。已经提交的外部副作用不会撤销。
+
+## 验证与取舍
+
+- Pi 的 read.ts 和 bash.ts 使用行窗口和尾部截断。DSH 的 tool-fs 要求正整数并原子覆盖。tao 保留 Pi 的续读提示，拒绝小数行号，write 在同目录同步临时文件后原子替换。Codex CLI 的沙箱和审批分开配置，tao 的审批也不等同于进程沙箱。
+- `tests/test_storage.py` 验证会话重开、派生、并发序号和目录操作。设置 TAO_TEST_PG 指向独立测试库可运行 PostgreSQL 用例。
+- `tests/test_relay.py` 验证重放与草稿。设置 TAO_TEST_REDIS 可运行 Redis 用例。用 `uv run --extra server pytest tests/test_mcp_network.py` 验证 HTTP 与 SSE 回环调用。

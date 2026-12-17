@@ -22,6 +22,7 @@ import contextlib
 import inspect
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Literal, cast
 
@@ -53,6 +54,7 @@ from ai.message import (
     UserMessage,
 )
 from ai.stream import (
+    StreamChunk,
     StreamDone,
     StreamFn,
     StreamRequest,
@@ -69,6 +71,7 @@ TOOL_UPDATE_THROTTLE_MS = 100
 
 # 工具批的执行方式.
 type ToolExecutionMode = Literal["sequential", "parallel"]
+type ToolRunner = Callable[[Tool, str, dict[str, JsonValue], ToolContext], Awaitable[ToolResult]]
 
 # 排队消息一次取多少.
 type QueueMode = Literal["all", "one-at-a-time"]
@@ -250,7 +253,8 @@ class LoopConfig:
     max_tokens: int | None = None
     # 思考档位. None 表示不指定, 由供应商默认值决定.
     thinking_level: str | None = None
-    permissions: Permissions = field(default_factory=Permissions)
+    permissions: Permissions = field(default_factory=lambda: Permissions(mode="read-only"))
+    tool_runner: ToolRunner | None = None
     tool_execution: ToolExecutionMode = "parallel"
     max_parallel_tool_calls: int = 8
     # 排队消息一次取多少. steering 与 follow-up 都遵守.
@@ -543,6 +547,16 @@ def _with_fallback_system(config: LoopConfig, messages: list[Message]) -> list[M
     return [SystemMessage(content=text, timestamp=config.now_ms()), *messages]
 
 
+class ThreadedStream:
+    """对同步网络流逐片让出事件循环, 子代理之间不互相阻塞。"""
+
+    def __init__(self, source: StreamFn) -> None:
+        self.source = source
+
+    def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+        yield from self.source(request)
+
+
 async def _stream_turn(
     config: LoopConfig,
     messages: list[Message],
@@ -594,10 +608,14 @@ async def _stream_turn(
             yield MessageEnd(message=final)
             state.assistant = final
             return
-        try:
-            chunk = next(chunks)
-        except StopIteration:
-            raise RuntimeError("流在给出 StreamDone 之前就结束了") from None
+        if isinstance(stream, ThreadedStream):
+            chunk = await asyncio.to_thread(next, chunks, None)
+            if config.signal.aborted:
+                continue
+        else:
+            chunk = next(chunks, None)
+        if chunk is None:
+            raise RuntimeError("流在给出 StreamDone 之前就结束了")
         match chunk:
             case ThinkingDelta():
                 thinking += chunk.text
@@ -685,6 +703,21 @@ async def _run_tools(
     batch: _BatchState,
 ) -> AsyncIterator[AgentEvent]:
     """按调用顺序跑一个工具批, 把结果消息填进 batch."""
+    if len(calls) > 1 and any(
+        getattr(tools.get(call.name), "requires_single_call", False) for call in calls
+    ):
+        for call in calls:
+            result = replace(
+                _error_result("本批未执行, 请单独调用需要用户回答的工具, 收到回答后再继续"),
+                details={"code": "TOOL_REQUIRES_SINGLE_CALL"},
+            )
+            yield ToolExecutionStart(tool_call_id=call.id, tool_name=call.name, args=call.arguments)
+            yield ToolExecutionEnd(tool_call_id=call.id, tool_name=call.name, result=result)
+            message = _result_message(config, call, _Finalized(call=call, result=result))
+            yield MessageStart(message=message)
+            yield MessageEnd(message=message)
+            batch.messages.append(message)
+        return
     sequential = config.tool_execution == "sequential" or _has_sequential_tool(tools, calls)
     if sequential:
         async for event in _run_sequential(config, calls, tools, messages, model, batch):
@@ -723,19 +756,30 @@ async def _run_sequential(
             queue: asyncio.Queue[_ToolEvent] = asyncio.Queue()
             task = asyncio.create_task(
                 _execute_tool(
-                    config, call, prepared.tool, messages, model, queue, asyncio.Semaphore(1)
+                    config,
+                    prepared.call,
+                    prepared.tool,
+                    messages,
+                    model,
+                    queue,
+                    asyncio.Semaphore(1),
                 )
             )
-            finalized = None
-            while finalized is None:
-                event = await queue.get()
-                if event.kind == "update":
-                    yield _tool_event_to_agent(event)
-                    continue
-                finalized = event.finalized
-                if finalized is None:
-                    raise AssertionError("end 事件没有定稿结果")
-            await task
+            try:
+                finalized = None
+                while finalized is None:
+                    event = await queue.get()
+                    if event.kind == "update":
+                        yield _tool_event_to_agent(event)
+                        continue
+                    finalized = event.finalized
+                    if finalized is None:
+                        raise AssertionError("end 事件没有定稿结果")
+                await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
             yield ToolExecutionEnd(
                 tool_call_id=call.id, tool_name=call.name, result=finalized.result
             )
@@ -771,7 +815,7 @@ async def _run_parallel(
             )
             continue
         task = asyncio.create_task(
-            _execute_tool(config, call, prepared.tool, messages, model, queue, semaphore)
+            _execute_tool(config, prepared.call, prepared.tool, messages, model, queue, semaphore)
         )
         tasks.append((index, task))
 
@@ -839,15 +883,30 @@ async def _prepare_tool_call(
 ) -> _Prepared | _Finalized:
     """按权限与 before_tool_call 决定能不能执行."""
     if config.signal.aborted:
-        return _Finalized(call=call, result=_error_result("操作已中止"))
+        result = replace(_error_result("操作已中止"), details={"code": "TOOL_ABORTED"})
+        return _Finalized(call=call, result=result)
     # 取消只在准备阶段生效: 摘掉这一次, 结果为空; 已经开始执行的调用不受影响.
     if call.id in config.cancelled_tool_call_ids:
         config.cancelled_tool_call_ids.discard(call.id)
-        return _Finalized(call=call, result=ToolResult(content=[]))
+        return _Finalized(
+            call=call, result=ToolResult(content=[], details={"code": "TOOL_ABORTED"})
+        )
     tool = tools.get(call.name)
     if tool is None:
         return _Finalized(call=call, result=_error_result(f"没有名为 {call.name} 的工具"))
-    denied = config.permissions.denial(tool.category)
+    reviewing = (
+        config.permissions.confirm is not None and config.permissions.policy_for(call.name) == "ask"
+    )
+    snapshot = deepcopy(call.arguments) if reviewing else None
+    try:
+        denied = await config.permissions.authorize(tool.category, call.name, call.arguments)
+    except Exception as error:
+        denied = f"工具审批失败: {error}"
+    if config.signal.aborted or call.id in config.cancelled_tool_call_ids:
+        config.cancelled_tool_call_ids.discard(call.id)
+        return _Finalized(
+            call=call, result=ToolResult(content=[], details={"code": "TOOL_ABORTED"})
+        )
     if denied is not None:
         return _Finalized(call=call, result=_error_result(f"权限不足: {denied}"))
     if config.before_tool_call is not None:
@@ -873,6 +932,10 @@ async def _prepare_tool_call(
                     terminate=outcome.terminate,
                 ),
             )
+    if snapshot is not None:
+        if snapshot != call.arguments:
+            return _Finalized(call=call, result=_error_result("审批后参数已改变, 请重新调用"))
+        call = replace(call, arguments=snapshot)
     return _Prepared(call=call, tool=tool)
 
 
@@ -899,10 +962,23 @@ async def _execute_tool(
         # 排队等槽位的时间不算执行耗时. 拿到槽位后才开始计时.
         started = config.now_ms()
         try:
-            result = await tool.execute(call.id, call.arguments, context, progress)
+            if config.signal.aborted or call.id in config.cancelled_tool_call_ids:
+                config.cancelled_tool_call_ids.discard(call.id)
+                result = ToolResult(content=[], details={"code": "TOOL_ABORTED"})
+            elif config.tool_runner is not None:
+                result = await config.tool_runner(tool, call.id, call.arguments, context)
+            else:
+                result = await tool.execute(call.id, call.arguments, context, progress)
+        except TimeoutError as error:
+            result = replace(
+                _error_result(str(error) or f"{tool.name} 执行超时"),
+                details={"code": "TOOL_TIMEOUT"},
+            )
         except Exception as error:  # 工具是外部代码, 异常变成错误结果
             result = _error_result(str(error))
     duration = max(0, config.now_ms() - started)
+    if config.signal.aborted and result.is_error and result.details is None:
+        result = replace(result, details={"code": "TOOL_ABORTED"})
     result = replace(result, duration_ms=duration)
     finalized = await _finalize_tool_call(config, call, result, duration, messages)
     queue.put_nowait(_ToolEvent(kind="end", call=call, finalized=finalized))

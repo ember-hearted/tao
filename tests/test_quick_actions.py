@@ -1,0 +1,293 @@
+"""快捷动作的行为自检: 扩展注册, 会话级开关提示注入, 以及 Web 端执行."""
+
+from __future__ import annotations
+
+import asyncio
+import http.client
+import json
+import textwrap
+import threading
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from agent.extensions import QuickAction, load_extensions
+from agent.general import GeneralAgent
+from agent.session import SessionStore
+from ai.message import JsonValue, Message, SystemMessage
+from ai.providers.faux import FauxStep, FauxStream
+from ai.stream import StreamFn
+from app.profiles.default import build_profile
+from app.web import WebApp, WebServer
+
+QUICK_SOURCE = """
+from __future__ import annotations
+
+from agent.extensions import ExtensionAPI, QuickAction, RegisteredCommand
+
+
+def ping(args: str) -> str:
+    return f"pong {args}"
+
+
+async def echo(ctx) -> str | None:
+    return await ctx.run_command("ping", "hi")
+
+
+def send(ctx) -> str:
+    ctx.send_message("你好")
+    return "已排队"
+
+
+async def switch_model(ctx) -> str:
+    await ctx.set_model("faux", "faux-2")
+    return f"{ctx.provider}/{ctx.model}"
+
+
+def boom(ctx) -> str:
+    raise RuntimeError("坏了")
+
+
+def activate(api: ExtensionAPI) -> None:
+    api.register_command(RegisteredCommand(name="ping", handler=ping))
+    api.register_quick_action(
+        QuickAction(id="echo", label="回声", description="调用 ping", icon="*", handler=echo)
+    )
+    api.register_quick_action(QuickAction(id="send", label="发送", handler=send))
+    api.register_quick_action(QuickAction(id="switch-model", label="换模型", handler=switch_model))
+    api.register_quick_action(QuickAction(id="boom", label="坏", handler=boom))
+    api.register_quick_action(
+        QuickAction(
+            id="terse",
+            label="精简",
+            description="短答",
+            kind="switch",
+            prompt="回答只给一句话.",
+        )
+    )
+"""
+
+
+def write_extension(root: Path, source: str = QUICK_SOURCE, name: str = "quick.py") -> Path:
+    directory = root / "ext"
+    directory.mkdir(exist_ok=True)
+    (directory / name).write_text(textwrap.dedent(source).lstrip(), encoding="utf-8")
+    return directory
+
+
+def system_text(messages: list[Message]) -> str:
+    return "\n".join(str(m.content) for m in messages if isinstance(m, SystemMessage))
+
+
+def agent_with(root: Path, stream: FauxStream, extensions: Path) -> GeneralAgent:
+    return GeneralAgent(
+        profile=build_profile(),
+        provider="faux",
+        model="faux-1",
+        stream=stream,
+        cwd=str(root),
+        session=SessionStore(root / "lead.jsonl", cwd=str(root)),
+        extensions=(extensions,),
+    )
+
+
+def test_quick_action_validation_rejects_bad_shapes() -> None:
+    with pytest.raises(ValueError):
+        QuickAction(id="Bad Id", label="坏")
+    with pytest.raises(ValueError):
+        QuickAction(id="ok", label=" ")
+    with pytest.raises(ValueError):
+        QuickAction(id="ok", label="好", prompt="只给开关")
+    with pytest.raises(ValueError):
+        QuickAction(id="ok", label="好", kind="other")  # type: ignore[arg-type]
+
+
+def test_duplicate_quick_action_id_rejects_later_extension(tmp_path: Path) -> None:
+    directory = tmp_path / "ext"
+    directory.mkdir()
+    (directory / "a.py").write_text(
+        textwrap.dedent(
+            """
+            from agent.extensions import ExtensionAPI, QuickAction
+
+            def activate(api: ExtensionAPI) -> None:
+                api.register_quick_action(QuickAction(id="same", label="第一个"))
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+    (directory / "b.py").write_text(
+        textwrap.dedent(
+            """
+            from agent.extensions import ExtensionAPI, QuickAction, RegisteredCommand
+
+            def ping(args: str) -> str:
+                return args
+
+            def activate(api: ExtensionAPI) -> None:
+                api.register_command(RegisteredCommand(name="ping", handler=ping))
+                api.register_quick_action(QuickAction(id="same", label="第二个"))
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+
+    registry = load_extensions([directory])
+
+    assert list(registry.quick_actions()) == ["same"]
+    assert registry.quick_actions()["same"].label == "第一个"
+    assert registry.commands() == {}
+    assert len(registry.errors) == 1
+    assert "快捷动作 id 重复: same" in registry.errors[0].error
+
+
+def test_quick_switch_prompt_is_session_scoped_and_restored(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        extensions = write_extension(tmp_path)
+        stream = FauxStream([FauxStep(text="默认"), FauxStep(text="开启")])
+        agent = agent_with(tmp_path, stream, extensions)
+        assert not agent.quick_action_active("terse")
+        async for _ in agent.run("默认"):
+            pass
+        assert "回答只给一句话." not in system_text(stream.requests[0].messages)
+
+        agent.set_quick_action_active("terse", True)
+        assert agent.quick_action_active("terse") is True
+        async for _ in agent.run("开启"):
+            pass
+        assert "回答只给一句话." in system_text(stream.requests[1].messages)
+        await agent.close()
+
+        reopened = agent_with(tmp_path, FauxStream([FauxStep(text="仍开启")]), extensions)
+        assert reopened.quick_action_active("terse") is True
+        reopened.set_quick_action_active("terse", False)
+        assert reopened.quick_action_active("terse") is False
+        await reopened.close()
+
+        fresh = agent_with(tmp_path, FauxStream([]), extensions)
+        assert fresh.quick_action_active("terse") is False
+        await fresh.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+class _Client:
+    def __init__(self, root: Path, extensions: Path) -> None:
+        self.root = root
+        self.factory_calls: list[tuple[str, str]] = []
+        stream = FauxStream([FauxStep(text="好")])
+
+        def factory(provider: str, model: str) -> StreamFn:
+            self.factory_calls.append((provider, model))
+            return cast(StreamFn, FauxStream([FauxStep(text="换了")]))
+
+        self.runtime = GeneralAgent(
+            profile=build_profile(),
+            provider="faux",
+            model="faux-1",
+            stream=stream,
+            cwd=str(root),
+            session=SessionStore(root / "web.jsonl", cwd=str(root)),
+            extensions=(extensions,),
+        )
+        self.app = WebApp(
+            self.runtime,
+            provider="faux",
+            model="faux-1",
+            stream_factory=factory,
+        )
+        self.server = WebServer(self.app, port=0)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            name="test-quick-actions",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def post(self, path: str, payload: dict[str, JsonValue]) -> tuple[int, dict[str, JsonValue]]:
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=5.0)
+        try:
+            body = json.dumps(payload, ensure_ascii=False).encode()
+            connection.request(
+                "POST",
+                path,
+                body=body,
+                headers={"Content-Type": "application/json"},
+            )
+            response = connection.getresponse()
+            raw = response.read()
+            return response.status, cast(dict[str, JsonValue], json.loads(raw))
+        finally:
+            connection.close()
+
+
+def test_web_quick_actions_run_buttons_switch_model_and_report_errors(
+    tmp_path: Path,
+) -> None:
+    extensions = write_extension(tmp_path)
+    client = _Client(tmp_path, extensions)
+    try:
+        status, settings = client.post("/api/settings", {})
+        assert status == 200
+        actions = cast(list[dict[str, JsonValue]], settings["quick_actions"])
+        assert [item["id"] for item in actions] == ["echo", "send", "switch-model", "boom", "terse"]
+        terse = next(item for item in actions if item["id"] == "terse")
+        assert terse == {
+            "id": "terse",
+            "label": "精简",
+            "description": "短答",
+            "icon": None,
+            "kind": "switch",
+            "active": False,
+        }
+
+        status, result = client.post("/api/quick-actions", {"id": "echo"})
+        assert status == 200
+        assert result["output"] == "pong hi"
+        assert result["send"] == []
+
+        status, result = client.post("/api/quick-actions", {"id": "send"})
+        assert status == 200
+        assert result["output"] == "已排队"
+        assert result["send"] == ["你好"]
+
+        status, result = client.post("/api/quick-actions", {"id": "switch-model"})
+        assert status == 200
+        assert result["output"] == "faux/faux-2"
+        switched = cast(dict[str, JsonValue], result["settings"])
+        assert switched["model"] == "faux-2"
+        assert client.factory_calls == [("faux", "faux-2")]
+
+        status, error = client.post("/api/quick-actions", {"id": "boom"})
+        assert status == 400
+        assert "快捷动作 boom 失败" in cast(str, error["error"])
+        assert "坏了" in cast(str, error["error"])
+
+        status, result = client.post("/api/quick-actions", {"id": "terse"})
+        assert status == 200
+        saved = cast(dict[str, JsonValue], result["settings"])
+        active = next(
+            item
+            for item in cast(list[dict[str, JsonValue]], saved["quick_actions"])
+            if item["id"] == "terse"
+        )
+        assert active["active"] is True
+        assert client.runtime.quick_action_active("terse") is True
+
+        status, result = client.post("/api/quick-actions", {"id": "terse", "enabled": False})
+        assert status == 200
+        assert client.runtime.quick_action_active("terse") is False
+
+        assert client.post("/api/quick-actions", {"id": "terse", "enabled": "yes"})[0] == 400
+        assert client.post("/api/quick-actions", {"id": "missing"})[0] == 404
+        assert client.post("/api/quick-actions", {"id": "echo", "enabled": True})[0] == 400
+        assert client.post("/api/quick-actions", {"id": "echo", "extra": 1})[0] == 400
+        assert client.post("/api/quick-actions", {"id": ""})[0] == 400
+    finally:
+        client.close()

@@ -153,14 +153,14 @@ class ModelInfo:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ProviderConfig:
-    """一家供应商. 密钥只记环境变量名, 不记值."""
+    """一家供应商. key_env 和 api_key 均为空时不需要鉴权."""
 
     id: str
     protocol: Protocol
     base_url: str
-    # 密钥环境变量名. None 表示不需要鉴权, 例如本机跑的兼容端点.
     key_env: str | None
     models: tuple[ModelInfo, ...]
+    api_key: str | None = field(default=None, repr=False)
 
 
 def user_models_path() -> Path:
@@ -287,8 +287,9 @@ def _parse_provider(
         raise ProviderError(f"{where}.api: 新供应商缺少必填字段")
 
     key_env = base.key_env if base is not None else None
+    api_key = base.api_key if base is not None else None
     if "apiKey" in obj:
-        key_env = _parse_api_key(obj["apiKey"], f"{where}.apiKey")
+        key_env, api_key = _parse_api_key(obj["apiKey"], f"{where}.apiKey")
     provider_compat = _parse_compat(obj["compat"], f"{where}.compat") if "compat" in obj else {}
 
     base_models = (
@@ -326,6 +327,7 @@ def _parse_provider(
         protocol=protocol,
         base_url=base_url,
         key_env=key_env,
+        api_key=api_key,
         models=tuple(ordered.values()),
     )
 
@@ -337,24 +339,23 @@ def _parse_protocol(value: object, where: str) -> Protocol:
     raise ProviderError(f"{where}: 不支持的协议 {text!r} (当前只支持 openai-completions)")
 
 
-def _parse_api_key(value: object, where: str) -> str | None:
+def _parse_api_key(value: object, where: str) -> tuple[str | None, str | None]:
+    """返回 (环境变量名, 直接配置的密钥). 显式 null 清除继承的鉴权."""
     if value is None:
-        return None
+        return None, None
     if not isinstance(value, str):
         raise ProviderError(f"{where}: 必须是字符串或 null")
     text = value.strip()
-    if text.startswith("${") and text.endswith("}") and len(text) > 3:
-        name = text[2:-1].strip()
-    elif text.startswith("$") and len(text) > 1:
-        name = text[1:].strip()
-    else:
-        raise ProviderError(
-            f"{where}: 只接受 $ENV_NAME 或 ${{ENV_NAME}} 形式的环境变量引用; "
-            "不接受明文密钥, 不需要鉴权请写 null 或省略"
-        )
-    if _ENV_NAME.match(name) is None:
-        raise ProviderError(f"{where}: 环境变量名 {name!r} 不合法")
-    return name
+    if text.startswith("$"):
+        name = text[2:-1] if text.startswith("${") and text.endswith("}") else text[1:]
+        if not _ENV_NAME.fullmatch(name.strip()):
+            raise ProviderError(f"{where}: 环境变量引用应为 $NAME 或 ${{NAME}}")
+        return name.strip(), None
+    if text.startswith("!"):
+        raise ProviderError(f"{where}: 不支持命令引用")
+    if not text or not text.isascii() or not text.isprintable() or " " in text:
+        raise ProviderError(f"{where}: 密钥必须是非空且不含空白的可打印 ASCII 字符串")
+    return None, text
 
 
 def _parse_compat(value: object, where: str) -> dict[str, object]:

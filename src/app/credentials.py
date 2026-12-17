@@ -30,10 +30,12 @@ def load_refs(path: Path) -> dict[str, str]:
     return refs
 
 
-def credentials_env() -> dict[str, str]:
-    """环境变量加凭据文件里的 refs. 文件缺失直接退出, 提示用 DSH_CREDENTIALS."""
+def credentials_env(*, required: bool = False) -> dict[str, str]:
+    """合并进程环境与凭据文件的 refs. 没有凭据文件时, 可由环境变量或模型配置提供密钥."""
     path = Path(os.environ.get("DSH_CREDENTIALS", str(DEFAULT_CREDENTIALS))).expanduser()
     if not path.exists():
+        if not required:
+            return dict(os.environ)
         raise SystemExit(f"找不到凭据文件 {path}; 用 DSH_CREDENTIALS 指定路径")
     return {**os.environ, **load_refs(path)}
 

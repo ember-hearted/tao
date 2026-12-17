@@ -159,6 +159,18 @@ class TranslatorTest(unittest.TestCase):
             )
         )
         self.assertEqual(failed.data["status"], "error")
+        stopped = self.translator.translate(
+            ToolExecutionEnd(
+                tool_call_id="c2",
+                tool_name="bash",
+                result=ToolResult(
+                    content=[], duration_ms=320, details={"code": "TOOL_ABORTED"}, is_error=True
+                ),
+            )
+        )
+        self.assertEqual(stopped.data["duration_ms"], 320)
+        self.assertIs(stopped.data["stopped"], True)
+        self.assertNotIn("details", stopped.data)
 
     def test_turn_end(self) -> None:
         wire = self.translator.translate(TurnEnd(message=assistant("答"), tool_results=[], turn=3))
@@ -214,8 +226,8 @@ class RegistryTest(unittest.TestCase):
 
     def test_unknown_format_lists_available_names(self) -> None:
         with self.assertRaises(ValueError) as caught:
-            create_format("ag-ui")
-        self.assertIn("ag-ui", str(caught.exception))
+            create_format("nope")
+        self.assertIn("nope", str(caught.exception))
         self.assertIn(DEFAULT_FORMAT, str(caught.exception))
 
     def test_register_format_extends_the_registry(self) -> None:

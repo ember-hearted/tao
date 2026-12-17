@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" shape-rendering="crispEdges" role="img">
-  <title>τ</title>
-  <rect x="1" y="2" width="14" height="2" fill="#f0b429"/>
-  <rect x="6" y="3" width="4" height="11" fill="#e07a3d"/>
-  <rect x="8" y="3" width="2" height="11" fill="#9c3b16"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" width="16" height="16" shape-rendering="crispEdges" role="img">
+  <title>tao · τ</title>
+  <path fill="#E57944" d="M3 1h8v2H5v2H1V3h2Z"/>
+  <path fill="#BE4936" d="M5 3h2v8H5Z"/>
+  <path fill="#ECA52D" d="M9 7h2v4H7V9h2Z"/>
 </svg>

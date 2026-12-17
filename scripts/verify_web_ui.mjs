@@ -3,14 +3,15 @@
  * tao Web 外壳的端到端行为校验. 用 Edge/Chrome 的 headless 模式跑真实页面,
  * 不引依赖: 原生 WebSocket 连 CDP, 在页面上下文里调用前端函数与点击 DOM.
  *
- * 校验三件事:
+ * 主要检查:
  *   1. markdown 渲染: 粗体包代码不再漏 **, 软换行并成一段.
- *   2. 思考块: 正文开始输出时自动收起, 消息结束时也收起; 用户手动开过则不收.
- *   3. 会话行: hover 出重命名/删除按钮, 改名与删除真的落到 /api/sessions.
+ *   2. 过程栏: 思考与步骤合并展示，折叠、切换、耗时与中止回放。
+ *   3. 会话行: hover 出重命名和归档按钮, 改名、归档、预览与恢复走真实接口.
+ *   4. 设置和模型配置: 鼠标与键盘只能展开页面内的选项列表.
  *
  * 跑法:
  *   node scripts/verify_web_ui.mjs --url http://127.0.0.1:8000 [--mutate]
- * --mutate 会新建一个临时会话再改名、删除它. 对临时 serve 实例跑最安全,
+ * --mutate 会新建一个临时会话再改名、归档和恢复. 对临时 serve 实例跑最安全,
  * 对正在用的实例跑会切走当前会话.
  */
 "use strict";
@@ -52,6 +53,496 @@ async function checkRenderer(cdp, checks) {
   }
 }
 
+async function checkChrome(cdp, checks) {
+  const result = await evaluate(cdp, `(() => {
+    const toggle = byId("theme-toggle");
+    const collapse = byId("sidebar-collapse");
+    const chip = byId("settings-button");
+    const icon = chip.querySelector("svg.icon use");
+    const topToggle = byId("theme-toggle-top");
+    const shellEl = byId("shell");
+    const wasCollapsed = shellEl.classList.contains("is-collapsed");
+    shellEl.classList.remove("is-collapsed");
+    const topToggleHiddenOpen = Boolean(topToggle) && getComputedStyle(topToggle).display === "none";
+    shellEl.classList.add("is-collapsed");
+    const topToggleShownCollapsed = Boolean(topToggle) && getComputedStyle(topToggle).display !== "none";
+    shellEl.classList.toggle("is-collapsed", wasCollapsed);
+    const tr = toggle.getBoundingClientRect();
+    const cr = collapse.getBoundingClientRect();
+    return {
+      placement: byId("sidebar").contains(toggle) &&
+        toggle.parentElement.classList.contains("sidebar__head-actions") &&
+        toggle.nextElementSibling === collapse &&
+        tr.right <= cr.left + 1 &&
+        Math.abs(tr.top + tr.height / 2 - (cr.top + cr.height / 2)) < 2,
+      detached: !document.querySelector(".stage__head #theme-toggle"),
+      topToggle: Boolean(topToggle) &&
+        topToggle.querySelector("use")?.getAttribute("href") === "#i-moon" &&
+        topToggleHiddenOpen &&
+        topToggleShownCollapsed,
+      statusRemoved: !byId("status") && !byId("status-text"),
+      chipIcon: Boolean(icon) && icon.getAttribute("href") === "#i-spark",
+      chipState: chip.dataset.state || "",
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "主题按钮移到会话栏收起按钮左侧",
+    result.placement && result.detached,
+    JSON.stringify(result),
+  );
+  pushCheck(
+    checks,
+    "收起侧栏后顶栏左侧仍显示明暗切换",
+    result.topToggle,
+    JSON.stringify(result),
+  );
+  pushCheck(
+    checks,
+    "连接状态用模型按钮图标表示，不单设状态指示",
+    result.statusRemoved && result.chipIcon && result.chipState === "idle",
+    JSON.stringify(result),
+  );
+}
+
+async function checkPickers(cdp, checks) {
+  const run = (expression) => evaluate(cdp, expression);
+  async function click(selector) {
+    const point = await run(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      el.scrollIntoView({ block: "nearest" });
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await cdp.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+    }
+  }
+  async function key(key) {
+    for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key });
+  }
+  await run("openSettings()");
+  const generalIds = ["process-view", "default-approval", "sse-format"];
+  for (const id of [...generalIds, "provider", "model", "thinking"]) {
+    await run(`selectSettingsTab(${JSON.stringify(generalIds.includes(id) ? "general" : "models")})`);
+    if (id === "default-approval" && await run(`byId("${id}").disabled`)) continue;
+    await click("#" + id);
+    const ok = await run(`(() => {
+      const button = byId("${id}");
+      const list = byId(button.getAttribute("aria-controls"));
+      const row = byId(button.getAttribute("aria-activedescendant"));
+      return !document.querySelector("select, datalist, input[list]") &&
+        button.getAttribute("aria-expanded") === "true" && list?.role === "listbox" &&
+        list.offsetHeight > 0 && list.contains(row) && row.ariaSelected === "true";
+    })()`);
+    pushCheck(checks, id + " 展开页面内列表", ok);
+    if (id === "provider") {
+      await key("Escape");
+      await run(`settingsProviders = [
+        { id: "a", models: [{ id: "model-a" }] },
+        { id: "b", models: [{ id: "model-b" }] },
+      ]; renderSettingsSelections("a", "model-a")`);
+      await click("#provider");
+      await key("ArrowDown");
+      await key("Escape");
+      pushCheck(checks, "取消选择不改变模型", await run(
+        'settingsPanel.open && providerEl.value === "a" && modelEl.value === "model-a"',
+      ));
+      await click("#provider");
+      await click('#provider-options [role="option"]:last-child');
+      pushCheck(checks, "供应商切换联动模型", await run(
+        'providerEl.value === "b" && modelEl.value === "model-b"',
+      ));
+    } else if (id === "thinking") {
+      await key("End");
+      await key("Enter");
+      pushCheck(checks, "键盘确认思考档位", await run('thinkingEl.value === "high"'));
+      await click("#thinking");
+      await click('#thinking-options [role="option"]');
+      pushCheck(checks, "点击恢复未指定档位", await run('thinkingEl.value === ""'));
+    } else {
+      await key("Escape");
+      pushCheck(checks, id + " Esc 只收起列表", await run(
+        `byId("${id}").ariaExpanded === "false" && byId("${id}").closest("dialog").open`,
+      ));
+    }
+  }
+  await run("settingsPanel.close()");
+}
+
+async function checkModelMenu(cdp, checks) {
+  const result = await evaluate(
+    cdp,
+    `(async () => {
+      const fetchReal = window.fetch;
+      const requests = [];
+      const savedProviders = settingsProviders;
+      const catalog = {
+        current: { provider: "provider-a", model: "model-a" },
+        providers: [
+          {
+            id: "provider-a",
+            base_url: "http://a.invalid/v1",
+            models: [
+              { id: "model-a", name: "Model A", context_window: 128000, max_output: 4096, input: ["text"] },
+              { id: "model-b", name: "Model B", context_window: 128000, max_output: 4096, input: ["text"] },
+              { id: "model-fast", name: "Fast", context_window: 128000, max_output: 4096, input: ["text"] },
+              { id: "model-pro", name: "Pro", context_window: 128000, max_output: 4096, input: ["text"] },
+              { id: "model-mini", name: "Mini", context_window: 128000, max_output: 4096, input: ["text"] },
+            ],
+          },
+          {
+            id: "provider-b",
+            base_url: "http://b.invalid/v1",
+            models: [
+              { id: "model-c", name: "Other C", context_window: 128000, max_output: 4096, input: ["text"] },
+            ],
+          },
+        ],
+      };
+      const state = { provider: "provider-a", model: "model-a", thinking: "high" };
+      const settings = () => ({
+        provider: state.provider,
+        model: state.model,
+        thinking: state.thinking,
+        format: "ag-ui",
+        formats: ["ag-ui", "tao/v1"],
+        approval: "ask",
+        default_approval: "ask",
+        approval_locked: false,
+        tool_labels: {},
+        management: false,
+        management_available: true,
+        brief: false,
+        brief_available: true,
+      });
+      const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
+      async function until(test, label) {
+        for (let i = 0; i < 100; i += 1) {
+          if (test()) return true;
+          await tick();
+        }
+        throw new Error("等待超时: " + label);
+      }
+      window.fetch = (path, options) => {
+        if (path === "/api/models") return Promise.resolve(Response.json(catalog));
+        if (path === "/api/settings") {
+          const body = options && options.body ? JSON.parse(options.body) : {};
+          if (Object.keys(body).length > 0) {
+            requests.push(body);
+            Object.assign(state, body);
+          }
+          return Promise.resolve(Response.json(settings()));
+        }
+        return fetchReal(path, options);
+      };
+      try {
+        settingsPanel.close();
+        settingsButton.click();
+        await until(() => modelMenu.querySelectorAll(".model-menu__item").length > 0, "快捷菜单展开");
+        const opened = {
+          settings: settingsPanel.open,
+          hidden: modelMenu.hidden,
+          expanded: settingsButton.getAttribute("aria-expanded"),
+          controls: settingsButton.getAttribute("aria-controls"),
+          models: [...modelMenuModels.querySelectorAll(".model-menu__item")].map((el) => ({
+            provider: el.dataset.provider,
+            model: el.dataset.model,
+            label: el.textContent,
+            selected: el.getAttribute("aria-pressed") === "true",
+          })),
+          providers: [...modelMenuProviders.querySelectorAll(".model-menu__provider")].map((el) => ({
+            id: el.dataset.provider,
+            active: el.getAttribute("aria-pressed") === "true",
+          })),
+          providerHidden: modelMenuProviders.hidden,
+          searchHidden: modelMenuSearch.hidden,
+          focused: document.activeElement?.id || "",
+          thinking: [...modelMenuThinking.querySelectorAll(".model-menu__think")].map((el) => ({
+            value: el.dataset.thinking,
+            selected: el.getAttribute("aria-pressed") === "true",
+          })),
+        };
+        modelMenuProviders.querySelector('[data-provider="provider-b"]').click();
+        const otherProvider = {
+          active: modelMenuProviders.querySelector('[aria-pressed="true"]').dataset.provider,
+          models: [...modelMenuModels.querySelectorAll(".model-menu__item")].map(
+            (el) => el.dataset.model,
+          ),
+        };
+        modelMenuProviders.querySelector('[data-provider="provider-a"]').click();
+        modelMenuSearch.value = "fast";
+        modelMenuSearch.dispatchEvent(new Event("input", { bubbles: true }));
+        const filtered = [...modelMenuModels.querySelectorAll(".model-menu__item")].map(
+          (el) => el.dataset.model,
+        );
+        modelMenuSearch.value = "nothing";
+        modelMenuSearch.dispatchEvent(new Event("input", { bubbles: true }));
+        const noMatch = modelMenuModels.querySelector(".model-menu__empty")?.textContent || "";
+        modelMenuSearch.value = "";
+        modelMenuSearch.dispatchEvent(new Event("input", { bubbles: true }));
+        modelMenuModels.querySelector('[data-provider="provider-a"][data-model="model-b"]').click();
+        await until(() => byId("model-name").textContent === "model-b", "切换模型");
+        const modelApplied = {
+          request: requests[0],
+          chip: byId("model-name").textContent,
+          tip: settingsButton.dataset.tip,
+          open: !modelMenu.hidden,
+          focused: document.activeElement?.dataset.model || "",
+        };
+        modelMenuThinking.querySelector('[data-thinking="low"]').click();
+        await until(() => byId("model-thinking").textContent === "思考 low", "切换思考档位");
+        const thinkingApplied = {
+          request: requests[1],
+          chip: byId("model-thinking").textContent,
+          focused: document.activeElement?.dataset.thinking || "",
+        };
+        modelMenuModels.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        const insideStays = !modelMenu.hidden;
+        document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+        const outsideCloses =
+          modelMenu.hidden && settingsButton.getAttribute("aria-expanded") === "false";
+        settingsButton.click();
+        await until(() => modelMenu.querySelectorAll(".model-menu__item").length > 0, "再次展开");
+        document.activeElement.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+        );
+        const escaped = modelMenu.hidden && document.activeElement === settingsButton;
+        settingsButton.click();
+        await until(() => modelMenu.querySelectorAll(".model-menu__item").length > 0, "第三次展开");
+        settingsButton.click();
+        const toggled = modelMenu.hidden;
+        return {
+          opened,
+          otherProvider,
+          filtered,
+          noMatch,
+          modelApplied,
+          thinkingApplied,
+          insideStays,
+          outsideCloses,
+          escaped,
+          toggled,
+        };
+      } finally {
+        window.fetch = fetchReal;
+        settingsProviders = savedProviders;
+        if (!modelMenu.hidden) closeModelMenu();
+        await loadSettingsSummary();
+      }
+    })()`,
+  );
+  const models = result.opened.models;
+  pushCheck(
+    checks,
+    "右上角模型标签直接展开模型与思考菜单，不打开设置面板",
+    result.opened.settings === false &&
+      result.opened.hidden === false &&
+      result.opened.expanded === "true" &&
+      result.opened.controls === "model-menu" &&
+      models.length === 5 &&
+      models.map((item) => item.label).join(",") ===
+        "Model A (model-a),Model B (model-b),Fast (model-fast),Pro (model-pro),Mini (model-mini)" &&
+      result.opened.providers.map((item) => item.id).join(",") === "provider-a,provider-b" &&
+      result.opened.providers[0].active &&
+      !result.opened.providerHidden &&
+      !result.opened.searchHidden &&
+      result.opened.focused === "model-menu-search" &&
+      models[0].selected &&
+      result.opened.thinking.map((item) => item.value).join(",") === "off,low,medium,high" &&
+      result.opened.thinking.find((item) => item.selected)?.value === "high",
+    JSON.stringify(result.opened),
+  );
+  pushCheck(
+    checks,
+    "模型多时按供应商分栏并支持搜索过滤",
+    result.otherProvider.active === "provider-b" &&
+      result.otherProvider.models.join(",") === "model-c" &&
+      result.filtered.join(",") === "model-fast" &&
+      result.noMatch === "没有匹配的模型",
+    JSON.stringify({
+      otherProvider: result.otherProvider,
+      filtered: result.filtered,
+      noMatch: result.noMatch,
+    }),
+  );
+  pushCheck(
+    checks,
+    "点选模型立即提交并更新标签",
+    JSON.stringify(result.modelApplied.request) ===
+      JSON.stringify({ provider: "provider-a", model: "model-b" }) &&
+      result.modelApplied.chip === "model-b" &&
+      result.modelApplied.tip.includes("思考 high") &&
+      result.modelApplied.open &&
+      result.modelApplied.focused === "model-b",
+    JSON.stringify(result.modelApplied),
+  );
+  pushCheck(
+    checks,
+    "点选思考档位立即提交并更新标签",
+    JSON.stringify(result.thinkingApplied.request) === JSON.stringify({ thinking: "low" }) &&
+      result.thinkingApplied.chip === "思考 low" &&
+      result.thinkingApplied.focused === "low",
+    JSON.stringify(result.thinkingApplied),
+  );
+  pushCheck(
+    checks,
+    "菜单内点击不关闭，外部点击与 Esc 收起并回焦",
+    result.insideStays && result.outsideCloses && result.escaped && result.toggled,
+    JSON.stringify(result),
+  );
+}
+
+async function clickSelector(cdp, selector) {
+  const point = await evaluate(
+    cdp,
+    `(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      if (!el) return null;
+      el.scrollIntoView({ block: "nearest" });
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`,
+  );
+  if (!point) throw new Error(`找不到元素: ${selector}`);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await cdp.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+  }
+}
+
+async function checkModelsConfig(cdp, checks) {
+  const run = (expression) => evaluate(cdp, expression);
+  await run("openSettings('models')");
+  const initial = await run(`(() => {
+    const cards = [...document.querySelectorAll("#providers-list .provider-card")];
+    const body = document.querySelector("#settings-panel .settings__body");
+    return {
+      count: cards.length,
+      allCollapsed: cards.length > 0 && cards.every((card) =>
+        card.querySelector(".provider-card__head")?.getAttribute("aria-expanded") === "false"),
+      bodies: document.querySelectorAll("#providers-list .provider-card__body").length,
+      addModels: document.querySelectorAll("#providers-list .models-add").length,
+      addProvider: !!byId("models-add-provider"),
+      noNative: !document.querySelector("select, datalist, input[list]"),
+      bodyOverflow: body ? body.scrollHeight - body.clientHeight : 0,
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "模型配置默认全部收起且无添加模型按钮",
+    initial.allCollapsed &&
+      initial.bodies === 0 &&
+      initial.addModels === 0 &&
+      initial.addProvider &&
+      initial.noNative,
+    JSON.stringify(initial),
+  );
+  if (initial.count === 4) {
+    pushCheck(
+      checks,
+      "4 个供应商默认收起时设置页不滚动",
+      initial.bodyOverflow <= 1,
+      JSON.stringify({ overflow: initial.bodyOverflow }),
+    );
+  }
+  const initialCount = initial.count;
+  await clickSelector(cdp, "#models-add-provider");
+  const draft = await run(`(() => {
+    const card = document.querySelector("#providers-list .provider-card");
+    const idInput = card?.querySelector(".provider-card__id");
+    const keyInput = card?.querySelector(".provider-card__api-key");
+    return {
+      count: modelsDraft.length,
+      isNewFirst: modelsDraft[0]?.is_new === true,
+      expanded: card?.querySelector(".provider-card__head")?.getAttribute("aria-expanded") === "true",
+      bodies: document.querySelectorAll("#providers-list .provider-card__body").length,
+      hasId: !!idInput,
+      hasBaseUrl: !!card?.querySelector(".provider-card__base-url"),
+      keyIsInput: keyInput?.tagName === "INPUT",
+      keyPlaceholder: keyInput?.placeholder || "",
+      focused: document.activeElement === idInput,
+      addModel: !!card?.querySelector(".models-add"),
+      emptyHint: card?.querySelector(".models-empty")?.textContent || "",
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "添加供应商生成展开草稿并聚焦供应商 ID",
+    draft.count === initialCount + 1 &&
+      draft.isNewFirst &&
+      draft.expanded &&
+      draft.bodies === 1 &&
+      draft.hasId &&
+      draft.hasBaseUrl &&
+      draft.keyIsInput &&
+      draft.focused &&
+      draft.addModel &&
+      draft.emptyHint.includes("添加模型"),
+    JSON.stringify(draft),
+  );
+  pushCheck(
+    checks,
+    "新增供应商 API Key 是可选的文本输入",
+    draft.keyPlaceholder.includes("$ENV") && draft.keyPlaceholder.includes("留空"),
+    JSON.stringify({ placeholder: draft.keyPlaceholder }),
+  );
+  await run(`(() => {
+    const card = document.querySelector("#providers-list .provider-card");
+    const idInput = card.querySelector(".provider-card__id");
+    idInput.value = "verify-provider";
+    idInput.dispatchEvent(new Event("input", { bubbles: true }));
+    const urlInput = card.querySelector(".provider-card__base-url");
+    urlInput.value = "https://example.com/v1";
+    urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+    return true;
+  })()`);
+  await clickSelector(cdp, "#providers-list .provider-card .models-add");
+  const withModel = await run(`(() => {
+    const card = document.querySelector("#providers-list .provider-card");
+    const models = card?.querySelectorAll(".model-card") || [];
+    const modelId = card?.querySelector(".model-card__id");
+    return {
+      modelCount: models.length,
+      draftModels: modelsDraft[0]?.models?.length || 0,
+      modelIdFocused: document.activeElement === modelId,
+      providerName: card?.querySelector(".provider-card__name")?.textContent || "",
+      meta: card?.querySelector(".provider-card__meta")?.textContent || "",
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "草稿供应商内添加模型",
+    withModel.modelCount === 1 &&
+      withModel.draftModels === 1 &&
+      withModel.modelIdFocused &&
+      withModel.providerName === "verify-provider" &&
+      withModel.meta === "1 个模型",
+    JSON.stringify(withModel),
+  );
+  await clickSelector(cdp, "#providers-list .provider-card .provider-delete");
+  const restored = await run(`(() => {
+    const cards = [...document.querySelectorAll("#providers-list .provider-card")];
+    return {
+      count: modelsDraft.length,
+      cards: cards.length,
+      anyNew: modelsDraft.some((provider) => provider.is_new),
+      bodies: document.querySelectorAll("#providers-list .provider-card__body").length,
+      addModels: document.querySelectorAll("#providers-list .models-add").length,
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "删除草稿恢复供应商列表",
+    restored.count === initialCount &&
+      restored.cards === initialCount &&
+      !restored.anyNew &&
+      restored.bodies === 0 &&
+      restored.addModels === 0,
+    JSON.stringify(restored),
+  );
+  await run("settingsPanel.close()");
+}
+
 async function checkHistory(cdp, checks) {
   const state = await evaluate(
     cdp,
@@ -88,8 +579,8 @@ async function checkHistory(cdp, checks) {
   );
   pushCheck(
     checks,
-    "历史思考结束显示耗时与步骤",
-    state.metas.length > 0 && state.metas.some((text) => text.includes("秒") && text.includes("步")),
+    "历史过程显示耗时与工具次数",
+    state.metas.some(text => text.includes("秒") && text.includes("工具")),
     JSON.stringify(state.metas.slice(0, 3)),
   );
   pushCheck(checks, "历史过程组默认折叠", state.groups.every((open) => open === false), JSON.stringify(state.groups));
@@ -153,7 +644,7 @@ async function checkThinking(cdp, checks) {
   pushCheck(checks, "一轮只有一个头像", setup.heads === 1, String(setup.heads));
   pushCheck(checks, "思考默认收成一行", setup.hidden === false && setup.open === "false", JSON.stringify(setup));
   pushCheck(checks, "预览行显示最新思考", setup.line === "先想一下", setup.line);
-  pushCheck(checks, "思考元信息显示步骤", setup.meta.includes("1 步"), setup.meta);
+  pushCheck(checks, "运行中不显示最终统计", setup.meta === "", setup.meta);
   pushCheck(
     checks,
     "流式尾巴已按 markdown 渲染",
@@ -167,13 +658,22 @@ async function checkThinking(cdp, checks) {
     `(() => {
       const thinking = chatEl.lastElementChild.querySelector(".thinking");
       thinking.querySelector(".thinking__head").click();
+      const reasoning = thinking.querySelector(".thinking__reasoning");
       return {
         open: thinking.dataset.open,
         aria: thinking.querySelector(".thinking__head").getAttribute("aria-expanded"),
+        reasoningOpen: reasoning.open,
+        reasoningVisible: reasoning.querySelector(".thinking__body").checkVisibility(),
       };
     })()`,
   );
   pushCheck(checks, "思考可手动展开", opened.open === "true" && opened.aria === "true", JSON.stringify(opened));
+  pushCheck(
+    checks,
+    "展开思考后思考过程默认折叠",
+    opened.reasoningOpen === false && opened.reasoningVisible === false,
+    JSON.stringify(opened),
+  );
 
   await evaluate(
     cdp,
@@ -182,7 +682,7 @@ async function checkThinking(cdp, checks) {
         source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
       send("message_end", { role: "assistant" });
       send("tool_start", { id: "call-1", name: "read", args: { path: "a.txt" } });
-      send("tool_end", { id: "call-1", name: "read", status: "ok", text: "FILE" });
+      send("tool_end", { id: "call-1", name: "read", status: "ok", duration_ms: 320, text: "FILE" });
       send("message_start", { role: "assistant" });
       send("message_update", { thinking: "第二轮" });
       send("message_update", { delta: "完成" });
@@ -230,13 +730,20 @@ async function checkThinking(cdp, checks) {
       const turns = document.querySelectorAll("#chat .turn");
       const groups = document.querySelectorAll("#chat .tool-group");
       const group = groups[0];
-      const tool = group.querySelector(".tool");
       const thinking = turns[0].querySelector(".thinking");
+      const tool = thinking.querySelector(".tool");
+      const reasoning = thinking.querySelector(".thinking__reasoning");
+      const reasoningBody = reasoning.querySelector(".thinking__body");
+      const nested = !reasoning.open && !reasoningBody.checkVisibility() && tool.checkVisibility();
+      reasoning.querySelector("summary").click();
+      const nestedOpen = reasoning.open && reasoningBody.checkVisibility() && tool.checkVisibility();
       return {
         turns: turns.length,
         groups: groups.length,
-        tools: group.querySelectorAll(".tool").length,
-        groupOpen: group.open,
+        tools: thinking.querySelectorAll(".tool").length,
+        nested: nested && nestedOpen,
+        duration: tool.querySelector(".tool__time").textContent,
+        groupOpen: !group.hidden,
         count: group.querySelector(".tool-group__count").textContent,
         summary: tool.querySelector(".tool__summary").textContent,
         state: tool.querySelector(".tool__state").textContent,
@@ -254,14 +761,15 @@ async function checkThinking(cdp, checks) {
   pushCheck(
     checks,
     "结束后显示耗时与工具数",
-    grouped.meta.includes("秒") && grouped.meta.includes("2 步") && grouped.meta.includes("1 工具"),
+    grouped.meta.includes("秒") && grouped.meta.includes("工具 1 次"),
     grouped.meta,
   );
   pushCheck(checks, "展开状态写进存储", (grouped.stored || "").includes('#0":true'), String(grouped.stored));
-  pushCheck(checks, "工具收进过程组并在轮末折叠", grouped.groups === 1 && grouped.tools === 1 && grouped.groupOpen === false, JSON.stringify(grouped));
+  pushCheck(checks, "工具收进同一过程栏，不在正文重复", grouped.groups === 1 && grouped.tools === 1 && grouped.groupOpen === false, JSON.stringify(grouped));
   pushCheck(checks, "过程组显示工具计数", grouped.count.includes("1 次"), grouped.count);
   pushCheck(checks, "工具摘要取调用参数", grouped.summary === "a.txt", grouped.summary);
-  pushCheck(checks, "成功的工具不再显示完成文字", grouped.state === "", grouped.state);
+  pushCheck(checks, "工具完成状态与执行耗时", grouped.state === "已完成" && grouped.duration === "320 毫秒", grouped.duration);
+  pushCheck(checks, "独立折叠思考不影响步骤", grouped.nested);
   pushCheck(checks, "轮末流指针清空", grouped.current === null, String(grouped.current));
   pushCheck(checks, "展开后轮末也不收起", grouped.open === "true", grouped.open);
 
@@ -321,10 +829,11 @@ async function checkThinking(cdp, checks) {
     })()`,
   );
   pushCheck(checks, "增量先入队再平滑放出", queued.queued > 0 && queued.shown < 200, JSON.stringify(queued));
-  await sleep(400);
-  const drained = await evaluate(
+  const drained = await waitUntil(
     cdp,
-    `chatEl.lastElementChild.querySelector(".text").textContent.length`,
+    `current.stream?.queue.length === 0 && chatEl.lastElementChild.querySelector(".text").textContent.length`,
+    2000,
+    "流式队列放完",
   );
   pushCheck(checks, "队列会在一段时间内放完", drained === 200, String(drained));
 
@@ -335,13 +844,40 @@ async function checkThinking(cdp, checks) {
       threadScroll.scrollTop = 0;
       threadScroll.dispatchEvent(new Event("scroll"));
       const shown = !scrollBottom.classList.contains("hidden");
+      const button = scrollBottom.getBoundingClientRect();
+      const inner = document.querySelector(".composer__inner").getBoundingClientRect();
+      const radius = getComputedStyle(scrollBottom).borderTopLeftRadius;
+      const placement = {
+        round: Math.abs(button.width - button.height) < 1 &&
+          (radius.includes("%") ? Number.parseFloat(radius) >= 50 : Number.parseFloat(radius) >= button.width / 2 - 0.5),
+        centered: Math.abs(button.left + button.width / 2 - (inner.left + inner.width / 2)) <= 1,
+        above: inner.top - button.bottom >= 0 && inner.top - button.bottom <= 12,
+        arrow: scrollBottom.querySelector("svg use")?.getAttribute("href") === "#i-arrow-down",
+        tip: scrollBottom.dataset.tip,
+        native: scrollBottom.hasAttribute("title"),
+        iconOnly: scrollBottom.textContent.trim() === "" && !!scrollBottom.querySelector("svg use"),
+        gap: Math.round(inner.top - button.bottom),
+        width: button.width,
+      };
       scrollBottom.click();
       const hidden = scrollBottom.classList.contains("hidden");
       chatEl.style.minHeight = "";
-      return { shown, hidden, near: isNearBottom() };
+      return { shown, hidden, near: isNearBottom(), placement };
     })()`,
   );
   pushCheck(checks, "上滑出现回到底部按钮", scrolled.shown === true, JSON.stringify(scrolled));
+  pushCheck(
+    checks,
+    "回到底部按钮在输入区上方居中，圆形下箭头并带提示",
+    scrolled.placement.round &&
+      scrolled.placement.centered &&
+      scrolled.placement.above &&
+      scrolled.placement.arrow &&
+      scrolled.placement.tip === "回到底部" &&
+      scrolled.placement.iconOnly &&
+      !scrolled.placement.native,
+    JSON.stringify(scrolled.placement),
+  );
   pushCheck(checks, "回到底部恢复跟随", scrolled.hidden === true && scrolled.near === true, JSON.stringify(scrolled));
 
   await evaluate(
@@ -354,10 +890,556 @@ async function checkThinking(cdp, checks) {
   );
 }
 
+async function checkProcess(cdp, checks) {
+  const run = expression => evaluate(cdp, expression);
+  const result = await run(`(() => {
+    resetChat();
+    renderHistory([
+      {role:"user", text:"原始问题", timestamp:10},
+      {role:"assistant", thinking:"先检查。最后一句。", tool_calls:[{id:"t", name:"read", arguments:{path:"a.txt"}}]},
+      {role:"tool", tool_call_id:"t", duration_ms:320, text:"文件"},
+      {role:"user", text:"source=subagent name=lead/a status=completed\\n\\n内部结果 A"},
+      {role:"user", text:"source=subagent name=lead/b status=failed\\n\\n内部结果 B"},
+      {role:"assistant", text:"实际回答", timestamp:1560},
+    ]);
+    const header = chatEl.querySelector(".thinking__head");
+    const step = chatEl.querySelector(".tool");
+    const sameWidth = node => Math.abs(node.getBoundingClientRect().width - chatEl.getBoundingClientRect().width) < 1;
+    if (!step.offsetHeight) header.click();
+    const history = !chatEl.textContent.includes("内部结果") && !chatEl.querySelector(".command-output") &&
+      chatEl.querySelectorAll(".turn").length === 1 && chatEl.innerText.includes("实际回答");
+    const compact = sameWidth(header) && sameWidth(step) && header.innerText.includes("最后一句。") &&
+      header.innerText.includes("工具 1 次") && step.innerText.includes("320 毫秒");
+    const divider = getComputedStyle(header.closest(".thinking")).borderBottomWidth === "1px";
+    setProcessView("standard");
+    const standard = sameWidth(header) && sameWidth(chatEl.querySelector(".tool-group")) && !!step.closest(".turn__body");
+    setProcessView("compact");
+    header.click();
+    const collapsed = !step.offsetHeight && !chatEl.querySelector(".thinking__body").offsetHeight;
+    resetChat();
+    appendTool({id:"a",name:"read",args:{path:"a.txt"}});
+    appendTool({id:"b",name:"grep",args:{pattern:"b"}});
+    const line = chatEl.querySelector(".thinking__line");
+    const running = line.innerText.includes("搜索文件内容 · 执行中") && !!chatEl.querySelector(".thinking__head .state-mark__spinner");
+    finishTool({id:"b",status:"error",text:"没有结果",duration_ms:23});
+    const parallel = line.innerText.includes("读取 · 执行中");
+    finishTool({id:"a",status:"error",stopped:true,duration_ms:90});
+    finishTurn();
+    const status = [...chatEl.querySelectorAll(".tool__state")].map(el => el.textContent).join();
+    const stopped = !chatEl.querySelector(".state-mark__spinner") && status === "已停止,失败";
+    resetChat();
+    return {history, compact, standard, collapsed, running, parallel, stopped, divider};
+  })()`);
+  pushCheck(checks, "内部子代理回传不渲染为命令输出或打断回复", result.history);
+  pushCheck(checks, "简洁过程栏与步骤同正文宽，回放耗时和最后一句", result.compact);
+  pushCheck(checks, "思考区与正文之间有分隔线", result.divider);
+  pushCheck(checks, "标准模式原位恢复工具卡片，宽度随正文", result.standard);
+  pushCheck(checks, "收起一行同时隐藏思考与工具", result.collapsed);
+  pushCheck(checks, "无思考也显示当前工具，跟随并发完成顺序", result.running && result.parallel);
+  pushCheck(checks, "已停止和失败分别显示并停止转圈", result.stopped);
+}
+
+async function checkFolds(cdp, checks) {
+  const run = expression => evaluate(cdp, expression);
+  const history = await run(`(async () => {
+    const tick = () => new Promise(resolve => requestAnimationFrame(resolve));
+    resetChat();
+    const longCode = "\\\`\\\`\\\`js\\n" +
+      Array.from({ length: 40 }, (_, i) => "const line" + i + " = " + i + ";").join("\\n") + "\\n\\\`\\\`\\\`";
+    const shortCode = "\\\`\\\`\\\`js\\nconst ok = true;\\n\\\`\\\`\\\`";
+    renderHistory([
+      { role: "user", text: "看代码" },
+      { role: "assistant", text: longCode },
+      { role: "user", text: "再看" },
+      { role: "assistant", text: shortCode },
+    ]);
+    const pres = [...chatEl.querySelectorAll(".turn__body .text pre")];
+    const [preLong, preShort] = pres;
+    const button = preLong.nextElementSibling;
+    const collapsedHeight = preLong.clientHeight;
+    const initial = {
+      fold: preLong.dataset.fold,
+      button: button && button.className,
+      text: button && button.textContent,
+      expanded: button && button.getAttribute("aria-expanded"),
+      clipped: collapsedHeight < preLong.scrollHeight,
+      shortFold: preShort.dataset.fold || "",
+      shortButton: !!preShort.nextElementSibling,
+    };
+    button.click();
+    const expanded = {
+      fold: preLong.dataset.fold,
+      text: button.textContent,
+      expanded: button.getAttribute("aria-expanded"),
+      taller: preLong.clientHeight > collapsedHeight,
+    };
+    button.click();
+    const recollapsed = {
+      fold: preLong.dataset.fold,
+      text: button.textContent,
+      same: preLong.clientHeight === collapsedHeight,
+    };
+    resetChat();
+    appendInjection(
+      Array.from({ length: 60 }, (_, i) => "context line " + i).join("\\n"),
+      "demo",
+      chatEl,
+    );
+    const details = chatEl.querySelector("details.inject");
+    details.open = true;
+    await tick();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const injectPre = details.querySelector(".inject__body");
+    const injectButton = injectPre.nextElementSibling;
+    const inject = {
+      fold: injectPre.dataset.fold,
+      text: injectButton && injectButton.textContent,
+      clipped: injectPre.clientHeight < injectPre.scrollHeight,
+    };
+    injectButton.click();
+    inject.expandedFold = injectPre.dataset.fold;
+    inject.expandedText = injectButton.textContent;
+    resetChat();
+    return { initial, expanded, recollapsed, inject };
+  })()`);
+  pushCheck(
+    checks,
+    "长代码块默认折叠预览并显示更多按钮",
+    history.initial.fold === "collapsed" &&
+      history.initial.button === "fold-toggle" &&
+      history.initial.text === "显示更多" &&
+      history.initial.expanded === "false" &&
+      history.initial.clipped,
+    JSON.stringify(history.initial),
+  );
+  pushCheck(
+    checks,
+    "短代码块不折叠也不显示按钮",
+    history.initial.shortFold === "" && !history.initial.shortButton,
+    JSON.stringify(history.initial),
+  );
+  pushCheck(
+    checks,
+    "代码块可展开全文并再次收起",
+    history.expanded.fold === "expanded" &&
+      history.expanded.text === "收起" &&
+      history.expanded.expanded === "true" &&
+      history.expanded.taller &&
+      history.recollapsed.fold === "collapsed" &&
+      history.recollapsed.text === "显示更多" &&
+      history.recollapsed.same,
+    JSON.stringify({ expanded: history.expanded, recollapsed: history.recollapsed }),
+  );
+  pushCheck(
+    checks,
+    "上下文注入打开后默认折叠预览",
+    history.inject.fold === "collapsed" &&
+      history.inject.text === "显示更多" &&
+      history.inject.clipped &&
+      history.inject.expandedFold === "expanded" &&
+      history.inject.expandedText === "收起",
+    JSON.stringify(history.inject),
+  );
+
+  await run(`(() => {
+    resetChat();
+    const send = (name, data) =>
+      source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
+    send("agent_start", {});
+    send("message_start", { role: "assistant" });
+    send("message_update", { delta: "\\\`\\\`\\\`js\\n" + Array.from({ length: 40 }, (_, i) => "let v" + i + " = " + i + ";").join("\\n") });
+    return true;
+  })()`);
+  await waitUntil(
+    cdp,
+    `current && current.stream === null || (current && current.stream && current.stream.queue.length === 0 && chatEl.querySelector(".turn__body .text pre"))`,
+    3000,
+    "流式代码块预览出现",
+  );
+  const streaming = await run(`(() => {
+    const pre = chatEl.querySelector(".turn__body .text pre");
+    const button = pre && pre.nextElementSibling;
+    const during = {
+      fold: pre && pre.dataset.fold,
+      text: button && button.textContent,
+      clipped: pre && pre.clientHeight < pre.scrollHeight,
+    };
+    const send = (name, data) =>
+      source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
+    send("message_update", { delta: "\\n\\\`\\\`\\\`\\n\\n" });
+    return during;
+  })()`);
+  await waitUntil(
+    cdp,
+    `(() => {
+      const turn = chatEl.lastElementChild;
+      return turn && !current?.stream?.queue?.length && turn.querySelector(".turn__body .text pre");
+    })()`,
+    3000,
+    "流式代码块收尾",
+  );
+  const finished = await run(`(() => {
+    const send = (name, data) =>
+      source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
+    send("message_end", { role: "assistant" });
+    send("agent_end", {});
+    const turn = chatEl.lastElementChild;
+    const pre = turn.querySelector(".turn__body .text pre");
+    const button = pre && pre.nextElementSibling;
+    return { fold: pre && pre.dataset.fold, text: button && button.textContent };
+  })()`);
+  pushCheck(
+    checks,
+    "流式代码块结束后仍保持折叠预览",
+    streaming.fold === "collapsed" &&
+      streaming.text === "显示更多" &&
+      streaming.clipped &&
+      finished.fold === "collapsed" &&
+      finished.text === "显示更多",
+    JSON.stringify({ streaming, finished }),
+  );
+  await run("resetChat()");
+}
+
+async function checkImages(cdp, checks) {
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const result = await evaluate(
+    cdp,
+    `(() => {
+      resetChat();
+      const item = { data: ${JSON.stringify(png)}, mime_type: "image/png" };
+      appendUser("看图片", [item, item]);
+      const box = chatEl.querySelector(".msg--user");
+      const children = [...box.children].map(el => el.className);
+      const images = [...box.querySelectorAll(".msg__image")];
+      const rects = images.map(img => img.getBoundingClientRect());
+      const body = box.querySelector(".msg__body").getBoundingClientRect();
+      const boxRect = box.getBoundingClientRect();
+      const rowAligned = rects.length === 2 && rects.every(r => Math.abs(r.top - rects[0].top) < 1) &&
+        rects[1].left > rects[0].right;
+      const thumb = rects.length === 2 && rects.every(r => Math.abs(r.width - 64) < 1 && Math.abs(r.height - 64) < 1);
+      const above = rects.length === 2 && rects[0].bottom <= body.top + 1;
+      const rightAligned = rects.length === 2 &&
+        Math.abs(rects[1].right - body.right) < 1 &&
+        Math.abs(rects[1].right - boxRect.right) < 1;
+      images[0].click();
+      const opened = lightboxEl.open && lightboxImg.src.startsWith("data:image/png;base64,");
+      lightboxClose.click();
+      const closed = !lightboxEl.open;
+      resetChat();
+      return { children, count: images.length, rowAligned, thumb, above, rightAligned, opened, closed };
+    })()`,
+  );
+  pushCheck(
+    checks,
+    "图片以 64px 缩略图排在消息上方",
+    result.children[0] === "msg__images" &&
+      result.children[1] === "msg__body" &&
+      result.count === 2 &&
+      result.rowAligned &&
+      result.thumb &&
+      result.above &&
+      result.rightAligned,
+    JSON.stringify(result),
+  );
+  pushCheck(
+    checks,
+    "点击消息图片打开大图预览",
+    result.opened && result.closed,
+    JSON.stringify(result),
+  );
+}
+
+async function checkInlineAgents(cdp, checks) {
+  const result = await evaluate(cdp, `(async () => {
+    const fetchReal = window.fetch;
+    const savedActivity = activityData;
+    const initialPath = currentPath;
+    const agents = ["lead/review", "lead/review-2"].map(name => ({ name, status: "idle" }));
+    const tick = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const select = name => {
+      agentPicker.click();
+      [...byId("agent-picker-options").children].find(el => el.dataset.value === name).click();
+    };
+    let resolveLate;
+    window.fetch = (path, options) => {
+      if (path === "/api/overview") return Promise.resolve(Response.json({subagents: agents}));
+      if (!path.startsWith("/api/subagents/history?")) return fetchReal(path, options);
+      const name = new URL(path, location.href).searchParams.get("name");
+      if (name === "lead/review") return new Promise(resolve => { resolveLate = resolve; });
+      return Promise.resolve(Response.json({ name, running: false, messages: [
+        {role: "user", text: "子任务"}, {role: "assistant", text: "**分支回复**", thinking: "核验"},
+      ]}));
+    };
+    try {
+      resetChat();
+      renderHistory([{role:"user", text:"主任务"}, {role:"assistant", text:"阅读位置\\n\\n".repeat(60)}]);
+      inputEl.value = "主会话草稿";
+      threadScroll.scrollTop = 190;
+      syncScrollButton();
+      activityData = normalizeActivity({subagents: agents});
+      syncAgentPicker();
+      select(agents[0].name);
+      select(agents[1].name);
+      resolveLate(Response.json({messages:[{role:"user", text:"过期任务"}]}));
+      await tick(); await tick();
+      const child = !childDialog.open && !agentChat.hidden && chatEl.hidden && composerEl.hidden &&
+        agentChat.querySelector("strong")?.textContent === "分支回复" && !agentChat.innerText.includes("过期任务") &&
+        byId("message-nav").textContent === "子任务";
+      appendCommandOutput("主代理新结果");
+      backToLead.click();
+      const lead = !chatEl.hidden && agentChat.hidden && !composerEl.hidden &&
+        chatEl.textContent.includes("主代理新结果") && !chatEl.textContent.includes("子任务") &&
+        inputEl.value === "主会话草稿" && currentPath === initialPath && threadScroll.scrollTop === 190;
+      select(agents[1].name);
+      agentPicker.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+      return {child, lead, escaped: !agentView && !chatEl.hidden};
+    } finally {
+      window.fetch = fetchReal;
+      if (agentView) switchAgent("lead");
+      inputEl.value = "";
+      activityData = savedActivity;
+      syncAgentPicker();
+      resetChat();
+    }
+  })()`);
+  pushCheck(checks, "子代理在对话区只读展示，忽略旧分支的迟到响应", result.child);
+  pushCheck(checks, "返回主会话保留阅读位置、草稿和期间收到的回复", result.lead);
+  pushCheck(checks, "Esc 从子会话返回", result.escaped);
+}
+
+async function checkApproval(cdp, checks) {
+  const run = expression => evaluate(cdp, expression);
+  const geometry = await run(`(() => {
+    const input = inputEl.getBoundingClientRect();
+    const picker = approvalPicker.getBoundingClientRect();
+    inputEl.value = "长文本\\n".repeat(30);
+    autoGrow();
+    inputEl.scrollTop = 56;
+    const scrollable = inputEl.scrollTop > 0 && getComputedStyle(inputEl).scrollbarWidth === "none";
+    inputEl.value = "";
+    autoGrow();
+    const foot = document.querySelector(".composer__foot");
+    return {
+      scrollable,
+      separate: !approvalPicker.closest(".composer__box") && picker.top >= input.bottom &&
+        picker.left < input.left + 24 && picker.width > 0,
+      borderless: getComputedStyle(foot).borderTopWidth === "0px",
+      placeholder: inputEl.placeholder,
+      hint: byId("composer-hint").textContent,
+    };
+  })()`);
+  pushCheck(checks, "审批选择位于消息输入区下方左侧且无分割线", geometry.separate && geometry.borderless);
+  pushCheck(checks, "输入提示合并为一行", geometry.placeholder === "输入消息" &&
+    geometry.hint.includes("Enter 发送") && geometry.hint.includes("Shift+Enter 换行"), JSON.stringify(geometry));
+  pushCheck(checks, "长文本可滚动且隐藏滚动条", geometry.scrollable);
+  if (await run("approvalLocked")) return;
+  const initial = await run("currentApproval");
+  const select = async value => {
+    await run(`approvalPicker.click(); byId("approval-options").querySelector('[data-value="${value}"]').click()`);
+    await waitUntil(cdp, "!approvalSaving", 3000, "切换审批模式");
+  };
+  await select("read-only");
+  const limited = await run('postJson("/api/settings", {}).then(data => data.approval === "read-only" && !data.management_available && modeSwitch.disabled && data.brief_available && !briefSwitch.disabled)');
+  pushCheck(checks, "切只读后后端限制管理派单但人话模式仍可用", limited);
+  await select(initial);
+  pushCheck(checks, "恢复审批模式不改默认值", await run('postJson("/api/settings", {}).then(data => data.approval === data.default_approval && modeAvailable && briefAvailable)'));
+}
+
+async function checkModeRail(cdp, checks) {
+  const run = (expression) => evaluate(cdp, expression);
+  const railState = () => run(`(() => {
+    const rail = document.querySelector(".mode-rail");
+    const wrap = byId("mode-more-wrap");
+    const more = byId("mode-more");
+    const menu = byId("mode-more-menu");
+    const visible = (el) => Boolean(el) && el.getClientRects().length > 0 &&
+      getComputedStyle(el).display !== "none" && getComputedStyle(el).visibility !== "hidden";
+    const rowControls = [...rail.children].filter((node) => node !== wrap);
+    return {
+      display: getComputedStyle(rail).display,
+      track: Boolean(document.querySelector(".mode-rail__track, #mode-rail-track")),
+      row: rowControls.map((node) => node.id),
+      rowVisible: rowControls.every(visible),
+      wrapLast: rail.lastElementChild === wrap,
+      wrapHidden: wrap.hidden,
+      moreVisible: visible(more),
+      expanded: more.getAttribute("aria-expanded"),
+      tip: more.dataset.tip || "",
+      menuHidden: menu.hidden,
+      menuVisible: visible(menu),
+      menu: [...menu.children].map((node) => node.id),
+    };
+  })()`);
+
+  const base = await railState();
+  pushCheck(checks, "默认两个快捷模式开关不显示更多入口",
+    base.display === "flex" && !base.track && base.rowVisible && base.wrapLast &&
+      JSON.stringify(base.row) === JSON.stringify(["management-mode", "brief-mode"]) &&
+      base.wrapHidden && !base.moreVisible && base.menuHidden && base.menu.length === 0,
+    JSON.stringify(base));
+
+  const fakeActions = Array.from({ length: 5 }, (_, index) => ({
+    id: `fake-${index + 1}`,
+    label: `假动作 ${index + 1}`,
+    description: `测试动作 ${index + 1}`,
+    icon: "",
+    kind: "button",
+    active: false,
+  }));
+  await run(`(() => {
+    syncQuickActions(${JSON.stringify(fakeActions)});
+    return true;
+  })()`);
+  const desktop = await railState();
+  pushCheck(checks, "桌面端快捷槽固定显示前 5 个",
+    desktop.row.length === 5 && desktop.rowVisible && desktop.wrapLast &&
+      JSON.stringify(desktop.row) === JSON.stringify([
+        "management-mode",
+        "brief-mode",
+        "quick-action-fake-1",
+        "quick-action-fake-2",
+        "quick-action-fake-3",
+      ]) &&
+      !desktop.wrapHidden && desktop.moreVisible && desktop.expanded === "false" &&
+      desktop.tip === "更多快捷模式",
+    JSON.stringify(desktop));
+  pushCheck(checks, "超出的快捷动作收进隐藏菜单",
+    desktop.menuHidden && !desktop.menuVisible && desktop.menu.length === 2 &&
+      JSON.stringify(desktop.menu) === JSON.stringify([
+        "quick-action-fake-4",
+        "quick-action-fake-5",
+      ]),
+    JSON.stringify(desktop));
+
+  const opened = await run(`(() => {
+    byId("mode-more").click();
+    const more = byId("mode-more");
+    const menu = byId("mode-more-menu");
+    const style = getComputedStyle(menu);
+    const buttons = [...menu.querySelectorAll("button")];
+    const rects = buttons.map((button) => button.getBoundingClientRect());
+    const menuRect = menu.getBoundingClientRect();
+    const innerWidth = menuRect.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) -
+      parseFloat(style.borderLeftWidth) - parseFloat(style.borderRightWidth);
+    return {
+      hidden: menu.hidden,
+      visible: menu.getClientRects().length > 0 && style.display !== "none",
+      expanded: more.getAttribute("aria-expanded"),
+      tip: more.dataset.tip,
+      direction: style.flexDirection,
+      count: buttons.length,
+      ids: buttons.map((button) => button.id),
+      sameLeft: rects.length > 0 && rects.every((rect) => Math.abs(rect.left - rects[0].left) < 1),
+      increasingTop: rects.every((rect, index) => index === 0 || rect.top > rects[index - 1].top),
+      fullWidth: rects.length > 0 && rects.every((rect) => Math.abs(rect.width - innerWidth) < 2),
+      leftAligned: buttons.every((button, index) => {
+        const label = button.querySelector(".quick-action__label");
+        if (!label) return false;
+        const padding = parseFloat(getComputedStyle(button).paddingLeft);
+        return Math.abs(label.getBoundingClientRect().left - rects[index].left - padding) < 1;
+      }),
+    };
+  })()`);
+  pushCheck(checks, "点击省略号在垂直菜单里展开剩余快捷动作",
+    !opened.hidden && opened.visible && opened.expanded === "true" &&
+      opened.tip === "收起快捷模式" && opened.direction === "column" && opened.count === 2 &&
+      opened.sameLeft && opened.increasingTop && opened.fullWidth && opened.leftAligned &&
+      JSON.stringify(opened.ids) === JSON.stringify([
+        "quick-action-fake-4",
+        "quick-action-fake-5",
+      ]),
+    JSON.stringify(opened));
+
+  await run(`(() => {
+    byId("mode-more").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    return true;
+  })()`);
+  const escaped = await run(`(() => {
+    const menu = byId("mode-more-menu");
+    const more = byId("mode-more");
+    return {
+      hidden: menu.hidden,
+      visible: menu.getClientRects().length > 0,
+      expanded: more.getAttribute("aria-expanded"),
+      tip: more.dataset.tip,
+      focused: document.activeElement === more,
+    };
+  })()`);
+  pushCheck(checks, "按 Esc 收起快捷菜单并回焦省略号按钮",
+    escaped.hidden && !escaped.visible && escaped.expanded === "false" &&
+      escaped.tip === "更多快捷模式" && escaped.focused,
+    JSON.stringify(escaped));
+
+  const outside = await run(`(() => {
+    byId("mode-more").click();
+    const openedMenu = !byId("mode-more-menu").hidden;
+    document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    const menu = byId("mode-more-menu");
+    const more = byId("mode-more");
+    return {
+      openedMenu,
+      hidden: menu.hidden,
+      visible: menu.getClientRects().length > 0,
+      expanded: more.getAttribute("aria-expanded"),
+      tip: more.dataset.tip,
+    };
+  })()`);
+  pushCheck(checks, "点击外部收起快捷菜单",
+    outside.openedMenu && outside.hidden && !outside.visible &&
+      outside.expanded === "false" && outside.tip === "更多快捷模式",
+    JSON.stringify(outside));
+
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 390, height: 900, deviceScaleFactor: 1, mobile: false,
+  });
+  await waitUntil(
+    cdp,
+    `mobileRailQuery.matches && document.querySelectorAll("#mode-more-menu > button").length === 4`,
+    3000,
+    "快捷槽切换到移动端布局",
+  );
+  const mobile = await railState();
+  pushCheck(checks, "移动端快捷槽固定显示前 3 个",
+    mobile.row.length === 3 && mobile.rowVisible && mobile.wrapLast &&
+      JSON.stringify(mobile.row) === JSON.stringify([
+        "management-mode",
+        "brief-mode",
+        "quick-action-fake-1",
+      ]) &&
+      !mobile.wrapHidden && mobile.moreVisible && mobile.expanded === "false" &&
+      mobile.menuHidden && !mobile.menuVisible && mobile.menu.length === 4 &&
+      JSON.stringify(mobile.menu) === JSON.stringify([
+        "quick-action-fake-2",
+        "quick-action-fake-3",
+        "quick-action-fake-4",
+        "quick-action-fake-5",
+      ]),
+    JSON.stringify(mobile));
+
+  await run(`(() => {
+    syncQuickActions([]);
+    if (!byId("mode-more-menu").hidden) byId("mode-more").click();
+    return true;
+  })()`);
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 1400, height: 900, deviceScaleFactor: 1, mobile: false,
+  });
+  await waitUntil(cdp, `!mobileRailQuery.matches`, 3000, "恢复桌面视口");
+  await sleep(80);
+  const cleaned = await railState();
+  pushCheck(checks, "移除多余快捷动作后快捷槽恢复两个开关",
+    cleaned.row.length === 2 && cleaned.rowVisible && cleaned.wrapLast &&
+      JSON.stringify(cleaned.row) === JSON.stringify(["management-mode", "brief-mode"]) &&
+      cleaned.wrapHidden && !cleaned.moreVisible && cleaned.menuHidden &&
+      cleaned.menu.length === 0,
+    JSON.stringify(cleaned));
+}
+
 async function checkSessions(cdp, checks) {
   await evaluate(
     cdp,
-    `fetch("/api/sessions/new", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })`,
+    `postJson("/api/sessions/new", {}).then(afterSwitch)`,
   );
   await waitUntil(
     cdp,
@@ -365,6 +1447,35 @@ async function checkSessions(cdp, checks) {
     8000,
     "新会话出现在侧栏",
   );
+  // 只在新建的临时会话验证切换，不修改用户的旧会话。
+  await waitUntil(cdp, 'modeAvailable && !modeSwitch.disabled', 3000, "超管模式可用");
+  await evaluate(cdp, 'modeSwitch.click()');
+  await waitUntil(cdp, 'modeSwitch.ariaChecked === "true" && !modeSaving', 3000, "启用超管模式");
+  pushCheck(checks, "超管模式开启且不再重复显示子代理入口", await evaluate(cdp,
+    'document.getElementById("mode-team") === null && !inputEl.disabled',
+  ));
+  await evaluate(cdp, 'modeSwitch.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }))');
+  await waitUntil(cdp, 'modeSwitch.ariaChecked === "false" && !modeSaving', 3000, "退出超管模式");
+  pushCheck(checks, "退出超管模式后不残留子代理入口", await evaluate(cdp,
+    'document.getElementById("mode-team") === null',
+  ));
+  await waitUntil(cdp, 'briefAvailable && !briefSwitch.disabled', 3000, "人话模式可用");
+  await evaluate(cdp, 'briefSwitch.click()');
+  await waitUntil(cdp, 'briefSwitch.ariaChecked === "true" && !briefSaving', 3000, "启用人话模式");
+  await evaluate(cdp, 'modeSwitch.click()');
+  await waitUntil(cdp, 'modeSwitch.ariaChecked === "true" && briefSwitch.ariaChecked === "true" && !modeSaving', 3000, "人话模式与超管模式同时开启");
+  pushCheck(checks, "人话模式可与超管模式同时开启", await evaluate(cdp,
+    'modeSwitch.ariaChecked === "true" && briefSwitch.ariaChecked === "true" && !inputEl.disabled',
+  ));
+  await evaluate(cdp, 'modeSwitch.click()');
+  await waitUntil(cdp, 'modeSwitch.ariaChecked === "false" && !modeSaving', 3000, "关闭超管模式");
+  await evaluate(cdp, 'briefSwitch.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }))');
+  await waitUntil(cdp, 'briefSwitch.ariaChecked === "false" && !briefSaving', 3000, "退出人话模式");
+  pushCheck(checks, "退出人话模式后不再勾选", await evaluate(cdp, 'briefSwitch.ariaChecked === "false"'));
+  pushCheck(checks, "顶栏不显示会话标题与文件名", await evaluate(cdp,
+    'document.getElementById("session-title") === null && document.getElementById("session-sub") === null',
+  ));
+  await checkApproval(cdp, checks);
   const row = await evaluate(
     cdp,
     `(() => {
@@ -374,10 +1485,12 @@ async function checkSessions(cdp, checks) {
         x: rect.left + rect.width / 2,
         y: rect.top + rect.height / 2,
         acts: row.querySelectorAll(".conv__acts [data-act]").length,
+        copy: !!row.querySelector(".conv__acts [data-act='copy']"),
+        archive: !!row.querySelector(".conv__acts [data-act='archive']"),
       };
     })()`,
   );
-  pushCheck(checks, "会话行带重命名与删除按钮", row.acts === 2, String(row.acts));
+  pushCheck(checks, "空会话行带复制与重命名按钮且不显示归档", row.acts === 2 && row.copy && !row.archive, JSON.stringify(row));
 
   const aria = await evaluate(
     cdp,
@@ -398,11 +1511,12 @@ async function checkSessions(cdp, checks) {
     `document.querySelector("#session-list .conv [data-act='edit']").click()`,
   );
   await waitUntil(cdp, `document.querySelector(".conv__rename") !== null`, 2000, "改名输入框出现");
+  const label = "临时会话-" + Date.now();
   await evaluate(
     cdp,
     `(() => {
       const input = document.querySelector(".conv__rename");
-      input.value = "临时会话";
+      input.value = "${label}";
       input.dispatchEvent(
         new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true }),
       );
@@ -420,104 +1534,266 @@ async function checkSessions(cdp, checks) {
     cdp,
     `(() => {
       const input = document.querySelector(".conv__rename");
-      input.value = "临时会话";
+      input.value = "${label}";
       input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
       return true;
     })()`,
   );
   await waitUntil(
     cdp,
-    `fetch("/api/sessions").then((r) => r.json()).then((d) => d.sessions.some((s) => s.name === "临时会话.jsonl"))`,
+    `fetch("/api/sessions").then((r) => r.json()).then((d) => d.sessions.some((s) => s.name === "${label}.jsonl"))`,
     8000,
     "改名落到服务端",
   );
   await waitUntil(
     cdp,
-    `[...document.querySelectorAll("#session-list .conv .conv__title")].some((el) => el.textContent === "临时会话")`,
+    `[...document.querySelectorAll("#session-list .conv .conv__title")].some((el) => el.textContent === "${label}")`,
     8000,
     "改名后侧栏标题刷新",
   );
   const renamedTitle = await evaluate(
     cdp,
-    `[...document.querySelectorAll("#session-list .conv .conv__title")].some((el) => el.textContent === "临时会话")`,
+    `[...document.querySelectorAll("#session-list .conv .conv__title")].some((el) => el.textContent === "${label}")`,
   );
   pushCheck(checks, "改名后侧栏标题更新", renamedTitle === true, String(renamedTitle));
 
-  await evaluate(cdp, `window.confirm = () => true`);
-  await evaluate(
+  const rowByTitle = `[...sessionList.querySelectorAll('.conv')].find(row => row.querySelector('.conv__title').textContent === "${label}")`;
+  const archiveStatus = await evaluate(
+    cdp,
+    `fetch("/api/sessions/archive", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: currentPath }),
+    }).then((response) => response.status)`,
+  );
+  pushCheck(checks, "空会话不能归档", archiveStatus === 400, String(archiveStatus));
+  const otherPath = await evaluate(
     cdp,
     `(() => {
-      const titles = [...document.querySelectorAll("#session-list .conv .conv__title")].map(
-        (el) => el.textContent,
-      );
-      const row = [...document.querySelectorAll("#session-list .conv")].find(
-        (item) => item.querySelector(".conv__title")?.textContent === "临时会话",
-      );
-      if (!row) throw new Error("侧栏没有「临时会话」, 当前标题: " + JSON.stringify(titles));
-      const button = row.querySelector("[data-act='trash']");
-      if (!button) throw new Error("行里没有删除按钮: " + row.outerHTML.slice(0, 600));
-      button.click();
-      return true;
+      const other = sessions.find((item) => item.path !== currentPath && !item.current && item.bytes > 0);
+      return other ? other.path : "";
     })()`,
   );
-  await waitUntil(
-    cdp,
-    `fetch("/api/sessions").then((r) => r.json()).then((d) => !d.sessions.some((s) => s.name === "临时会话.jsonl"))`,
-    8000,
-    "删除落到服务端",
+  if (otherPath) {
+    await evaluate(cdp, `switchSession(${JSON.stringify(otherPath)})`);
+    await waitUntil(
+      cdp,
+      `currentPath === ${JSON.stringify(otherPath)} && !sessions.some((item) => item.name === "${label}.jsonl")`,
+      4000,
+      "切换后空会话自动关闭",
+    );
+    pushCheck(checks, "切换会话自动关闭空会话", await evaluate(cdp,
+      `!Boolean(${rowByTitle}) && !sessions.some((item) => item.name === "${label}.jsonl")`,
+    ));
+  } else {
+    pushCheck(checks, "切换会话自动关闭空会话", true, "没有其他非空会话，跳过");
+  }
+}
+
+async function checkMessageNav(cdp, checks) {
+  const run = (expression) => evaluate(cdp, expression);
+  const nav = 'byId("message-nav")';
+  const list = nav + '.querySelector(".message-nav__list")';
+  const current = nav + '.querySelector("[aria-current]")?.textContent';
+  await run(`resetChat(); renderHistory([
+    {role: "user", text: '<system-reminder kind="project">context</system-reminder>'},
+    {role: "user", text: "第一问"},
+    {role: "assistant", text: "只显示回答，不列入导航", thinking: "思考"},
+    {role: "tool", text: "结果"},
+    {role: "user", text: "第二问"},
+    {role: "assistant", text: "回答段落\\n\\n".repeat(32)},
+  ]); appendUser("第三问"); true`);
+  const labels = await run(`[...${list}.children].map(el => el.textContent)`);
+  pushCheck(checks, "消息导航只列历史与新发的用户消息", labels.join() === "第一问,第二问,第三问", labels.join());
+  const rest = await run(`(() => {
+    const rail = ${nav}.getBoundingClientRect();
+    const stage = mainEl.getBoundingClientRect();
+    const chat = chatEl.getBoundingClientRect();
+    const btn = ${list}.children[1];
+    const dash = getComputedStyle(btn, "::after");
+    return {
+      leftHalf: rail.left < stage.left + stage.width / 2,
+      beforeChat: rail.right <= chat.left,
+      railLeft: rail.left,
+      railWidth: rail.width,
+      dashWidth: parseFloat(dash.width),
+      rail: [rail.left, rail.right],
+      chatLeft: chat.left,
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "消息导航位于会话区左侧，不被右侧概览面板遮挡",
+    rest.leftHalf && rest.beforeChat,
+    JSON.stringify(rest),
   );
-  const gone = await evaluate(
-    cdp,
-    `![...document.querySelectorAll("#session-list .conv .conv__title")].some((el) => el.textContent === "临时会话")`,
+  const pos = await run(`(() => {
+    const r = ${list}.children[1].getBoundingClientRect();
+    return {x: r.right - 5, y: r.top + r.height / 2};
+  })()`);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...pos });
+  const preview = await run(`${list}.children[1].firstElementChild.offsetWidth > 0`);
+  pushCheck(checks, "悬停短横线展开消息摘要", preview);
+  const hovered = await run(`(() => {
+    const navEl = ${nav};
+    const btn = ${list}.children[1];
+    const label = btn.firstElementChild.getBoundingClientRect();
+    const box = navEl.getBoundingClientRect();
+    return {
+      labelWidth: label.width,
+      labelLeft: label.left,
+      labelRight: label.right,
+      railLeft: box.left,
+      firstColumn: parseFloat(getComputedStyle(btn).gridTemplateColumns),
+      chatLeft: chatEl.getBoundingClientRect().left,
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "悬停展开的消息列表宽度为 200px",
+    preview && Math.abs(hovered.labelWidth - 200) < 1,
+    JSON.stringify(hovered),
   );
-  pushCheck(checks, "删除后侧栏不再显示", gone === true, String(gone));
+  pushCheck(
+    checks,
+    "展开列表不遮挡左侧短横线，也不在列表内重复显示短横线",
+    hovered.labelLeft >= hovered.railLeft + rest.railWidth - 0.5 &&
+      Math.abs(hovered.firstColumn - rest.railWidth) < 0.5,
+    JSON.stringify({ rest, hovered }),
+  );
+  pushCheck(
+    checks,
+    "对话区为消息列表预留空间不被遮挡",
+    hovered.labelRight <= hovered.chatLeft,
+    JSON.stringify(hovered),
+  );
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await cdp.send("Input.dispatchMouseEvent", { type, ...pos, button: "left", clickCount: 1 });
+  }
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 600, y: 350 });
+  await run(`Promise.all(chatEl.querySelectorAll('.msg--user')[1].getAnimations()
+    .filter(animation => animation.animationName === "msg-in").map(animation => animation.finished)).then(() => true)`);
+  const distance = await run(`chatEl.querySelectorAll('.msg--user')[1].getBoundingClientRect().top - threadScroll.getBoundingClientRect().top`);
+  pushCheck(checks, "点选摘要定位并高亮对应提问", Math.abs(distance - 20) < 2 && await run(current) === "第二问", String(distance));
+  await run("threadScroll.scrollTop = 0");
+  await waitUntil(cdp, current + ' === "第一问"', 2000, "上滚更新导航");
+  await run("scrollBottom.click()");
+  await waitUntil(cdp, current + ' === "第三问"', 2000, "回到底部更新导航");
+  pushCheck(checks, "滚动时消息导航跟随阅读位置", true);
+  await run('resetChat(); for (let i = 1; i <= 40; i++) appendUser("提问" + i)');
+  const long = await run(`(() => {
+    const rail = ${list};
+    const last = rail.lastElementChild.getBoundingClientRect();
+    return rail.scrollHeight > rail.clientHeight && last.bottom <= rail.getBoundingClientRect().bottom + 1;
+  })()`);
+  pushCheck(checks, "长对话导航限高并跟到最新消息", long);
+  await run("resetChat()");
+  pushCheck(checks, "切换到空会话清除消息导航", await run(`${nav}.hidden && !${list}.childElementCount`));
 }
 
 async function checkLayout(cdp, checks) {
-  // 窄视口下拖拽条按设计隐藏, 先切到宽屏再验.
-  await cdp.send("Emulation.setDeviceMetricsOverride", {
-    width: 1400,
-    height: 900,
-    deviceScaleFactor: 1,
-    mobile: false,
-  });
-  await evaluate(cdp, `window.dispatchEvent(new Event("resize"))`);
-  await sleep(300);
-  const state = await evaluate(
-    cdp,
-    `(() => {
-      const handles = [...document.querySelectorAll(".width-handle")];
-      const stage = document.querySelector(".stage");
-      return {
-        count: handles.length,
-        visible: handles.filter((handle) => !handle.hidden).length,
-        width: Math.round(parseFloat(getComputedStyle(stage).getPropertyValue("--chat-w")) || 0),
-      };
-    })()`,
+  const run = (expression) => evaluate(cdp, expression);
+  const measure = () => run(`(() => {
+    const input = inputEl.getBoundingClientRect();
+    const inset = parseFloat(getComputedStyle(inputEl).paddingLeft);
+    const chat = document.querySelector("#chat");
+    const visible = chat && chat.getClientRects().length > 0;
+    const rect = visible
+      ? chat.getBoundingClientRect()
+      : { left: input.left + inset, right: input.right - inset, width: input.width - 2 * inset };
+    const scrollStyle = getComputedStyle(threadScroll);
+    const available = threadScroll.clientWidth -
+      parseFloat(scrollStyle.paddingLeft) - parseFloat(scrollStyle.paddingRight);
+    return {
+      width: rect.width,
+      percent: rect.width / available * 100,
+      aligned: Math.abs(rect.left - input.left - inset) < 1 && Math.abs(rect.right - input.right + inset) < 1,
+      handles: [...document.querySelectorAll(".width-handle")].filter(el => el.offsetWidth > 0).length,
+      reserve: parseFloat(scrollStyle.paddingLeft),
+      symmetric: Math.abs((rect.left - threadScroll.getBoundingClientRect().left) -
+        (threadScroll.getBoundingClientRect().right - rect.right)) < 1,
+      paddingRight: parseFloat(scrollStyle.paddingRight),
+    };
+  })()`);
+  const atPercent = (state, expected) => state.aligned && Math.abs(state.percent - expected) < 0.01;
+  async function viewport(width) {
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width, height: 900, deviceScaleFactor: 1, mobile: false,
+    });
+    await sleep(300);
+  }
+  function handleCenter(side) {
+    return run(`(() => {
+      const rect = document.querySelector('.width-handle[data-side="${side}"]').getBoundingClientRect();
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+    })()`);
+  }
+  async function drag(side, delta, clickCount = 1) {
+    const { x, y } = await handleCenter(side);
+    const mouse = (type, dx, buttons) => cdp.send("Input.dispatchMouseEvent", {
+      type, x: x + dx, y, button: "left", buttons, clickCount,
+    });
+    await mouse("mousePressed", 0, 1);
+    if (delta) await mouse("mouseMoved", delta, 1);
+    await mouse("mouseReleased", delta, 0);
+  }
+
+  await viewport(1400);
+  await run('resetChat()');
+  const initial = await measure();
+  pushCheck(checks, "空会话也有两侧手柄", initial.handles === 2 && atPercent(initial, 70), JSON.stringify(initial));
+  pushCheck(
+    checks,
+    "桌面端为消息导航预留左侧空间且左右对称",
+    initial.reserve >= 236 && initial.paddingRight === initial.reserve && initial.symmetric && initial.aligned,
+    JSON.stringify(initial),
   );
-  pushCheck(checks, "宽屏出现两侧拖拽条", state.count === 2 && state.visible === 2, JSON.stringify(state));
-  const grown = await evaluate(
-    cdp,
-    `(() => {
-      const handle = document.querySelector('.width-handle[data-side="right"]');
-      handle.focus();
-      handle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
-      const stage = document.querySelector(".stage");
-      return Math.round(parseFloat(getComputedStyle(stage).getPropertyValue("--chat-w")) || 0);
-    })()`,
-  );
-  pushCheck(checks, "键盘右方向加宽", grown > state.width, `${state.width} -> ${grown}`);
-  const saved = await evaluate(cdp, `Number(localStorage.getItem("tao.chat.width"))`);
-  pushCheck(checks, "宽度写进本地存储", saved === grown, `${saved} vs ${grown}`);
+  const visibleHandles = () => run(`[...document.querySelectorAll(".width-handle")]
+    .filter(el => Number(getComputedStyle(el).opacity) > 0).map(el => el.dataset.side).join(",")`);
+  const hover = async (point) => {
+    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    await sleep(200);
+    return visibleHandles();
+  };
+  const hovered = await hover(await handleCenter("right"));
+  const idle = await hover({ x: 700, y: 350 });
+  pushCheck(checks, "仅悬停侧显示拖拽条，移开后隐藏", hovered === "right" && !idle, JSON.stringify({ hovered, idle }));
+  await drag("right", 50);
+  const wide = await measure();
+  pushCheck(checks, "拖右侧同时加宽消息区与输入区", Math.abs(wide.width - initial.width - 100) < 1 && wide.aligned, JSON.stringify(wide));
+  await run('appendUser("调整宽度")');
+  await drag("left", 24);
+  const narrow = await measure();
+  pushCheck(checks, "拖左侧同步收窄消息和输入区", Math.abs(narrow.width - wide.width + 48) < 1 && narrow.aligned, JSON.stringify(narrow));
+  await drag("right", 180);
+  const max = await measure();
+  pushCheck(checks, "拖动上限为会话区的 95%", atPercent(max, 95), JSON.stringify(max));
+  await viewport(1024);
+  const constrained = await measure();
+  pushCheck(checks, "小桌面仍为 95% 且手柄可用", constrained.handles === 2 && atPercent(constrained, 95), JSON.stringify(constrained));
+  await drag("right", -160);
+  const min = await measure();
+  pushCheck(checks, "拖动下限为会话区的 60%", atPercent(min, 60), JSON.stringify(min));
+  await run(`document.querySelector('.width-handle[data-side="right"]').focus()`);
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "ArrowRight" });
+  const grown = await measure();
+  pushCheck(checks, "键盘右方向加宽一个百分点", atPercent(grown, 61), JSON.stringify(grown));
+  const saved = await run('localStorage.getItem("tao.chat.width")');
+  pushCheck(checks, "宽度按百分比保存", saved === "61%", saved);
+  await viewport(390);
+  pushCheck(checks, "手机自适应并隐藏拖拽条", (await measure()).handles === 0);
+  await viewport(1400);
+  pushCheck(checks, "恢复桌面宽度不丢失偏好", atPercent(await measure(), 61));
   const loaded = cdp.once("Page.loadEventFired");
   await cdp.send("Page.reload");
   await loaded;
-  await sleep(400);
-  const restored = await evaluate(
-    cdp,
-    `Math.round(parseFloat(getComputedStyle(document.querySelector(".stage")).getPropertyValue("--chat-w")) || 0)`,
-  );
-  pushCheck(checks, "刷新后宽度保持", Math.abs(restored - grown) <= 1, `${restored} vs ${grown}`);
+  await waitUntil(cdp, 'typeof initialised !== "undefined" && initialised', 4000, "会话加载完成");
+  const restored = await measure();
+  pushCheck(checks, "刷新后宽度保持", atPercent(restored, 61), JSON.stringify(restored));
+  await drag("right", 0);
+  await drag("right", 0, 2);
+  const reset = await measure();
+  pushCheck(checks, "双击恢复默认宽度", atPercent(reset, 70), JSON.stringify(reset));
   await cdp.send("Emulation.clearDeviceMetricsOverride");
 }
 
@@ -529,6 +1805,34 @@ async function checkActivity(cdp, checks) {
     `byId("activity-updated").textContent !== "正在读取…"`,
     4000,
     "会话概览加载",
+  );
+  await waitUntil(
+    cdp,
+    `parseFloat(getComputedStyle(threadScroll).paddingRight) >= 440`,
+    2000,
+    "会话概览预留右侧空间",
+  );
+  const reserved = await evaluate(
+    cdp,
+    `(() => {
+      const panel = activityPanel.getBoundingClientRect();
+      const scrollStyle = getComputedStyle(threadScroll);
+      const inset = parseFloat(getComputedStyle(inputEl).paddingLeft);
+      const input = inputEl.getBoundingClientRect();
+      const contentRight = input.right - inset;
+      return {
+        padRight: parseFloat(scrollStyle.paddingRight),
+        contentRight,
+        panelLeft: panel.left,
+        gap: panel.left - contentRight,
+      };
+    })()`,
+  );
+  pushCheck(
+    checks,
+    "会话概览展开时缩小对话区，不遮挡会话内容",
+    reserved.padRight >= 440 && reserved.gap >= 8,
+    JSON.stringify(reserved),
   );
   const opened = await evaluate(
     cdp,
@@ -632,6 +1936,56 @@ async function checkActivity(cdp, checks) {
     outside.open === false && outside.expanded === "false",
     JSON.stringify(outside),
   );
+
+  await evaluate(cdp, `document.getElementById("activity-button").click(); true`);
+  await waitUntil(cdp, `activityPanel.open`, 4000, "会话概览打开以验证钉住");
+  const pinned = await evaluate(
+    cdp,
+    `(() => {
+      byId("activity-pin").click();
+      return {
+        open: activityPanel.open,
+        pressed: byId("activity-pin").getAttribute("aria-pressed"),
+        pinned: activityPinned,
+        stored: localStorage.getItem("tao.activity.pinned"),
+        styled: activityPanel.classList.contains("is-pinned"),
+      };
+    })()`,
+  );
+  pushCheck(
+    checks,
+    "钉住按钮保持面板打开并保存偏好",
+    pinned.open && pinned.pressed === "true" && pinned.pinned === true &&
+      pinned.stored === "true" && pinned.styled,
+    JSON.stringify(pinned),
+  );
+  await evaluate(
+    cdp,
+    `document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+     document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); true`,
+  );
+  await sleep(100);
+  pushCheck(
+    checks,
+    "钉住后点击面板外与按 Esc 都不关闭",
+    await evaluate(cdp, `activityPanel.open && byId("activity-button").getAttribute("aria-expanded") === "true"`),
+  );
+  await evaluate(cdp, `byId("activity-close").click(); true`);
+  await sleep(100);
+  const unpinned = await evaluate(
+    cdp,
+    `({
+      open: activityPanel.open,
+      pressed: byId("activity-pin").getAttribute("aria-pressed"),
+      stored: localStorage.getItem("tao.activity.pinned"),
+    })`,
+  );
+  pushCheck(
+    checks,
+    "显式关闭取消钉住并关闭会话概览",
+    unpinned.open === false && unpinned.pressed === "false" && unpinned.stored === "false",
+    JSON.stringify(unpinned),
+  );
 }
 
 async function checkToasts(cdp, checks) {
@@ -715,12 +2069,13 @@ async function checkBashTool(cdp, checks) {
     cdp,
     `(() => {
       const tool = chatEl.querySelector(".tool");
+      if (!tool.offsetHeight) chatEl.querySelector(".thinking__head").click();
       tool.querySelector(".tool__head").click();
       return {
         open: tool.dataset.open,
         input: tool.querySelector(".tool__in").textContent,
         label: tool.querySelector(".tool__label").textContent,
-        visible: getComputedStyle(tool.querySelector(".tool__body")).display !== "none",
+        visible: tool.querySelector(".tool__body").offsetHeight > 0,
       };
     })()`,
   );
@@ -781,7 +2136,7 @@ async function checkToolNames(cdp, checks) {
     cdp,
     `(() => ({
       names: [...chatEl.querySelectorAll(".tool__name")].map((node) => node.textContent),
-      titles: [...chatEl.querySelectorAll(".tool__name")].map((node) => node.title),
+      tips: [...chatEl.querySelectorAll(".tool__name")].map((node) => node.dataset.tip),
       group: chatEl.querySelector(".tool-group__count").textContent,
       labels: [...chatEl.querySelectorAll(".tool__label")].map((node) => node.textContent),
     }))()`,
@@ -805,8 +2160,8 @@ async function checkToolNames(cdp, checks) {
   pushCheck(
     checks,
     "未知工具保留中文兜底与原始名悬停提示",
-    state.titles[4] === "mcp_custom" && state.labels[0] === "输入" && state.labels[1] === "输出",
-    JSON.stringify({ title: state.titles[4], labels: state.labels.slice(0, 2) }),
+    state.tips[4] === "mcp_custom" && state.labels[0] === "输入" && state.labels[1] === "输出",
+    JSON.stringify({ tip: state.tips[4], labels: state.labels.slice(0, 2) }),
   );
   await evaluate(
     cdp,
@@ -914,7 +2269,68 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           disabled: activityPanes.tasks.querySelector(".task-tree-bar__close")?.disabled,
           perTaskClose: activityPanes.tasks.querySelectorAll(".panel-row__close").length,
           rows: activityPanes.tasks.querySelectorAll(".task-node").length,
+          rootRole: activityPanes.tasks.querySelector(".task-node--root .task-card__role")?.textContent,
+          childRows: activityPanes.tasks.querySelectorAll(".task-node--root .task-children > .task-node").length,
+          meterNow: activityPanes.tasks.querySelector(".task-tree-bar__meter")?.getAttribute("aria-valuenow"),
+          meterMax: activityPanes.tasks.querySelector(".task-tree-bar__meter")?.getAttribute("aria-valuemax"),
+          branches: activityPanes.tasks.querySelector(".task-tree-bar__branches")?.textContent,
         };
+        const tipTitle = activityPanes.tasks.querySelector(".task-card__title");
+        tipTitle.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+        const treeTip = {
+          hidden: byId("tip").hidden,
+          text: byId("tip").textContent,
+          native: activityPanes.tasks.querySelectorAll("[title]").length,
+        };
+        hideTip();
+        const flatTasks = [
+          {
+            id: "goal",
+            subject: "目标(第1步/共4步): 交付核心功能",
+            description: "先完成最关键的切片",
+            status: "completed",
+            owner: "lead/ui",
+            deps: [],
+            write_scopes: ["src/ui"],
+            revision: 3,
+          },
+          {
+            id: "verify",
+            subject: "目标(第2步/共4步): 独立验收",
+            description: "",
+            status: "completed",
+            owner: "lead/verify",
+            deps: [],
+            write_scopes: [],
+            revision: 3,
+          },
+          {
+            id: "rework",
+            subject: "继续第1步: 补齐契约",
+            description: "根据验收补齐缺失部分",
+            status: "in_progress",
+            owner: "lead/ui",
+            deps: [],
+            write_scopes: [],
+            revision: 2,
+          },
+        ];
+        renderTasks({ tasks: flatTasks, running: false });
+        const lanes = {
+          branches: activityPanes.tasks.querySelector(".task-tree-bar__branches")?.textContent,
+          fill: activityPanes.tasks.querySelector(".task-tree-bar__fill")?.style.width,
+          items: [...activityPanes.tasks.querySelectorAll(".task-lane")].map((lane) => ({
+            owner: lane.querySelector(".task-lane__name")?.textContent,
+            state: lane.dataset.state,
+            meta: lane.querySelector(".task-lane__meta")?.textContent,
+            steps: [...lane.querySelectorAll(".task-node")].map((node) => ({
+              step: node.querySelector(".task-card__step")?.textContent,
+              title: node.querySelector(".task-card__title")?.textContent,
+              status: node.querySelector(".panel-row__tag")?.textContent,
+            })),
+          })),
+        };
+        renderTasks(activityData);
         activityPanes.tasks.querySelector(".task-tree-bar__close").click();
         const deadline = Date.now() + 2500;
         while (
@@ -931,7 +2347,7 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           toast: [...document.querySelectorAll("#toasts .toast")].map((node) => node.textContent),
           rows: activityPanes.tasks.querySelectorAll(".task-node").length,
         };
-        return { closeCalls, groupLabels, scheduleNote, before, after };
+        return { closeCalls, groupLabels, scheduleNote, before, treeTip, lanes, after };
       } finally {
         window.fetch = originalFetch;
         if (activityPanel.open) activityPanel.close();
@@ -957,6 +2373,38 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
   );
   pushCheck(
     checks,
+    "依赖任务显示为目标根节点、子分支与进度条",
+    result.before.rootRole === "目标" &&
+      result.before.childRows === 1 &&
+      result.before.meterNow === "1" &&
+      result.before.meterMax === "2" &&
+      result.before.branches === "目标 1",
+    JSON.stringify(result.before),
+  );
+  pushCheck(
+    checks,
+    "任务树悬停使用自绘提示且无原生 title",
+    result.treeTip.hidden === false && result.treeTip.text === "任务一" && result.treeTip.native === 0,
+    JSON.stringify(result.treeTip),
+  );
+  pushCheck(
+    checks,
+    "无依赖任务按负责人分成并行演进分支",
+    result.lanes.branches === "分支 2" &&
+      result.lanes.fill === "67%" &&
+      result.lanes.items.length === 2 &&
+      result.lanes.items[0].owner === "lead/ui" &&
+      result.lanes.items[0].state === "active" &&
+      result.lanes.items[0].meta === "2 步 · 完成 1/2" &&
+      result.lanes.items[0].steps.map((item) => item.step).join(",") === "01,02" &&
+      result.lanes.items[0].steps[1].status === "进行中" &&
+      result.lanes.items[1].owner === "lead/verify" &&
+      result.lanes.items[1].state === "completed" &&
+      result.lanes.items[1].steps[0].status === "已完成",
+    JSON.stringify(result.lanes),
+  );
+  pushCheck(
+    checks,
     "完成任务树一次关闭整棵树",
     result.closeCalls.length === 1 &&
       JSON.stringify(result.closeCalls[0]) === "{}" &&
@@ -966,6 +2414,97 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
       result.after.toast.some((text) => text.includes("任务树已关闭")),
     JSON.stringify({ calls: result.closeCalls, after: result.after }),
   );
+}
+
+async function checkTaskTooltip(cdp, checks) {
+  const run = (expression) => evaluate(cdp, expression);
+  await run(`(() => {
+    const fetchReal = window.fetch;
+    window.__tipFetch = fetchReal;
+    window.__tipOverview = {
+      workspace: { name: "tao", path: "E:/tmp/tao" },
+      profile: "default",
+      running: false,
+      subagents: [],
+      schedule: [],
+      tasks: [
+        {
+          id: "tip-1",
+          subject: "悬停提示测试任务",
+          description: "这是一段用来触发自绘提示的任务说明。",
+          status: "in_progress",
+          owner: "lead/ui",
+          deps: [],
+          write_scopes: ["src/ui"],
+          revision: 2,
+        },
+      ],
+      updated_at: new Date().toISOString(),
+    };
+    window.fetch = (path, options) => {
+      if (path === "/api/overview") return Promise.resolve(Response.json(window.__tipOverview));
+      return fetchReal(path, options);
+    };
+    const showTipTask = () => {
+      activityData = normalizeActivity(window.__tipOverview);
+      activityError = "";
+      activityRendered = "";
+      selectActivityTab("tasks");
+      renderActivity();
+    };
+    showTipTask();
+    activityPanel.show();
+    return true;
+  })()`);
+  await sleep(250);
+  await run(`(() => {
+    activityData = normalizeActivity(window.__tipOverview);
+    activityError = "";
+    activityRendered = "";
+    renderActivity();
+    return true;
+  })()`);
+  const point = await run(`(() => {
+    const target = activityPanes.tasks.querySelector(".task-card__title");
+    const rect = target.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
+  await sleep(80);
+  const tip = await run(`(() => {
+    const tip = byId("tip");
+    const rect = tip.getBoundingClientRect();
+    const style = getComputedStyle(tip);
+    return {
+      hidden: tip.hidden,
+      text: tip.textContent,
+      parent: tip.parentElement?.tagName || "",
+      visible: !tip.hidden && style.display !== "none" && style.visibility !== "hidden" &&
+        rect.width > 0 && rect.height > 0,
+      inside: rect.left >= 0 && rect.top >= 0 &&
+        rect.right <= window.innerWidth + 1 && rect.bottom <= window.innerHeight + 1,
+      native: activityPanes.tasks.querySelectorAll("[title]").length,
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "任务树真实悬停立即显示视口内的自绘提示",
+    tip.visible && tip.inside && tip.text === "悬停提示测试任务" &&
+      tip.native === 0 && tip.parent === "BODY",
+    JSON.stringify(tip),
+  );
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 20, y: 20 });
+  await sleep(80);
+  const hidden = await run(`byId("tip").hidden`);
+  pushCheck(checks, "移开鼠标后任务树提示收起", hidden === true, String(hidden));
+  await run(`(() => {
+    window.fetch = window.__tipFetch;
+    delete window.__tipFetch;
+    delete window.__tipOverview;
+    hideTip();
+    if (activityPanel.open) activityPanel.close();
+    return true;
+  })()`);
 }
 
 async function main() {
@@ -982,6 +2521,17 @@ async function main() {
     pushCheck(checks, "页面由 tao 外壳提供", String(title).includes("tao"), String(title));
 
     await checkRenderer(cdp, checks);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 390, height: 640, deviceScaleFactor: 1, mobile: false,
+    });
+    await checkPickers(cdp, checks);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1400, height: 900, deviceScaleFactor: 1, mobile: false,
+    });
+    await checkChrome(cdp, checks);
+    await checkModeRail(cdp, checks);
+    await checkModelsConfig(cdp, checks);
+    await checkModelMenu(cdp, checks);
     await checkHistory(cdp, checks);
     await checkThinking(cdp, checks);
     await checkActivity(cdp, checks);
@@ -989,11 +2539,17 @@ async function main() {
     await checkBashTool(cdp, checks);
     await checkToolNames(cdp, checks);
     await checkTaskTreeAndScheduleScope(cdp, checks);
+    await checkTaskTooltip(cdp, checks);
     if (options.mutate) {
       await checkSessions(cdp, checks);
     } else {
-      checks.push({ name: "会话改名与删除", ok: true, detail: "未传 --mutate, 跳过" });
+      checks.push({ name: "会话改名与归档", ok: true, detail: "未传 --mutate, 跳过" });
     }
+    await checkProcess(cdp, checks);
+    await checkFolds(cdp, checks);
+    await checkImages(cdp, checks);
+    await checkInlineAgents(cdp, checks);
+    await checkMessageNav(cdp, checks);
     await checkLayout(cdp, checks);
   } finally {
     await page.dispose();

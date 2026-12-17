@@ -92,7 +92,7 @@ class OpenAIChatStream:
         yield from self._request(request, body)
 
     def _request(self, request: StreamRequest, body: bytes) -> Iterator[StreamChunk]:
-        # 密钥优先用请求里的, 没有则退回构造时解析好的值(显式传参或环境变量).
+        # 密钥优先用请求里的, 没有则退回构造时解析好的值(显式传参、模型配置或环境变量).
         api_key = request.api_key or self._api_key
         attempt = 0
         while True:
@@ -111,7 +111,7 @@ class OpenAIChatStream:
                 status = error.code
                 headers = _response_headers(error.headers)
                 self._notify(status, headers)
-                detail = _error_body(error)
+                detail = _error_body(error, api_key)
                 if attempt >= self._max_retries or not _retryable(status):
                     raise ProviderError(
                         f"{self._config.id} 返回 HTTP {status}: {detail}",
@@ -569,12 +569,15 @@ def _response_headers(headers: HeadersMessage | None) -> dict[str, str]:
     return {str(name).lower(): str(value) for name, value in headers.items()}
 
 
-def _error_body(error: HTTPError) -> str:
+def _error_body(error: HTTPError, api_key: str) -> str:
     try:
         raw = error.read()
     except OSError:
         return ""
-    return raw.decode("utf-8", "replace")[:400]
+    detail = raw.decode("utf-8", "replace")
+    if api_key:
+        detail = detail.replace(api_key, "[REDACTED]")
+    return detail[:400]
 
 
 def _retryable(status: int) -> bool:

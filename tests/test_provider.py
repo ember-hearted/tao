@@ -732,6 +732,15 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(sleeps, [])
         self.assertIn("120", str(caught.exception))
 
+    def test_http_error_redacts_echoed_key(self) -> None:
+        with fake_server(statuses=[401]) as server:
+            stream = stream_for(server, api_key="boom")
+            with self.assertRaises(ProviderError) as caught:
+                list(stream(request_for([UserMessage(content="你好", timestamp=1)])))
+        self.assertNotIn("boom", str(caught.exception))
+        self.assertNotIn("boom", caught.exception.body)
+        self.assertIn("[REDACTED]", caught.exception.body)
+
     def test_non_retryable_status_does_not_retry(self) -> None:
         sleeps: list[float] = []
         with fake_server(statuses=[400]) as server:
