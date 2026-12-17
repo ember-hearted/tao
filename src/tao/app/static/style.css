@@ -498,3 +498,113 @@ small {
     width: 100px;
   }
 }
+#quick-modes, #team, #workers {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+#quick-modes {
+  margin-bottom: 7px;
+  flex-wrap: wrap;
+}
+#quick-modes button {
+  padding: 3px 10px;
+  min-height: 32px;
+  font-size: 13px;
+  border-radius: 16px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+#quick-modes svg {
+  width: 16px;
+  height: 16px;
+}
+#quick-modes [aria-pressed=true], #back-to-root[aria-pressed=true], #workers [aria-pressed=true] {
+  background: var(--wash);
+  color: var(--leaf);
+  border-color: #a7c9b9;
+}
+#quick-modes [aria-pressed=true]:disabled {
+  opacity: 1;
+}
+#child-label {
+  color: var(--leaf);
+  font-size: 13px;
+  padding: 1px 6px;
+  font-weight: 500;
+}
+#team {
+  margin: 8px 0 0;
+  flex: none;
+}
+#back-to-root {
+  flex: none;
+  color: var(--leaf);
+  min-height: 44px;
+}
+#back-to-root[aria-pressed=true] svg {
+  display: none;
+}
+#workers {
+  overflow: auto;
+  flex: 1;
+  padding: 3px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+#workers button {
+  flex: 1 0 min(200px, 82%);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  border: 1px solid var(--line);
+  gap: 1px 8px;
+  padding: 6px 10px;
+  text-align: left;
+}
+#workers b, #workers small, #child-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#workers b {
+  font-weight: 550;
+}
+#workers small {
+  grid-column: 1/-1;
+  font-size: 12px;
+}
+#workers span {
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+#workers span::before {
+  content: '';
+  height: 7px;
+  width: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+#workers [data-status=running] span { color: #a44f20; }
+#workers [data-status=completed] span { color: var(--leaf); }
+#workers [data-status=failed] span { color: #ae3423; }
+#approvals:not(:empty) {
+  max-height: 26dvh;
+  overflow: auto;
+  background: white;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  margin-bottom: 8px;
+}
+#approvals pre {
+  max-height: 10dvh;
+  overflow: auto;
+}
+@media (max-width: 650px) {
+  #team { gap: 2px; }
+  #back-to-root { font-size: 13px; padding: 5px; }
+  #back-to-root svg { width:16px; }
+}

@@ -9,6 +9,15 @@
   </head>
   <body>
     <svg xmlns="http://www.w3.org/2000/svg" hidden aria-hidden="true">
+      <symbol id="branch" viewBox="0 0 24 24">
+        <rect x="9" y="3" width="6" height="5" rx="1.4"/>
+        <path d="M12 8v4m-7 4v-4h14v4"/>
+        <rect x="2" y="16" width="6" height="5" rx="1.4"/>
+        <rect x="16" y="16" width="6" height="5" rx="1.4"/>
+      </symbol>
+      <symbol id="return" viewBox="0 0 24 24">
+        <path d="M9 5l-6 6 6 6M3 11h12a6 6 0 0 1 6 6v2"/>
+      </symbol>
       <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18L18 6" /></symbol>
       <symbol id="pen" viewBox="0 0 24 24">
         <path
@@ -59,6 +68,12 @@
         aria-label="调整聊天区宽度"
         title="拖动调整宽度，双击恢复"
       ></div>
+      <section id="team" aria-label="子代理进度" hidden>
+        <button id="back-to-root" aria-label="返回主会话">
+          <svg><use href="#return" /></svg><span>主会话</span>
+        </button>
+        <div id="workers" aria-label="子代理会话"></div>
+      </section>
       <section id="welcome">
         <svg viewBox="0 0 160 104" aria-hidden="true">
           <circle cx="80" cy="52" r="46" stroke="none" fill="#e2ede5" />
@@ -70,7 +85,14 @@
         <div>输入消息或添加图片，开始与 Tao 对话</div>
       </section>
       <main aria-live="polite" aria-label="消息" hidden></main>
+      <section id="approvals" aria-label="运行审批" aria-live="polite"></section>
       <form id="composer">
+        <div id="quick-modes" data-slot="quick-modes" role="group" aria-label="快捷模式">
+          <button type="button" id="supervisor" data-mode="supervisor" aria-pressed="false" title="由主代理拆分需求、指挥子代理分阶段完成工作">
+            <svg><use href="#branch" /></svg>超级管理
+          </button>
+          <span id="child-label" hidden></span>
+        </div>
         <div id="attachments"></div>
         <textarea
           aria-label="消息"

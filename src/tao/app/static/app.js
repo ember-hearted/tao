@@ -129,18 +129,173 @@ input.onpaste = (event) => {
     attach(files).catch((e) => tip(e.message))
   }
 }
-function add(text, mine = false, list = []) {
-  $('welcome').hidden = true
-  main.hidden = false
+const views = new Map()
+const workers = new Map()
+let target = ''
+const quickModes = $('quick-modes')
+const modeButtons = () => [...quickModes.querySelectorAll('button[data-mode]')]
+const workerStates = { queued: '排队中', running: '进行中', completed: '已完成', failed: '失败', cancelled: '已取消' }
+
+function makeView(id) {
+  const pane = node('div')
+  pane.dataset.session = id
+  const view = { id, pane, text: '', images: [], top: null, revision: 0 }
+  views.set(id, view)
+  return view
+}
+let current = makeView(session)
+main.append(current.pane)
+
+function following(view) {
+  return current === view ? main.scrollHeight - main.scrollTop - main.clientHeight < 48 : view.top === null
+}
+function follow(view) {
+  view.top = null
+  if (current === view) main.scrollTop = main.scrollHeight
+}
+function syncComposer() {
+  const child = workers.get(current.id)
+  const watching = busy && target !== current.id
+  for (const button of modeButtons()) {
+    button.hidden = !!child
+    button.disabled = busy
+  }
+  $('child-label').hidden = !child
+  $('child-label').textContent = child ? '子代理 · ' + child.name : ''
+  input.readOnly = watching || (busy && !run)
+  input.placeholder = watching ? '运行期间仅可查看此会话' : child ? '向这个子代理发送消息' : '输入消息，按 Shift + Enter 换行'
+  $('send').disabled = input.readOnly
+  $('stop').title = $('stop').ariaLabel = '停止' + (workers.get(target)?.name || '主会话') + '的运行'
+  $('back-to-root').ariaPressed = String(!child)
+  for (const button of $('workers').children) button.ariaPressed = String(current.id === button.dataset.worker)
+}
+quickModes.onclick = (event) => {
+  const button = event.target.closest('button[data-mode]')
+  if (!button || busy) return
+  const enabled = button.ariaPressed !== 'true'
+  button.ariaPressed = String(enabled)
+  tip(enabled && button.title ? button.title : (enabled ? '已开启' : '已关闭') + button.textContent.trim())
+  input.focus()
+}
+
+function selectedModes(view) {
+  if (view.id !== session) return {}
+  return Object.fromEntries(modeButtons().map((b) => [b.dataset.mode, b.ariaPressed === 'true']))
+}
+
+function updateWorker(worker) {
+  const prev = workers.get(worker.id)
+  const view = views.get(worker.id) || makeView(worker.id)
+  workers.set(worker.id, worker)
+  if (!view.button) {
+    const b = view.button = node('button')
+    b.dataset.worker = worker.id
+    b.append(node('b'), node('span'), node('small'))
+    b.onclick = () => switchView(worker.id)
+    $('workers').append(b)
+    $('team').hidden = false
+  }
+  const b = view.button
+  const detail = worker.detail?.replace(/[a-zA-Z_]+/g, (key) => labels[key] || key)
+  const progress = ['阶段 ' + worker.step, worker.stage, detail].filter(Boolean).join(' · ')
+  b.dataset.status = worker.status
+  b.ariaPressed = String(view === current)
+  b.title = [worker.name, worker.task, progress].filter(Boolean).join('\n')
+  b.children[0].textContent = worker.name
+  b.children[1].textContent = workerStates[worker.status] || worker.status
+  b.children[2].textContent = progress
+  if (worker.id === target) return
+  // A tool or a new turn follows a persisted assistant message.
+  if (view.partial || prev?.step !== worker.step || prev?.turn !== worker.turn ||
+      ['completed', 'failed', 'cancelled'].includes(worker.status)) {
+    view.partial = null
+    if (current === view) loadWorker(view)
+  }
+}
+
+async function loadWorker(view) {
+  const revision = ++view.revision
+  try {
+    const data = await (await api('/sessions/' + encodeURIComponent(view.id) + '/overview')).json()
+    if (view.revision !== revision || target === view.id) return
+    const pinned = following(view)
+    const top = current === view ? main.scrollTop : view.top
+    view.pane.replaceChildren()
+    for (const m of data.messages) {
+      if (m.content || m.images?.length) view.pane.append(message(m.content, m.role === 'user', m.images))
+    }
+    if (view.partial) view.pane.append(view.partial)
+    if (current === view) main.scrollTop = pinned ? main.scrollHeight : top
+  } catch (err) {
+    if (current === view && view.revision === revision) tip(err.message)
+  }
+}
+function switchView(id) {
+  if (current.id === id || reading || (busy && !run)) return
+  current.text = input.value
+  current.images = images
+  current.top = following(current) ? null : main.scrollTop
+  current = views.get(id)
+  main.replaceChildren(current.pane)
+  input.value = current.text
+  images = current.images
+  showThumbs($('attachments'), images, true)
+  input.oninput()
+  syncComposer()
+  main.scrollTop = current.top ?? main.scrollHeight
+  if (id !== session && id !== target) loadWorker(current)
+}
+
+$('back-to-root').onclick = () => switchView(session)
+function workerDelta({id, delta}) {
+  const view = views.get(id)
+  if (!view || target === id || !delta) return
+  const pinned = following(view)
+  if (!view.partial) {
+    view.partial = node('p')
+    view.pane.append(view.partial)
+  }
+  view.partial.append(delta)
+  if (pinned) follow(view)
+}
+
+function routing(view) {
+  return { model_id: model?.id || null, ...(view.id === session ? {} : { parent_id: session }) }
+}
+
+async function compact() {
+  if (busy) return tip('请等当前运行结束后再压缩')
+  if (images.length) return tip('请先移除图片再压缩')
+  toggleBusy(true)
+  footer.textContent = '正在压缩上下文'
+  try {
+    const res = await api('/sessions/' + encodeURIComponent(current.id) + '/compact', routing(current))
+    const { changed, before, after } = await res.json()
+    clearDraft()
+    footer.textContent = changed ? `上下文已压缩 · 约 ${before} → ${after} tokens` : '上下文较短，暂不需要压缩'
+    tip(footer.textContent)
+  } catch (err) {
+    footer.textContent = '压缩失败'
+    throw err
+  } finally {
+    toggleBusy(false)
+  }
+}
+
+function message(text, mine, list = []) {
   const p = node('p', text, mine ? 'mine' : '')
   if (list.length) {
     const gallery = node('span', '', 'gallery')
     showThumbs(gallery, list)
     p.prepend(gallery)
   }
-  main.append(p)
-  main.scrollTop = main.scrollHeight
   return p
+}
+function add(view, text, mine = false, list = []) {
+  $('welcome').hidden = true
+  main.hidden = false
+  view.pane.append(message(text, mine, list))
+  follow(view)
 }
 
 const labels = {
@@ -153,7 +308,7 @@ const labels = {
   ls: '列出目录',
   load_skill: '加载技能',
   skill: '加载技能',
-  subagent: '启动子代理',
+  subagent: '分派子任务',
   task_create: '创建任务',
   task_list: '查看任务',
   im_send: '发送消息',
@@ -166,9 +321,13 @@ const labels = {
 }
 function approval(event) {
   const card = node('div', '', 'process')
+  const jobs = event.tool_name === 'subagent' && event.args.assignments
+  const description = Array.isArray(jobs)
+    ? jobs.map(({name, stage, task}) => name + ' · ' + stage + '\n' + task).join('\n\n')
+    : JSON.stringify(event.args, null, 2)
   card.append(
-    '请求批准 · ' + (labels[event.tool_name] || event.tool_name),
-    node('pre', JSON.stringify(event.args, null, 2)),
+    (event.worker_name ? event.worker_name + ' · ' : '') + '请求批准 · ' + (labels[event.tool_name] || event.tool_name),
+    node('pre', description),
   )
   const reply = (allow) =>
     action(async () => {
@@ -176,7 +335,8 @@ function approval(event) {
       controls.forEach((b) => (b.disabled = true))
       try {
         await api('/runs/' + run + '/approvals/' + encodeURIComponent(event.id), { allow })
-        card.replaceChildren(allow ? '已批准' : '已拒绝')
+        card.remove()
+        tip(allow ? '已批准' : '已拒绝')
       } catch (err) {
         controls.forEach((b) => (b.disabled = false))
         throw err
@@ -187,9 +347,9 @@ function approval(event) {
   allow.onclick = reply(true)
   deny.onclick = reply(false)
   card.append(deny, allow)
-  main.append(card)
+  $('approvals').append(card)
 }
-function renderer() {
+function renderer(view) {
   const calls = new Map()
   let text = '',
     thought = '',
@@ -200,7 +360,7 @@ function renderer() {
   function flush() {
     cancelAnimationFrame(frame)
     frame = null
-    const follow = main.scrollHeight - main.scrollTop - main.clientHeight < 48
+    const pinned = following(view)
     if (thought) {
       if (!thinking) {
         const details = node('details'),
@@ -209,7 +369,7 @@ function renderer() {
         summary.append('思考过程', preview, icon('down'))
         thinking = node('div')
         details.append(summary, thinking)
-        main.append(details)
+        view.pane.append(details)
       }
       thinking.append(thought)
       preview.textContent = (preview.textContent + thought).slice(-180).replace(/\s+/g, ' ')
@@ -219,14 +379,16 @@ function renderer() {
     if (text) {
       if (!answer) {
         answer = node('p')
-        main.append(answer)
+        view.pane.append(answer)
       }
       answer.append(text)
       text = ''
     }
-    if (follow) main.scrollTop = main.scrollHeight
+    if (pinned) follow(view)
   }
   function event(e) {
+    if (e.type === 'worker_status') return updateWorker(e.worker)
+    if (e.type === 'worker_delta') return workerDelta(e)
     if (e.type === 'message_update') {
       text += e.delta || ''
       thought += e.thinking_delta || ''
@@ -234,18 +396,18 @@ function renderer() {
       return
     }
     flush()
-    const follow = main.scrollHeight - main.scrollTop - main.clientHeight < 48
+    const pinned = following(view)
     if (e.type === 'agent_start') footer.textContent = '生成中'
     if (e.type === 'message_start' && e.role === 'assistant') answer = thinking = preview = null
     if (e.type === 'message_end' && e.message?.role === 'assistant') {
-      if (!answer && e.message.content) add(e.message.content)
-      if (e.message.images?.length) add('', false, e.message.images)
+      if (!answer && e.message.content) add(view, e.message.content)
+      if (e.message.images?.length) add(view, '', false, e.message.images)
     }
     if (e.type === 'tool_execution_start') {
       const label = labels[e.tool_name] || e.tool_name
       const row = node('div', label + ' · 执行中', 'process')
       calls.set(e.tool_call_id, { row, label })
-      main.append(row)
+      view.pane.append(row)
     }
     if (e.type === 'tool_execution_end') {
       const item = calls.get(e.tool_call_id)
@@ -256,12 +418,12 @@ function renderer() {
     if (e.type === 'approval_request') approval(e)
     if (e.type === 'agent_end')
       footer.textContent = { completed: '已完成', aborted: '已停止' }[e.status] || '生成失败'
-    if (follow) main.scrollTop = main.scrollHeight
+    if (pinned) follow(view)
   }
   return { event, flush }
 }
-async function stream() {
-  const render = renderer()
+async function stream(view) {
+  const render = renderer(view)
   let last = 0,
     failures = 0
   try {
@@ -303,7 +465,14 @@ function clearDraft() {
 $('reset').onclick = () => {
   if (reading) return
   session = crypto.randomUUID()
-  main.replaceChildren()
+  workers.clear()
+  views.clear()
+  current = makeView(session)
+  main.replaceChildren(current.pane)
+  $('team').hidden = true
+  $('workers').replaceChildren()
+  for (const button of modeButtons()) button.ariaPressed = 'false'
+  syncComposer()
   main.hidden = true
   $('welcome').hidden = false
   clearDraft()
@@ -323,6 +492,7 @@ input.onkeydown = (e) => {
 }
 function toggleBusy(active) {
   busy = active
+  syncComposer()
   for (const id of ['reset', 'config', 'attach']) $(id).disabled = active
   token.disabled = active
   $('stop').hidden = !run
@@ -332,32 +502,38 @@ composer.onsubmit = action(async () => {
   const text = input.value.trim()
   if (reading) return tip('正在读取图片')
   if (!text && !images.length) return
+  if (text === '/compact') return compact()
+  const view = current
   if (busy) {
-    if (!run || images.length) return
+    if (!run || target !== view.id || images.length) return
     await api('/runs/' + run + '/steer', { text })
-    add(text, true)
-    if (input.value.trim() === text) clearDraft()
+    add(view, text, true)
+    if (current === view && input.value.trim() === text) clearDraft()
     return
   }
+  target = view.id
+  view.revision++
   toggleBusy(true)
   try {
     footer.textContent = '正在连接'
-    input.readOnly = true
-    const res = await api('/sessions/' + session + '/runs', { text, images, model_id: model?.id || null })
+    const res = await api('/sessions/' + encodeURIComponent(view.id) + '/runs', {
+      text,
+      images,
+      ...routing(view),
+      ...selectedModes(view),
+    })
     run = (await res.json()).run
-    add(text, true, images)
+    add(view, text, true, images)
     clearDraft()
-    input.readOnly = false
     toggleBusy(true)
-    await stream()
+    await stream(view)
   } catch (err) {
     footer.textContent = '请求失败'
     throw err
   } finally {
-    input.readOnly = false
-    run = ''
+    run = target = ''
     toggleBusy(false)
-    main.querySelectorAll('.process button').forEach((b) => (b.disabled = true))
+    $('approvals').replaceChildren()
   }
 })
 
@@ -446,7 +622,7 @@ const items = $('items'),
   tabs = [...document.querySelectorAll('[data-tab]')]
 let overview
 async function loadOverview() {
-  overview = await (await api('/sessions/' + session + '/overview')).json()
+  overview = await (await api('/sessions/' + encodeURIComponent(current.id) + '/overview')).json()
 }
 function tasks(rows, parent = null, depth = 0) {
   for (const task of rows.filter((t) => (t.parent_id || null) === parent)) {
@@ -458,7 +634,7 @@ function tasks(rows, parent = null, depth = 0) {
       button.onclick = action(async () => {
         button.disabled = true
         try {
-          await api('/sessions/' + session + '/tasks/' + encodeURIComponent(task.id) + '/complete', {})
+          await api('/sessions/' + encodeURIComponent(current.id) + '/tasks/' + encodeURIComponent(task.id) + '/complete', {})
           await loadOverview()
           showTab('tasks')
           tip('已完成任务及其子任务')

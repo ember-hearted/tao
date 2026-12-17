@@ -21,6 +21,14 @@ uv run tao --provider anthropic --session notes
 
 省略提问进入 REPL，输入 /exit 退出。相同数据库下的同名会话复用上下文，默认数据库为 .tao/events.db。会话和工具结果保存为明文，避免在不受信任的目录运行。临时对话可加 --db :memory: 。
 
+## 压缩与超级管理
+
+在 Web 或终端单独输入 `/compact`，压缩当前会话的旧上下文，保留最近一轮和完整历史。返回压缩前后的估算 token 数。历史较短或摘要没有节省空间时跳过。默认在本地截取旧消息，启动时可加 `--llm-summary` 生成语义摘要。
+
+Web 输入框左上角的「超级管理」开关对当前主会话生效。使用支持工具调用的模型，按需批准分派。主代理只获得分派工具，同名子代理在后续阶段沿用原会话。点击顶部进度卡查看子会话，点击「主会话」返回。运行中可旁观其他会话，空闲时可直接追问或单独压缩子会话。两边的草稿互相独立。
+
+终端可以用 `uv run tao --supervisor --session review --files` 启动，进度输出到标准错误。默认每次派单都需要批准，显式指定 `--approval read-only` 时不能派单。echo 模型只回显消息，不会派单。
+
 ## 本地 Web 与流式接口
 
 ```sh
@@ -35,6 +43,8 @@ uv run tao --serve --provider echo
 | 请求 | 功能 |
 |---|---|
 | POST /sessions/{session}/runs | 提交 `{"text":"hello"}` 并获取 run ID，同会话运行中返回 409 |
+| POST /sessions/{session}/compact | 压缩当前会话，返回 changed、before、after |
+| GET /sessions/{session}/overview | 获取原始对话、任务和子代理进度 |
 | GET /runs/{run}/events | 获取原生 SSE 事件 |
 | GET /runs/{run}/events?format=ag-ui | AG-UI 的文本、工具和运行状态事件子集 |
 | POST /runs/{run}/steer | 提交追加指令，当前轮结束后处理 |

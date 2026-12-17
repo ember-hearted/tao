@@ -27,9 +27,17 @@
 | ask | 允许 | 每次确认，无确认入口则拒绝 |
 | allow | 允许 | 自动允许 |
 
-`Permissions.overrides` 供可信宿主按工具名配置。领域配置中的 approvals 只能进一步收紧。Web 逐次批准有 120 秒有效期，重复提交返回 409。任务板与子代理工具都按 exec 审批。模型没有删除工具，Web 的完成整树会保留历史。子代理使用独立的 Runtime 和会话，默认不继承工具。
+`Permissions.overrides` 供可信宿主按工具名配置。领域配置中的 approvals 只能进一步收紧。Web 逐次批准有 120 秒有效期，重复提交返回 409。任务板与子代理工具都按 exec 审批。模型没有删除工具，Web 的完成整树会保留历史。普通 `--team` 子代理使用独立的 Runtime 和会话，默认不继承工具。
 
 `--files` 按顺序启用 read、ls、find、grep，之后按配置添加 write、edit、bash、宿主、协作、领域和技能工具。搜索工具读取嵌套 .gitignore，拒绝跨工作区及符号链接，返回 items、count、truncated，默认分别限制 500、1000、100 条。搜索使用 POSIX 文件描述符。忽略规则只控制搜索，文件访问权限需独立配置。
+
+## 超级管理模式
+
+通过 `tao.runtime.Supervisor(factory(session), factory)` 装配主代理。工厂返回共享同一 SessionStore 的独立 Runtime，使用宿主授予的权限。主代理仅注册 `subagent`，每批接收 1 至 4 个 `{name, stage, task}`，独立任务并行，有依赖的任务分批执行。子代理由同一工厂创建，移除再次派单的能力。派单及子代理工具分别审批，同一主管下的写入与执行工具串行运行。
+
+同一主会话按去掉首尾空白的名称复用子会话。主会话内的 worker 事件保存阶段与结果状态，子会话独立保存消息。主代理收到派单结果，直接向子代理追问的对话只写入对应子会话。切换视图不会中断运行，停止主运行会取消本批执行。
+
+Web 提交运行时传 `{"text":"校验交付结果","supervisor":true}`。原生 SSE 的 `worker_status` 提供名称、阶段、状态和动作，`worker_delta` 按子会话 ID 路由文本，AG-UI 通过 CUSTOM 转发。对子会话发起运行或压缩需传 `parent_id`。共享主会话的运行互斥，冲突返回 409。Web 的 `[data-slot="quick-modes"]` 容纳快捷开关，添加带 `data-mode` 的按钮可复用状态和请求映射，后端需在 Prompt 中声明对应布尔字段。
 
 ## 提示与上下文
 
