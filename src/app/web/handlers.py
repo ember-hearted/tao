@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import io
 import threading
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Protocol, TypeVar
+from typing import Literal, Protocol, TypeVar, cast
 
 from agent.agents import AgentRegistryError
+from agent.extensions import QuickActionContext
 from agent.general import GeneralAgent
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
@@ -1224,7 +1226,32 @@ class WebApp:
             and self.runtime.management_available,
             "brief": isinstance(self.runtime, GeneralAgent) and self.runtime.brief,
             "brief_available": isinstance(self.runtime, GeneralAgent),
+            "quick_actions": self._quick_actions_payload(),
         }
+
+    def _quick_actions_payload(self) -> list[JsonValue]:
+        runtime = self.runtime
+        registry = runtime.extensions
+        if registry is None:
+            return []
+        rows: list[JsonValue] = []
+        for action in registry.quick_actions().values():
+            active = (
+                runtime.quick_action_active(action.id)
+                if isinstance(runtime, GeneralAgent) and action.kind == "switch"
+                else False
+            )
+            rows.append(
+                {
+                    "id": action.id,
+                    "label": action.label,
+                    "description": action.description,
+                    "icon": action.icon,
+                    "kind": action.kind,
+                    "active": active,
+                }
+            )
+        return rows
 
     def update_settings(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._update_settings(payload))
@@ -1323,6 +1350,103 @@ class WebApp:
         if level is not None:
             self.runtime.set_thinking_level(level)
         return self.settings()
+
+    # ---- 快捷动作 ----
+
+    def run_quick_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        """执行一个扩展注册的快捷动作, 返回前端效果与更新后的设置."""
+        return self._submit(self._run_quick_action(payload))
+
+    async def _run_quick_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if self._running:
+            raise WebRequestError(409, "运行中不能使用快捷动作; 等这一轮结束再试")
+        if set(payload) - {"id", "enabled"}:
+            raise WebRequestError(400, "快捷动作只接受 id 与可选的 enabled")
+        raw_id = payload.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise WebRequestError(400, "id 必须是非空字符串")
+        action_id = raw_id.strip()
+        runtime = self.runtime
+        registry = runtime.extensions
+        action = None if registry is None else registry.quick_actions().get(action_id)
+        if action is None or registry is None:
+            raise WebRequestError(404, f"未知快捷动作: {action_id}")
+        assert registry is not None
+        general = runtime if isinstance(runtime, GeneralAgent) else None
+        raw_enabled = payload.get("enabled")
+        target = False
+        if action.kind == "switch":
+            if general is None:
+                raise WebRequestError(400, "当前代理不支持快捷开关")
+            if raw_enabled is None:
+                target = not general.quick_action_active(action.id)
+            elif isinstance(raw_enabled, bool):
+                target = raw_enabled
+            else:
+                raise WebRequestError(400, "enabled 必须是布尔值")
+        elif raw_enabled is not None:
+            raise WebRequestError(400, "只有 switch 快捷动作接受 enabled")
+        sends: list[str] = []
+        ctx: QuickActionContext | None = None
+
+        async def run_command(name: str, args: str) -> str | None:
+            command = registry.commands().get(name)
+            if command is None:
+                raise ValueError(f"未知命令: {name}")
+            outcome = command.handler(args)
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            return outcome if isinstance(outcome, str) else None
+
+        async def set_model(provider: str, model: str) -> None:
+            target_provider, target_model = provider.strip(), model.strip()
+            if not target_provider or not target_model:
+                raise ValueError("provider 与 model 必须是非空字符串")
+            stream = self._model_stream(target_provider, target_model)
+            if stream is not None:
+                runtime.set_model(target_provider, target_model)
+                runtime.set_stream(stream)
+                self.provider, self.model = target_provider, target_model
+                if ctx is not None:
+                    ctx.provider, ctx.model = target_provider, target_model
+
+        def send_message(text: str) -> None:
+            normalized = text.strip()
+            if not normalized:
+                raise ValueError("send_message 文本不能为空")
+            sends.append(normalized)
+
+        ctx = QuickActionContext(
+            id=action.id,
+            active=target,
+            cwd=self.cwd,
+            session_id=runtime.session_id,
+            provider=self.provider,
+            model=self.model,
+            run_command=run_command,
+            set_model=set_model,
+            send_message=send_message,
+        )
+        output: str | None = None
+        if action.handler is not None:
+            try:
+                raw_result: object = cast(object, action.handler(ctx))
+                if inspect.isawaitable(raw_result):
+                    raw_result = await raw_result
+            except WebRequestError:
+                raise
+            except Exception as error:
+                raise WebRequestError(400, f"快捷动作 {action.id} 失败: {error}") from error
+            if raw_result is not None and not isinstance(raw_result, str):
+                raise WebRequestError(400, f"快捷动作 {action.id} 返回值必须是字符串或 None")
+            output = raw_result
+        if action.kind == "switch":
+            assert general is not None
+            try:
+                general.set_quick_action_active(action.id, target)
+            except (ValueError, SessionError) as error:
+                raise WebRequestError(400, str(error)) from error
+        return {"ok": True, "output": output, "send": list(sends), "settings": self.settings()}
 
     def _model_stream(self, provider: str, model: str) -> StreamFn | None:
         """先用工厂造新流, 成功才动 Runtime; 失败保留当前模型与流."""

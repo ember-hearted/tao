@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import TextIO
 
 from agent.ask_user import Interaction
 from agent.general import ConfirmTool, GeneralAgent, StreamFor
@@ -64,13 +65,32 @@ def resolve_agent_skills(
     return resolve_skills(profile.skills, cwd=cwd)
 
 
+def global_extensions_dir() -> Path:
+    """用户级扩展目录; 每次调用时取当前用户目录."""
+    return Path.home() / ".tao" / "extensions"
+
+
 def merge_extension_dirs(cli_extensions: Sequence[str], profile: AgentProfile) -> tuple[str, ...]:
-    """命令行扩展目录在前, profile 自带的在后, 按字符串去重."""
+    """命令行扩展目录在前, profile 自带的在后, 最后是存在的 ~/.tao/extensions, 按字符串去重."""
     merged: list[str] = []
     for item in (*cli_extensions, *(str(path) for path in profile.extensions)):
         if item not in merged:
             merged.append(item)
+    global_dir = global_extensions_dir()
+    global_path = str(global_dir)
+    if global_dir.is_dir() and global_path not in merged:
+        merged.append(global_path)
     return tuple(merged)
+
+
+def write_extension_errors(agent: GeneralAgent, err: TextIO) -> None:
+    """把扩展加载失败逐条写到 err; 没有扩展注册表时什么也不写."""
+    registry = agent.extensions
+    if registry is None:
+        return
+    for error in registry.errors:
+        err.write(f"[extension] {error.path}: {error.error}\n")
+    err.flush()
 
 
 def build_general_agent(
@@ -116,7 +136,9 @@ def build_general_agent(
 
 __all__ = (
     "build_general_agent",
+    "global_extensions_dir",
     "merge_extension_dirs",
     "resolve_agent_skills",
     "resolve_profile",
+    "write_extension_errors",
 )

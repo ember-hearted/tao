@@ -107,7 +107,12 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
             "print 与 serve 没有确认通道, ask 会拒绝调用"
         ),
     )
-    parser.add_argument("--extension", action="append", default=[], help="扩展目录, 可重复")
+    parser.add_argument(
+        "--extension",
+        action="append",
+        default=[],
+        help="扩展目录, 可重复; 缺省自动加载 ~/.tao/extensions",
+    )
     parser.add_argument("--skills", action="append", default=[], help="技能目录, 可重复")
 
 

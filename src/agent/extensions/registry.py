@@ -36,7 +36,14 @@ from agent.loop import (
 from ai.message import JsonValue, Message
 from ai.tool import AbortHandle, Tool, ToolResult
 
-from .types import ExtensionError, HookHandler, HookName, RegisteredCommand, RegisteredSection
+from .types import (
+    ExtensionError,
+    HookHandler,
+    HookName,
+    QuickAction,
+    RegisteredCommand,
+    RegisteredSection,
+)
 
 
 class ExtensionDraft:
@@ -46,6 +53,7 @@ class ExtensionDraft:
         self._tools: dict[str, Tool] = {}
         self._commands: dict[str, RegisteredCommand] = {}
         self._sections: dict[str, RegisteredSection] = {}
+        self._quick_actions: dict[str, QuickAction] = {}
         self._messages: list[str] = []
         self._to_llm: list[ToLlmHook] = []
         self._transform_context: list[TransformContextHook] = []
@@ -72,6 +80,12 @@ class ExtensionDraft:
         if section.complete and any(current.complete for current in self._sections.values()):
             raise ValueError(f"提示段只能有一个 complete: {section.name}")
         self._sections[section.name] = section
+
+    def register_quick_action(self, action: QuickAction) -> None:
+        """登记一个快捷动作. 同一个扩展内 id 重复报错."""
+        if action.id in self._quick_actions:
+            raise ValueError(f"快捷动作 id 重复: {action.id}")
+        self._quick_actions[action.id] = action
 
     def send_message(self, text: str) -> None:
         self._messages.append(text)
@@ -143,6 +157,7 @@ class ExtensionRegistry:
         self._tools: dict[str, Tool] = {}
         self._commands: dict[str, RegisteredCommand] = {}
         self._sections: dict[str, RegisteredSection] = {}
+        self._quick_actions: dict[str, QuickAction] = {}
         self._to_llm: list[ToLlmHook] = []
         self._transform_context: list[TransformContextHook] = []
         self._before_tool_call: list[BeforeToolCallHook] = []
@@ -162,6 +177,9 @@ class ExtensionRegistry:
         for name in draft._commands:
             if name in self._commands:
                 raise ValueError(f"命令名重复: {name}")
+        for name in draft._quick_actions:
+            if name in self._quick_actions:
+                raise ValueError(f"快捷动作 id 重复: {name}")
         merged_sections = {**self._sections, **draft._sections}
         completes = [name for name, section in merged_sections.items() if section.complete]
         if len(completes) > 1:
@@ -169,6 +187,7 @@ class ExtensionRegistry:
         self._tools.update(draft._tools)
         self._commands.update(draft._commands)
         self._sections.update(draft._sections)
+        self._quick_actions.update(draft._quick_actions)
         self.messages.extend(draft._messages)
         self._to_llm.extend(draft._to_llm)
         self._transform_context.extend(draft._transform_context)
@@ -189,6 +208,10 @@ class ExtensionRegistry:
     def sections(self) -> dict[str, RegisteredSection]:
         """交给 Runtime 合入提示的段表."""
         return dict(self._sections)
+
+    def quick_actions(self) -> dict[str, QuickAction]:
+        """交给外壳的快捷动作表, 按加载与注册顺序."""
+        return dict(self._quick_actions)
 
     def loop_hooks(self) -> dict[str, Callable[..., object]]:
         """合成后的钩子. 没有注册者的名字不出现, 调用方保持默认行为."""

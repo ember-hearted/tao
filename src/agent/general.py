@@ -77,6 +77,7 @@ type StreamFor = Callable[[str, str], StreamFn]
 
 _MANAGEMENT = "tao.management"
 _BRIEF = "tao.brief"
+_QUICK_PREFIX = "tao.quick."
 _LEAD_PROMPT = """超管模式。你是主代理, 负责与用户对齐需求、纵向拆分、派单和验收。
 先确认目标、约束和验收标准。关键条件不清楚时先问用户, 不要派单。明确时直接推进。
 按独立可验证的用户成果纵向切片, 不按前端、后端、测试横切。每项写清上下文、写入边界、验收和返回证据。
@@ -297,6 +298,22 @@ class GeneralAgent(Runtime):
                 ),
                 False,
             )
+        self._quick_active: dict[str, bool] = {}
+        for action_id, action in registry.quick_actions().items() if registry is not None else ():
+            if action.kind != "switch":
+                continue
+            active = False
+            if session is not None:
+                active = next(
+                    (
+                        entry.data is True
+                        for entry in reversed(session.branch())
+                        if isinstance(entry, CustomEntry)
+                        and entry.custom_kind == _QUICK_PREFIX + action_id
+                    ),
+                    False,
+                )
+            self._quick_active[action_id] = active
 
         if profile.subagents and session is not None:
             manager.restore_descriptors()
@@ -342,6 +359,34 @@ class GeneralAgent(Runtime):
     def brief(self) -> bool:
         return self._brief
 
+    def quick_action_active(self, action_id: str) -> bool:
+        """快捷开关在当前会话是否开启. 按钮或未知 id 返回 False."""
+        return self._quick_active.get(action_id, False)
+
+    def set_quick_action_active(self, action_id: str, enabled: bool) -> None:
+        """切换会话级快捷开关, 并把状态写进会话自定义条目."""
+        if self.is_streaming:
+            raise ValueError("请等待当前任务结束再切换快捷开关")
+        registry = self.extensions
+        action = None if registry is None else registry.quick_actions().get(action_id)
+        if action is None or action.kind != "switch":
+            raise ValueError(f"快捷动作不是开关: {action_id}")
+        if enabled == self.quick_action_active(action_id):
+            return
+        self._ensure_session_prompt()
+        self._require_session().append_custom(_QUICK_PREFIX + action_id, enabled)
+        self._quick_active[action_id] = enabled
+
+    def _active_quick_prompts(self) -> list[str]:
+        registry = self.extensions
+        if registry is None:
+            return []
+        return [
+            action.prompt
+            for action_id, action in registry.quick_actions().items()
+            if action.kind == "switch" and action.prompt and self.quick_action_active(action_id)
+        ]
+
     def set_model(self, provider: str, model: str) -> None:
         super().set_model(provider, model)
         self._subagent_manager.set_model(provider, model)
@@ -373,9 +418,10 @@ class GeneralAgent(Runtime):
     ) -> RequestUpdate | None:
         lead = self.management
         brief = self._brief
+        quick_prompts = self._active_quick_prompts()
         ask = self._ask_user
         interactive = ask is not None and ask.interaction.enabled
-        if not (lead or brief or interactive):
+        if not (lead or brief or quick_prompts or interactive):
             return None
         prompts: list[str] = []
         tools: dict[str, Tool] | None = None
@@ -403,6 +449,7 @@ class GeneralAgent(Runtime):
             }
         if brief:
             prompts.append(_BRIEF_PROMPT)
+        prompts.extend(quick_prompts)
         # 仅修改本次请求快照, 避免退出后残留模式指令或旧工具声明。
         messages = [m for m in request.messages if not isinstance(m, SystemMessage)]
         system = SystemMessage(

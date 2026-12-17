@@ -19,3 +19,6 @@ def _isolate_user_models_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("TAO_MODELS_FILE", str(path))
     monkeypatch.setattr("app.settings.settings_file", lambda: tmp_path / "settings.json")
     monkeypatch.setattr("agent.session.sessions_dir", lambda: tmp_path / ".tao" / "sessions")
+    monkeypatch.setattr(
+        "app.agents.global_extensions_dir", lambda: tmp_path / ".tao" / "extensions"
+    )

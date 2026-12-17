@@ -25,7 +25,12 @@ from ai.providers.config import ProviderError
 from ai.providers.registry import create_stream
 from ai.stream import StreamFn
 
-from .agents import build_general_agent, resolve_agent_skills, resolve_profile
+from .agents import (
+    build_general_agent,
+    resolve_agent_skills,
+    resolve_profile,
+    write_extension_errors,
+)
 from .credentials import credentials_env
 from .host import AgentHost
 
@@ -164,6 +169,7 @@ async def run_print(
         schedule=host.schedule,
         im=host.im,
     )
+    write_extension_errors(runtime, err)
 
     thinking = _ThinkingLine(err)
     try:

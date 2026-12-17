@@ -29,7 +29,7 @@ from ai.providers.registry import create_stream
 from ai.stream import StreamChunk, StreamFn, StreamRequest
 from workspace.tools.read import MAX_IMAGE_BYTES
 
-from ..agents import resolve_agent_skills, resolve_profile
+from ..agents import resolve_agent_skills, resolve_profile, write_extension_errors
 from ..credentials import credentials_env
 from ..host import AgentHost
 from ..repl import StreamFactory, _build_runtime, _session_path
@@ -233,6 +233,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             ):
                 raise WebRequestError(403, "审批模式只能通过同源 JSON 请求修改")
             return self.app.update_settings(payload)
+        if path == "/api/quick-actions":
+            return self.app.run_quick_action(payload)
         if path == "/api/models":
             return self.app.update_models(payload)
         if path == "/api/tasks/close":
@@ -398,6 +400,7 @@ def run_web(
         resolved_skills=skills,
         default_thinking="high",
     )
+    write_extension_errors(runtime, err)
     fallback_stream = stream
 
     def build_session(target: SessionSwitch) -> Runtime:

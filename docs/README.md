@@ -24,6 +24,7 @@
 - [adr/0000-template.md](adr/0000-template.md) 决策记录模板
 - [plan.md](plan.md) 能力索引
 - [providers.md](providers.md) 模型配置
+- [extensions.md](extensions.md) 扩展开发手册
 - [internals/ask-user.md](internals/ask-user.md) 内置 `ask_user` 与单次审批
 - [internals/out-of-scope.md](internals/out-of-scope.md) 明确不做的事
 - 仓库入口是 README.md 与 AGENTS.md

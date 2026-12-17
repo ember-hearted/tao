@@ -1,12 +1,13 @@
 """扩展宿主的公共类型. 只定义形状, 不依赖加载器与注册表实现.
 
-一个扩展是一个模块, 模块里有一个 activate(api) 函数. api 给出四件事:
-注册工具, 挂循环钩子, 注册命令, 发消息. 钩子名与循环的七个钩子一一对应,
-处理器的签名直接复用 agent.loop 的钩子别名, 免得另造一套形状.
+一个扩展是一个模块, 模块里有一个 activate(api) 函数. api 给出注册工具,
+挂循环钩子, 注册命令, 注册快捷动作与发消息几件事. 钩子名与循环的七个钩子
+一一对应, 处理器的签名直接复用 agent.loop 的钩子别名, 免得另造一套形状.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol, overload
@@ -48,6 +49,15 @@ type HookHandler = (
 type CommandResult = str | None
 type CommandHandler = Callable[[str], CommandResult | Awaitable[CommandResult]]
 
+# 快捷动作的样式. button 点击触发一次, switch 是按会话保存状态的开关.
+type QuickActionKind = Literal["button", "switch"]
+type QuickActionResult = str | None
+type QuickActionHandler = Callable[
+    ["QuickActionContext"],
+    QuickActionResult | Awaitable[QuickActionResult],
+]
+_QUICK_ACTION_ID = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+
 # 扩展模块的 activate 函数形状. 返回值被忽略, 允许 None.
 type ActivateFunction = Callable[["ExtensionAPI"], object]
 
@@ -74,6 +84,83 @@ class RegisteredSection:
     complete: bool = False
 
 
+class QuickActionContext:
+    """一次快捷动作调用看到的上下文与宿主控制面.
+
+    宿主在调用处理器前构造它. run_command / set_model / send_message 由
+    当前外壳实现; 独立构造或外壳不提供对应能力时方法抛 RuntimeError.
+    """
+
+    def __init__(
+        self,
+        *,
+        id: str,
+        active: bool,
+        cwd: str,
+        session_id: str | None,
+        provider: str,
+        model: str,
+        run_command: Callable[[str, str], Awaitable[str | None]] | None = None,
+        set_model: Callable[[str, str], Awaitable[None]] | None = None,
+        send_message: Callable[[str], None] | None = None,
+    ) -> None:
+        self.id = id
+        self.active = active
+        self.cwd = cwd
+        self.session_id = session_id
+        self.provider = provider
+        self.model = model
+        self._run_command = run_command
+        self._set_model = set_model
+        self._send_message = send_message
+
+    async def run_command(self, name: str, args: str = "") -> str | None:
+        """调用一条已注册的扩展命令, 返回命令输出文本."""
+        if self._run_command is None:
+            raise RuntimeError("当前外壳不支持快捷动作调用命令")
+        return await self._run_command(name, args)
+
+    async def set_model(self, provider: str, model: str) -> None:
+        """切换当前会话的供应商与模型."""
+        if self._set_model is None:
+            raise RuntimeError("当前外壳不支持快捷动作切换模型")
+        await self._set_model(provider, model)
+
+    def send_message(self, text: str) -> None:
+        """把一条用户消息排到本次动作之后发送."""
+        if self._send_message is None:
+            raise RuntimeError("当前外壳不支持快捷动作发送消息")
+        self._send_message(text)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class QuickAction:
+    """扩展注册在输入框上方快捷槽里的一项.
+
+    kind="button" 是点击触发一次的按钮; kind="switch" 是会话级开关, 状态按
+    会话保存, 开启时非空的 prompt 会追加到主代理系统提示. handler 在点击或
+    切换时调用, 返回文本作为输出显示.
+    """
+
+    id: str
+    label: str
+    description: str = ""
+    icon: str | None = None
+    kind: QuickActionKind = "button"
+    prompt: str = ""
+    handler: QuickActionHandler | None = None
+
+    def __post_init__(self) -> None:
+        if _QUICK_ACTION_ID.fullmatch(self.id) is None:
+            raise ValueError("快捷动作 id 只能由小写字母、数字、- 和 _ 组成, 且以小写字母开头")
+        if not self.label.strip():
+            raise ValueError("快捷动作 label 不能为空")
+        if self.kind not in ("button", "switch"):
+            raise ValueError(f"未知快捷动作类型: {self.kind!r}")
+        if self.prompt and self.kind != "switch":
+            raise ValueError("只有 switch 快捷动作可以设置 prompt")
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ExtensionError:
     """一个加载失败的扩展. 记录路径与原因, 不中断其它扩展."""
@@ -94,6 +181,8 @@ class ExtensionAPI(Protocol):
     def register_command(self, command: RegisteredCommand) -> None: ...
 
     def register_section(self, section: RegisteredSection) -> None: ...
+
+    def register_quick_action(self, action: QuickAction) -> None: ...
 
     def send_message(self, text: str) -> None: ...
 
@@ -134,6 +223,11 @@ __all__ = (
     "ExtensionError",
     "HookHandler",
     "HookName",
+    "QuickAction",
+    "QuickActionContext",
+    "QuickActionHandler",
+    "QuickActionKind",
+    "QuickActionResult",
     "RegisteredCommand",
     "RegisteredSection",
 )
