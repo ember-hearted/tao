@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tao · 本地会话</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:780px;padding:0 18px;height:100dvh;display:flex;flex-direction:column;background:#f8f8f4;color:#232923;font:16px/1.75 system-ui}
+header,footer,form{display:flex;gap:10px;align-items:center}
+header{padding:18px 0;border-bottom:1px solid #ddd}
+b{font:italic bold 32px Georgia;margin-right:auto}
+input,textarea,button{font:inherit;color:inherit;border:1px solid #daddd7;border-radius:12px;background:white;padding:7px 12px;min-width:0}
+button{cursor:pointer;white-space:nowrap}
+input{width:42%}
+button[type=submit]{background:#195445;color:white}
+main{flex:1;overflow:auto;padding:12px 0}
+p{white-space:pre-wrap;overflow-wrap:anywhere}
+.mine{background:#e5efe8;border-radius:16px;padding:10px 15px;width:fit-content;max-width:88%;margin-left:auto}
+form{align-items:flex-end}
+textarea{resize:vertical;flex:1}
+footer{font-size:13px;color:#59675a;min-height:44px}
+</style>
+<header><b>Tao</b><input type="password" placeholder="TAO_TOKEN" aria-label="访问令牌" autocomplete="off"><button id="reset">新会话</button></header>
+<main aria-live="polite"></main>
+<form><textarea required placeholder="输入消息，运行中可追加指令" rows="2"></textarea><button type="button" hidden id="stop">停止</button><button type="submit">发送</button></form>
+<footer role="status">本地会话</footer>
+<script type="module">
+const el=s=>document.querySelector(s)
+const main=el('main'), form=el('form'), input=el('textarea'), status=el('footer')
+let session=crypto.randomUUID(), run='', busy=false
+function add(text,mine=false){
+ const p=document.createElement('p')
+ p.textContent=text
+ if(mine)p.className='mine'
+ main.append(p)
+ main.scrollTop=main.scrollHeight
+ return p
+}
+async function request(path,data){
+ const res=await fetch(path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+el('input').value,'Content-Type':'application/json'},body:JSON.stringify(data)})
+ if(!res.ok)throw Error(res.status===401?'请检查访问令牌':'请求失败 '+res.status)
+ return res
+}
+el('#reset').onclick=()=>{session=crypto.randomUUID();main.replaceChildren();status.textContent='新会话'}
+el('#stop').onclick=()=>request('/runs/'+run+'/abort',{}).catch(e=>status.textContent=e.message)
+input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();form.requestSubmit()}}
+form.onsubmit=async e=>{
+ e.preventDefault()
+ const text=input.value.trim()
+ if(!text)return
+ if(busy){
+  if(!run)return
+  try{await request('/runs/'+run+'/steer',{text});add(text,true);input.value=''}catch(err){status.textContent=err.message}
+  return
+ }
+ busy=true
+ el('#reset').disabled=true
+ try{
+  status.textContent='正在连接'
+  run=(await (await request('/sessions/'+session+'/runs',{text})).json()).run
+  add(text,true)
+  input.value=''
+  el('#stop').hidden=false
+  el('[type=submit]').textContent='追加'
+  let p, buffer=''
+  const response=await request('/runs/'+run+'/events?format=ag-ui')
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())){
+   buffer+=chunk
+   let end
+   while((end=buffer.indexOf('\n\n'))>=0){
+    const line=buffer.slice(0,end).split('\n').find(x=>x.startsWith('data: '))
+    buffer=buffer.slice(end+2)
+    if(!line)continue
+    const event=JSON.parse(line.slice(6))
+    if(event.type==='RUN_STARTED')status.textContent='生成中'
+    if(event.type==='TEXT_MESSAGE_START')p=add('')
+    if(event.type==='TEXT_MESSAGE_CONTENT'){
+     const follow=main.scrollHeight-main.scrollTop-main.clientHeight<48
+     p.append(event.delta)
+     if(follow)main.scrollTop=main.scrollHeight
+    }
+    if(event.type==='RUN_FINISHED')status.textContent='已完成'
+    if(event.type==='RUN_ERROR')status.textContent=event.message==='aborted'?'已停止':'生成失败'
+   }
+  }
+ }catch(err){status.textContent=err.message}
+ finally{run='';busy=false;el('#reset').disabled=false;el('#stop').hidden=true;el('[type=submit]').textContent='发送'}
+}
+</script>
+</html>
