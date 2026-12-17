@@ -13,6 +13,7 @@ from ..runtime.budget import Metered
 from ..runtime.context import summarizer
 from ..runtime.permissions import MODES
 from ..runtime.store import Store
+from ..runtime.supervisor import Supervisor
 from .relay import RedisRelay
 
 
@@ -24,6 +25,9 @@ async def terminal(agent, prompt):
     async def emit(kind, **data):
         if kind == "message_update":
             print(data["delta"], end="", flush=True)
+        if kind == "worker_status":
+            w = data["worker"]
+            print(f"[{w['name']} · {w['stage']}] {w['detail']}", file=sys.stderr)
         if kind == "tool_execution_start":
             print("Calling", data["tool_name"], file=sys.stderr)
 
@@ -34,7 +38,20 @@ async def terminal(agent, prompt):
             return
         if text == "/exit":
             return
-        if text:
+        if text.strip() == "/compact":
+            try:
+                result = await agent.compact()
+                if result["changed"]:
+                    print(
+                        f"已压缩历史，预计从 {result['before']} 降至 {result['after']} tokens"
+                    )
+                else:
+                    print("暂无可压缩的历史")
+            except Exception:
+                if prompt:
+                    raise SystemExit("压缩失败，已保留原消息") from None
+                print("压缩失败，已保留原消息", file=sys.stderr)
+        elif text:
             await agent.run(text, emit)
             print()
         if prompt:
@@ -61,9 +78,14 @@ def main():
     parser.add_argument("--approval", choices=MODES)
     parser.add_argument("--models-file")
     parser.add_argument("--team", action="store_true")
+    parser.add_argument(
+        "--supervisor", action="store_true", help="在终端以超级管理模式启动"
+    )
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--force-system-prompt")
     args = parser.parse_args()
+    if args.serve and args.supervisor:
+        parser.error("Web 端请在输入框上方切换超级管理模式")
     if args.serve and (args.files or args.write or args.shell):
         parser.error("local tools are CLI only")
     try:
@@ -78,13 +100,16 @@ def main():
     host = Host(args.db) if args.host else None
     ledger = sqlite3.connect(args.db) if args.budget is not None else None
 
+    prompt_lock = asyncio.Lock()
+
     async def confirm(tool, values):
         if args.serve or not sys.stdin.isatty():
             return False
-        return (
-            await asyncio.to_thread(input, f"Allow {tool.name} {values!a}? [y/N] ")
-            == "y"
-        )
+        async with prompt_lock:
+            return (
+                await asyncio.to_thread(input, f"Allow {tool.name} {values!a}? [y/N] ")
+                == "y"
+            )
 
     def factory(session, config=default):
         if config is None:
@@ -106,7 +131,14 @@ def main():
         if ledger is not None:
             provider = Metered(provider, ledger, "local", args.budget)
         mode = args.approval or (
-            "ask" if args.write or args.shell or args.team or host else "read-only"
+            "ask"
+            if args.write
+            or args.shell
+            or args.team
+            or args.serve
+            or args.supervisor
+            or host
+            else "read-only"
         )
         return GeneralAgent(
             provider,
@@ -152,7 +184,10 @@ def main():
                 port=8787,
             )
         else:
-            asyncio.run(terminal(factory(args.session), args.prompt))
+            agent = factory(args.session)
+            if args.supervisor:
+                agent = Supervisor(agent, factory)
+            asyncio.run(terminal(agent, args.prompt))
     finally:
         store.close()
         if ledger is not None:

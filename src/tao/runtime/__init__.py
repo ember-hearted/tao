@@ -5,10 +5,12 @@ from .profile import AgentProfile
 from .runtime import Runtime
 from .skills import Extension
 from .store import PostgresStore, Replace, SessionStore, Store
+from .supervisor import Supervisor
 
 __all__ = [
     "GeneralAgent",
     "Runtime",
+    "Supervisor",
     "AgentProfile",
     "Permissions",
     "Extension",
