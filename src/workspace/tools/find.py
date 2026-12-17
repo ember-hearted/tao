@@ -35,6 +35,7 @@ from ai.tool import (
     make_result,
 )
 
+from .file_io import run_file_operation
 from .ignore import WalkAborted, compile_glob, iter_files
 from .paths import resolve_to_cwd
 from .truncate import DEFAULT_MAX_BYTES, MAX_LINES_UNLIMITED, format_size, truncate_head
@@ -80,6 +81,7 @@ class FindTool:
     """按 glob 模式找文件, 只看文件不列目录."""
 
     name = "find"
+    timeout_seconds = 30.0
     label = "find"
     description = (
         "按 glob 模式找文件. 含 / 的模式相对搜索目录匹配整条相对路径, "
@@ -132,7 +134,9 @@ class FindTool:
         context: ToolContext,
         on_update: ToolUpdate | None = None,
     ) -> ToolResult:
-        del tool_call_id, on_update
+        return await run_file_operation(self._find, params, context)
+
+    def _find(self, params: dict[str, JsonValue], context: ToolContext) -> ToolResult:
         raw_pattern = params.get("pattern")
         if not isinstance(raw_pattern, str) or not raw_pattern:
             return _error("pattern 必须是非空字符串")

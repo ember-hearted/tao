@@ -171,6 +171,15 @@ class PrintModeTest(unittest.TestCase):
         self.assertIn("[tool] write ok\n", err)
         self.assertIn("[tool] edit ok\n", err)
 
+    def test_default_ask_cannot_write_without_confirmation(self) -> None:
+        target = self.root / "blocked.txt"
+        call = ToolCall(id="write1", name="write", arguments={"path": str(target), "content": "x"})
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="ok")]
+        )
+        self.run_print(self.options(), stream)
+        self.assertFalse(target.exists())
+
     def test_default_ask_registers_all_seven_tools(self) -> None:
         stream = FauxStream([FauxStep(text="ok")])
         code, _, _ = self.run_print(self.options(), stream)

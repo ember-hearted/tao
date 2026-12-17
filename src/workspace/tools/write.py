@@ -1,6 +1,6 @@
 """write 工具. 行为移植自 pi 的 tools/write.ts.
 
-文件不存在就创建, 存在就整体覆盖; 父目录自动创建; 不备份, 不保留 mode.
+文件不存在就创建, 存在就整体覆盖; 父目录自动创建; 同目录原子替换, 保留已有文件的权限位.
 成功文本回显调用方给的 path 原值, 与 pi 一致.
 """
 
@@ -22,6 +22,7 @@ from ai.tool import (
 )
 
 from . import file_lock
+from .file_io import atomic_write, run_file_operation
 from .paths import resolve_to_cwd
 
 
@@ -29,6 +30,7 @@ class WriteTool:
     """把内容整体写进一个文件."""
 
     name = "write"
+    timeout_seconds = 30.0
     label = "write"
     description = (
         "写文件. 文件不存在就创建, 存在就整体覆盖, 父目录自动创建. "
@@ -69,7 +71,9 @@ class WriteTool:
         context: ToolContext,
         on_update: ToolUpdate | None = None,
     ) -> ToolResult:
-        del tool_call_id, on_update
+        return await run_file_operation(self._write, params, context)
+
+    def _write(self, params: dict[str, JsonValue], context: ToolContext) -> ToolResult:
         raw_path = params.get("path")
         content = params.get("content")
         if not isinstance(raw_path, str) or not raw_path:
@@ -81,13 +85,13 @@ class WriteTool:
         if getattr(signal, "aborted", False):
             raise RuntimeError("Operation aborted")
         started = time.monotonic()
-        target = Path(absolute)
+        target = Path(absolute).resolve()
         data = content.encode("utf-8")
-        with file_lock.lock_path(absolute):
+        with file_lock.lock_path(str(target)):
             if getattr(signal, "aborted", False):
                 raise RuntimeError("Operation aborted")
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
+            atomic_write(target, data, signal)
         duration_ms = int((time.monotonic() - started) * 1000)
         return make_result(
             f"Successfully wrote to {raw_path}",

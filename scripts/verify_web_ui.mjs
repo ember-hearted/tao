@@ -3,10 +3,11 @@
  * tao Web 外壳的端到端行为校验. 用 Edge/Chrome 的 headless 模式跑真实页面,
  * 不引依赖: 原生 WebSocket 连 CDP, 在页面上下文里调用前端函数与点击 DOM.
  *
- * 校验三件事:
+ * 主要检查:
  *   1. markdown 渲染: 粗体包代码不再漏 **, 软换行并成一段.
  *   2. 思考块: 正文开始输出时自动收起, 消息结束时也收起; 用户手动开过则不收.
  *   3. 会话行: hover 出重命名/删除按钮, 改名与删除真的落到 /api/sessions.
+ *   4. 设置和模型配置: 鼠标与键盘只能展开页面内的选项列表.
  *
  * 跑法:
  *   node scripts/verify_web_ui.mjs --url http://127.0.0.1:8000 [--mutate]
@@ -50,6 +51,69 @@ async function checkRenderer(cdp, checks) {
     const actual = await evaluate(cdp, `window.LearnMarkdown.render(${JSON.stringify(input)})`);
     pushCheck(checks, name, actual === expected, actual);
   }
+}
+
+async function checkPickers(cdp, checks) {
+  const run = (expression) => evaluate(cdp, expression);
+  async function click(selector) {
+    const point = await run(`(() => {
+      const el = document.querySelector(${JSON.stringify(selector)});
+      el.scrollIntoView({ block: "nearest" });
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await cdp.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+    }
+  }
+  async function key(key) {
+    for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key });
+  }
+  await run("openSettings()");
+  for (const id of ["provider", "model", "thinking", "sse-format", "models-provider"]) {
+    if (id === "models-provider") await run("settingsPanel.close(); openModelsPanel()");
+    await click("#" + id);
+    const ok = await run(`(() => {
+      const button = byId("${id}");
+      const list = byId(button.getAttribute("aria-controls"));
+      const row = byId(button.getAttribute("aria-activedescendant"));
+      return !document.querySelector("select, datalist, input[list]") &&
+        button.getAttribute("aria-expanded") === "true" && list?.role === "listbox" &&
+        list.offsetHeight > 0 && list.contains(row) && row.ariaSelected === "true";
+    })()`);
+    pushCheck(checks, id + " 展开页面内列表", ok);
+    if (id === "provider") {
+      await key("Escape");
+      await run(`settingsProviders = [
+        { id: "a", models: [{ id: "model-a" }] },
+        { id: "b", models: [{ id: "model-b" }] },
+      ]; renderSettingsSelections("a", "model-a")`);
+      await click("#provider");
+      await key("ArrowDown");
+      await key("Escape");
+      pushCheck(checks, "取消选择不改变模型", await run(
+        'settingsPanel.open && providerEl.value === "a" && modelEl.value === "model-a"',
+      ));
+      await click("#provider");
+      await click('#provider-options [role="option"]:last-child');
+      pushCheck(checks, "供应商切换联动模型", await run(
+        'providerEl.value === "b" && modelEl.value === "model-b"',
+      ));
+    } else if (id === "thinking") {
+      await key("End");
+      await key("Enter");
+      pushCheck(checks, "键盘确认思考档位", await run('thinkingEl.value === "high"'));
+      await click("#thinking");
+      await click('#thinking-options [role="option"]');
+      pushCheck(checks, "点击恢复未指定档位", await run('thinkingEl.value === ""'));
+    } else {
+      await key("Escape");
+      pushCheck(checks, id + " Esc 只收起列表", await run(
+        `byId("${id}").ariaExpanded === "false" && byId("${id}").closest("dialog").open`,
+      ));
+    }
+  }
+  await run("modelsPanel.close()");
 }
 
 async function checkHistory(cdp, checks) {
@@ -321,10 +385,11 @@ async function checkThinking(cdp, checks) {
     })()`,
   );
   pushCheck(checks, "增量先入队再平滑放出", queued.queued > 0 && queued.shown < 200, JSON.stringify(queued));
-  await sleep(400);
-  const drained = await evaluate(
+  const drained = await waitUntil(
     cdp,
-    `chatEl.lastElementChild.querySelector(".text").textContent.length`,
+    `current.stream?.queue.length === 0 && chatEl.lastElementChild.querySelector(".text").textContent.length`,
+    2000,
+    "流式队列放完",
   );
   pushCheck(checks, "队列会在一段时间内放完", drained === 200, String(drained));
 
@@ -357,7 +422,7 @@ async function checkThinking(cdp, checks) {
 async function checkSessions(cdp, checks) {
   await evaluate(
     cdp,
-    `fetch("/api/sessions/new", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })`,
+    `postJson("/api/sessions/new", {}).then(afterSwitch)`,
   );
   await waitUntil(
     cdp,
@@ -365,6 +430,16 @@ async function checkSessions(cdp, checks) {
     8000,
     "新会话出现在侧栏",
   );
+  // 只在新建的临时会话验证切换，不修改用户的旧会话。
+  await waitUntil(cdp, 'modeAvailable && !modeSwitch.disabled', 3000, "管理模式可用");
+  await evaluate(cdp, 'modeSwitch.click()');
+  await waitUntil(cdp, 'modeSwitch.ariaChecked === "true" && !modeSaving', 3000, "启用管理模式");
+  pushCheck(checks, "管理模式显示子代理入口", await evaluate(cdp,
+    '!modeTeam.hidden && modeTeam.offsetWidth > 0 && !inputEl.disabled',
+  ));
+  await evaluate(cdp, 'modeSwitch.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }))');
+  await waitUntil(cdp, 'modeSwitch.ariaChecked === "false" && !modeSaving', 3000, "退出管理模式");
+  pushCheck(checks, "退出后隐藏管理入口", await evaluate(cdp, 'modeTeam.hidden'));
   const row = await evaluate(
     cdp,
     `(() => {
@@ -481,7 +556,9 @@ async function checkLayout(cdp, checks) {
     deviceScaleFactor: 1,
     mobile: false,
   });
-  await evaluate(cdp, `window.dispatchEvent(new Event("resize"))`);
+  // 删掉临时会话后聊天列可能为空；.thread:empty 不参与布局。
+  await evaluate(cdp, `if (!chatEl.childElementCount) chatEl.append(document.createElement("p"));
+    window.dispatchEvent(new Event("resize"))`);
   await sleep(300);
   const state = await evaluate(
     cdp,
@@ -982,6 +1059,13 @@ async function main() {
     pushCheck(checks, "页面由 tao 外壳提供", String(title).includes("tao"), String(title));
 
     await checkRenderer(cdp, checks);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 390, height: 640, deviceScaleFactor: 1, mobile: false,
+    });
+    await checkPickers(cdp, checks);
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1400, height: 900, deviceScaleFactor: 1, mobile: false,
+    });
     await checkHistory(cdp, checks);
     await checkThinking(cdp, checks);
     await checkActivity(cdp, checks);

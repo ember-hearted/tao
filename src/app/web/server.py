@@ -3,7 +3,7 @@
 路由只认识端点与参数, 业务在 WebApp (handlers), SSE 流在 sse 模块, 线协议在
 formats 模块. 本模块不碰 Runtime, 也不直接写 SSE 帧.
 
-run_web 是 serve 子命令的装配入口: 取凭据与流, 建 Runtime 与 WebApp, 起服务并
+run_web 是 serve 子命令的装配入口: 建 Runtime 与 WebApp, 在模型请求时才取凭据, 起服务并
 阻塞到 Ctrl+C. __main__ 的行为与拆分前一致 (`python -m app.main serve`).
 """
 
@@ -15,7 +15,7 @@ import contextlib
 import json
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,14 +24,15 @@ from urllib.parse import parse_qs, urlsplit
 
 from agent.runtime import Runtime
 from ai.message import ImageContent, JsonValue
-from ai.providers.config import ProviderError
-from ai.stream import StreamFn
+from ai.providers.config import ProviderError, find_model, find_provider
+from ai.providers.registry import create_stream
+from ai.stream import StreamChunk, StreamFn, StreamRequest
 from workspace.tools.read import MAX_IMAGE_BYTES
 
 from ..agents import resolve_agent_skills, resolve_profile
 from ..credentials import credentials_env
 from ..host import AgentHost
-from ..repl import StreamFactory, _build_runtime, _create_stream_factory, _session_path
+from ..repl import StreamFactory, _build_runtime, _session_path
 from .handlers import HOST, ServeOptions, SessionSwitch, WebApp, WebRequestError
 from .sse import dispatch
 
@@ -145,6 +146,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/history":
             self._send_json(200, self.app.history(_first(query, "path")))
             return
+        if path == "/api/subagents/history":
+            self._send_json(200, self.app.child_history(_first(query, "name")))
+            return
         if path == "/api/commands":
             commands: list[JsonValue] = [entry.to_dict() for entry in self.app.commands()]
             self._send_json(200, {"commands": commands})
@@ -169,9 +173,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         dispatch(self, self.app, wire_format, self._since(query))
 
     def _since(self, query: dict[str, list[str]]) -> int:
-        raw = _first(query, "since")
-        if raw is None:
-            raw = self.headers.get("Last-Event-ID")
+        raw = self.headers.get("Last-Event-ID") or _first(query, "since")
         if raw is None or raw == "":
             return 0
         try:
@@ -305,6 +307,22 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def _web_stream_factory(env: Mapping[str, str] | None, timeout: float) -> StreamFactory:
+    """先校验模型名, 每次实际请求再读取最新配置和密钥."""
+
+    def factory(provider: str, model: str) -> StreamFn:
+        find_model(find_provider(provider), model)
+
+        def stream(request: StreamRequest) -> Iterator[StreamChunk]:
+            source = env if env is not None else credentials_env(required=False)
+            adapter = create_stream(provider=provider, model=model, env=source, timeout=timeout)
+            return adapter(request)
+
+        return stream
+
+    return factory
+
+
 def run_web(
     options: ServeOptions,
     *,
@@ -313,17 +331,10 @@ def run_web(
     out: TextIO = sys.stdout,
     err: TextIO = sys.stderr,
 ) -> int:
-    """起一个 Web 外壳并阻塞到 Ctrl+C. 返回 0; 参数或凭据问题 2, 端口起不来 1."""
+    """起一个 Web 外壳并阻塞到 Ctrl+C. 返回 0; 模型配置错误 2, 端口起不来 1."""
     factory: StreamFactory | None = None
     if stream is None:
-        if env is None:
-            try:
-                env = credentials_env()
-            except SystemExit as error:
-                err.write(f"{error}\n")
-                err.flush()
-                return 2
-        factory = _create_stream_factory(env, options.timeout)
+        factory = _web_stream_factory(env, options.timeout)
         try:
             stream = factory(options.provider, options.model)
         except ProviderError as error:
@@ -334,6 +345,7 @@ def run_web(
     profile = resolve_profile(settings.agent, options.cwd)
     skills = resolve_agent_skills(profile, settings.skills, cwd=options.cwd)
     host = AgentHost(
+        session_backend=settings.session_backend,
         profile=profile,
         provider=settings.provider,
         model=settings.model,
@@ -356,6 +368,7 @@ def run_web(
         im=host.im,
         profile=profile,
         resolved_skills=skills,
+        default_thinking="high",
     )
     fallback_stream = stream
 
@@ -385,9 +398,11 @@ def run_web(
         model=options.model,
         stream_factory=factory,
         format_name=options.format_name,
+        relay=options.relay,
         cwd=options.cwd,
         session_path=session_path,
         session_builder=build_session,
+        session_backend=settings.session_backend,
         services=host if factory is not None and host.can_start else None,
     )
     try:

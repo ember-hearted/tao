@@ -1,35 +1,20 @@
 """线协议: 把循环事件翻成前端协议的事件, 并按名字登记翻译器与帧格式.
 
-本模块只放具体协议. tao/v1 把十种循环事件映射成固定的线事件名; 未来的 AG-UI
-适配只需在这里新增一个 WireFormat 并登记, 循环与 HTTP 层不改.
-
-id 由 ai.sse 的 EventBuffer 在发布时分配, 翻译器不决定顺序.
+每条连接独立把同一组中继事件编码为 tao/v1 或 AG-UI.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from ai.event import (
-    AgentEnd,
-    AgentEvent,
-    AgentStart,
-    MessageEnd,
-    MessageStart,
-    MessageUpdate,
-    ToolExecutionEnd,
-    ToolExecutionStart,
-    ToolExecutionUpdate,
-    TurnEnd,
-    TurnStart,
-)
-from ai.message import JsonValue, Message, TextContent, ToolResultMessage
+from ai.message import JsonValue
+from ai.relay import TaoTranslator as TaoTranslator
 from ai.sse import EventTranslator, SseFormatter, SseJsonFormatter, WireEvent
-from ai.tool import ToolResult
 
 # 默认线协议名. 服务端不传 ?format= 时用它.
-DEFAULT_FORMAT = "tao/v1"
+DEFAULT_FORMAT = "ag-ui"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -39,100 +24,90 @@ class WireFormat:
     name: str
     translator: EventTranslator
     formatter: SseFormatter
+    encode_event: Callable[[WireEvent], bytes] | None = None
+
+    def frame(self, event: WireEvent) -> bytes:
+        assert event.id is not None
+        if self.encode_event is not None:
+            return self.encode_event(event)
+        return self.formatter.frame(event.id, event.type, event.data)
 
 
-def _result_text(result: ToolResult) -> str:
-    """工具结果的纯文本部分. 图片与非文本块不进状态行."""
-    return "".join(block.text for block in result.content if isinstance(block, TextContent))
+class AgUiFormatter:
+    format_name = "ag-ui"
 
+    def frames(self, event: WireEvent) -> bytes:
+        assert event.id is not None
+        items = self._events(event)
+        result = bytearray()
+        for i, data in enumerate(items):
+            # 一个源事件拆成多帧时, 最后一帧才提交断点.
+            if i == len(items) - 1:
+                result.extend(f"id: {event.id}\n".encode())
+            payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+            result.extend(f"event: {data['type']}\ndata: {payload}\n\n".encode())
+        return bytes(result)
 
-def _message_start(message: Message) -> WireEvent:
-    """消息开始的负载: 所有消息带 role, 工具结果多带调用 id 与工具名."""
-    data: dict[str, JsonValue] = {"role": message.role}
-    if isinstance(message, ToolResultMessage):
-        data["tool_call_id"] = message.tool_call_id
-        data["tool_name"] = message.tool_name
-    return WireEvent(type="message_start", data=data)
-
-
-class TaoTranslator:
-    """tao/v1 的翻译器. 事件名固定为十种循环事件的语义名.
-
-    message_update 同时带 delta 与 thinking 两个键, 每次只有一个是非空文本,
-    前端因此不用猜这次增量属于哪一类. 工具事件用 tool_start/tool_update/
-    tool_end, 一轮收尾用 turn_end.
-    """
-
-    format_name = DEFAULT_FORMAT
-
-    def translate(self, event: AgentEvent) -> WireEvent:
-        match event:
-            case AgentStart():
-                return WireEvent(type="agent_start", data={})
-            case TurnStart():
-                return WireEvent(type="turn_start", data={"turn": event.turn})
-            case MessageStart():
-                return _message_start(event.message)
-            case MessageUpdate():
-                return WireEvent(
-                    type="message_update",
-                    data={"delta": event.delta, "thinking": event.thinking_delta or ""},
-                )
-            case MessageEnd():
-                return WireEvent(
-                    type="message_end",
-                    data={"role": event.message.role, "message": event.message.to_dict()},
-                )
-            case ToolExecutionStart():
-                return WireEvent(
-                    type="tool_start",
-                    data={
-                        "id": event.tool_call_id,
-                        "name": event.tool_name,
-                        "args": event.args,
+    def _events(self, event: WireEvent) -> list[dict[str, JsonValue]]:
+        d = event.data
+        mid = event.message_id
+        call = d.get("id")
+        match event.type:
+            case "agent_start" | "agent_end":
+                kind = "RUN_STARTED" if event.type == "agent_start" else "RUN_FINISHED"
+                return [{"type": kind, "threadId": event.thread_id, "runId": event.run_id}]
+            case "run_error":
+                return [{"type": "RUN_ERROR", "message": d.get("message")}]
+            case "turn_start" | "turn_end":
+                kind = "STEP_STARTED" if event.type == "turn_start" else "STEP_FINISHED"
+                return [{"type": kind, "stepName": f"turn-{d['turn']}"}]
+            case "message_start" if d.get("role") == "assistant":
+                return [{"type": "TEXT_MESSAGE_START", "messageId": mid, "role": "assistant"}]
+            case "message_update" if d.get("delta"):
+                return [{"type": "TEXT_MESSAGE_CONTENT", "messageId": mid, "delta": d["delta"]}]
+            case "message_end" if d.get("role") == "assistant":
+                return [{"type": "TEXT_MESSAGE_END", "messageId": mid}]
+            case "tool_start":
+                return [
+                    {"type": "TOOL_CALL_START", "toolCallId": call, "toolCallName": d["name"]},
+                    {
+                        "type": "TOOL_CALL_ARGS",
+                        "toolCallId": call,
+                        "delta": json.dumps(d["args"], ensure_ascii=False),
                     },
-                )
-            case ToolExecutionUpdate():
-                return WireEvent(
-                    type="tool_update",
-                    data={
-                        "id": event.tool_call_id,
-                        "name": event.tool_name,
-                        "text": _result_text(event.partial_result),
-                    },
-                )
-            case ToolExecutionEnd():
-                return WireEvent(
-                    type="tool_end",
-                    data={
-                        "id": event.tool_call_id,
-                        "name": event.tool_name,
-                        "status": "error" if event.result.is_error else "ok",
-                        "text": _result_text(event.result),
-                    },
-                )
-            case TurnEnd():
-                return WireEvent(
-                    type="turn_end",
-                    data={
-                        "turn": event.turn,
-                        "stop_reason": event.message.stop_reason,
-                        "error": event.message.error_message,
-                    },
-                )
-            case AgentEnd():
-                return WireEvent(type="agent_end", data={"message_count": len(event.messages)})
+                    {"type": "TOOL_CALL_END", "toolCallId": call},
+                ]
+            case "tool_end":
+                return [
+                    {
+                        "type": "TOOL_CALL_RESULT",
+                        "toolCallId": call,
+                        "messageId": f"{event.run_id}-{call}",
+                        "role": "tool",
+                        "content": d["text"],
+                    }
+                ]
+            case _:
+                return [{"type": "CUSTOM", "name": event.type, "value": d}]
 
 
 def _tao_format() -> WireFormat:
-    return WireFormat(name=DEFAULT_FORMAT, translator=TaoTranslator(), formatter=SseJsonFormatter())
+    return WireFormat(name="tao/v1", translator=TaoTranslator(), formatter=SseJsonFormatter())
 
 
-_FORMATS: dict[str, Callable[[], WireFormat]] = {DEFAULT_FORMAT: _tao_format}
+_FORMATS: dict[str, Callable[[], WireFormat]] = {
+    "tao/v1": _tao_format,
+    "ag-ui": lambda: WireFormat(
+        name="ag-ui",
+        translator=TaoTranslator(),
+        formatter=SseJsonFormatter(),
+        encode_event=AgUiFormatter().frames,
+    ),
+}
 
 
 def register_format(name: str, factory: Callable[[], WireFormat]) -> None:
-    """按名字登记一套线协议. 同名覆盖先登记的; 供未来的 AG-UI 适配接进来."""
+    """按名字登记一套线协议. 同名覆盖先登记的."""
     _FORMATS[name] = factory
 
 

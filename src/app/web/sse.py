@@ -38,7 +38,7 @@ def dispatch(
             pending = events.events_since(cursor)
             for event in pending:
                 assert event.id is not None, "缓冲里的事件都有 id"
-                handler.wfile.write(wire_format.formatter.frame(event.id, event.type, event.data))
+                handler.wfile.write(wire_format.frame(event))
                 cursor = event.id
             if pending:
                 handler.wfile.flush()

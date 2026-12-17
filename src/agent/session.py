@@ -23,7 +23,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 from ai.message import (
     AssistantContent,
@@ -439,13 +439,10 @@ def _edited_message(message: Message, edit: ContextEditEntry | None) -> Message 
         raise SessionError(f"context_edit 目标 {edit.target_id} 内容替换失败: {error}") from error
 
 
-def _recover_events(path: Path) -> tuple[list[Event], list[str], int | None]:
+def _recover_events(lines: list[str]) -> tuple[list[Event], list[str], int | None]:
     """宽松读文件: 遇到第一条坏行就停止, 保留此前的事件前缀并报行号。"""
     events: list[Event] = []
     repairs: list[str] = []
-    if not path.exists():
-        return events, repairs, None
-    lines = path.read_text(encoding="utf-8").splitlines()
     header: SessionHeader | None = None
     version = 1
     header_at = ""
@@ -592,11 +589,91 @@ def _unclosed_compaction(events: list[Event]) -> bool:
     return open_transaction
 
 
+type SessionFile = tuple[float, str, Path, int]
+
+
+def sessions_dir() -> Path:
+    return Path.home() / ".tao" / "sessions"
+
+
+class SessionBackend(Protocol):
+    """路径是会话的逻辑标识. 后端负责原子建头、分配序号和追加."""
+
+    directory: Path
+
+    def lines(self, path: Path) -> list[str]: ...
+    def ensure_header(self, path: Path, header: SessionHeader) -> SessionHeader: ...
+    def append(self, path: Path, event: Event) -> Event: ...
+    def install(self, path: Path, header: SessionHeader, events: list[Event]) -> None: ...
+    def files(self) -> list[SessionFile]: ...
+    def exists(self, path: Path) -> bool: ...
+    def touch(self, path: Path) -> None: ...
+    def rename(self, source: Path, target: Path) -> None: ...
+    def delete(self, path: Path) -> None: ...
+
+
+class JsonlBackend:
+    def __init__(self, directory: Path | None = None) -> None:
+        self.directory = (directory or sessions_dir()).expanduser().resolve()
+
+    def lines(self, path: Path) -> list[str]:
+        with _lock_for(path):
+            if not path.exists():
+                return []
+            return path.read_text(encoding="utf-8").splitlines()
+
+    def ensure_header(self, path: Path, header: SessionHeader) -> SessionHeader:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _lock_for(path):
+            existing = _read_header_line(path)
+            if existing is not None:
+                return existing
+            _append_locked(path, header.to_dict())
+            return header
+
+    def append(self, path: Path, event: Event) -> Event:
+        return _append_event_payload(path, event)
+
+    def install(self, path: Path, header: SessionHeader, events: list[Event]) -> None:
+        _write_lines(path, [header.to_dict(), *[event.to_dict() for event in events]])
+        _remember_seq(path, len(events))
+
+    def files(self) -> list[SessionFile]:
+        files: list[SessionFile] = []
+        for path in self.directory.glob("*.jsonl"):
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+                stat = path.stat()
+            except OSError:
+                continue
+            files.append((stat.st_mtime, path.name, path, stat.st_size))
+        return files
+
+    def exists(self, path: Path) -> bool:
+        return path.is_file()
+
+    def touch(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+
+    def rename(self, source: Path, target: Path) -> None:
+        source.rename(target)
+
+    def delete(self, path: Path) -> None:
+        path.unlink(missing_ok=True)
+
+
 class SessionStore:
     """一个会话文件。追加写, 当前叶子决定下一次追加挂在哪里。"""
 
-    def __init__(self, path: str | Path, *, cwd: str) -> None:
-        self.path = Path(path)
+    def __init__(
+        self, path: str | Path | None = None, *, cwd: str, backend: SessionBackend | None = None
+    ) -> None:
+        self.backend = backend if backend is not None else JsonlBackend()
+        self.path = (
+            Path(path) if path is not None else self.backend.directory / f"{_new_id()}.jsonl"
+        )
         self.cwd = cwd
         self._entries: list[SessionEntry] | None = None
         self._events: list[Event] | None = None
@@ -615,8 +692,7 @@ class SessionStore:
         version = 1
         header_at = ""
         previous_id: str | None = None
-        if self.path.exists():
-            lines = self.path.read_text(encoding="utf-8").splitlines()
+        if lines := self.backend.lines(self.path):
             for index, line in enumerate(lines, start=1):
                 if not line.strip():
                     continue
@@ -641,7 +717,8 @@ class SessionStore:
                     entries.append(migrated_entry)
                     previous_id = migrated_entry.id
                 events.append(event)
-                _remember_seq(self.path, event.seq)
+                if isinstance(self.backend, JsonlBackend):
+                    _remember_seq(self.path, event.seq)
         self._header = header
         self._events = events
         self._entries = entries
@@ -669,7 +746,7 @@ class SessionStore:
         返回可恢复前缀、修复清单、坏行行号与未闭合压缩标记; 不写盘, 不改
         本实例已加载的状态。调用方决定是否用前缀重建会话。
         """
-        events, repairs, bad_line = _recover_events(self.path)
+        events, repairs, bad_line = _recover_events(self.backend.lines(self.path))
         busy = _unclosed_compaction(events)
         if busy:
             repairs.append("检测到未闭合的 compaction/start, 恢复视图标记 busy")
@@ -710,15 +787,8 @@ class SessionStore:
     def _ensure_header(self) -> None:
         if self._header is not None:
             return
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with _lock_for(self.path):
-            disk_header = _read_header_line(self.path)
-            if disk_header is not None:
-                self._header = disk_header
-                return
-            header = SessionHeader(id=secrets.token_hex(8), at=_now_iso(), cwd=self.cwd)
-            _append_locked(self.path, header.to_dict())
-            self._header = header
+        header = SessionHeader(id=secrets.token_hex(8), at=_now_iso(), cwd=self.cwd)
+        self._header = self.backend.ensure_header(self.path, header)
 
     def _record_event(self, event: Event) -> None:
         assert self._events is not None and self._entries is not None
@@ -740,7 +810,7 @@ class SessionStore:
                 parent_id=self._leaf if event.parent_id is None else event.parent_id,
                 at=_now_iso() if event.at == "" else event.at,
             )
-            stored = _append_event_payload(self.path, prepared)
+            stored = self.backend.append(self.path, prepared)
             self._record_event(stored)
             return stored
 
@@ -750,7 +820,7 @@ class SessionStore:
             self._load()
             self._ensure_header()
             prepared = replace(entry, id=self._fresh_id(), parent_id=self._leaf, at=_now_iso())
-            stored = _append_event_payload(self.path, prepared.to_event())
+            stored = self.backend.append(self.path, prepared.to_event())
             self._record_event(stored)
             return prepared
 
@@ -1034,6 +1104,12 @@ class SessionStore:
             node.children.sort(key=lambda child: child.entry.at)
         return roots
 
+    def child_path(self) -> Path:
+        directory = self.path.parent / "children"
+        if directory.is_symlink():
+            raise SessionError("子会话目录不能是符号链接")
+        return directory / f"{secrets.token_hex(12)}.jsonl"
+
     def _new_session_path(self, tag: str) -> Path:
         suffix = self.path.suffix or ".jsonl"
         return self.path.with_name(f"{self.path.stem}.{tag}-{_new_id()}{suffix}")
@@ -1044,16 +1120,19 @@ class SessionStore:
         self._leaf = entries[-1].id if entries else None
         events = [entry.to_event(seq=seq) for seq, entry in enumerate(entries, start=1)]
         self._events = events
-        _write_lines(self.path, [header.to_dict(), *[event.to_dict() for event in events]])
-        _remember_seq(self.path, len(events))
+        self.backend.install(self.path, header, events)
 
-    def fork(self, target_id: str) -> SessionStore:
+    def fork(self, target_id: str, *, parent_session: SessionStore | None = None) -> SessionStore:
         """从 target_id 派生一个新会话文件: 相同的历史前缀, 新叶子是 target_id。"""
         self._load()
         if self.get_entry(target_id) is None:
             raise SessionError(f"没有这条条目: {target_id}")
         chain = self.branch(target_id)
-        store = SessionStore(self._new_session_path("fork"), cwd=self.cwd)
+        store = SessionStore(
+            parent_session.child_path() if parent_session else self._new_session_path("fork"),
+            cwd=self.cwd,
+            backend=self.backend,
+        )
         header = SessionHeader(id=secrets.token_hex(8), at=_now_iso(), cwd=self.cwd)
         store._install(header, chain)
         return store
@@ -1066,4 +1145,14 @@ class SessionStore:
         return self.fork(leaf)
 
 
-__all__ = ("ContextView", "SessionError", "SessionRecovery", "SessionStore", "TreeNode")
+__all__ = (
+    "ContextView",
+    "JsonlBackend",
+    "SessionBackend",
+    "SessionError",
+    "SessionFile",
+    "SessionRecovery",
+    "SessionStore",
+    "TreeNode",
+    "sessions_dir",
+)

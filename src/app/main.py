@@ -5,13 +5,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from contextlib import ExitStack
+from dataclasses import replace
 from typing import cast
 
+from agent.mcp import McpError, McpServers
 from agent.permissions import APPROVAL_MODES, ApprovalMode
+from agent.profile import AgentProfile
+from agent.session import SessionBackend
 from ai.providers.config import ProviderError, load_providers
+from ai.sse import EventRelay
 
+from .agents import resolve_profile
 from .print_mode import PrintOptions, run_print
 from .repl import THINKING_LEVELS, ReplOptions, run_repl
+from .settings import configure_tools, event_relay, load_settings, mcp_servers, session_backend
 from .web import DEFAULT_FORMAT, DEFAULT_PORT, HOST, ServeOptions, format_names, run_web
 
 DEFAULT_PROVIDER = "tai-test"
@@ -23,7 +31,16 @@ class _ShellArgs(argparse.Namespace):
 
     command: str
     prompt: str | None
-    agent: str
+    agent: str | AgentProfile
+    backend: SessionBackend
+    session_backend: str | None
+    sessions_dir: str | None
+    database: str | None
+    relay: str | None
+    redis_url: str | None
+    redis_prefix: str | None
+    events: EventRelay | None
+    no_mcp: bool
     provider: str
     model: str
     thinking: str | None
@@ -57,15 +74,19 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         "--thinking",
         choices=THINKING_LEVELS,
         default=None,
-        help="思考档位; 缺省不指定, 由供应商默认值决定",
+        help="思考档位; Web 新会话默认 high, print/run 缺省由供应商决定",
     )
+    parser.add_argument("--session-backend", choices=("jsonl", "sqlite", "postgres", "pg"))
+    parser.add_argument("--sessions-dir")
+    parser.add_argument("--database", help="SQLite 文件路径或 PostgreSQL DSN")
+    parser.add_argument("--no-mcp", action="store_true")
     parser.add_argument("--cwd", default=".", help="工作目录")
     parser.add_argument(
         "--agent",
         default="default",
         help="领域 agent: 内置名 default, 或外部声明文件/目录路径",
     )
-    parser.add_argument("--system", default="", help="附加的系统提示")
+    parser.add_argument("--system", default="", help="覆盖领域系统提示")
     parser.add_argument("--timeout", type=float, default=60.0, help="请求超时秒数")
     parser.add_argument(
         "--approval",
@@ -73,7 +94,7 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         default="ask",
         help=(
             "写与执行的审批方式: ask 询问后执行, allow 直接执行, read-only 只给只读工具. "
-            "print 与 serve 没有确认通道, ask 等同 allow"
+            "print 与 serve 没有确认通道, ask 会拒绝调用"
         ),
     )
     parser.add_argument("--extension", action="append", default=[], help="扩展目录, 可重复")
@@ -103,13 +124,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--continue", dest="continue_latest", action="store_true", help="续跑最近一个会话文件"
     )
     session.add_argument("--new", action="store_true", help="用时间戳新建会话文件, 不删旧文件")
+    server.add_argument("--relay", choices=("memory", "redis"))
+    server.add_argument("--redis-url")
+    server.add_argument("--redis-prefix")
     server.add_argument("--host", default=HOST, help="监听地址")
     server.add_argument("--port", type=int, default=DEFAULT_PORT, help="监听端口; 0 为随机端口")
     server.add_argument(
         "--format",
         dest="format_name",
         choices=format_names(),
-        default=DEFAULT_FORMAT,
+        default=None,
         help="SSE 线协议名",
     )
     _add_common_options(server)
@@ -166,6 +190,7 @@ def _print_options(args: _ShellArgs) -> PrintOptions:
         prompt=args.prompt,
         thinking=args.thinking,
         session_path=args.session,
+        session_backend=args.backend,
         cwd=args.cwd,
         system=args.system,
         approval=args.approval,
@@ -182,6 +207,7 @@ def _repl_options(args: _ShellArgs) -> ReplOptions:
         provider=args.provider,
         model=args.model,
         session_path=args.session,
+        session_backend=args.backend,
         continue_latest=args.continue_latest,
         new_session=args.new,
         thinking=args.thinking,
@@ -203,6 +229,7 @@ def _serve_options(args: _ShellArgs) -> ServeOptions:
         host=args.host,
         port=args.port,
         session_path=args.session,
+        session_backend=args.backend,
         continue_latest=args.continue_latest,
         new_session=args.new,
         thinking=args.thinking,
@@ -213,6 +240,7 @@ def _serve_options(args: _ShellArgs) -> ServeOptions:
         skills=_skills_option(args),
         timeout=args.timeout,
         format_name=args.format_name,
+        relay=args.events,
     )
 
 
@@ -226,11 +254,42 @@ def main(argv: list[str] | None = None) -> int:
     except ProviderError as error:
         sys.stderr.write(f"{error}\n")
         return 2
-    if args.command == "run":
-        return asyncio.run(run_repl(_repl_options(args)))
-    if args.command == "serve":
-        return run_web(_serve_options(args))
-    return asyncio.run(run_print(_print_options(args)))
+    with ExitStack() as stack:
+        try:
+            config = load_settings()
+            args.backend = session_backend(
+                args.session_backend or config.get("session_backend", "jsonl"),
+                args.sessions_dir or config.get("sessions_dir"),
+                args.database or config.get("database"),
+            )
+            if args.command == "serve":
+                args.format_name = args.format_name or config.get("format", DEFAULT_FORMAT)
+                if args.format_name not in format_names():
+                    raise ValueError("未知的 SSE 格式")
+                args.events = event_relay(
+                    args.relay or config.get("relay", "memory"),
+                    args.redis_url or config.get("redis_url"),
+                    args.redis_prefix or config.get("redis_prefix"),
+                )
+                if args.events is not None:
+                    stack.callback(args.events.close)
+            if "tools" in config:
+                args.agent = configure_tools(resolve_profile(args.agent, args.cwd), config["tools"])
+            if not args.no_mcp and config.get("mcpServers") and args.approval != "read-only":
+                profile = resolve_profile(args.agent, args.cwd)
+                if profile.mcp:
+                    servers = stack.enter_context(
+                        McpServers(mcp_servers(config["mcpServers"]), cwd=args.cwd)
+                    )
+                    args.agent = replace(profile, tools=(*profile.tools, *servers.tools.values()))
+        except (ValueError, OSError, ImportError, McpError, ExceptionGroup) as error:
+            sys.stderr.write(f"配置或连接失败: {error}\n")
+            return 2
+        if args.command == "run":
+            return asyncio.run(run_repl(_repl_options(args)))
+        if args.command == "serve":
+            return run_web(_serve_options(args))
+        return asyncio.run(run_print(_print_options(args)))
 
 
 if __name__ == "__main__":

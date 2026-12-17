@@ -32,6 +32,7 @@ from ai.tool import (
     make_result,
 )
 
+from .file_io import run_file_operation
 from .paths import resolve_read_path
 from .truncate import (
     DEFAULT_MAX_BYTES,
@@ -140,14 +141,9 @@ def _number_arg(args: Mapping[str, JsonValue], name: str) -> float | str | None:
         return None
     if isinstance(raw, bool) or not isinstance(raw, int | float):
         return f"{name} 必须是数字"
+    if not 1 <= raw <= 2**53 - 1 or not float(raw).is_integer():
+        return f"{name} 必须是正整数"
     return float(raw)
-
-
-def _is_streamable(offset: float | None, limit: float | None) -> bool:
-    """整数 offset 与(缺省或非负整数)limit 才适合流式; 其余走整文件切片."""
-    offset_ok = offset is None or float(offset).is_integer()
-    limit_ok = limit is None or (float(limit).is_integer() and limit >= 0)
-    return offset_ok and limit_ok
 
 
 def _js_int(value: float) -> int:
@@ -295,6 +291,7 @@ class ReadTool:
     """读文本或图片. 文本按行范围返回, 并告诉模型怎么继续."""
 
     name = "read"
+    timeout_seconds = 15.0
     label = "read"
     description = (
         "读文件内容. 支持文本与图片(jpg, png, gif, webp, bmp), 图片作为附件发送. "
@@ -325,8 +322,8 @@ class ReadTool:
     parameters = JsonSchemaObject(
         properties={
             "path": {"type": "string", "description": "文件路径, 相对或绝对"},
-            "offset": {"type": "number", "description": "从第几行开始读, 从 1 计"},
-            "limit": {"type": "number", "description": "最多读几行"},
+            "offset": {"type": "integer", "minimum": 1, "description": "从第几行开始读, 从 1 计"},
+            "limit": {"type": "integer", "minimum": 1, "description": "最多读几行"},
         },
         required=("path",),
     )
@@ -346,7 +343,9 @@ class ReadTool:
         context: ToolContext,
         on_update: ToolUpdate | None = None,
     ) -> ToolResult:
-        del tool_call_id, on_update
+        return await run_file_operation(self._read, params, context)
+
+    def _read(self, params: dict[str, JsonValue], context: ToolContext) -> ToolResult:
         raw_path = params.get("path")
         if not isinstance(raw_path, str) or not raw_path:
             return _error("path 必须是非空字符串")
@@ -392,7 +391,7 @@ class ReadTool:
 
         start_line = max(0.0, offset - 1) if offset is not None else 0.0
         try:
-            if self.operations.create_read_stream is not None and _is_streamable(offset, limit):
+            if self.operations.create_read_stream is not None:
                 selected = _select_from_stream(
                     self.operations.create_read_stream(absolute),
                     start_line,

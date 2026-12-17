@@ -29,6 +29,7 @@ from ai.tool import (
 )
 
 from . import file_lock
+from .file_io import atomic_write, run_file_operation
 from .paths import resolve_to_cwd
 
 _CONTEXT_LINES = 4
@@ -459,6 +460,7 @@ class EditTool:
     """按精确文本替换做局部修改, 支持渐进模糊匹配."""
 
     name = "edit"
+    timeout_seconds = 30.0
     label = "edit"
     description = (
         "用一个或多个精确文本替换来编辑文件. 每个 edits[].oldText 必须在原文里唯一"
@@ -516,7 +518,9 @@ class EditTool:
         context: ToolContext,
         on_update: ToolUpdate | None = None,
     ) -> ToolResult:
-        del tool_call_id, on_update
+        return await run_file_operation(self._edit, params, context)
+
+    def _edit(self, params: dict[str, JsonValue], context: ToolContext) -> ToolResult:
         raw_path = params.get("path")
         if not isinstance(raw_path, str) or not raw_path:
             raise RuntimeError("path must be a non-empty string")
@@ -546,7 +550,7 @@ class EditTool:
                 final = new_normalized
             else:
                 final = _apply_replacements_to_original(raw_text, replacements)
-            target.write_bytes((bom + final).encode("utf-8"))
+            atomic_write(target.resolve(), (bom + final).encode("utf-8"), signal)
 
         duration_ms = int((time.monotonic() - started) * 1000)
         return make_result(

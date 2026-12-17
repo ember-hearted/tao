@@ -55,9 +55,11 @@ just print "用一句话说明你是哪个模型"             # 一次性打印
 tao.cmd serve                                     # 任意目录启动, 工作区 = 当前目录
 ```
 
+在 Web 输入框左上角点击或滑动「管理模式」。主代理对齐需求、按可验收的成果派单并汇总结果。点「子代理」再点「查看会话」，可在不离开主对话的情况下查看执行记录。开关按会话保存，子代理不会额外获得写文件或执行命令的权限。见 [子代理与任务板](docs/A10.md)。
+
 `--agent` 缺省是内置 profile `default`: 工作区读写、搜索与命令. 也可以传外部声明文件, 或放在 `cwd/.agents/agents/<名字>.py` 与 `~/.agents/agents/<名字>.py`.
 
-会话写在 `<cwd>/.tao/sessions`. 定时任务库是 `<cwd>/.tao/schedule.json`, 本地 IM 在 `<cwd>/.tao/im`. 模型表的内置文件是 `src/ai/providers/models.json`, 用户覆盖在 `~/.tao/models.json` (`TAO_MODELS_FILE` 可改路径). Web 的线协议是 `tao/v1`.
+会话默认写在 `~/.tao/sessions`. 定时任务库是 `<cwd>/.tao/schedule.json`, 本地 IM 在 `<cwd>/.tao/im`. 模型表的内置文件是 `src/ai/providers/models.json`, 用户覆盖在 `~/.tao/models.json` (`TAO_MODELS_FILE` 可改路径). 外部 SSE 默认 `ag-ui`, 内置网页用 `tao/v1`. 见 [存储、中继、MCP 与领域配置](docs/deployment.md).
 
 `run` 与 `serve` 在拿到真实流工厂时启动后台宿主, 投递定时任务和 IM. `print` 只提供工具, 不跑这个宿主.
 

@@ -154,8 +154,7 @@ figure {
 
 button,
 input,
-textarea,
-select {
+textarea {
   font: inherit;
   color: inherit;
 }
@@ -1844,19 +1843,14 @@ svg {
   position: relative;
   flex: none;
   padding: 12px 24px 18px;
-  border-top: 1px solid var(--line);
   background: var(--stage-bg);
 }
 
 .composer__inner {
+  --composer-inset: 16px;
   position: relative;
   width: min(760px, 100%);
   margin: 0 auto;
-}
-
-.composer__box {
-  display: flex;
-  flex-direction: column;
   border: 1px solid var(--line);
   border-radius: 16px;
   background: var(--surface);
@@ -1867,12 +1861,127 @@ svg {
     background 180ms var(--ease);
 }
 
-.composer__box:focus-within {
-  border-color: var(--accent-border);
-  box-shadow: var(--shadow-composer);
+.composer__box {
+  display: flex;
+  flex-direction: column;
 }
 
-.composer.is-dragging .composer__box {
+.mode-rail {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-inline: var(--composer-inset);
+  padding-block: 5px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.mode-rail button:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+  min-height: 30px;
+  scroll-snap-align: start;
+}
+
+.mode-rail button:focus-visible {
+  outline-offset: -2px;
+}
+
+.mode-rail button:hover {
+  color: var(--ink);
+}
+
+.mode-switch {
+  border-radius: var(--r-sm);
+  touch-action: pan-y;
+  user-select: none;
+}
+
+.mode-switch:disabled {
+  cursor: default;
+  opacity: 0.75;
+}
+
+.mode-switch__track {
+  width: 30px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--line-strong);
+  transition: background 160ms var(--ease);
+}
+
+.mode-switch__track::after {
+  content: "";
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--ink);
+  transform: translateX(var(--knob, 0px));
+  transition: transform 180ms var(--ease);
+}
+
+.mode-switch[aria-checked="true"] {
+  --knob: 12px;
+  color: var(--accent-text);
+}
+
+.mode-switch[aria-checked="true"] .mode-switch__track {
+  background: var(--accent);
+}
+
+.mode-switch[aria-checked="true"] .mode-switch__track::after {
+  background: #fff;
+}
+
+.mode-team .icon {
+  width: 15px;
+  height: 15px;
+}
+
+.settings.child-dialog {
+  width: min(620px, calc(100vw - 32px));
+}
+
+.child-messages {
+  max-height: 65dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  font-size: 13px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+.child-messages p {
+  white-space: pre-wrap;
+  margin-bottom: 14px;
+}
+
+.child-messages strong,
+.child-view {
+  color: var(--accent-text);
+  font-size: 12px;
+}
+
+.child-view {
+  margin-top: 6px;
+  padding: 3px 0;
+}
+
+.child-view:hover {
+  text-decoration: underline;
+}
+
+.composer__inner:focus-within {
+  border-color: var(--accent-border);
+}
+
+.composer.is-dragging .composer__inner {
   border-color: var(--accent);
 }
 
@@ -1927,7 +2036,7 @@ svg {
   width: 100%;
   min-height: 46px;
   max-height: 200px;
-  padding: 13px 16px 2px;
+  padding: 11px var(--composer-inset) 2px;
   border: 0;
   outline: 0;
   background: transparent;
@@ -2189,7 +2298,7 @@ svg {
 }
 
 .field input,
-.field select {
+.field .picker {
   height: 40px;
   padding: 0 12px;
   border: 1px solid var(--line);
@@ -2204,15 +2313,83 @@ svg {
 }
 
 .field input:hover,
-.field select:hover {
+.field .picker:hover {
   border-color: var(--line-strong);
 }
 
 .field input:focus,
-.field select:focus {
+.field .picker:focus {
   border-color: var(--accent-border);
   outline: 0;
   box-shadow: var(--focus-ring);
+}
+
+.picker {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  gap: 10px;
+  text-align: left;
+}
+
+.picker span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.picker .icon {
+  color: var(--muted);
+}
+
+.picker[aria-expanded="true"] .icon {
+  color: var(--accent-text);
+  transform: rotate(180deg);
+}
+
+.picker:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.picker-list {
+  position: fixed;
+  z-index: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--menu-bg);
+  color: var(--ink);
+  box-shadow: var(--shadow-menu);
+  font-size: 13px;
+}
+
+.picker-list [role="option"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 7px 8px;
+  border-radius: var(--r-sm);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.picker-list .is-active,
+.picker-list [role="option"]:hover {
+  background: var(--row-hover);
+}
+
+.picker-list [aria-selected="true"] {
+  color: var(--accent-text);
+}
+
+.picker-list [aria-selected="false"] .icon {
+  visibility: hidden;
 }
 
 .field__note {
@@ -3403,8 +3580,11 @@ svg {
     padding: 6px 12px 12px;
   }
 
+  .composer__inner {
+    --composer-inset: 13px;
+  }
+
   .composer__box textarea {
-    padding: 11px 13px 2px;
     font-size: 14px;
   }
 

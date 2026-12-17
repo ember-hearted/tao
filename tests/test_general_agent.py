@@ -281,6 +281,41 @@ def test_profile_declared_deny_blocks_even_with_confirm(tmp_path: Path) -> None:
     assert "ECHO:hi" not in text
 
 
+def test_domain_switches_relay_and_persistence(tmp_path: Path) -> None:
+    from agent.session import SessionStore
+    from agent.sql_sessions import SQLiteBackend
+    from ai.sse import EventBuffer
+
+    profile = AgentProfile(
+        name="reports",
+        system="original",
+        tools=(EchoTool(),),
+        subagents=False,
+        team=False,
+        schedule=False,
+        im=False,
+    )
+    backend = SQLiteBackend(tmp_path / "db", directory=tmp_path)
+    relay = EventBuffer()
+    agent = GeneralAgent(
+        profile=profile,
+        stream=FauxStream([FauxStep(text="saved")]),
+        system="override",
+        provider="faux",
+        model="faux-1",
+        session_backend=backend,
+        relay=relay,
+        cwd=str(tmp_path),
+    )
+    assert agent.tool_names == ("echo",)
+    _run(agent)
+    assert "override" in agent.prompt_text and "original" not in agent.prompt_text
+    assert relay.events_since(0)[-1].type == "agent_end"
+    assert relay.draft() == {}
+    [(_, _, path, _)] = backend.files()
+    assert "saved" in _all_text(SessionStore(path, cwd=str(tmp_path), backend=backend).messages())
+
+
 def test_general_agent_enables_compaction_from_model_config(tmp_path: Path) -> None:
     stream = FauxStream([FauxStep(text="a" * 1000) for _ in range(6)])
     agent = GeneralAgent(

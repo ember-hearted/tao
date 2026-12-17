@@ -68,6 +68,9 @@ class ReplTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        self.enterContext(
+            mock.patch("agent.session.sessions_dir", return_value=self.root / ".tao" / "sessions")
+        )
 
     def tearDown(self) -> None:
         self._tmp.cleanup()

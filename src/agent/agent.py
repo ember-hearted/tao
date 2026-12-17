@@ -40,6 +40,7 @@ from .loop import (
     StreamResolution,
     ToLlmHook,
     ToolExecutionMode,
+    ToolRunner,
     TransformContextHook,
     run_loop,
 )
@@ -91,6 +92,7 @@ class Agent:
         now_ms: Callable[[], int] | None = None,
         session_id: str | None = None,
         permissions: Permissions | None = None,
+        tool_runner: ToolRunner | None = None,
         tool_execution: ToolExecutionMode = "parallel",
         max_parallel_tool_calls: int = 8,
         queue_mode: QueueMode = "all",
@@ -115,7 +117,8 @@ class Agent:
         self._cwd = cwd
         self._now_ms = now_ms or _default_now_ms
         self._session_id = session_id
-        self._permissions = permissions or Permissions()
+        self._permissions = permissions or Permissions(mode="read-only")
+        self._tool_runner = tool_runner
         self._tool_execution: ToolExecutionMode = tool_execution
         self._max_parallel_tool_calls = max_parallel_tool_calls
         self._queue_mode: QueueMode = queue_mode
@@ -292,6 +295,7 @@ class Agent:
             tools=self._tools,
             session_id=self._session_id,
             permissions=self._permissions,
+            tool_runner=self._tool_runner,
             tool_execution=self._tool_execution,
             max_parallel_tool_calls=self._max_parallel_tool_calls,
             queue_mode=self._queue_mode,

@@ -23,7 +23,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, cast
 
-from ai.message import JsonValue, TextContent, ToolResultContent
+from ai.message import ImageContent, JsonValue, TextContent, ToolResultContent
 from ai.tool import (
     ConstrainedSampling,
     JsonSchemaObject,
@@ -97,7 +97,91 @@ class CallToolResult:
     structured_content: JsonValue = None
 
 
-class McpClient:
+class McpSession:
+    """跨传输共享工具、资源和提示的协议解析."""
+
+    @property
+    def server_info(self) -> ServerInfo | None:
+        raise NotImplementedError
+
+    def request(self, method: str, params: dict[str, JsonValue] | None = None) -> JsonValue:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        raise NotImplementedError
+
+    def _list(self, method: str, key: str) -> list[JsonValue]:
+        items: list[JsonValue] = []
+        cursor: str | None = None
+        seen: set[str] = set()
+        for _ in range(MAX_LIST_PAGES):
+            params: dict[str, JsonValue] | None = None if cursor is None else {"cursor": cursor}
+            page = _expect_object(self.request(method, params), method)
+            values = page.get(key)
+            if not isinstance(values, list):
+                raise McpError(f"{method} 结果的 {key} 应为列表")
+            items.extend(values)
+            cursor_value = page.get("nextCursor")
+            if cursor_value is None or cursor_value == "":
+                return items
+            if not isinstance(cursor_value, str):
+                raise McpError(f"{method} 的 nextCursor 应为字符串")
+            if cursor_value in seen:
+                raise McpError(f"{method} 返回了重复游标: {cursor_value}")
+            cursor = cursor_value
+            seen.add(cursor)
+        raise McpError(f"{method} 超过 {MAX_LIST_PAGES} 页")
+
+    def list_resources(self) -> list[JsonValue]:
+        return self._list("resources/list", "resources")
+
+    def list_resource_templates(self) -> list[JsonValue]:
+        return self._list("resources/templates/list", "resourceTemplates")
+
+    def read_resource(self, uri: str) -> JsonValue:
+        return self.request("resources/read", {"uri": uri})
+
+    def list_prompts(self) -> list[JsonValue]:
+        return self._list("prompts/list", "prompts")
+
+    def get_prompt(self, name: str, arguments: dict[str, str] | None = None) -> JsonValue:
+        return self.request("prompts/get", {"name": name, "arguments": dict(arguments or {})})
+
+    def list_tools(self) -> list[ToolSpec]:
+        return [_decode_tool(item) for item in self._list("tools/list", "tools")]
+
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, JsonValue] | None = None,
+    ) -> CallToolResult:
+        """调用服务器上的一个工具, 返回原始内容块与错误标记."""
+        params: dict[str, JsonValue] = {"name": name}
+        if arguments is not None:
+            params["arguments"] = arguments
+        data = _expect_object(self.request("tools/call", params), "tools/call 结果")
+        raw_content = data.get("content")
+        content: list[dict[str, JsonValue]] = []
+        if raw_content is not None:
+            if not isinstance(raw_content, list):
+                raise McpError(f"MCP 工具 {name} 的 content 应为列表")
+            for block in raw_content:
+                content.append(_expect_object(block, f"MCP 工具 {name} 的内容块"))
+        raw_error = data.get("isError")
+        if raw_error is None:
+            is_error = False
+        elif isinstance(raw_error, bool):
+            is_error = raw_error
+        else:
+            raise McpError(f"MCP 工具 {name} 的 isError 应为布尔值")
+        return CallToolResult(
+            content=content,
+            is_error=is_error,
+            structured_content=data.get("structuredContent"),
+        )
+
+
+class McpClient(McpSession):
     """一个 stdio MCP 服务器进程的客户端.
 
     构造时启动进程; initialize / list_tools / call_tool 按需发请求.
@@ -227,60 +311,6 @@ class McpClient:
             capabilities=capabilities,
             server_info=server,
             instructions=instructions,
-        )
-
-    def list_tools(self) -> list[ToolSpec]:
-        """取 tools/list 的全部条目, 跟随 nextCursor 翻页."""
-        tools: list[ToolSpec] = []
-        cursor: str | None = None
-        seen: set[str] = set()
-        for _ in range(MAX_LIST_PAGES):
-            params: dict[str, JsonValue] | None = None if cursor is None else {"cursor": cursor}
-            page = _expect_object(self.request("tools/list", params), "tools/list 结果")
-            raw_tools = page.get("tools")
-            if not isinstance(raw_tools, list):
-                raise McpError("tools/list 结果的 tools 应为列表")
-            for item in raw_tools:
-                tools.append(_decode_tool(item))
-            next_cursor = page.get("nextCursor")
-            if next_cursor is None or next_cursor == "":
-                return tools
-            if not isinstance(next_cursor, str):
-                raise McpError("tools/list 的 nextCursor 应为字符串")
-            if next_cursor in seen:
-                raise McpError(f"tools/list 返回了重复游标: {next_cursor}")
-            seen.add(next_cursor)
-            cursor = next_cursor
-        raise McpError(f"tools/list 超过 {MAX_LIST_PAGES} 页")
-
-    def call_tool(
-        self,
-        name: str,
-        arguments: dict[str, JsonValue] | None = None,
-    ) -> CallToolResult:
-        """调用服务器上的一个工具, 返回原始内容块与错误标记."""
-        params: dict[str, JsonValue] = {"name": name}
-        if arguments is not None:
-            params["arguments"] = arguments
-        data = _expect_object(self.request("tools/call", params), "tools/call 结果")
-        raw_content = data.get("content")
-        content: list[dict[str, JsonValue]] = []
-        if raw_content is not None:
-            if not isinstance(raw_content, list):
-                raise McpError(f"MCP 工具 {name} 的 content 应为列表")
-            for block in raw_content:
-                content.append(_expect_object(block, f"MCP 工具 {name} 的内容块"))
-        raw_error = data.get("isError")
-        if raw_error is None:
-            is_error = False
-        elif isinstance(raw_error, bool):
-            is_error = raw_error
-        else:
-            raise McpError(f"MCP 工具 {name} 的 isError 应为布尔值")
-        return CallToolResult(
-            content=content,
-            is_error=is_error,
-            structured_content=data.get("structuredContent"),
         )
 
     def request(self, method: str, params: dict[str, JsonValue] | None = None) -> JsonValue:
@@ -420,6 +450,15 @@ class McpClient:
 
     def _dispatch(self, message: dict[str, JsonValue]) -> None:
         raw_id = message.get("id")
+        if "method" in message:
+            if raw_id is not None:
+                reply: dict[str, JsonValue] = {"jsonrpc": "2.0", "id": raw_id}
+                if message["method"] == "ping":
+                    reply["result"] = {}
+                else:
+                    reply["error"] = {"code": -32601, "message": "Method not supported"}
+                self._send(reply)
+            return
         if isinstance(raw_id, bool):
             return
         if isinstance(raw_id, int):
@@ -478,9 +517,12 @@ class _Pending:
 class McpTool:
     """一个服务器工具在我们工具协议里的代理."""
 
+    timeout_group = "mcp"
+    timeout_seconds = 60.0
+
     def __init__(
         self,
-        client: McpClient,
+        client: McpSession,
         server: str,
         spec: ToolSpec,
         *,
@@ -535,7 +577,7 @@ class McpToolGroup:
     """一个 MCP 服务器的工具清单到我们工具映射的转换入口."""
 
     @classmethod
-    def load(cls, client: McpClient, *, prefix: str | None = None) -> dict[str, Tool]:
+    def load(cls, client: McpSession, *, prefix: str | None = None) -> dict[str, Tool]:
         """拉 tools/list 并转成工具映射.
 
         给定非空 prefix 时, 每个工具名都是 `<prefix>.<远端名>`;
@@ -645,6 +687,14 @@ def _content_blocks(result: CallToolResult) -> list[ToolResultContent]:
                 blocks.append(TextContent(text=text))
             else:
                 blocks.append(TextContent(text="[MCP 文本块缺少 text]"))
+            continue
+        if kind == "image":
+            data, mime = block.get("data"), block.get("mimeType")
+            if isinstance(data, str) and isinstance(mime, str) and mime.startswith("image/"):
+                blocks.append(ImageContent(data=data, mime_type=mime))
+                continue
+        if kind in ("resource", "resource_link"):
+            blocks.append(TextContent(text=json.dumps(block, ensure_ascii=False)))
             continue
         blocks.append(TextContent(text=f"[MCP content {kind} omitted]"))
     if not blocks:

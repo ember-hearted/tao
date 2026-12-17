@@ -12,18 +12,20 @@ import contextlib
 import io
 import threading
 from collections.abc import Callable, Coroutine, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar
 
+from agent.agents import AgentRegistryError
 from agent.general import GeneralAgent
 from agent.permissions import ApprovalMode
+from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleTarget
-from agent.session import SessionStore
+from agent.session import JsonlBackend, SessionBackend, SessionStore
 from agent.skills import SkillCatalog
-from agent.titles import session_title
+from agent.titles import session_title, title_from_entries
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -37,19 +39,20 @@ from ai.message import (
     UserMessage,
 )
 from ai.providers.config import ProviderError, find_model, find_provider
-from ai.sse import DEFAULT_BUFFER_SIZE, EventBuffer, WireEvent
+from ai.relay import RelayEncoder
+from ai.sse import DEFAULT_BUFFER_SIZE, EventBuffer, EventRelay, WireEvent
 
 from ..repl import (
     _STAMP_FORMAT,
     _STAMP_NAME,
-    SESSIONS_DIR,
     THINKING_LEVELS,
     ReplOptions,
     StreamFactory,
     _new_session_path,
     _run_extension_command,
 )
-from .formats import DEFAULT_FORMAT, WireFormat, create_format
+from ..settings import save_format
+from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .models_config import catalog as models_catalog
 from .models_config import save as save_models_config
 
@@ -98,7 +101,7 @@ class ServeOptions:
     provider: str
     model: str
     # 领域 agent: 内置名 (default) 或外部声明路径.
-    agent: str = "default"
+    agent: str | AgentProfile = "default"
     host: str = HOST
     port: int = DEFAULT_PORT
     session_path: str | None = None
@@ -107,17 +110,16 @@ class ServeOptions:
     cwd: str = "."
     system: str = ""
     thinking: str | None = None
-    # 写与执行的审批方式. Web 外壳没有确认通道, ask 在建 Runtime 前退化成 allow.
+    session_backend: SessionBackend = field(default_factory=JsonlBackend)
     approval: ApprovalMode = "ask"
     extensions: tuple[str, ...] = ()
     # 已加载的技能目录, 技能根目录序列, 或 None 表示按默认根发现.
     skills: SkillCatalog | Sequence[str | Path] | None = None
     timeout: float = 60.0
     format_name: str = DEFAULT_FORMAT
+    relay: EventRelay | None = None
 
     def repl_options(self) -> ReplOptions:
-        """转成 Runtime 装配用的选项. Web 外壳没有写/执行确认, ask 退化成 allow."""
-        approval: ApprovalMode = "allow" if self.approval == "ask" else self.approval
         return ReplOptions(
             agent=self.agent,
             provider=self.provider,
@@ -128,7 +130,8 @@ class ServeOptions:
             cwd=self.cwd,
             system=self.system,
             thinking=self.thinking,
-            approval=approval,
+            approval=self.approval,
+            session_backend=self.session_backend,
             extensions=self.extensions,
             skills=self.skills,
             timeout=self.timeout,
@@ -230,11 +233,15 @@ def _session_file_name(raw: JsonValue) -> str:
     return name + _SESSION_SUFFIX
 
 
-def _session_list_title(path: Path) -> str | None:
+def _session_list_title(path: Path, backend: SessionBackend) -> str | None:
     """会话列表标题。手动改名后的文件名优先, 时间戳文件再看会话内容。"""
     if _STAMP_NAME.fullmatch(path.name) is None:
         return path.stem
-    title = session_title(path)
+    title = (
+        session_title(path)
+        if isinstance(backend, JsonlBackend)
+        else title_from_entries(SessionStore(path, cwd=str(path.parent), backend=backend).entries())
+    )
     return None if title is None else title.text
 
 
@@ -369,9 +376,11 @@ class WebApp:
         format_name: str = DEFAULT_FORMAT,
         static_dir: Path | None = None,
         buffer_size: int = DEFAULT_BUFFER_SIZE,
+        relay: EventRelay | None = None,
         cwd: str = ".",
         session_path: str | None = None,
         session_builder: SessionBuilder | None = None,
+        session_backend: SessionBackend | None = None,
         services: BackgroundServices | None = None,
     ) -> None:
         self.runtime = runtime
@@ -380,7 +389,11 @@ class WebApp:
         self.cwd = cwd
         # 当前会话文件; None 表示这个 WebApp 不知道会话落点, 只用于测试装配.
         self.session_path = session_path
-        self.events = EventBuffer(buffer_size)
+        self.session_backend = session_backend or JsonlBackend()
+        self.events: EventRelay = relay if relay is not None else EventBuffer(buffer_size)
+        if isinstance(runtime, GeneralAgent):
+            runtime.relay = self.events
+        self._encoder = RelayEncoder()
         # 静态页仍在 app 包下, 这里只存路径; 移动 static 属于另一条改动.
         self.static_dir = (
             static_dir if static_dir is not None else Path(__file__).parent.parent / "static"
@@ -426,10 +439,14 @@ class WebApp:
         if self._closed:
             return
         self._closed = True
-        self.events.close()
         loop, thread = self._loop, self._thread
         if loop is None or thread is None:
+            self.events.close()
             return
+        if isinstance(self.runtime, GeneralAgent) and loop.is_running():
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(self.runtime.close(), loop).result(timeout=5.0)
+        self.events.close()
         services = self._services
         self._services = None
         if services is not None and loop.is_running():
@@ -466,22 +483,12 @@ class WebApp:
 
     @property
     def _sessions_dir(self) -> Path:
-        return (Path(self.cwd) / SESSIONS_DIR).resolve()
+        return self.session_backend.directory
 
     def sessions(self) -> dict[str, JsonValue]:
         """当前会话与 sessions 目录里的 .jsonl 会话文件, 最近的在前."""
         current = None if self.session_path is None else str(Path(self.session_path).resolve())
-        files: list[tuple[float, str, Path, int]] = []
-        directory = self._sessions_dir
-        if directory.is_dir():
-            for path in directory.glob(f"*{_SESSION_SUFFIX}"):
-                try:
-                    if not path.is_file():
-                        continue
-                    stat = path.stat()
-                except OSError:
-                    continue
-                files.append((stat.st_mtime, path.name, path, stat.st_size))
+        files = self.session_backend.files()
         rows: list[JsonValue] = []
         current_path = None if current is None else Path(current)
         if current_path is not None and all(path != current_path for _, _, path, _ in files):
@@ -505,7 +512,7 @@ class WebApp:
                 {
                     "path": str(path),
                     "name": name,
-                    "title": _session_list_title(path),
+                    "title": _session_list_title(path, self.session_backend),
                     "updated_at": stamp,
                     "bytes": size,
                     "current": current_path is not None and path == current_path,
@@ -575,6 +582,8 @@ class WebApp:
                         "preset": info.preset,
                         "session_path": info.session_path,
                         "active": info.active,
+                        "queued": info.queued,
+                        "forked_from": info.forked_from,
                     }
                 )
             if self.runtime.schedule is not None:
@@ -596,10 +605,28 @@ class WebApp:
             "profile": profile,
             "session_id": session_id,
             "running": self._running,
+            "jobs": self.runtime.jobs.listing() if isinstance(self.runtime, GeneralAgent) else [],
             "subagents": subagents,
             "schedule": scheduled,
             "tasks": tasks,
             "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+
+    def child_history(self, name: str | None) -> dict[str, JsonValue]:
+        return self._submit(self._child_history(name))
+
+    async def _child_history(self, name: str | None) -> dict[str, JsonValue]:
+        if not name or not isinstance(self.runtime, GeneralAgent):
+            raise WebRequestError(400, "需要当前会话的子代理全名")
+        manager = self.runtime.subagent_manager
+        try:
+            messages = manager.history(name)
+        except AgentRegistryError as error:
+            raise WebRequestError(404, str(error)) from error
+        return {
+            "name": name,
+            "messages": _history_messages(messages),
+            "running": name in manager.running,
         }
 
     def close_tasks(self) -> dict[str, JsonValue]:
@@ -638,7 +665,7 @@ class WebApp:
 
     async def _rename_session(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         source = self._session_path_from(payload)
-        if not source.is_file():
+        if not self.session_backend.exists(source):
             raise WebRequestError(400, "空会话还没有落盘, 先发一条消息或直接删除")
         target = source.with_name(_session_file_name(payload.get("name")))
         # 只有完全同名才是 no-op; Windows 上 resolve() 会折叠大小写,
@@ -650,7 +677,7 @@ class WebApp:
         # 当前会话还没落盘时它的路径不出现在 exists() 里; 撞名会静默接管那份历史.
         if current is not None and target.resolve() == current and not _same_file(source, target):
             raise WebRequestError(409, f"已经有同名会话: {target.name}")
-        if target.exists() and not _same_file(source, target):
+        if self.session_backend.exists(target) and not _same_file(source, target):
             raise WebRequestError(409, f"已经有同名会话: {target.name}")
         if is_current:
             if self._running:
@@ -658,7 +685,7 @@ class WebApp:
             if self._session_builder is None:
                 raise WebRequestError(400, "没有可用的会话装配器, 不能重命名当前会话")
         try:
-            source.rename(target)
+            self.session_backend.rename(source, target)
         except OSError as error:
             raise WebRequestError(400, f"重命名失败: {error}") from error
         if not is_current:
@@ -667,12 +694,11 @@ class WebApp:
             runtime = self._rebuilt_runtime(str(target), failure="重命名后重开会话失败")
         except WebRequestError as error:
             try:
-                target.rename(source)
+                self.session_backend.rename(target, source)
             except OSError as rollback:
                 raise WebRequestError(500, f"{error}; 回滚文件名失败: {rollback}") from error
             raise
-        self.runtime = runtime
-        self.session_path = str(target)
+        await self._replace_runtime(runtime, str(target))
         self._publish(
             WireEvent(type="session_changed", data={"path": str(target), "name": target.name})
         )
@@ -691,7 +717,7 @@ class WebApp:
         current = None if self.session_path is None else Path(self.session_path).resolve()
         if current != source:
             try:
-                source.unlink(missing_ok=True)
+                self.session_backend.delete(source)
             except OSError as error:
                 raise WebRequestError(400, f"删除失败: {error}") from error
             return self.sessions()
@@ -700,21 +726,31 @@ class WebApp:
         if self._session_builder is None:
             raise WebRequestError(400, "没有可用的会话装配器, 不能删除当前会话")
         directory = self._sessions_dir
-        directory.mkdir(parents=True, exist_ok=True)
-        target = _new_session_path(directory, datetime.now().strftime(_STAMP_FORMAT), avoid=current)
+        target = _new_session_path(
+            directory,
+            datetime.now().strftime(_STAMP_FORMAT),
+            avoid=current,
+            backend=self.session_backend,
+        )
         runtime = self._rebuilt_runtime(target, failure="切换会话失败")
         try:
-            source.unlink(missing_ok=True)
+            self.session_backend.delete(source)
         except OSError as error:
             raise WebRequestError(400, f"删除失败: {error}") from error
         with contextlib.suppress(OSError):
-            Path(target).touch(exist_ok=True)
-        self.runtime = runtime
-        self.session_path = target
+            self.session_backend.touch(Path(target))
+        await self._replace_runtime(runtime, target)
         self._publish(
             WireEvent(type="session_changed", data={"path": target, "name": Path(target).name})
         )
         return self.sessions()
+
+    async def _replace_runtime(self, runtime: Runtime, path: str) -> None:
+        previous = self.runtime
+        self.runtime = runtime
+        self.session_path = path
+        if isinstance(previous, GeneralAgent) and previous is not runtime:
+            await previous.close()
 
     def _rebuilt_runtime(self, path: str, *, failure: str) -> Runtime:
         """按 (provider, model, thinking, skills) 在 path 上重开 Runtime."""
@@ -729,7 +765,10 @@ class WebApp:
             skills=self.runtime.skills,
         )
         try:
-            return builder(switch)
+            runtime = builder(switch)
+            if isinstance(runtime, GeneralAgent):
+                runtime.relay = self.events
+            return runtime
         except Exception as error:  # 装配器是外部实现, 失败只报一行
             raise WebRequestError(400, f"{failure}: {error}") from error
 
@@ -745,18 +784,19 @@ class WebApp:
             raise WebRequestError(409, "运行中不能切换会话; 等这一轮结束再试")
         if new:
             directory = self._sessions_dir
-            directory.mkdir(parents=True, exist_ok=True)
             avoid = None if self.session_path is None else Path(self.session_path).resolve()
             target = _new_session_path(
-                directory, datetime.now().strftime(_STAMP_FORMAT), avoid=avoid
+                directory,
+                datetime.now().strftime(_STAMP_FORMAT),
+                avoid=avoid,
+                backend=self.session_backend,
             )
         else:
             target = str(self._session_path_from(payload))
         runtime = self._rebuilt_runtime(target, failure="切换会话失败")
-        self.runtime = runtime
-        self.session_path = target
+        await self._replace_runtime(runtime, target)
         if new:
-            Path(target).touch(exist_ok=True)
+            self.session_backend.touch(Path(target))
         self._publish(
             WireEvent(type="session_changed", data={"path": target, "name": Path(target).name})
         )
@@ -775,11 +815,13 @@ class WebApp:
         except OSError as error:
             raise WebRequestError(400, f"path 解析失败: {error}") from error
         directory = self._sessions_dir
+        if resolved.is_relative_to(directory / "children"):
+            raise WebRequestError(400, "子代理会话请从会话概览只读查看")
         if not resolved.is_relative_to(directory):
             raise WebRequestError(400, f"path 必须在 {directory} 之内")
         if resolved.suffix.lower() != _SESSION_SUFFIX:
             raise WebRequestError(400, f"只能打开 {_SESSION_SUFFIX} 会话文件")
-        if not resolved.is_file():
+        if not self.session_backend.exists(resolved):
             current = None if self.session_path is None else Path(self.session_path).resolve()
             if current is not None and resolved == current:
                 # 当前新会话还没有写入任何消息, 文件尚未创建; 切回它视为成功.
@@ -789,6 +831,9 @@ class WebApp:
 
     def history(self, raw_path: str | None = None) -> dict[str, JsonValue]:
         """回放当前或指定会话文件的消息. 当前会话尚未落盘时返回空历史."""
+        return self._submit(self._history(raw_path))
+
+    async def _history(self, raw_path: str | None) -> dict[str, JsonValue]:
         if raw_path is None:
             if self.session_path is None:
                 return {"path": None, "messages": [], "last_event_id": self.events.latest_id}
@@ -796,9 +841,18 @@ class WebApp:
         else:
             target = self._session_path_from({"path": raw_path})
         messages: list[JsonValue] = []
-        if target.is_file():
-            messages = _history_messages(SessionStore(target, cwd=self.cwd).messages())
-        return {"path": str(target), "messages": messages, "last_event_id": self.events.latest_id}
+        if self.session_backend.exists(target):
+            messages = _history_messages(
+                SessionStore(target, cwd=self.cwd, backend=self.session_backend).messages()
+            )
+        history: dict[str, JsonValue] = {
+            "path": str(target),
+            "messages": messages,
+            "last_event_id": self.events.latest_id,
+        }
+        if self._running and target == self._session_file() and (draft := self.events.draft()):
+            history["draft"] = dict(draft)
+        return history
 
     # ---- 命令与技能 ----
 
@@ -917,7 +971,8 @@ class WebApp:
         """跑一轮并逐条发布线事件. 每次发布让出一次事件循环, 好让插话与中止落地."""
         try:
             async for event in self.runtime.run(prompt):
-                self._publish(self.default_format.translator.translate(event))
+                if not isinstance(self.runtime, GeneralAgent):
+                    self._publish(self._encoder.encode(event, self.runtime.session_id))
                 await asyncio.sleep(0)
         except Exception as error:  # 外壳兜底: 单轮异常不能让 Web 线程静默死掉
             self._publish(WireEvent(type="run_error", data={"message": str(error)}))
@@ -948,6 +1003,13 @@ class WebApp:
         return {"ok": True}
 
     async def _abort(self) -> None:
+        if (
+            not self._running
+            and isinstance(self.runtime, GeneralAgent)
+            and self.runtime.jobs.running
+        ):
+            await self.runtime.jobs.cancel_all()
+            return
         if not self._running:
             raise WebRequestError(409, "当前没有运行中的轮次")
         await self.runtime.abort()
@@ -1002,14 +1064,35 @@ class WebApp:
             "provider": self.provider,
             "model": self.model,
             "thinking": self.runtime.thinking_level,
+            "format": self.default_format.name,
+            "formats": list(format_names()),
+            "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
+            "management_available": isinstance(self.runtime, GeneralAgent)
+            and self.runtime.management_available,
         }
 
     def update_settings(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._update_settings(payload))
 
     async def _update_settings(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if not payload:
+            return self.settings()
         if self._running:
             raise WebRequestError(409, "运行中不能改设置; 等这一轮结束再试")
+        if "management" in payload:
+            enabled = payload["management"]
+            if not isinstance(enabled, bool) or len(payload) != 1:
+                raise WebRequestError(400, "management 需要单独提交布尔值")
+            if not isinstance(self.runtime, GeneralAgent):
+                raise WebRequestError(400, "当前代理不支持管理模式")
+            try:
+                self.runtime.set_management(enabled)
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+            return self.settings()
+        wire = payload.get("format", self.default_format.name)
+        if not isinstance(wire, str) or wire not in format_names():
+            raise WebRequestError(400, "未知 SSE 格式")
         raw_thinking = payload.get("thinking")
         level: str | None = None
         if raw_thinking is not None:
@@ -1029,6 +1112,12 @@ class WebApp:
             if not provider or not model:
                 raise WebRequestError(400, "provider 与 model 必须是非空字符串")
             target = (provider, model)
+        if wire != self.default_format.name:
+            try:
+                save_format(wire)
+            except (OSError, ValueError) as error:
+                raise WebRequestError(400, str(error)) from error
+            self.default_format = create_format(wire)
         if target is not None:
             await self._switch_model(*target)
         if level is not None:

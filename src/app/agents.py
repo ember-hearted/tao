@@ -28,8 +28,10 @@ _BUILTIN_PROFILES: Mapping[str, Callable[[], AgentProfile]] = {
 }
 
 
-def resolve_profile(name: str | None, cwd: str = ".") -> AgentProfile:
+def resolve_profile(name: str | AgentProfile | None, cwd: str = ".") -> AgentProfile:
     """按内置名, 文件/目录路径, 或 .agents/agents/<名字>.py 找到领域声明."""
+    if isinstance(name, AgentProfile):
+        return name
     requested = "default" if name is None or not name.strip() else name.strip()
     builtin = _BUILTIN_PROFILES.get(requested)
     if builtin is not None:

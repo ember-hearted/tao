@@ -12,6 +12,7 @@ import http.client
 import io
 import json
 import os
+import re
 import textwrap
 import threading
 import time
@@ -28,7 +29,7 @@ from agent.permissions import Permissions
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
-from agent.session import SessionStore
+from agent.session import JsonlBackend, SessionStore
 from ai.event import AgentEvent, AgentStart
 from ai.message import (
     AssistantMessage,
@@ -137,7 +138,7 @@ class EventStream:
     def __init__(
         self,
         server: WebServer,
-        path: str = "/api/events",
+        path: str = "/api/events?format=tao/v1",
         headers: Mapping[str, str] | None = None,
     ) -> None:
         self._connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10.0)
@@ -239,6 +240,9 @@ class ServerTest(unittest.TestCase):
         self._tmp = TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
+        self.enterContext(
+            mock.patch("agent.session.sessions_dir", return_value=self.root / ".tao" / "sessions")
+        )
 
     def write_skill(self) -> Path:
         path = self.root / "skills" / "demo" / "SKILL.md"
@@ -344,6 +348,25 @@ class ServerTest(unittest.TestCase):
         return self.runtime(stream, tools={"slow": SlowTool(delay)}), stream
 
 
+def test_web_forbids_native_dropdowns() -> None:
+    root = Path(__file__).resolve().parents[1] / "src/app/static"
+    native = re.compile(
+        r"<\s*(?:select|datalist|option)(?=[\s/>])|<input\b[^>]*\slist\s*="
+        r"""|\bcreateElement(?:NS\s*\([^,]+,|\s*\()\s*['"`](?:select|datalist|option)['"`]"""
+        r"|\bnew\s+Option\s*\(",
+        re.IGNORECASE,
+    )
+    violations: list[str] = []
+    for path in root.rglob("*"):
+        if path.suffix not in {".html", ".js", ".mjs"}:
+            continue
+        source = path.read_text(encoding="utf-8")
+        for match in native.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            violations.append(f"{path.relative_to(root)}:{line}: {match.group()}")
+    assert not violations, "下拉框请使用页面内的 picker:\n" + "\n".join(violations)
+
+
 class StaticTest(ServerTest):
     def test_index_is_served(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -358,7 +381,7 @@ class StaticTest(ServerTest):
         server = self.start(self.runtime(FauxStream([])))
         status, _, body = self.request(server, "GET", "/")
         self.assertEqual(status, 200)
-        for marker in (b'id="session-select"', b'id="session-new"', b'id="session-current"'):
+        for marker in (b'id="session-list"', b'id="session-new"', b'id="session-current"'):
             self.assertIn(marker, body)
 
     def test_index_has_model_selects_gear_and_config_dialog(self) -> None:
@@ -366,8 +389,11 @@ class StaticTest(ServerTest):
         status, _, body = self.request(server, "GET", "/")
         self.assertEqual(status, 200)
         for marker in (
-            b'<select id="provider">',
-            b'<select id="model">',
+            b'id="provider" role="combobox"',
+            b'id="model" role="combobox"',
+            b'id="thinking" role="combobox"',
+            b'id="sse-format" role="combobox"',
+            b'id="models-provider" role="combobox"',
             b'id="models-settings-button"',
             b'href="#i-gear"',
             b'id="models-panel"',
@@ -534,6 +560,10 @@ class OverviewTest(ServerTest):
         app = WebApp(agent, provider="faux", model="faux-1", cwd=str(self.root))
         try:
             payload = app.overview()
+            child = app.child_history("lead/scout")
+            self.assertIn("调研", str(child["messages"]))
+            self.assertFalse(child["running"])
+            self.assertIs(app.runtime, agent)
         finally:
             app.close()
         subagents = cast(list[JsonValue], payload["subagents"])
@@ -787,6 +817,31 @@ class RoutingTest(ServerTest):
 
 
 class ChatTest(ServerTest):
+    def test_ag_ui_and_tao_replay_the_same_turn(self) -> None:
+        server = self.start(self.runtime(FauxStream([FauxStep(text="你好")])))
+        self.post_json(server, "/api/chat", {"text": "问"})
+        events = EventStream(server, "/api/events")
+        self.addCleanup(events.close)
+        end = event_data(events.wait("RUN_FINISHED"))
+        start = event_data(events.wait("RUN_STARTED"))
+        self.assertEqual(end["runId"], start["runId"])
+        self.assertEqual(
+            event_data(events.wait("TEXT_MESSAGE_START"))["messageId"],
+            event_data(events.wait("TEXT_MESSAGE_END"))["messageId"],
+        )
+        self.assertEqual(
+            "".join(
+                str(event_data(e)["delta"])
+                for e in events.snapshot()
+                if e["event"] == "TEXT_MESSAGE_CONTENT"
+            ),
+            "你好",
+        )
+        tao = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(tao.close)
+        tao.wait("agent_end")
+        self.assertEqual(text_deltas(tao.snapshot()), "你好")
+
     def test_chat_streams_text_updates_and_agent_end(self) -> None:
         stream = FauxStream([FauxStep(thinking="想", text="你好")])
         server = self.start(self.runtime(stream))
@@ -1214,6 +1269,19 @@ class SettingsTest(ServerTest):
             return FauxStream([FauxStep(text="新流")])
 
         self.factory = factory
+
+    def test_format_persists_without_exposing_other_settings(self) -> None:
+        from app.settings import load_settings, settings_file
+
+        settings_file().write_text('{"database":"private"}', encoding="utf-8")
+        server = self.start(self.runtime(FauxStream([])))
+        status, data = self.post_json(server, "/api/settings", {"format": "tao/v1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["format"], "tao/v1")
+        self.assertNotIn("database", data)
+        self.assertEqual(load_settings(), {"format": "tao/v1", "database": "private"})
+        self.assertEqual(self.post_json(server, "/api/settings", {"format": "bad"})[0], 400)
+        self.assertEqual(load_settings()["format"], "tao/v1")
 
     def test_show_and_change_thinking(self) -> None:
         server = self.start(self.runtime(FauxStream([])), stream_factory=self.factory)
@@ -1647,7 +1715,7 @@ class EventsTest(ServerTest):
         middle = cast(int, end["id"])
         first.close()
 
-        second = EventStream(server, f"/api/events?since={middle}")
+        second = EventStream(server, f"/api/events?since={middle}&format=tao/v1")
         self.addCleanup(second.close)
         self.post_json(server, "/api/chat", {"text": "第二问"})
         second.wait("agent_end")
@@ -1858,7 +1926,7 @@ class SessionsTest(SessionTestCase):
             self.runtime(FauxStream([])),
             provider="faux",
             model="faux-1",
-            cwd=str(self.root / "absent"),
+            session_backend=JsonlBackend(self.root / "absent"),
         )
         self.addCleanup(app.close)
         server = self.serve(app)
@@ -2517,28 +2585,100 @@ class RunWebTest(ServerTest):
         self.assertEqual(len(FakeWebServer.instances), 1)
         self.assertTrue(FakeWebServer.instances[0].served)
 
-    def test_run_web_reports_missing_credentials(self) -> None:
-        missing = self.root / "absent.yaml"
+    def start_without_credentials(self, env: Mapping[str, str] | None = None) -> WebServer:
+        KeepOpenServer.instances.clear()
         err = io.StringIO()
-        with mock.patch.dict(os.environ, {"DSH_CREDENTIALS": str(missing)}):
-            code = run_web(
-                ServeOptions(provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL, cwd=str(self.root)),
-                out=io.StringIO(),
-                err=err,
-            )
-        self.assertEqual(code, 2)
-        self.assertIn("DSH_CREDENTIALS", err.getvalue())
+        options = ServeOptions(provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL, cwd=str(self.root))
+        with mock.patch("app.web.server.WebServer", KeepOpenServer):
+            code = run_web(options, env=env, out=io.StringIO(), err=err)
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(err.getvalue(), "")
+        return self.start_app(KeepOpenServer.instances[0].app)
 
-    def test_run_web_reports_missing_api_key(self) -> None:
-        err = io.StringIO()
-        code = run_web(
-            ServeOptions(provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL, cwd=str(self.root)),
-            env={},
-            out=io.StringIO(),
-            err=err,
+    def test_management_is_per_session_and_child_history_is_read_only(self) -> None:
+        server = self.start_without_credentials(env={})
+        settings = "/api/settings"
+        self.assertIs(self.post_json(server, settings, {})[1]["management"], False)
+        self.assertEqual(self.post_json(server, settings, {"management": "false"})[0], 400)
+        self.assertIs(self.post_json(server, settings, {"management": True})[1]["management"], True)
+        path = self.get_json(server, "/api/sessions")[1]["current"]
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["management"], False)
+        self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["management"], True)
+        for name in ("lead", "../lead.jsonl", "lead/missing"):
+            self.assertEqual(self.get_json(server, f"/api/subagents/history?name={name}")[0], 404)
+
+    def test_web_defaults_to_high_and_respects_saved_and_explicit_thinking(self) -> None:
+        path = self.root / "thinking.jsonl"
+
+        def start(thinking: str | None = None) -> str | None:
+            options = ServeOptions(
+                provider="faux",
+                model="faux-1",
+                cwd=str(self.root),
+                session_path=str(path),
+                thinking=thinking,
+            )
+            with mock.patch("app.web.server.WebServer", FakeWebServer):
+                self.assertEqual(run_web(options, stream=FauxStream([]), out=io.StringIO()), 0)
+            return FakeWebServer.instances[-1].app.runtime.thinking_level
+
+        self.assertEqual(start(), "high")
+        SessionStore(path, cwd=str(self.root)).append_thinking_level_change("low")
+        self.assertEqual(start(), "low")
+        self.assertEqual(start("off"), "off")
+
+    def test_serve_without_key_allows_model_edits_and_session_switch(self) -> None:
+        server = self.start_without_credentials(env={})
+        status, data = self.get_json(server, "/api/models")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            self.post_json(server, "/api/models", {"providers": data["providers"]})[0], 200
         )
-        self.assertEqual(code, 2)
-        self.assertIn("API 密钥", err.getvalue())
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        status, _ = self.post_json(
+            server, "/api/settings", {"provider": "deepseek", "model": "deepseek-chat"}
+        )
+        self.assertEqual(status, 200)
+        status, _ = self.post_json(
+            server, "/api/settings", {"provider": "deepseek", "model": "invalid"}
+        )
+        self.assertEqual(status, 400)
+
+    def test_missing_key_only_fails_chat_and_credentials_reload(self) -> None:
+        from tests.test_provider import fake_server, sse
+
+        credentials = self.root / "missing.yaml"
+        chunks = sse([{"choices": [{"delta": {"content": "ready"}, "finish_reason": "stop"}]}])
+        with (
+            fake_server(chunks=chunks) as upstream,
+            mock.patch.dict(
+                os.environ,
+                {
+                    "DSH_CREDENTIALS": str(credentials),
+                    "TAI_TEST_API_KEY": "",
+                },
+            ),
+        ):
+            Path(os.environ["TAO_MODELS_FILE"]).write_text(
+                json.dumps({"providers": {DEFAULT_PROVIDER: {"baseUrl": upstream.base_url}}}),
+                encoding="utf-8",
+            )
+            server = self.start_without_credentials()
+            events = EventStream(server)
+            self.addCleanup(events.close)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": "first"})[0], 200)
+            error = events.wait("run_error")
+            self.assertIn("TAI_TEST_API_KEY", str(event_data(error)))
+            self.assertEqual(upstream.auths, [])
+            credentials.write_text("refs:\n  TAI_TEST_API_KEY: test-only\n", encoding="utf-8")
+            retry = EventStream(server, f"/api/events?format=tao/v1&since={error['id']}")
+            self.addCleanup(retry.close)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": "again"})[0], 200)
+            retry.wait("agent_end")
+            self.assertEqual(text_deltas(retry.snapshot()), "ready")
+            self.assertEqual(upstream.auths, ["Bearer test-only"])
 
     def test_run_web_reports_bind_failure(self) -> None:
         class BrokenServer:
@@ -2616,8 +2756,7 @@ class CliTest(unittest.TestCase):
             provider="faux", model="faux-1", session_path="x.jsonl"
         ).repl_options()
         self.assertEqual(options.session_path, "x.jsonl")
-        # Web 没有确认通道, 默认 ask 在转给 REPL 前退化成 allow.
-        self.assertEqual(options.approval, "allow")
+        self.assertEqual(options.approval, "ask")
 
     def test_serve_options_keep_read_only(self) -> None:
         options = ServeOptions(provider="faux", model="faux-1", approval="read-only").repl_options()

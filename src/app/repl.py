@@ -4,7 +4,7 @@
 的 /quit 先中止当前轮再退出. 写与执行类工具执行前问一次 [y/N], 默认拒绝, 回答
 与插话共用同一条输入队列. 扩展命令用 /commands 列出, /cmd <名字> [参数] 执行.
 /settings 显示当前 provider/model/thinking, 并可在空闲时换档位或换模型; 运行中
-不接受改设置. 缺省每次新建 cwd/.tao/sessions/YYYYMMDD-HHMMSS.jsonl;
+不接受改设置. 缺省每次新建 ~/.tao/sessions/YYYYMMDD-HHMMSS.jsonl;
 --continue 续最近一个会话文件, --session 用显式路径, --new 也是新建.
 EOF 退出.
 """
@@ -17,19 +17,19 @@ import json
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, TextIO
 
-from agent.general import ConfirmTool
+from agent.general import ConfirmTool, GeneralAgent
 from agent.im import ImService
 from agent.loop import BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
-from agent.session import SessionStore
+from agent.session import JsonlBackend, SessionBackend, SessionStore
 from agent.skills import SkillCatalog
 from ai.event import AgentEvent, MessageUpdate
 from ai.message import JsonValue
@@ -43,7 +43,6 @@ from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _ThinkingLine, _write_event
 
-SESSIONS_DIR = Path(".tao") / "sessions"
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
 # 会话文件名里的时间戳; 同秒重名加 -1, -2 后缀. 旧 live.jsonl 不匹配.
 _STAMP_NAME = re.compile(r"(\d{8}-\d{6})(?:-\d+)?\.jsonl")
@@ -147,9 +146,10 @@ class ReplOptions:
     provider: str
     model: str
     # 领域 agent: 内置名 (default) 或外部声明路径.
-    agent: str = "default"
+    agent: str | AgentProfile = "default"
     # 显式会话路径, 优先级最高; None 表示按下面两个开关挑.
     session_path: str | None = None
+    session_backend: SessionBackend = field(default_factory=JsonlBackend)
     # 续 .tao/sessions 下最近一个会话文件; 与显式路径, new_session 互斥.
     continue_latest: bool = False
     # 显式新建时间戳文件; 缺省也新建, 所以它只影响可读性, 不改变结果.
@@ -537,7 +537,9 @@ async def _supervise(
             err.flush()
 
 
-def _new_session_path(directory: Path, stamp: str, *, avoid: Path | None = None) -> str:
+def _new_session_path(
+    directory: Path, stamp: str, *, avoid: Path | None = None, backend: SessionBackend | None = None
+) -> str:
     """时间戳文件名; 同秒重名时加 -1, -2 后缀, 不覆盖旧文件.
 
     avoid 是还没落盘的当前会话路径: 删掉它之后不能又生成同名文件.
@@ -545,45 +547,34 @@ def _new_session_path(directory: Path, stamp: str, *, avoid: Path | None = None)
     avoid_path = None if avoid is None else avoid.resolve()
     candidate = directory / f"{stamp}.jsonl"
     suffix = 1
-    while candidate.exists() or (avoid_path is not None and candidate.resolve() == avoid_path):
+    exists = backend.exists if backend is not None else Path.exists
+    while exists(candidate) or (avoid_path is not None and candidate.resolve() == avoid_path):
         candidate = directory / f"{stamp}-{suffix}.jsonl"
         suffix += 1
     return str(candidate)
 
 
-def _session_stamp(path: Path) -> str:
-    """会话的排序时间: 文件名里的时间戳; 没有时间戳的旧文件用最后修改时间."""
-    match = _STAMP_NAME.fullmatch(path.name)
-    if match is not None:
-        return match.group(1)
-    return datetime.fromtimestamp(path.stat().st_mtime).strftime(_STAMP_FORMAT)
-
-
-def _latest_session_path(directory: Path) -> Path | None:
-    """目录里最近一个会话文件; 目录不存在或没有会话文件时返回 None.
-
-    先按文件名时间戳排; 同一秒的多个文件按最后修改时间, 再按文件名定序.
-    没有时间戳的旧文件 (如 live.jsonl) 用最后修改时间参与比较, 所以目录里只有
-    旧文件时 --continue 也能接上.
-    """
-    if not directory.is_dir():
-        return None
-    candidates = [path for path in directory.glob("*.jsonl") if path.is_file()]
-    if not candidates:
-        return None
-    return max(candidates, key=lambda path: (_session_stamp(path), path.stat().st_mtime, path.name))
+def _latest_session_path(backend: SessionBackend) -> Path | None:
+    candidates: list[tuple[str, float, Path]] = []
+    for mtime, name, path, _ in backend.files():
+        match = _STAMP_NAME.fullmatch(name)
+        stamp = match.group(1) if match else datetime.fromtimestamp(mtime).strftime(_STAMP_FORMAT)
+        candidates.append((stamp, mtime, path))
+    return max(candidates)[2] if candidates else None
 
 
 def _session_path(options: ReplOptions) -> str:
     """显式路径优先; 其次 --continue 的最近文件; 其余都新建时间戳文件."""
     if options.session_path is not None:
         return options.session_path
-    directory = Path(options.cwd) / SESSIONS_DIR
+    directory = options.session_backend.directory
     if options.continue_latest:
-        latest = _latest_session_path(directory)
+        latest = _latest_session_path(options.session_backend)
         if latest is not None:
             return str(latest)
-    return _new_session_path(directory, datetime.now().strftime(_STAMP_FORMAT))
+    return _new_session_path(
+        directory, datetime.now().strftime(_STAMP_FORMAT), backend=options.session_backend
+    )
 
 
 def _build_runtime(
@@ -597,7 +588,8 @@ def _build_runtime(
     im: ImService | None = None,
     profile: AgentProfile | None = None,
     resolved_skills: SkillCatalog | None = None,
-) -> Runtime:
+    default_thinking: str | None = None,
+) -> GeneralAgent:
     """组装领域 agent 与默认会话; 通用能力由 GeneralAgent 统一接管."""
     profile = profile if profile is not None else resolve_profile(options.agent, options.cwd)
     skills = (
@@ -606,6 +598,10 @@ def _build_runtime(
         else resolve_agent_skills(profile, options.skills, cwd=options.cwd)
     )
     confirm = None if gate is None else _confirm_callback(gate, err)
+    session = SessionStore(_session_path(options), cwd=options.cwd, backend=options.session_backend)
+    thinking = options.thinking
+    if thinking is None and default_thinking is not None:
+        thinking = session.last_thinking_level() or default_thinking
     return build_general_agent(
         profile=profile,
         stream=stream,
@@ -616,8 +612,8 @@ def _build_runtime(
         approval=options.approval,
         extensions=options.extensions,
         skills=skills,
-        thinking=options.thinking,
-        session=SessionStore(_session_path(options), cwd=options.cwd),
+        thinking=thinking,
+        session=session,
         confirm=confirm,
         stream_factory=stream_factory,
         schedule=schedule,
@@ -685,6 +681,7 @@ async def run_repl(
     profile = resolve_profile(options.agent, options.cwd)
     skills = resolve_agent_skills(profile, options.skills, cwd=options.cwd)
     host = AgentHost(
+        session_backend=options.session_backend,
         profile=profile,
         provider=options.provider,
         model=options.model,
@@ -757,6 +754,7 @@ async def run_repl(
             if outcome.exit:
                 break
     finally:
+        await runtime.close()
         if started_host:
             await host.stop()
     return 0

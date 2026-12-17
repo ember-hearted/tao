@@ -53,6 +53,7 @@ from ai.message import (
     UserMessage,
 )
 from ai.stream import (
+    StreamChunk,
     StreamDone,
     StreamFn,
     StreamRequest,
@@ -69,6 +70,7 @@ TOOL_UPDATE_THROTTLE_MS = 100
 
 # 工具批的执行方式.
 type ToolExecutionMode = Literal["sequential", "parallel"]
+type ToolRunner = Callable[[Tool, str, dict[str, JsonValue], ToolContext], Awaitable[ToolResult]]
 
 # 排队消息一次取多少.
 type QueueMode = Literal["all", "one-at-a-time"]
@@ -250,7 +252,8 @@ class LoopConfig:
     max_tokens: int | None = None
     # 思考档位. None 表示不指定, 由供应商默认值决定.
     thinking_level: str | None = None
-    permissions: Permissions = field(default_factory=Permissions)
+    permissions: Permissions = field(default_factory=lambda: Permissions(mode="read-only"))
+    tool_runner: ToolRunner | None = None
     tool_execution: ToolExecutionMode = "parallel"
     max_parallel_tool_calls: int = 8
     # 排队消息一次取多少. steering 与 follow-up 都遵守.
@@ -543,6 +546,16 @@ def _with_fallback_system(config: LoopConfig, messages: list[Message]) -> list[M
     return [SystemMessage(content=text, timestamp=config.now_ms()), *messages]
 
 
+class ThreadedStream:
+    """对同步网络流逐片让出事件循环, 子代理之间不互相阻塞。"""
+
+    def __init__(self, source: StreamFn) -> None:
+        self.source = source
+
+    def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+        yield from self.source(request)
+
+
 async def _stream_turn(
     config: LoopConfig,
     messages: list[Message],
@@ -594,10 +607,14 @@ async def _stream_turn(
             yield MessageEnd(message=final)
             state.assistant = final
             return
-        try:
-            chunk = next(chunks)
-        except StopIteration:
-            raise RuntimeError("流在给出 StreamDone 之前就结束了") from None
+        if isinstance(stream, ThreadedStream):
+            chunk = await asyncio.to_thread(next, chunks, None)
+            if config.signal.aborted:
+                continue
+        else:
+            chunk = next(chunks, None)
+        if chunk is None:
+            raise RuntimeError("流在给出 StreamDone 之前就结束了")
         match chunk:
             case ThinkingDelta():
                 thinking += chunk.text
@@ -726,16 +743,21 @@ async def _run_sequential(
                     config, call, prepared.tool, messages, model, queue, asyncio.Semaphore(1)
                 )
             )
-            finalized = None
-            while finalized is None:
-                event = await queue.get()
-                if event.kind == "update":
-                    yield _tool_event_to_agent(event)
-                    continue
-                finalized = event.finalized
-                if finalized is None:
-                    raise AssertionError("end 事件没有定稿结果")
-            await task
+            try:
+                finalized = None
+                while finalized is None:
+                    event = await queue.get()
+                    if event.kind == "update":
+                        yield _tool_event_to_agent(event)
+                        continue
+                    finalized = event.finalized
+                    if finalized is None:
+                        raise AssertionError("end 事件没有定稿结果")
+                await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
             yield ToolExecutionEnd(
                 tool_call_id=call.id, tool_name=call.name, result=finalized.result
             )
@@ -847,7 +869,10 @@ async def _prepare_tool_call(
     tool = tools.get(call.name)
     if tool is None:
         return _Finalized(call=call, result=_error_result(f"没有名为 {call.name} 的工具"))
-    denied = config.permissions.denial(tool.category)
+    try:
+        denied = await config.permissions.authorize(tool.category, call.name, call.arguments)
+    except Exception as error:
+        denied = f"工具审批失败: {error}"
     if denied is not None:
         return _Finalized(call=call, result=_error_result(f"权限不足: {denied}"))
     if config.before_tool_call is not None:
@@ -899,7 +924,15 @@ async def _execute_tool(
         # 排队等槽位的时间不算执行耗时. 拿到槽位后才开始计时.
         started = config.now_ms()
         try:
-            result = await tool.execute(call.id, call.arguments, context, progress)
+            if config.tool_runner is not None:
+                result = await config.tool_runner(tool, call.id, call.arguments, context)
+            else:
+                result = await tool.execute(call.id, call.arguments, context, progress)
+        except TimeoutError as error:
+            result = replace(
+                _error_result(str(error) or f"{tool.name} 执行超时"),
+                details={"code": "TOOL_TIMEOUT"},
+            )
         except Exception as error:  # 工具是外部代码, 异常变成错误结果
             result = _error_result(str(error))
     duration = max(0, config.now_ms() - started)

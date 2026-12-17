@@ -238,8 +238,6 @@
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-gear" /></svg>
           </button>
         </div>
-
-        <select id="session-select" class="visually-hidden" tabindex="-1" aria-hidden="true"></select>
       </aside>
 
       <div class="scrim" id="scrim" hidden></div>
@@ -367,6 +365,16 @@
         <footer class="composer">
           <div class="composer__inner">
             <div id="slash-menu" class="slash hidden" role="listbox" aria-label="命令与技能"></div>
+            <div class="mode-rail" role="group" aria-label="快捷模式">
+              <button class="mode-switch" id="management-mode" type="button" role="switch" aria-checked="false" disabled
+                title="主代理对齐需求、拆分任务，子代理执行并回报">
+                <span class="mode-switch__track" aria-hidden="true"></span>管理模式
+              </button>
+              <button class="mode-team" id="mode-team" type="button" hidden aria-controls="activity-panel">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-users" /></svg>
+                <span>子代理</span>
+              </button>
+            </div>
             <div class="composer__box">
               <label class="visually-hidden" for="input">消息</label>
               <textarea
@@ -426,24 +434,23 @@
 
       <div class="field">
         <label for="provider">provider</label>
-        <select id="provider"></select>
+        <button id="provider" role="combobox" type="button" class="picker" aria-expanded="false"></button>
       </div>
       <div class="field">
         <label for="model">model</label>
-        <select id="model"></select>
+        <button id="model" role="combobox" type="button" class="picker" aria-expanded="false"></button>
       </div>
       <div class="field">
         <label for="thinking">思考档位</label>
-        <select id="thinking">
-          <option value="">未指定</option>
-          <option value="off">off</option>
-          <option value="low">low</option>
-          <option value="medium">medium</option>
-          <option value="high">high</option>
-        </select>
+        <button id="thinking" role="combobox" type="button" class="picker" aria-expanded="false"></button>
         <p class="field__note">off 关闭思考，low / medium / high 逐级加深。</p>
       </div>
 
+      <div class="field">
+        <label for="sse-format">默认 SSE 格式</label>
+        <button id="sse-format" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+        <p class="field__note">用于新接入的客户端。此网页始终使用 tao/v1。</p>
+      </div>
       <p class="settings__error" id="settings-error" role="status"></p>
       <div class="settings__actions">
         <button class="btn btn--ghost" id="settings-cancel" type="button">取消</button>
@@ -464,7 +471,7 @@
 
       <div class="field">
         <label for="models-provider">provider</label>
-        <select id="models-provider"></select>
+        <button id="models-provider" role="combobox" type="button" class="picker" aria-expanded="false"></button>
       </div>
       <div class="models-list" id="models-list"></div>
       <button class="btn models-add" id="models-add" type="button">
@@ -548,6 +555,19 @@
         <span class="activity__stamp" id="activity-updated" role="status" aria-live="polite">正在读取…</span>
         <button class="activity__refresh" id="activity-refresh" type="button">刷新</button>
       </footer>
+    </dialog>
+
+    <dialog class="settings child-dialog" id="child-dialog" aria-labelledby="child-title">
+      <div class="settings__head">
+        <div>
+          <p class="settings__eyebrow">子代理会话 · 只读</p>
+          <h2 id="child-title"></h2>
+        </div>
+        <button class="icon-btn" type="button" id="child-close" aria-label="关闭子代理会话">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg>
+        </button>
+      </div>
+      <div id="child-messages" class="child-messages"></div>
     </dialog>
 
     <dialog class="lightbox" id="image-lightbox" aria-label="查看图片">

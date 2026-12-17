@@ -77,6 +77,17 @@ class ReadToolTest(unittest.TestCase):
         self.assertNotIn("\t", result_text(result))
         self.assertIsNone(result.details)
 
+    def test_reject_invalid_window(self) -> None:
+        (self.root / "a.txt").write_bytes(b"line")
+        for name in ("limit", "offset"):
+            for value in (0, -1, 1.5):
+                result = (
+                    run_tool(self.tool, str(self.root), path="a.txt", offset=value)
+                    if name == "offset"
+                    else run_tool(self.tool, str(self.root), path="a.txt", limit=value)
+                )
+                self.assertTrue(result.is_error)
+
     def test_user_limit_appends_continue_notice(self) -> None:
         self.write("b.txt", "\n".join(f"line{i}" for i in range(1, 11)) + "\n")
         result = run_tool(self.tool, str(self.root), path="b.txt", offset=3, limit=2)

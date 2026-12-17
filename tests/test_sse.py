@@ -214,8 +214,8 @@ class RegistryTest(unittest.TestCase):
 
     def test_unknown_format_lists_available_names(self) -> None:
         with self.assertRaises(ValueError) as caught:
-            create_format("ag-ui")
-        self.assertIn("ag-ui", str(caught.exception))
+            create_format("nope")
+        self.assertIn("nope", str(caught.exception))
         self.assertIn(DEFAULT_FORMAT, str(caught.exception))
 
     def test_register_format_extends_the_registry(self) -> None:

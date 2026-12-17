@@ -47,7 +47,6 @@ const sessionList = byId("session-list");
 const sessionsEmpty = byId("sessions-empty");
 const sessionCount = byId("session-count");
 const sessionSearch = byId("session-search");
-const sessionSelect = byId("session-select");
 const sessionNew = byId("session-new");
 const sessionCurrent = byId("session-current");
 const sessionTitle = byId("session-title");
@@ -240,8 +239,112 @@ lightScheme.addEventListener("change", (event) => {
   if (!storedTheme()) applyTheme(event.matches ? "light" : "dark", false);
 });
 
+const modeSwitch = byId("management-mode");
+const modeTeam = byId("mode-team");
+const childDialog = byId("child-dialog");
+let modeSaving = false;
+let modeAvailable = false;
+let modeDrag = null;
+
+function syncMode(data) {
+  modeAvailable = data.management_available === true;
+  modeSwitch.disabled = busy || modeSaving || !modeAvailable;
+  modeSwitch.setAttribute("aria-checked", String(data.management === true));
+  modeTeam.hidden = !data.management;
+  modeSwitch.title = modeAvailable
+    ? "主代理对齐需求、拆分任务，子代理执行并回报"
+    : "当前代理未启用子代理、任务板或派单权限";
+}
+
+async function changeMode(enabled) {
+  if (modeSwitch.disabled || enabled === (modeSwitch.getAttribute("aria-checked") === "true")) return;
+  const seq = historySeq;
+  modeSaving = true;
+  modeSwitch.disabled = true;
+  try {
+    const data = await postJson("/api/settings", { management: enabled });
+    if (seq === historySeq) syncMode(data);
+  } catch (error) {
+    showToast(error.message, true);
+  } finally {
+    modeSaving = false;
+    modeSwitch.disabled = busy || !modeAvailable;
+    if (!modeSwitch.disabled && document.activeElement === document.body) {
+      modeSwitch.focus({ preventScroll: true });
+    }
+  }
+}
+
+modeSwitch.addEventListener("pointerdown", (event) => {
+  if (!event.isPrimary || event.button !== 0 || modeSwitch.disabled) return;
+  modeSwitch.setPointerCapture(event.pointerId);
+  modeDrag = { x: event.clientX, start: modeSwitch.ariaChecked === "true" ? 12 : 0 };
+});
+modeSwitch.addEventListener("pointermove", (event) => {
+  if (!modeDrag || !event.isPrimary) return;
+  const x = Math.min(12, Math.max(0, modeDrag.start + event.clientX - modeDrag.x));
+  modeSwitch.style.setProperty("--knob", x + "px");
+});
+modeSwitch.addEventListener("pointercancel", () => {
+  modeDrag = null;
+  modeSwitch.style.removeProperty("--knob");
+});
+modeSwitch.addEventListener("click", (event) => {
+  const dx = modeDrag && event.detail ? event.clientX - modeDrag.x : 0;
+  modeDrag = null;
+  modeSwitch.style.removeProperty("--knob");
+  changeMode(Math.abs(dx) >= 6 ? dx > 0 : modeSwitch.ariaChecked !== "true");
+});
+modeSwitch.addEventListener("keydown", (event) => {
+  if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+  event.preventDefault();
+  changeMode(event.key === "ArrowRight");
+});
+modeTeam.addEventListener("click", () => {
+  selectActivityTab("subagents");
+  openActivity();
+});
+
+let childView = 0;
+async function showChild(name) {
+  const view = ++childView;
+  const body = byId("child-messages");
+  byId("child-title").textContent = name;
+  body.textContent = "正在读取…";
+  childDialog.showModal();
+  async function refresh() {
+    if (!childDialog.open || view !== childView) return;
+    try {
+      const data = await getJson("/api/subagents/history?name=" + encodeURIComponent(name));
+      if (!childDialog.open || view !== childView) return;
+      const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 32;
+      const rows = document.createDocumentFragment();
+      for (const row of data.messages) {
+        const label = document.createElement("strong");
+        label.textContent = { user: "任务", assistant: "子代理", tool: "工具结果" }[row.role];
+        const text = document.createElement("p");
+        const calls = (row.tool_calls || []).map(
+          (call) => call.name + " " + JSON.stringify(call.arguments),
+        );
+        text.textContent = [row.text, ...calls].filter(Boolean).join("\n");
+        rows.append(label, text);
+      }
+      if (data.running) rows.append("执行中…");
+      else if (!rows.childNodes.length) rows.append("暂无消息");
+      body.replaceChildren(rows);
+      if (atEnd) body.scrollTop = body.scrollHeight;
+      if (data.running) window.setTimeout(refresh, 1500);
+    } catch (error) {
+      if (view === childView) body.textContent = error.message;
+    }
+  }
+  await refresh();
+}
+byId("child-close").addEventListener("click", () => childDialog.close());
+
 function setBusy(value) {
   busy = value;
+  modeSwitch.disabled = value || modeSaving || !modeAvailable;
   sendEl.classList.toggle("is-stop", value);
   sendEl.setAttribute("aria-label", value ? "停止本轮" : "发送消息");
   sendEl.title = value ? "停止本轮" : "发送消息";
@@ -497,6 +600,7 @@ function startRename(item, row) {
   const input = document.createElement("input");
   input.className = "conv__rename";
   input.type = "text";
+  input.autocomplete = "off";
   input.maxLength = 60;
   input.value = sessionName(row.path).replace(/\.jsonl$/, "");
   input.setAttribute("aria-label", "会话名");
@@ -625,22 +729,6 @@ function applySessions(data) {
   sessions = list.filter((row) => row && typeof row.path === "string");
   currentPath = typeof data.current === "string" ? data.current : "";
 
-  sessionSelect.replaceChildren();
-  sessions.forEach((row) => {
-    const option = document.createElement("option");
-    option.value = row.path;
-    option.textContent = row.name + (row.current ? " (当前)" : "");
-    option.selected = row.path === currentPath;
-    sessionSelect.append(option);
-  });
-  if (currentPath && !sessions.some((row) => row.path === currentPath)) {
-    const option = document.createElement("option");
-    option.value = currentPath;
-    option.textContent = sessionName(currentPath) + " (当前)";
-    option.selected = true;
-    sessionSelect.append(option);
-  }
-
   renderSessions();
   updateHeader(currentPath);
 }
@@ -679,6 +767,9 @@ function showSession(path) {
   viewPath = next;
   currentPath = next;
   historySeq += 1;
+  childDialog.close();
+  modeSwitch.disabled = true;
+  loadSettingsSummary();
   updateHeader(next);
   resetChat();
   if (!next) return;
@@ -1029,7 +1120,6 @@ function appendText(turn, delta) {
       throttle: markdown.createTailThrottle(),
       tailEl: null,
       tailCode: null,
-      lastFrame: null,
     };
   }
   turn.stream.queue += delta;
@@ -1042,10 +1132,7 @@ function pumpStream(turn) {
   const stream = turn.stream;
   if (!stream) return;
   stream.frame = 0;
-  if (stream.queue.length === 0) {
-    flushStreamTail(turn, stream);
-    return;
-  }
+  if (stream.queue.length === 0) return;
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const take = reduced ? stream.queue.length : Math.max(1, Math.min(64, Math.ceil(stream.queue.length / 5)));
   const batch = stream.queue.slice(0, take);
@@ -1058,7 +1145,6 @@ function pumpStream(turn) {
 
 // 一帧只处理这一帧新到的字符: 完成的块渲染一次就留下, 尾巴按类型分两条路.
 function applyStreamFrame(turn, stream, frame) {
-  stream.lastFrame = frame;
   for (const source of frame.blocks) {
     const block = document.createElement("div");
     block.className = "block";
@@ -1080,7 +1166,8 @@ function applyStreamFrame(turn, stream, frame) {
     return;
   }
   const started = performance.now();
-  if (!stream.throttle.due(started)) return;
+  // 最后一批不会再调度新帧，即使在降频窗口内也要展示完整尾部。
+  if (stream.queue.length && !stream.throttle.due(started)) return;
   ensureTailEl(turn, stream).innerHTML = markdown.render(frame.tail);
   stream.throttle.record(started, performance.now() - started);
 }
@@ -1105,17 +1192,6 @@ function ensureTailEl(turn, stream) {
     turn.text.appendChild(stream.tailEl);
   }
   return stream.tailEl;
-}
-
-// 队列空了补渲染一次, 免得尾巴停在降频的中间态.
-function flushStreamTail(turn, stream) {
-  const frame = stream.lastFrame;
-  if (!frame || !turn.text) return;
-  if (frame.fence && frame.fence.offset === 0) return; // 围栏尾巴本来就跟上了
-  if (!frame.tailChanged) return;
-  stream.tailCode = null;
-  if (frame.tail === "") return;
-  ensureTailEl(turn, stream).innerHTML = markdown.render(frame.tail);
 }
 
 function finishStream(turn) {
@@ -1165,6 +1241,8 @@ function toolSummary(name, args) {
     text = first("path", "file_path", "description");
   } else if (name === "bash") {
     text = first("command", "description");
+  } else if (name === "dispatch_task") {
+    text = [value.name, value.task].filter(Boolean).join(" · ");
   } else if (name === "grep" || name === "find") {
     text = first("pattern", "query", "url");
   } else {
@@ -1184,6 +1262,7 @@ const TOOL_DISPLAY_NAMES = {
   grep: "搜索文件内容",
   find: "查找文件",
   skill: "加载技能",
+  dispatch_task: "分派任务",
   subagent: "创建子代理",
   send_message: "给子代理发消息",
   list_agents: "查看子代理",
@@ -1417,6 +1496,10 @@ function renderHistory(messages) {
   messages.forEach((row) => {
     if (!row || typeof row !== "object") return;
     if (row.role === "user") {
+      if (typeof row.text === "string" && /^source=subagent name=lead\/[a-z0-9-]+ status=/.test(row.text)) {
+        appendCommandOutput(row.text);
+        return;
+      }
       turn = null; // 下一条助手消息开新一轮
       appendUser(
         typeof row.text === "string" ? row.text : "",
@@ -1525,6 +1608,10 @@ async function loadHistory(path, seq) {
     currentPath = resolved;
     updateHeader(resolved);
     renderHistory(Array.isArray(data.messages) ? data.messages : []);
+    if (data.draft) {
+      appendDelta({ delta: data.draft.text, thinking: data.draft.thinking });
+      setBusy(true);
+    }
     const cutoff = data.last_event_id;
     return typeof cutoff === "number" && cutoff >= 0 ? cutoff : 0;
   } catch (error) {
@@ -1774,6 +1861,7 @@ function applyEntry(entry) {
 }
 
 async function sendCurrent() {
+  if (modeSaving) return;
   const text = inputEl.value.trim();
   const images = attachments.map(({ data, mime_type }) => ({ data, mime_type }));
   if (!text && images.length === 0) return;
@@ -1866,7 +1954,11 @@ function updateModelChip(data) {
 
 async function loadSettingsSummary() {
   try {
-    updateModelChip(await postJson("/api/settings", {}));
+    const seq = historySeq;
+    const data = await postJson("/api/settings", {});
+    if (seq !== historySeq) return;
+    updateModelChip(data);
+    syncMode(data);
   } catch {
     modelName.textContent = "未连接";
   }
@@ -1897,22 +1989,120 @@ function normalizeProviders(catalog) {
   return providers;
 }
 
-function fillSelect(select, options, value) {
-  select.replaceChildren();
-  options.forEach((option) => {
-    const element = document.createElement("option");
-    element.value = option.value;
-    element.textContent = option.label;
-    select.append(element);
-  });
-  if (value && !options.some((option) => option.value === value)) {
-    const element = document.createElement("option");
-    element.value = value;
-    element.textContent = value;
-    select.append(element);
+// 焦点留在按钮上。方向键只移动高亮，确认后才触发联动。
+function createPicker(button) {
+  const panel = button.closest("dialog");
+  const caption = document.createElement("span");
+  button.append(caption, icon("chevron"));
+  const list = document.createElement("div");
+  list.id = button.id + "-options";
+  list.className = "picker-list";
+  list.setAttribute("role", "listbox");
+  list.setAttribute("aria-label", button.labels[0].textContent);
+  list.hidden = true;
+  button.setAttribute("aria-controls", list.id);
+  button.after(list);
+  let active = 0;
+
+  function close() {
+    list.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    button.removeAttribute("aria-activedescendant");
   }
-  select.value = value || (options[0] ? options[0].value : "");
+
+  function highlight(index) {
+    list.children[active]?.classList.remove("is-active");
+    active = Math.max(0, Math.min(index, list.children.length - 1));
+    const row = list.children[active];
+    row.classList.add("is-active");
+    button.setAttribute("aria-activedescendant", row.id);
+    row.scrollIntoView({ block: "nearest" });
+  }
+
+  function open() {
+    button.focus({ preventScroll: true });
+    const rect = button.getBoundingClientRect();
+    const below = window.innerHeight - rect.bottom;
+    const above = below < 240 && rect.top > below;
+    Object.assign(list.style, {
+      width: rect.width + "px",
+      left: rect.left + "px",
+      top: above ? "auto" : rect.bottom + 5 + "px",
+      bottom: above ? window.innerHeight - rect.top + 5 + "px" : "auto",
+      maxHeight: Math.min(240, (above ? rect.top : below) - 14) + "px",
+    });
+    list.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    highlight(Array.from(list.children).findIndex((row) => row.dataset.value === button.value));
+  }
+
+  function selectRow(row) {
+    button.value = row.dataset.value;
+    caption.textContent = row.textContent;
+    for (const item of list.children) item.setAttribute("aria-selected", String(item === row));
+  }
+
+  function commit(row) {
+    close();
+    button.focus({ preventScroll: true });
+    if (row.dataset.value === button.value) return;
+    selectRow(row);
+    button.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  button.addEventListener("click", () => list.hidden ? open() : close());
+  button.addEventListener("keydown", (event) => {
+    const key = event.key;
+    if (key === "Escape" && list.hidden) return;
+    if (!["Enter", " ", "Escape", "ArrowUp", "ArrowDown", "Home", "End"].includes(key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (key === "Escape") return close();
+    if (key === "Enter" || key === " ") return list.hidden ? open() : commit(list.children[active]);
+    const wasClosed = list.hidden;
+    if (wasClosed) open();
+    if (key === "Home") highlight(0);
+    else if (key === "End") highlight(list.children.length - 1);
+    else if (!wasClosed) highlight(active + (key === "ArrowDown" ? 1 : -1));
+  });
+  list.addEventListener("mousedown", (event) => event.preventDefault());
+  list.addEventListener("click", (event) => {
+    const row = event.target.closest('[role="option"]');
+    if (row) commit(row);
+  });
+  button.addEventListener("blur", close);
+  panel.addEventListener("close", close);
+  panel.addEventListener("scroll", close);
+  window.addEventListener("resize", close);
+
+  return (options, value) => {
+    close();
+    if (value && !options.some((item) => item.value === value)) {
+      options = [...options, { value, label: value }];
+    }
+    list.replaceChildren(...options.map((item, index) => {
+      const row = document.createElement("div");
+      row.id = list.id + "-" + index;
+      row.setAttribute("role", "option");
+      row.dataset.value = item.value;
+      row.append(item.label, icon("check"));
+      return row;
+    }));
+    button.disabled = !options.length;
+    if (button.disabled) {
+      button.value = "";
+      caption.textContent = "暂无选项";
+      return;
+    }
+    selectRow(list.children[options.findIndex((item) => item.value === value)] || list.firstChild);
+  };
 }
+
+const fillProviders = createPicker(providerEl);
+const fillModels = createPicker(modelEl);
+const fillThinking = createPicker(thinkingEl);
+const fillFormats = createPicker(byId("sse-format"));
+const fillModelProviders = createPicker(modelsProviderEl);
 
 function modelOptionLabel(model) {
   const name = typeof model.name === "string" ? model.name.trim() : "";
@@ -1924,12 +2114,12 @@ function renderSettingsSelections(providerValue, modelValue) {
     value: provider.id,
     label: provider.id,
   }));
-  fillSelect(providerEl, providerOptions, providerValue);
+  fillProviders(providerOptions, providerValue);
   const provider = settingsProviders.find((item) => item.id === providerEl.value);
   const modelOptions = provider
     ? provider.models.map((model) => ({ value: model.id, label: modelOptionLabel(model) }))
     : [];
-  fillSelect(modelEl, modelOptions, modelValue);
+  fillModels(modelOptions, modelValue);
 }
 
 async function openSettings() {
@@ -1946,7 +2136,11 @@ async function openSettings() {
     const provider = typeof data.provider === "string" ? data.provider : "";
     const model = typeof data.model === "string" ? data.model : "";
     renderSettingsSelections(provider, model);
-    thinkingEl.value = typeof data.thinking === "string" ? data.thinking : "";
+    fillFormats(data.formats.map((value) => ({ value, label: value })), data.format);
+    fillThinking(
+      ["", "off", "low", "medium", "high"].map((value) => ({ value, label: value || "未指定" })),
+      data.thinking || "",
+    );
     updateModelChip(data);
     if (!settingsPanel.open) settingsPanel.showModal();
     providerEl.focus();
@@ -1960,6 +2154,7 @@ async function saveSettings() {
   settingsSave.disabled = true;
   settingsSave.textContent = "保存中…";
   const payload = { provider: providerEl.value.trim(), model: modelEl.value.trim() };
+  payload.format = byId("sse-format").value;
   if (thinkingEl.value) payload.thinking = thinkingEl.value;
   try {
     const data = await postJson("/api/settings", payload);
@@ -2193,7 +2388,7 @@ function renderModelsPanel() {
     value: provider.id,
     label: provider.id,
   }));
-  fillSelect(modelsProviderEl, providerOptions, modelsProvider);
+  fillModelProviders(providerOptions, modelsProvider);
   modelsProvider = modelsProviderEl.value;
   modelsFileEl.textContent = modelsPath ? "保存位置：" + modelsPath : "";
   modelsListEl.replaceChildren();
@@ -2562,23 +2757,28 @@ function renderSubagents(data) {
     const status = activityText(item.status, "idle");
     const meta = ACTIVITY_STATUS[status] || [status || "未知", "none", "idle"];
     const description = activityText(item.description);
-    const sessionPath = activityText(item.session_path);
     const preset = activityText(item.preset);
     const metaParts = [];
-    if (sessionPath) metaParts.push("会话 " + activityBasename(sessionPath));
     if (preset) metaParts.push("预设 " + preset);
-    list.append(
-      activityRow({
-        mark: meta[2],
-        title: activityText(item.name, "未命名子代理"),
-        tag: meta[0],
-        tone: meta[1],
-        lines: [
-          { className: "panel-row__sub", text: description, title: description },
-          { className: "panel-row__meta", text: metaParts.join(" · ") },
-        ],
-      }),
-    );
+    if (item.queued) metaParts.unshift("排队 " + item.queued + " 项");
+    if (item.forked_from) metaParts.unshift("分支自 " + item.forked_from);
+    const row = activityRow({
+      mark: meta[2],
+      title: activityText(item.name, "未命名子代理"),
+      tag: meta[0],
+      tone: meta[1],
+      lines: [
+        { className: "panel-row__sub", text: description, title: description },
+        { className: "panel-row__meta", text: metaParts.join(" · ") },
+      ],
+    });
+    const view = document.createElement("button");
+    view.type = "button";
+    view.className = "child-view";
+    view.textContent = "查看会话";
+    view.addEventListener("click", () => showChild(item.name));
+    row.querySelector(".panel-row__main").append(view);
+    list.append(row);
   });
   pane.append(list);
 }
@@ -2850,6 +3050,8 @@ async function refreshActivity() {
   try {
     const raw = await getJson("/api/overview");
     activityData = normalizeActivity(raw);
+    const count = activityData.subagents.length;
+    modeTeam.querySelector("span").textContent = count ? "子代理 " + count : "子代理";
     activityError = "";
   } catch (error) {
     activityError =
@@ -2941,7 +3143,7 @@ function closeActivity() {
 /* ---------- 接线 ---------- */
 
 function connectEvents(since) {
-  source = new EventSource(since > 0 ? "/api/events?since=" + since : "/api/events");
+  source = new EventSource("/api/events?since=" + since + "&format=tao%2Fv1");
   source.onopen = () => {
     connected = true;
     setStatus(busy ? "busy" : "idle", busy ? "运行中" : "已连接");
@@ -2991,6 +3193,7 @@ function bindEvents() {
   onEvent("agent_end", () => {
     finishTurn();
     setBusy(false);
+    if (!modeAvailable) loadSettingsSummary();
   });
   onEvent("run_error", (data) => {
     finishTurn();
@@ -3091,9 +3294,6 @@ composerEl.addEventListener("drop", (event) => {
   addImages(files);
 });
 sessionNew.addEventListener("click", createSession);
-sessionSelect.addEventListener("change", () => {
-  switchSession(sessionSelect.value);
-});
 sessionSearch.addEventListener("input", renderSessions);
 sessionSearch.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
@@ -3146,7 +3346,7 @@ activityTabs.forEach((tab) => {
 document.addEventListener(
   "pointerdown",
   (event) => {
-    if (!activityPanel.open) return;
+    if (!activityPanel.open || childDialog.open) return;
     const target = event.target;
     if (!(target instanceof Node)) return;
     if (activityPanel.contains(target) || activityButton.contains(target)) return;
@@ -3205,6 +3405,7 @@ lightboxEl.addEventListener("close", () => {
 });
 
 document.addEventListener("keydown", (event) => {
+  if (childDialog.open) return;
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
     if (settingsPanel.open || modelsPanel.open) return;
     event.preventDefault();
@@ -3240,10 +3441,10 @@ async function start() {
   applyCollapse();
   syncSidebarUi();
   autoGrow();
-  loadSettingsSummary();
   activityTab = readActivityTab();
   selectActivityTab(activityTab);
   const seq = ++historySeq;
+  loadSettingsSummary();
   const cutoff = await loadHistory("", seq);
   initialised = true;
   connectEvents(cutoff);

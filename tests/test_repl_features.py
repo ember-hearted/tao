@@ -228,7 +228,9 @@ class ReplFeaturesTest(unittest.TestCase):
                 FauxStep(text="插话收到了"),
             ]
         )
-        code, out, err, prompts = self.execute(self.options(), ["开始", "", "插话"], stream)
+        code, out, err, prompts = self.execute(
+            self.options(approval="allow"), ["开始", "", "插话"], stream
+        )
         self.assertEqual(code, 0)
         self.assertEqual(len(stream.requests), 2)
         first = user_texts(stream.requests[0].messages)
@@ -483,6 +485,15 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertIn("用法: /cmd", err)
         self.assertEqual(stream.requests, [])
 
+    def test_undeclared_extension_read_requires_approval(self) -> None:
+        call = ToolCall(id="slow", name="slow", arguments={})
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="ok")]
+        )
+        _, _, err, _ = self.execute(self.options(), ["开始", "n"], stream)
+        self.assertIn("[confirm] slow", err)
+        self.assertIn("[tool] slow error", err)
+
     def test_extension_write_tool_is_confirmed(self) -> None:
         call = ToolCall(id="c1", name="extwrite", arguments={})
         stream = FauxStream(
@@ -631,7 +642,9 @@ class ReplFeaturesTest(unittest.TestCase):
             ]
         )
         code, out, err, _ = self.execute(
-            self.options(thinking="low"), ["开始", "/settings thinking high"], stream
+            self.options(thinking="low", approval="allow"),
+            ["开始", "/settings thinking high"],
+            stream,
         )
         self.assertEqual(code, 0)
         self.assertEqual(out, "想一下\n跑完了\n")

@@ -33,6 +33,9 @@ class WireEvent:
     type: str
     data: dict[str, JsonValue]
     id: int | None = None
+    thread_id: str = ""
+    run_id: str = ""
+    message_id: str = ""
 
 
 class EventTranslator(Protocol):
@@ -64,6 +67,36 @@ class SseJsonFormatter:
         return f"id: {event_id}\nevent: {event_name}\ndata: {payload}\n\n".encode()
 
 
+class EventRelay(Protocol):
+    def publish(self, event: WireEvent) -> WireEvent: ...
+    def events_since(self, event_id: int) -> list[WireEvent]: ...
+    def wait_for_events(self, event_id: int, timeout: float) -> bool: ...
+    def draft(self) -> dict[str, str]: ...
+    def close(self) -> None: ...
+    @property
+    def closed(self) -> bool: ...
+    @property
+    def latest_id(self) -> int: ...
+
+
+def draft_change(event: WireEvent) -> dict[str, str] | None:
+    if event.type in {
+        "agent_start",
+        "message_start",
+        "message_end",
+        "agent_end",
+        "session_changed",
+        "run_error",
+    }:
+        return {}
+    if event.type == "message_update":
+        return {
+            "text": str(event.data.get("delta") or ""),
+            "thinking": str(event.data.get("thinking") or ""),
+        }
+    return None
+
+
 class EventBuffer:
     """线程安全的事件缓冲. 事件循环线程发布, 多个 HTTP 线程按 id 增量读.
 
@@ -74,6 +107,7 @@ class EventBuffer:
     def __init__(self, size: int = DEFAULT_BUFFER_SIZE) -> None:
         self._events: deque[WireEvent] = deque(maxlen=size)
         self._condition = threading.Condition()
+        self._draft: dict[str, str] = {}
         self._next_id = 1
         self._closed = False
 
@@ -84,9 +118,20 @@ class EventBuffer:
                 raise RuntimeError("事件缓冲已关闭")
             assigned = replace(event, id=self._next_id)
             self._next_id += 1
+            change = draft_change(event)
+            if change is not None:
+                if not change:
+                    self._draft.clear()
+                else:
+                    for key, value in change.items():
+                        self._draft[key] = self._draft.get(key, "") + value
             self._events.append(assigned)
             self._condition.notify_all()
         return assigned
+
+    def draft(self) -> dict[str, str]:
+        with self._condition:
+            return self._draft.copy()
 
     def events_since(self, event_id: int) -> list[WireEvent]:
         """id 大于 event_id 的缓冲事件, 按发布顺序."""
@@ -121,8 +166,10 @@ class EventBuffer:
 __all__ = (
     "DEFAULT_BUFFER_SIZE",
     "EventBuffer",
+    "EventRelay",
     "EventTranslator",
     "SseFormatter",
     "SseJsonFormatter",
     "WireEvent",
+    "draft_change",
 )

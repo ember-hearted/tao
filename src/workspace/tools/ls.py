@@ -29,6 +29,7 @@ from ai.tool import (
     make_result,
 )
 
+from .file_io import run_file_operation
 from .ignore import WalkAborted, check_abort
 from .paths import path_exists, resolve_to_cwd
 from .truncate import DEFAULT_MAX_BYTES, MAX_LINES_UNLIMITED, format_size, truncate_head
@@ -56,6 +57,7 @@ class LsTool:
     """列目录内容, 给模型一个可照读的清单."""
 
     name = "ls"
+    timeout_seconds = 15.0
     label = "ls"
     description = (
         "列出目录内容. 按名字排序, 目录名带结尾斜杠, 包含点文件. "
@@ -99,7 +101,9 @@ class LsTool:
         context: ToolContext,
         on_update: ToolUpdate | None = None,
     ) -> ToolResult:
-        del tool_call_id, on_update
+        return await run_file_operation(self._ls, params, context)
+
+    def _ls(self, params: dict[str, JsonValue], context: ToolContext) -> ToolResult:
         raw_path = params.get("path")
         if raw_path is not None and not isinstance(raw_path, str):
             return _error("path 必须是字符串")
