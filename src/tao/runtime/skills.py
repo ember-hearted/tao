@@ -6,6 +6,7 @@ import yaml
 
 from ..agent.loop import HOOKS
 from ..ai.types import Tool
+from .prompt import section
 
 
 class Extension:
@@ -13,6 +14,11 @@ class Extension:
         self.tools = []
         self.hooks = []
         self.sections = {}
+
+    def register_section(self, name, text, *, order=None, complete=False):
+        if name in self.sections:
+            raise ValueError("duplicate section")
+        self.sections[name] = section(name, text, order, complete)
 
     def install(self, agent):
         names = [t.name for t in self.tools]
@@ -22,13 +28,15 @@ class Extension:
             jsonschema.Draft202012Validator.check_schema(t.parameters)
         if any(k not in HOOKS for k, _ in self.hooks):
             raise ValueError("unknown hook")
-        text = "\n".join(self.sections[k] for k in sorted(self.sections))
+        if self.sections:
+            merged = agent.sections | self.sections
+            if sum(s.complete for s in merged.values()) > 1:
+                raise ValueError("multiple complete prompts")
+            agent.sections = merged
         for t in self.tools:
             agent.register(t)
         for name, fn in self.hooks:
             agent.on(name, fn)
-        if text:
-            agent.prompt += "\n" + text
 
 
 def skills(agent, root, allowed):
@@ -75,3 +83,17 @@ def skills(agent, root, allowed):
                 ),
             )
         )
+
+
+def discover_skills(agent, root, allowed=None):
+    directory = Path(root).resolve() / ".agents" / "skills"
+    if not directory.is_dir():
+        return
+    if directory.resolve() != directory:
+        raise ValueError("skill directory symlink")
+    names = {
+        f.parent.name: ()
+        for f in sorted(directory.glob("*/SKILL.md"))
+        if allowed is None or f.parent.name in allowed
+    }
+    skills(agent, directory, names)

@@ -1,16 +1,19 @@
 import argparse
 import asyncio
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
-from ..agent.loop import Agent
+from ..ai.models import Model, ModelCatalog
 from ..ai.provider import Chat
 from ..ai.types import Chunk
-from ..coding.tools import shell, workspace
+from ..runtime import AgentProfile, GeneralAgent, Host, Permissions, PostgresStore
 from ..runtime.budget import Metered
-from ..runtime.context import prune, summarizer
+from ..runtime.context import summarizer
+from ..runtime.permissions import MODES
 from ..runtime.store import Store
+from .relay import RedisRelay
 
 
 async def echo(r):
@@ -54,51 +57,74 @@ def main():
     parser.add_argument("--serve", action="store_true")
     for name in ("files", "write", "shell"):
         parser.add_argument("--" + name, action="store_true")
+    parser.add_argument("--agent", default="general")
+    parser.add_argument("--approval", choices=MODES)
+    parser.add_argument("--models-file")
+    parser.add_argument("--team", action="store_true")
+    parser.add_argument("--host", action="store_true")
+    parser.add_argument("--force-system-prompt")
     args = parser.parse_args()
     if args.serve and (args.files or args.write or args.shell):
         parser.error("local tools are CLI only")
-    if args.provider == "echo":
-        provider = echo
-    else:
-        anthropic = args.provider == "anthropic"
-        key = os.getenv("TAO_KEY", "")
-        if not args.model or not (key or args.url):
-            parser.error("set TAO_MODEL and TAO_KEY or TAO_URL")
-        url = args.url or (
-            "https://api.anthropic.com/v1" if anthropic else "https://api.openai.com/v1"
-        )
-        provider = Chat(url, args.model, key, anthropic)
+    try:
+        profile = AgentProfile.discover(args.agent)
+        catalog = ModelCatalog(args.models_file)
+        default = resolve_model(args, catalog)
+    except ValueError as e:
+        parser.error(str(e))
     Path(args.db).parent.mkdir(parents=True, exist_ok=True)
-    store = Store(args.db)
-    if args.budget is not None:
-        provider = Metered(provider, store.db, "local", args.budget)
-    tools = workspace(".") if args.files or args.write else []
-    if not args.write:
-        tools = [t for t in tools if t.read_only]
-    if args.shell:
-        tools.append(shell())
+    dsn = os.getenv("TAO_POSTGRES_DSN")
+    store = PostgresStore(dsn) if dsn else Store(args.db)
+    host = Host(args.db) if args.host else None
+    ledger = sqlite3.connect(args.db) if args.budget is not None else None
 
     async def confirm(tool, values):
-        if tool.read_only:
-            return True
+        if args.serve or not sys.stdin.isatty():
+            return False
         return (
-            sys.stdin.isatty()
-            and await asyncio.to_thread(input, f"Allow {tool.name} {values!a}? [y/N] ")
+            await asyncio.to_thread(input, f"Allow {tool.name} {values!a}? [y/N] ")
             == "y"
         )
 
-    def factory(session):
-        agent = Agent(
+    def factory(session, config=default):
+        if config is None:
+            provider = echo
+        else:
+            if default is None or (config["provider"], config["base_url"]) != (
+                default["provider"],
+                default["base_url"],
+            ):
+                raise ValueError(
+                    "model endpoint must match the trusted startup endpoint"
+                )
+            provider = Chat(
+                config["base_url"],
+                config["model"],
+                os.getenv("TAO_KEY", ""),
+                config["provider"] == "anthropic",
+            )
+        if ledger is not None:
+            provider = Metered(provider, ledger, "local", args.budget)
+        mode = args.approval or (
+            "ask" if args.write or args.shell or args.team or host else "read-only"
+        )
+        return GeneralAgent(
             provider,
             store,
             session,
-            tools=tools,
-            authorize=confirm,
-            window=args.window,
+            root=Path.cwd(),
+            profile=profile,
+            permissions=Permissions(mode, confirm=confirm),
+            host=host,
+            team=args.team,
+            files=args.files,
+            write=args.write,
+            execute=args.shell,
+            window=args.window or (config["window"] if config else 0),
+            model_config=config,
+            force_system_prompt=args.force_system_prompt,
             summarize=summarizer(provider) if args.llm_summary else None,
         )
-        agent.on("transform_context", prune)
-        return agent
 
     try:
         if args.serve:
@@ -106,8 +132,22 @@ def main():
 
             from .web import create_app
 
+            url = os.getenv("TAO_REDIS_URL")
+            relay = (
+                RedisRelay(url, namespace=os.getenv("TAO_REDIS_NAMESPACE", "tao"))
+                if url
+                else None
+            )
             uvicorn.run(
-                create_app(factory, os.environ["TAO_TOKEN"]),
+                create_app(
+                    factory,
+                    os.environ["TAO_TOKEN"],
+                    catalog=catalog,
+                    host=host,
+                    model_factory=factory,
+                    default_config=default,
+                    relay=relay,
+                ),
                 host="127.0.0.1",
                 port=8787,
             )
@@ -115,3 +155,38 @@ def main():
             asyncio.run(terminal(factory(args.session), args.prompt))
     finally:
         store.close()
+        if ledger is not None:
+            ledger.close()
+        if host:
+            host.close()
+
+
+def resolve_model(args, catalog):
+    if args.provider == "echo":
+        return None
+    if not args.model:
+        raise ValueError("set --model or TAO_MODEL")
+    if not (os.getenv("TAO_KEY") or args.url):
+        raise ValueError("set TAO_KEY or TAO_URL")
+    try:
+        config = catalog.get(args.model)
+    except KeyError:
+        if args.model in catalog.defaults:
+            raise ValueError("model is disabled") from None
+        url = (
+            "https://api.anthropic.com/v1"
+            if args.provider == "anthropic"
+            else "https://api.openai.com/v1"
+        )
+        config = Model(
+            id=args.model, model=args.model, base_url=url, provider=args.provider
+        ).model_dump()
+    if args.url:
+        config = Model.model_validate({**config, "base_url": args.url}).model_dump()
+    elif config["base_url"] != (
+        "https://api.anthropic.com/v1"
+        if config["provider"] == "anthropic"
+        else "https://api.openai.com/v1"
+    ):
+        raise ValueError("set TAO_URL explicitly to trust a custom endpoint")
+    return config

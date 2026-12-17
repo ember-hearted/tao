@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from .images import split_image
 from .types import Chunk, Request, ToolCall, Usage
 
 
@@ -24,6 +25,17 @@ def translate(message, anthropic):
             )
         return dict(role="tool", tool_call_id=m.tool_call_id, content=m.content)
     row = dict(role=m.role, content=m.content)
+    if m.role == "user" and m.images:
+        row["content"] = [dict(type="text", text=m.content)] if m.content else []
+        for uri in m.images:
+            mime, data = split_image(uri)
+            if anthropic:
+                block = dict(
+                    type="image", source=dict(type="base64", media_type=mime, data=data)
+                )
+            else:
+                block = dict(type="image_url", image_url=dict(url=uri))
+            row["content"].append(block)
     if m.calls:
         if anthropic:
             row["content"] = (

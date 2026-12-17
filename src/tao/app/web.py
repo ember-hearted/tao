@@ -1,72 +1,57 @@
 import asyncio
 import json
 import secrets
-from collections import deque
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+from ..ai.images import prepare_images
+from ..ai.models import Model, ModelCatalog
+from ..runtime.team import Board
+from .relay import MemoryRelay, Relay, stream
 
 
 class Prompt(BaseModel):
-    text: str = Field(min_length=1, max_length=100000)
+    text: str = Field(default="", max_length=100000)
+    images: list[str] = Field(default_factory=list, max_length=20)
+    model_id: str | None = None
 
 
-class Buffer:
-    def __init__(self):
-        self.events = deque(maxlen=1000)
-        self.seq = 0
-        self.done = False
-        self.changed = asyncio.Condition()
-
-    async def publish(self, event):
-        async with self.changed:
-            self.seq += 1
-            self.events.append((self.seq, event))
-            self.changed.notify_all()
-
-    async def stream(self, since):
-        while True:
-            async with self.changed:
-                if since == self.seq and not self.done:
-                    try:
-                        await asyncio.wait_for(self.changed.wait(), 15)
-                    except TimeoutError:
-                        pass
-                if since < self.seq - len(self.events):
-                    yield_gap = True
-                    rows = []
-                else:
-                    yield_gap = False
-                    rows = [row for row in self.events if row[0] > since]
-                done = self.done
-            if yield_gap:
-                yield "event: gap\ndata: {}\n\n"
-                return
-            for since, event in rows:
-                yield f"id: {since}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
-            if done:
-                return
-            if not rows:
-                yield ": keep-alive\n\n"
+class Approval(BaseModel):
+    allow: bool = Field(strict=True)
 
 
 class Run:
-    def __init__(self, agent, key):
-        self.agent, self.key = agent, key
-        self.raw, self.ag = Buffer(), Buffer()
+    def __init__(self, agent, key, relay):
+        self.agent, self.key, self.relay = agent, key, relay
+        self.raw, self.ag = key + ":tao", key + ":ag-ui"
         self.mid = None
         self.task = None
+        self.pending = {}
+
+    async def confirm(self, tool, args):
+        key = uuid4().hex
+        future = self.pending[key] = asyncio.get_running_loop().create_future()
+        try:
+            await self.emit("approval_request", id=key, tool_name=tool.name, args=args)
+            return await asyncio.wait_for(future, 120)
+        except TimeoutError:
+            return False
+        finally:
+            self.pending.pop(key, None)
 
     async def emit(self, kind, **data):
-        await self.raw.publish(dict(type=kind, **data))
+        await self.relay.publish(self.raw, dict(type=kind, **data))
 
         async def send(type, **rest):
-            await self.ag.publish(dict(type=type, **rest))
+            await self.relay.publish(self.ag, dict(type=type, **rest))
 
         ids = dict(threadId=self.agent.session, runId=self.key)
         if kind == "agent_start":
@@ -100,22 +85,33 @@ class Run:
             else:
                 await send("RUN_ERROR", message=data["status"])
 
-    async def start(self, text):
+    async def start(self, text, images):
         try:
-            await self.agent.run(text, self.emit)
+            await self.agent.run(text, self.emit, images=images)
         except Exception:
+            # Agent emits the terminal event even on failure.
             return
         finally:
-            for buf in (self.raw, self.ag):
-                async with buf.changed:
-                    buf.done = True
-                    buf.changed.notify_all()
+            for key in (self.raw, self.ag):
+                await self.relay.finish(key)
 
 
-def create_app(factory, token):
+def create_app(
+    factory,
+    token,
+    *,
+    relay: Relay | None = None,
+    catalog=None,
+    model_factory=None,
+    host=None,
+    default_config=None,
+):
     if not token:
         raise ValueError("missing bearer token")
+    relay = relay if relay is not None else MemoryRelay()
+    catalog = catalog or ModelCatalog()
     runs = {}
+    busy = {}
 
     async def auth(authorization: str = Header(default="")):
         if not secrets.compare_digest(
@@ -123,65 +119,193 @@ def create_app(factory, token):
         ):
             raise HTTPException(401)
 
+    async def deliver(session, text):
+        while session in busy:
+            await busy[session].wait()
+        busy[session] = asyncio.Event()
+        try:
+
+            async def discard(*args, **kwargs):
+                pass
+
+            agent = factory(session)
+            return await agent.run(text, discard)
+        finally:
+            busy.pop(session).set()
+
     @asynccontextmanager
     async def lifespan(app):
-        yield
-        for run in runs.values():
-            run.agent.abort()
-        await asyncio.gather(*(r.task for r in runs.values()), return_exceptions=True)
+        worker = asyncio.create_task(host.serve(deliver)) if host else None
+        try:
+            yield
+        finally:
+            if worker:
+                worker.cancel()
+            for run in runs.values():
+                run.agent.abort()
+            await asyncio.gather(
+                *(r.task for r in runs.values() if r.task),
+                *([worker] if worker else []),
+                return_exceptions=True,
+            )
+            await relay.close()
 
     app = FastAPI(lifespan=lifespan)
+    app.mount(
+        "/static",
+        StaticFiles(directory=Path(__file__).with_name("static")),
+        name="static",
+    )
 
     @app.get("/", response_class=HTMLResponse)
     async def index():
         return Path(__file__).with_name("index.html").read_text(encoding="utf8")
+
+    api = APIRouter(dependencies=[Depends(auth)])
 
     def lookup(key):
         if key not in runs:
             raise HTTPException(404)
         return runs[key]
 
-    @app.post("/sessions/{session}/runs", dependencies=[Depends(auth)], status_code=202)
-    async def start(session: str, p: Prompt):
-        if any(r.agent.session == session and not r.task.done() for r in runs.values()):
-            raise HTTPException(409)
-        if len(runs) >= 32:
-            old = next((k for k, v in runs.items() if v.task.done()), None)
-            if not old:
-                raise HTTPException(429)
-            del runs[old]
-        key = uuid4().hex
-        r = runs[key] = Run(factory(session), key)
-        r.task = asyncio.create_task(r.start(p.text))
-        return {"run": key}
+    @api.get("/models")
+    async def models():
+        return catalog.list()
 
-    @app.get("/runs/{key}/events", dependencies=[Depends(auth)])
+    @api.put("/models")
+    async def save_model(config: Model):
+        return catalog.save(config.model_dump())
+
+    @api.delete("/models/{model_id:path}")
+    async def delete_model(model_id: str):
+        try:
+            catalog.delete(model_id)
+        except KeyError as e:
+            raise HTTPException(404) from e
+        return {"ok": True}
+
+    @api.get("/schedules")
+    async def schedules():
+        return dict(
+            jobs=host.jobs() if host else [],
+            receipts=host.store.receipts() if host else [],
+        )
+
+    @api.get("/sessions/{session}/overview")
+    async def overview(session: str):
+        store = factory(session).store
+        return dict(
+            **store.session_info(session),
+            messages=[
+                data
+                for _, kind, data in store.history(session)
+                if kind == "message" and data["role"] in ("user", "assistant")
+            ],
+            tasks=[
+                dict(id=k, **asdict(t))
+                for k, t in Board(store, session).tasks().items()
+            ],
+        )
+
+    @api.post("/sessions/{session}/tasks/{key}/complete")
+    async def complete(session: str, key: str):
+        try:
+            Board(factory(session).store, session).complete_tree(key)
+        except KeyError as e:
+            raise HTTPException(404) from e
+        except ValueError as e:
+            raise HTTPException(409) from e
+        return {"ok": True}
+
+    @api.post("/sessions/{session}/runs", status_code=202)
+    async def start(session: str, p: Prompt):
+        if not p.text.strip() and not p.images:
+            raise HTTPException(422)
+        if session in busy:
+            raise HTTPException(409)
+        busy[session] = asyncio.Event()
+        try:
+            try:
+                config = catalog.get(p.model_id) if p.model_id else default_config
+                if p.model_id and not model_factory:
+                    raise ValueError("model selection unavailable")
+                agent = (
+                    model_factory(session, config) if p.model_id else factory(session)
+                )
+                images = (
+                    await asyncio.to_thread(prepare_images, p.images, config or {})
+                    if p.images
+                    else ()
+                )
+            except (KeyError, ValueError) as e:
+                raise HTTPException(422, "Invalid model or image") from e
+            if len(runs) >= 32:
+                old = next(
+                    (k for k, v in runs.items() if v.task and v.task.done()), None
+                )
+                if not old:
+                    raise HTTPException(429)
+                previous = runs.pop(old)
+                for channel in (previous.raw, previous.ag):
+                    await relay.discard(channel)
+            key = uuid4().hex
+            r = runs[key] = Run(agent, key, relay)
+            if hasattr(agent, "permissions"):
+                agent.permissions.confirm = r.confirm
+            try:
+                for channel in (r.raw, r.ag):
+                    await relay.open(channel)
+            except BaseException:
+                runs.pop(key)
+                raise
+            r.task = asyncio.create_task(r.start(p.text, images))
+            r.task.add_done_callback(lambda _: busy.pop(session).set())
+            return {"run": key}
+        except BaseException:
+            busy.pop(session).set()
+            raise
+
+    @api.get("/runs/{key}/events")
     async def events(
         key: str,
         format: Literal["tao", "ag-ui"] = "tao",
         since: int = 0,
         last_event_id: int | None = Header(default=None),
     ):
-        r = lookup(key)
-        buf = r.raw if format == "tao" else r.ag
+        channel = f"{key}:{format}"
         pos = last_event_id if last_event_id is not None else since
-        if not buf.seq - len(buf.events) <= pos <= buf.seq:
-            raise HTTPException(409)
+        try:
+            page = await relay.read(channel, pos)
+        except KeyError as e:
+            raise HTTPException(404) from e
+        except ValueError as e:
+            raise HTTPException(409) from e
         return StreamingResponse(
-            buf.stream(pos),
+            stream(relay, channel, pos, page),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache"},
         )
 
-    @app.post("/runs/{key}/abort", dependencies=[Depends(auth)])
+    @api.post("/runs/{key}/approvals/{approval_id}")
+    async def approval(key: str, approval_id: str, p: Approval):
+        future = lookup(key).pending.get(approval_id)
+        if not future or future.done():
+            raise HTTPException(409)
+        future.set_result(p.allow)
+        return {"ok": True}
+
+    @api.post("/runs/{key}/abort")
     async def abort(key: str):
         lookup(key).agent.abort()
 
-    @app.post("/runs/{key}/steer", dependencies=[Depends(auth)])
+    @api.post("/runs/{key}/steer")
     async def steer(key: str, p: Prompt):
         r = lookup(key)
         if r.task.done():
             raise HTTPException(409)
+        if not p.text or p.images:
+            raise HTTPException(422)
         r.agent.steer(p.text)
 
+    app.include_router(api)
     return app

@@ -1,0 +1,20 @@
+{
+  "models": [
+    {
+      "id": "gpt-4o-mini",
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "base_url": "https://api.openai.com/v1",
+      "input": ["text", "image"],
+      "window": 128000
+    },
+    {
+      "id": "claude-sonnet-4-5",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "base_url": "https://api.anthropic.com/v1",
+      "input": ["text", "image"],
+      "window": 200000
+    }
+  ]
+}

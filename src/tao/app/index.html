@@ -1,90 +1,159 @@
 <!doctype html>
 <html lang="zh-CN">
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tao · 本地会话</title>
-<style>
-*{box-sizing:border-box}
-body{margin:auto;max-width:780px;padding:0 18px;height:100dvh;display:flex;flex-direction:column;background:#f8f8f4;color:#232923;font:16px/1.75 system-ui}
-header,footer,form{display:flex;gap:10px;align-items:center}
-header{padding:18px 0;border-bottom:1px solid #ddd}
-b{font:italic bold 32px Georgia;margin-right:auto}
-input,textarea,button{font:inherit;color:inherit;border:1px solid #daddd7;border-radius:12px;background:white;padding:7px 12px;min-width:0}
-button{cursor:pointer;white-space:nowrap}
-input{width:42%}
-button[type=submit]{background:#195445;color:white}
-main{flex:1;overflow:auto;padding:12px 0}
-p{white-space:pre-wrap;overflow-wrap:anywhere}
-.mine{background:#e5efe8;border-radius:16px;padding:10px 15px;width:fit-content;max-width:88%;margin-left:auto}
-form{align-items:flex-end}
-textarea{resize:vertical;flex:1}
-footer{font-size:13px;color:#59675a;min-height:44px}
-</style>
-<header><b>Tao</b><input type="password" placeholder="TAO_TOKEN" aria-label="访问令牌" autocomplete="off"><button id="reset">新会话</button></header>
-<main aria-live="polite"></main>
-<form><textarea required placeholder="输入消息，运行中可追加指令" rows="2"></textarea><button type="button" hidden id="stop">停止</button><button type="submit">发送</button></form>
-<footer role="status">本地会话</footer>
-<script type="module">
-const el=s=>document.querySelector(s)
-const main=el('main'), form=el('form'), input=el('textarea'), status=el('footer')
-let session=crypto.randomUUID(), run='', busy=false
-function add(text,mine=false){
- const p=document.createElement('p')
- p.textContent=text
- if(mine)p.className='mine'
- main.append(p)
- main.scrollTop=main.scrollHeight
- return p
-}
-async function request(path,data){
- const res=await fetch(path,{method:data?'POST':'GET',headers:{Authorization:'Bearer '+el('input').value,'Content-Type':'application/json'},body:JSON.stringify(data)})
- if(!res.ok)throw Error(res.status===401?'请检查访问令牌':'请求失败 '+res.status)
- return res
-}
-el('#reset').onclick=()=>{session=crypto.randomUUID();main.replaceChildren();status.textContent='新会话'}
-el('#stop').onclick=()=>request('/runs/'+run+'/abort',{}).catch(e=>status.textContent=e.message)
-input.onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();form.requestSubmit()}}
-form.onsubmit=async e=>{
- e.preventDefault()
- const text=input.value.trim()
- if(!text)return
- if(busy){
-  if(!run)return
-  try{await request('/runs/'+run+'/steer',{text});add(text,true);input.value=''}catch(err){status.textContent=err.message}
-  return
- }
- busy=true
- el('#reset').disabled=true
- try{
-  status.textContent='正在连接'
-  run=(await (await request('/sessions/'+session+'/runs',{text})).json()).run
-  add(text,true)
-  input.value=''
-  el('#stop').hidden=false
-  el('[type=submit]').textContent='追加'
-  let p, buffer=''
-  const response=await request('/runs/'+run+'/events?format=ag-ui')
-  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())){
-   buffer+=chunk
-   let end
-   while((end=buffer.indexOf('\n\n'))>=0){
-    const line=buffer.slice(0,end).split('\n').find(x=>x.startsWith('data: '))
-    buffer=buffer.slice(end+2)
-    if(!line)continue
-    const event=JSON.parse(line.slice(6))
-    if(event.type==='RUN_STARTED')status.textContent='生成中'
-    if(event.type==='TEXT_MESSAGE_START')p=add('')
-    if(event.type==='TEXT_MESSAGE_CONTENT'){
-     const follow=main.scrollHeight-main.scrollTop-main.clientHeight<48
-     p.append(event.delta)
-     if(follow)main.scrollTop=main.scrollHeight
-    }
-    if(event.type==='RUN_FINISHED')status.textContent='已完成'
-    if(event.type==='RUN_ERROR')status.textContent=event.message==='aborted'?'已停止':'生成失败'
-   }
-  }
- }catch(err){status.textContent=err.message}
- finally{run='';busy=false;el('#reset').disabled=false;el('#stop').hidden=true;el('[type=submit]').textContent='发送'}
-}
-</script>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tao · 通用助手</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <script type="module" src="/static/app.js"></script>
+  </head>
+  <body>
+    <svg xmlns="http://www.w3.org/2000/svg" hidden aria-hidden="true">
+      <symbol id="close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18L18 6" /></symbol>
+      <symbol id="pen" viewBox="0 0 24 24">
+        <path
+          d="M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M16 5l3 3M9 15l1-4 8-8a2.1 2.1 0 0 1 3 3l-8 8Z"
+        />
+      </symbol>
+      <symbol id="overview-icon" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="16" rx="3" />
+        <path d="M10 4v16m4-11h3m-3 5h2" />
+      </symbol>
+      <symbol id="lock" viewBox="0 0 24 24">
+        <rect x="5" y="10" width="14" height="11" rx="3" />
+        <path d="M8 10V7a4 4 0 1 1 8 0v3m-4 5v1" />
+      </symbol>
+      <symbol id="photo" viewBox="0 0 24 24">
+        <rect x="3" y="3" width="18" height="18" rx="4" />
+        <circle cx="9" cy="9" r="2" />
+        <path d="m4 18 4-4 3 3 5-6 5 6" />
+      </symbol>
+      <symbol id="layers" viewBox="0 0 24 24">
+        <path d="m2 8 10-5 10 5-10 5ZM2 12l10 5 10-5M2 16l10 5 10-5" />
+      </symbol>
+      <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6" /></symbol>
+      <symbol id="up" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7" /></symbol>
+      <symbol id="square" viewBox="0 0 24 24">
+        <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />
+      </symbol>
+    </svg>
+    <header>
+      <strong>Tao</strong>
+      <label class="token"
+        ><svg><use href="#lock" /></svg
+        ><input type="password" placeholder="TAO_TOKEN" aria-label="访问令牌" autocomplete="off"
+      /></label>
+      <button id="overview" aria-label="会话概览">
+        <svg><use href="#overview-icon" /></svg><span>会话概览</span>
+      </button>
+      <button id="reset" aria-label="新会话">
+        <svg><use href="#pen" /></svg><span>新会话</span>
+      </button>
+    </header>
+    <div id="chat">
+      <div
+        id="resize"
+        role="separator"
+        tabindex="0"
+        aria-orientation="vertical"
+        aria-label="调整聊天区宽度"
+        title="拖动调整宽度，双击恢复"
+      ></div>
+      <section id="welcome">
+        <svg viewBox="0 0 160 104" aria-hidden="true">
+          <circle cx="80" cy="52" r="46" stroke="none" fill="#e2ede5" />
+          <circle cx="98" cy="32" r="13" stroke="none" fill="#db8c58" />
+          <path d="M12 71Q43 71 62 40Q66 34 72 43Q94 79 149 77" stroke-width="2.5" />
+          <path d="M31 78Q59 77 71 58M49 82Q75 78 100 55Q108 48 117 59L126 69" />
+        </svg>
+        <h1>今天想做点什么？</h1>
+        <div>输入消息或添加图片，开始与 Tao 对话</div>
+      </section>
+      <main aria-live="polite" aria-label="消息" hidden></main>
+      <form id="composer">
+        <div id="attachments"></div>
+        <textarea
+          aria-label="消息"
+          placeholder="输入消息，按 Shift + Enter 换行"
+          rows="2"
+          maxlength="100000"
+        ></textarea>
+        <div class="toolbar">
+          <input type="file" id="files" accept="image/png,image/jpeg,image/webp" hidden multiple />
+          <button id="attach" type="button" aria-label="添加图片" title="添加图片">
+            <svg><use href="#photo" /></svg>
+          </button>
+          <button id="config" type="button" aria-label="模型配置">
+            <svg><use href="#layers" /></svg><span id="active-model">默认模型</span
+            ><svg><use href="#down" /></svg>
+          </button>
+          <button id="stop" type="button" aria-label="停止" title="停止" hidden>
+            <svg><use href="#square" /></svg>
+          </button>
+          <button id="send" type="submit" aria-label="发送" title="发送">
+            <svg><use href="#up" /></svg>
+          </button>
+        </div>
+      </form>
+      <footer role="status">本地会话</footer>
+    </div>
+    <dialog id="models" aria-labelledby="model-title">
+      <div class="bar">
+        <h2 id="model-title">模型配置</h2>
+        <button data-close aria-label="关闭">
+          <svg><use href="#close" /></svg>
+        </button>
+      </div>
+      <div class="bar">
+        <select id="picker" aria-label="选择配置"></select>
+        <button id="new-model" class="outlined">新增</button>
+      </div>
+      <form id="model-form">
+        <div id="fields">
+          <label>配置名称<input name="id" required /></label>
+          <label
+            >接口协议<select name="provider">
+              <option value="openai">OpenAI</option>
+              <option value="anthropic">Anthropic</option>
+            </select></label
+          >
+          <label class="wide"
+            >服务地址<input type="url" name="base_url" placeholder="https://api.openai.com/v1" required
+          /></label>
+          <label>模型 ID<input name="model" required /></label>
+          <label>上下文窗口<input name="window" type="number" min="1" required /></label>
+          <label class="check wide"><input type="checkbox" name="image" />支持图片输入</label>
+          <fieldset class="wide">
+            <label>图片数量<input type="number" min="1" name="max_images" required /></label>
+            <label>最长边（px）<input type="number" min="1" name="max_edge" required /></label>
+            <label>上限（字节）<input type="number" min="1" name="max_bytes" required /></label>
+          </fieldset>
+        </div>
+        <div class="bar">
+          <button type="button" class="danger" id="remove-model">移除模型</button>
+          <button type="button" id="use-model">使用此模型</button>
+          <button class="primary" id="save-model">保存并使用</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="summary" aria-labelledby="summary-title">
+      <div class="bar">
+        <h2 id="summary-title">会话概览</h2>
+        <button data-close aria-label="关闭">
+          <svg><use href="#close" /></svg>
+        </button>
+      </div>
+      <nav>
+        <button data-tab="messages">对话记录</button><button data-tab="jobs">定时任务</button
+        ><button data-tab="tasks">任务树</button>
+      </nav>
+      <div id="items"></div>
+    </dialog>
+    <dialog id="preview" aria-label="图片预览">
+      <button data-close aria-label="关闭">
+        <svg><use href="#close" /></svg></button
+      ><img alt="图片预览" />
+    </dialog>
+    <div id="tip" role="alert" hidden></div>
+  </body>
 </html>

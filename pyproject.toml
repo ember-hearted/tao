@@ -3,10 +3,26 @@ name = "tao-harness"
 version = "0.1.0"
 description = "An asynchronous Python agent runtime with replayable sessions"
 requires-python = ">=3.12"
-dependencies = ["httpx>=0.27,<1", "fastapi>=0.115,<1", "uvicorn>=0.30,<1", "jsonschema>=4.23,<5", "pyyaml>=6,<7"]
+dependencies = [
+    "httpx>=0.27,<1",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.30,<1",
+    "jsonschema>=4.23,<5",
+    "pyyaml>=6,<7",
+    "pillow>=13.0.0",
+    "pathspec>=1.1.1",
+    "regex>=2026.12.10",
+    "pydantic>=2,<3",
+]
 
 [project.scripts]
 tao = "tao.app.cli:main"
+
+[project.optional-dependencies]
+services = [
+    "psycopg[binary]>=3.2",
+    "redis>=5",
+]
 
 [build-system]
 requires = ["hatchling"]

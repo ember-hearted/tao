@@ -58,6 +58,16 @@ class Agent:
         for tool in tools:
             self.register(tool)
 
+    def set_session_id(self, session_id: str):
+        if self.task:
+            raise RuntimeError("cannot switch an active session")
+        if not session_id.strip():
+            raise ValueError("empty session id")
+        if session_id != self.session:
+            self.steering.clear()
+            self.followups.clear()
+            self.session = session_id
+
     def register(self, tool):
         if tool.name in self.tools:
             raise ValueError(tool.name)
@@ -91,6 +101,9 @@ class Agent:
     def save(self, m):
         self.store.append(self.session, "message", asdict(m))
 
+    def prepare_input(self, request):
+        return request
+
     async def request(self):
         items = self.store.messages(self.session)
         system = (Message(role="system", content=self.prompt),) if self.prompt else ()
@@ -101,7 +114,8 @@ class Agent:
             session_id=self.session,
             thinking_level=self.thinking_level,
         )
-        if self.window and r.estimate() >= min(
+        prepared = self.prepare_input(r)
+        if self.window and prepared.estimate() >= min(
             self.window * 0.8, self.window - self.max_tokens
         ):
             i = len(items) - 1
@@ -134,6 +148,7 @@ class Agent:
                     messages=system
                     + tuple(m for _, m in self.store.messages(self.session)),
                 )
+        r = self.prepare_input(r)
         for hook in ("transform_context", "to_llm", "prepare_request"):
             r = await self.invoke(hook, r)
         if self.window and r.estimate() + r.max_tokens > self.window:
@@ -201,7 +216,7 @@ class Agent:
             ]
         return [t.result() for t in tasks]
 
-    async def run(self, text, emit):
+    async def run(self, text, emit, *, images=()):
         if self.task:
             raise RuntimeError("busy")
         self.task = asyncio.current_task()
@@ -209,7 +224,12 @@ class Agent:
         status = "error"
         try:
             await emit("agent_start", session=self.session)
-            self.save(Message(role="user", content=text))
+            if isinstance(text, Message):
+                if text.role != "user" or images:
+                    raise ValueError("expected one user message")
+                self.save(text)
+            else:
+                self.save(Message(role="user", content=text, images=tuple(images)))
             turn = 0
             while True:
                 turn += 1
@@ -217,8 +237,10 @@ class Agent:
                 request = await self.request()
                 await emit("message_start", role="assistant")
                 answer = ""
+                response_images = []
                 done = None
                 async for chunk in self.provider(request):
+                    response_images.extend(chunk.images)
                     if chunk.text or chunk.thinking:
                         answer += chunk.text
                         await emit(
@@ -232,7 +254,12 @@ class Agent:
                     raise RuntimeError("missing finish")
                 if len({c.id for c in done.calls}) != len(done.calls):
                     raise ValueError("duplicate tool call")
-                m = Message(role="assistant", content=answer, calls=done.calls)
+                m = Message(
+                    role="assistant",
+                    content=answer,
+                    calls=done.calls,
+                    images=tuple(response_images),
+                )
                 self.save(m)
                 pending = list(done.calls)
                 if done.usage:
