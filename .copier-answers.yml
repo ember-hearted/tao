@@ -1,9 +1,10 @@
 # Changes here will be overwritten by Copier; do not edit manually
-_src_path: F:\source\my-init-main
-bundle_matt_skills: true
+_src_path: https://github.com/eh-tools/my-init.git
+bundle_matt_skills: false
 description: 通用 agent
+needs_e2e: false
 package_name: tao
 project_name: tao
-protect_main: true
+protect_main: false
 stack: python
 use_ci: false

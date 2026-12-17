@@ -21,6 +21,7 @@
 
 ## 其它
 
+- [adr/0000-template.md](adr/0000-template.md) 决策记录模板
 - [plan.md](plan.md) 能力索引
 - [providers.md](providers.md) 模型配置
 - [internals/out-of-scope.md](internals/out-of-scope.md) 明确不做的事

@@ -31,6 +31,21 @@ uv sync
 just check     # lint + 类型检查 + 文档检查 + 测试
 ```
 
+手动克隆仓库或换机器时，再执行一次初始化：
+
+```powershell
+git config commit.template .gitmessage
+pre-commit install --hook-type pre-commit --hook-type pre-push --hook-type commit-msg
+```
+
+### 规范
+
+- 提交信息遵循 Conventional Commits（commit-msg hook 强制，手写时 `git commit` 会带出模板提示）
+- commit message 内容完整性（commit-msg hook 强制）：`fix` 必填 现象/成因/复测，`perf` 必填 基线/优化/度量，`refactor` 必填 动机/验证，详见 `.gitmessage`
+- PR body 按 `.github/pull_request_template.md` 填写：说明动机、改动范围、取舍、影响与验证结果，删除空章节（开 PR 时 GitHub 自动带出）
+- commit 阶段：lint + format + 密钥扫描（秒级）；push 阶段：类型检查 + 单测
+- 开发流走分支模式：新功能用 `just branch <名字>`（或 `git switch -c <名字>`）在主工作区开分支，完成后推送分支、开 PR 合并；不使用 worktree，偏好正本见 `PERSONAL.md`
+
 ## 使用
 
 ```powershell
@@ -52,4 +67,4 @@ tao.cmd serve                                     # 任意目录启动, 工作�
 - 文档地图: `docs/README.md`
 - 分层说明: `docs/A0.md` 到 `docs/A11.md`
 
-开发用 `git switch -c <名字>`. 全部任务见 `justfile`.
+开发流见 `PERSONAL.md`, 全部任务见 `justfile`.
