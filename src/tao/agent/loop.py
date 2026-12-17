@@ -104,6 +104,57 @@ class Agent:
     def prepare_input(self, request):
         return request
 
+    @staticmethod
+    def _history_tokens(items):
+        if not items:
+            return 0
+        return Request(messages=tuple(m for _, m in items)).estimate()
+
+    async def _compact_prefix(self, items, keep, before):
+        while keep > 0 and items[keep][1].role != "user":
+            keep -= 1
+        if keep < 2:
+            return False
+        old = [m for _, m in items[:keep]]
+        leaf = self.store.leaf(self.session)
+        if self.summarize:
+            summary = await self.summarize(old)
+            if self.store.leaf(self.session) != leaf:
+                raise RuntimeError("history changed during compaction")
+        else:
+            limit = max(100, (self.window or before) // 4)
+            summary = "\n".join(f"{m.role}: {m.content[:120]}" for m in old)[-limit:]
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValueError("empty summary")
+        # Reserve space for the prefix added by the session projection.
+        estimate = Request(messages=(Message(role="user", content=summary),)).estimate()
+        if estimate + 16 >= self._history_tokens(items[:keep]):
+            return False
+        self.store.append(
+            self.session,
+            "summary",
+            dict(text=summary, keep=items[keep][0], tokens_before=before),
+        )
+        return True
+
+    async def compact(self):
+        """Summarize older turns and report estimated history tokens."""
+        if self.task:
+            raise RuntimeError("busy")
+        self.task = asyncio.current_task()
+        try:
+            items = self.store.messages(self.session)
+            before = self._history_tokens(items)
+            changed = await self._compact_prefix(items, len(items) - 1, before)
+            after = (
+                self._history_tokens(self.store.messages(self.session))
+                if changed
+                else before
+            )
+            return dict(changed=changed, before=before, after=after)
+        finally:
+            self.task = None
+
     async def request(self):
         items = self.store.messages(self.session)
         system = (Message(role="system", content=self.prompt),) if self.prompt else ()
@@ -127,22 +178,7 @@ class Agent:
                 < self.window * 0.4
             ):
                 i -= 1
-            while i > 0 and items[i][1].role != "user":
-                i -= 1
-            if i > 0:
-                old = [m for _, m in items[:i]]
-                summary = (
-                    await self.summarize(old)
-                    if self.summarize
-                    else "\n".join(f"{m.role}: {m.content[:120]}" for m in old)[
-                        -max(100, self.window // 4) :
-                    ]
-                )
-                self.store.append(
-                    self.session,
-                    "summary",
-                    dict(text=summary, keep=items[i][0], tokens_before=r.estimate()),
-                )
+            if await self._compact_prefix(items, i, prepared.estimate()):
                 r = replace(
                     r,
                     messages=system
