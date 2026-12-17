@@ -75,7 +75,7 @@ just docs-sync-check         # staged 有 src/ 改动但文档没改时失败; �
 
 最近一次收口: 1027 passed, 覆盖率 93.51% (11803 statements, 766 miss); pyright 0; ruff 通过.
 
-常用入口: `just print`、`just run` (`--continue` 续最近会话)、`just serve` (缺省 `127.0.0.1:8000`). 从任意目录启动用 `tao.cmd serve` 或 `tao.cmd run`, 工作区是当前目录, 会话默认落 `~/.tao/sessions`. `--agent` 缺省 `default`. 定时任务与 IM 由 `run`/`serve` 的 `AgentHost` 投递. 本地文件适配器在 `<cwd>/.tao/im`, 任务库在 `<cwd>/.tao/schedule.json`. tao 自己的 `AGENTS.md` 与系统提示的 docs 段只在工作区位于本仓库时出现.
+常用入口: `just print`、`just run` (`--continue` 续最近会话)、`just serve` (缺省 `127.0.0.1:8000`). 安装为全局命令 (`uv tool install --python 3.14 --editable ".[server]"`) 后, 从任意目录启动用 `tao serve` 或 `tao run`, 工作区是当前目录, 会话默认落 `~/.tao/sessions`; 未安装时仓库内可用 `tao.cmd`. `--agent` 缺省 `default`. 定时任务与 IM 由 `run`/`serve` 的 `AgentHost` 投递. 本地文件适配器在 `<cwd>/.tao/im`, 任务库在 `<cwd>/.tao/schedule.json`. tao 自己的 `AGENTS.md` 与系统提示的 docs 段只在工作区位于本仓库时出现.
 
 模型配置: 包内 `src/ai/providers/models.json` 是内置表, 用户级 `~/.tao/models.json` 按供应商/模型 id 覆盖 (`TAO_MODELS_FILE` 可指定其他文件). 子进程里的会话环境变量是 `TAO_SESSION_ID`、`TAO_SESSION_PROVIDER`、`TAO_SESSION_MODEL`、`TAO_WORKSPACE`.
 

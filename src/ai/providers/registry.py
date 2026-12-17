@@ -76,15 +76,20 @@ def _resolve_api_key(
     api_key: str | None,
     env: Mapping[str, str] | None,
 ) -> str:
-    """显式 api_key 优先于环境变量; 缺密钥报 ProviderError 而不是 KeyError."""
+    """显式参数优先, 其次使用 models.json 中的密钥或环境变量引用."""
     if api_key is not None and api_key.strip():
         return api_key.strip()
+    if config.api_key is not None:
+        return config.api_key
     if config.key_env is None:
         return ""
     source: Mapping[str, str] = env if env is not None else os.environ
     key = source.get(config.key_env, "")
     if not key:
-        raise ProviderError(f"缺少 API 密钥: 显式传入 api_key 或设置环境变量 {config.key_env}")
+        raise ProviderError(
+            f"缺少 API 密钥: 设置环境变量 {config.key_env}、在 models.json 配置 apiKey "
+            "或显式传入 api_key"
+        )
     return key
 
 

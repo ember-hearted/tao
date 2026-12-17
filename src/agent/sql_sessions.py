@@ -28,6 +28,10 @@ class _Database:
                     ON UPDATE CASCADE ON DELETE CASCADE,
                 seq BIGINT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(path,seq))""")
 
+            execute("""CREATE TABLE IF NOT EXISTS tao_session_archive (
+                path TEXT PRIMARY KEY REFERENCES tao_sessions(path) ON UPDATE CASCADE,
+                archived BOOLEAN NOT NULL)""")
+
     def _connect(self) -> Any:
         raise NotImplementedError
 
@@ -59,9 +63,14 @@ class _Database:
             )
             return [row[0] for row in rows if row[0] is not None]
 
-    def files(self) -> list[SessionFile]:
+    def files(self, *, archived: bool | None = False) -> list[SessionFile]:
         with self._transaction() as execute:
-            rows = execute("SELECT path,updated,size FROM tao_sessions")
+            rows = execute(
+                """SELECT path,updated,size FROM tao_sessions
+                LEFT JOIN tao_session_archive USING (path)
+                WHERE COALESCE(archived,FALSE)=? OR ?""",
+                (archived, archived is None),
+            )
             return [
                 (updated, Path(key).name, Path(key), size)
                 for key, updated, size in rows
@@ -83,6 +92,13 @@ class _Database:
                 "INSERT INTO tao_sessions(path,updated) VALUES (?,?) ON CONFLICT DO NOTHING",
                 (str(path.resolve()), time.time()),
             )
+
+    def discard(self, path: Path) -> None:
+        """删除一个空会话; 只用于自动关闭空会话, 正式会话仍只归档."""
+        key = str(path.resolve())
+        with self._transaction() as execute:
+            execute("DELETE FROM tao_session_archive WHERE path=?", (key,))
+            execute("DELETE FROM tao_sessions WHERE path=?", (key,))
 
     def ensure_header(self, path: Path, header: SessionHeader) -> SessionHeader:
         data = json.dumps(header.to_dict(), ensure_ascii=False)
@@ -130,14 +146,27 @@ class _Database:
     def rename(self, source: Path, target: Path) -> None:
         with self._transaction() as execute:
             if not execute(
-                "UPDATE tao_sessions SET path=? WHERE path=?",
+                """UPDATE tao_sessions SET path=? WHERE path=? AND NOT EXISTS (
+                    SELECT 1 FROM tao_session_archive a
+                    WHERE a.path=tao_sessions.path AND a.archived)""",
                 (str(target.resolve()), str(source.resolve())),
             ).rowcount:
-                raise FileNotFoundError(source)
+                raise OSError(f"会话不存在或已归档: {source.name}")
 
-    def delete(self, path: Path) -> None:
+    def is_archived(self, path: Path) -> bool:
         with self._transaction() as execute:
-            execute("DELETE FROM tao_sessions WHERE path=?", (str(path.resolve()),))
+            row = execute(
+                "SELECT archived FROM tao_session_archive WHERE path=?", (str(path.resolve()),)
+            ).fetchone()
+            return bool(row and row[0])
+
+    def set_archived(self, path: Path, archived: bool) -> None:
+        with self._transaction() as execute:
+            execute(
+                """INSERT INTO tao_session_archive(path,archived) VALUES (?,?)
+                    ON CONFLICT(path) DO UPDATE SET archived=excluded.archived""",
+                (str(path.resolve()), archived),
+            )
 
 
 class SQLiteBackend(_Database):

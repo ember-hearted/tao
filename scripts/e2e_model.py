@@ -4,7 +4,7 @@
 
 供应商与模型走缺省解析 (DEFAULT_PROVIDER/DEFAULT_MODEL 不在 models.json 里时回退),
 元数据来自 providers/models.json.
-密钥从 `~/.dsh/.credentials.yaml` 的 `refs` 段读, 只注入进程, 不打印也不落盘.
+鉴权沿用模型配置, 不打印密钥.
 """
 
 from __future__ import annotations

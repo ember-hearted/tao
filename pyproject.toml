@@ -8,6 +8,9 @@ dependencies = [
     "pywin32>=310 ; sys_platform == 'win32'",
 ]
 
+[project.scripts]
+tao = "app.main:main"
+
 [project.optional-dependencies]
 server = [
     "mcp>=1.20,<2",

@@ -1,6 +1,6 @@
 # 部署领域 Agent
 
-把下面的文件放在工作区 .agents/agents/reports.py。用 `tao.cmd run --agent reports` 在终端运行，或用 `tao.cmd serve --agent reports` 启动本机 Web 服务。插件目录里的 Python 文件通过 `activate(api)` 注册工具、命令、提示段或循环钩子。只加载可信的 Python 代码。
+把下面的文件放在工作区 .agents/agents/reports.py。用 `tao run --agent reports` 在终端运行，或用 `tao serve --agent reports` 启动本机 Web 服务。插件目录里的 Python 文件通过 `activate(api)` 注册工具、命令、提示段或循环钩子。只加载可信的 Python 代码。
 
 ~~~python
 from pathlib import Path
@@ -23,6 +23,12 @@ profile = AgentProfile(
 
 `--system` 覆盖业务提示。GeneralAgent 和应用默认 `ask`，未声明的工具需要确认。内置 default 显式允许 read、ls、grep、find 和 skill。REPL 可以确认，print、Web 和后台任务没有确认通道，会拒绝需要确认的调用。按名 deny 始终生效。read-only 禁止写入和执行。不要把未加鉴权的 Web 服务直接暴露到公网。
 
+## 审批模式
+
+`print`、`run`、`serve` 按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。可选 `ask`、`read-only`、`allow`。显式传入启动参数时，Web 不能更改审批策略。服务器部署可用 `--approval read-only` 固定只读。
+
+Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认值到 `~/.tao/settings.json`，不改变当前会话或已启动的后台宿主。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。设置为 `allow` 会允许未单独限制的工具写文件和执行命令，不能替代沙箱。
+
 ## 存储和中继
 
 不需要配置即可使用内存中继和 `~/.tao/sessions/*.jsonl`。旧目录可以用 `--sessions-dir .tao/sessions` 指定，不会搬迁或删除旧记录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL。不同工作区需要隔离时请分别指定 sessions-dir，否则会共享历史和续跑列表。
@@ -31,6 +37,7 @@ profile = AgentProfile(
 
 ~~~json
 {
+  "approval": "ask",
   "session_backend": "postgres",
   "database": "${TAO_PG_DSN}",
   "relay": "redis",

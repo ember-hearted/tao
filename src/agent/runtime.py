@@ -32,7 +32,7 @@ from agent.loop import (
     ToolRunner,
     TransformContextHook,
 )
-from agent.permissions import Permissions
+from agent.permissions import ApprovalMode, Permissions
 from ai.event import AgentEvent, MessageEnd
 from ai.message import (
     AssistantMessage,
@@ -496,6 +496,14 @@ class Runtime:
     def error_message(self) -> str | None:
         """最近一次失败或中止的助手轮次的错误文本; 没有则为 None."""
         return self._agent.error_message
+
+    @property
+    def tool_labels(self) -> dict[str, str]:
+        return {name: tool.label for name, tool in self._tools.items() if tool.label != name}
+
+    @property
+    def approval_mode(self) -> ApprovalMode:
+        return self._permissions.mode
 
     @property
     def thinking_level(self) -> str | None:

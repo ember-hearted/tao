@@ -1,4 +1,4 @@
-"""管理模式的可观察行为。"""
+"""超管模式的可观察行为。"""
 
 import asyncio
 import threading
@@ -75,8 +75,15 @@ def test_dispatch_queue_fork_and_resume(tmp_path: Path) -> None:
     asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
-def test_manager_gets_each_result_before_responding(tmp_path: Path) -> None:
+def test_dispatch_returns_immediately_and_results_wake_idle_manager(tmp_path: Path) -> None:
     async def scenario() -> None:
+        release = threading.Event()
+
+        def child_stream(request: StreamRequest) -> Iterator[StreamChunk]:
+            if users(request.messages) == ["piece-0"]:
+                assert release.wait(3)
+            yield from FauxStream([FauxStep(text="evidence-a")])(request)
+
         calls = tuple(
             ToolCall(
                 id=f"c{i}", name="dispatch_task", arguments={"name": "ui", "task": f"piece-{i}"}
@@ -86,37 +93,47 @@ def test_manager_gets_each_result_before_responding(tmp_path: Path) -> None:
         stream = FauxStream(
             [
                 FauxStep(tool_calls=calls, stop_reason="toolUse"),
+                FauxStep(text="已派发"),
                 FauxStep(text="汇总"),
                 FauxStep(text="普通"),
             ]
         )
-        child = FauxStream([FauxStep(text="evidence-a"), FauxStep(text="evidence-b")])
-        agent = lead(tmp_path, stream, child)
+        agent = lead(tmp_path, stream, child_stream)
+        wakes: list[bool] = []
+        agent.set_idle_results_hook(lambda: wakes.append(True))
         agent.set_management(True)
         async for _ in agent.run("验收两个功能"):
             pass
-        first, final = stream.requests
+        first, second = stream.requests
         assert {tool.name for tool in first.tools} == {
             "dispatch_task",
             "list_agents",
             "team_task_list",
         }
         assert any(
-            isinstance(m, SystemMessage) and "管理模式" in str(m.content) for m in first.messages
+            isinstance(m, SystemMessage) and "超管模式" in str(m.content) for m in first.messages
         )
-        assert len(child.requests) == 2
-        assert users(child.requests[1].messages) == ["piece-0", "piece-1"]
+        # 派单后主代理立即结束本轮, 不在工具调用里等待子代理执行.
+        assert not agent.is_streaming
+        assert not any(s.startswith("source=subagent") for s in users(second.messages))
+        assert agent.subagent_manager.running
+        assert wakes == []
+        release.set()
+        await agent.wait_for_idle()
+        assert wakes
+        assert [
+            s.splitlines()[-1] for s in users(agent.messages) if s.startswith("source=subagent")
+        ] == ["evidence-a", "evidence-a"]
+        async for _ in agent.run(None):
+            pass
+        final = stream.requests[-1]
         assert [
             s.splitlines()[-1] for s in users(final.messages) if s.startswith("source=subagent")
-        ] == ["evidence-a", "evidence-b"]
+        ] == ["evidence-a", "evidence-a"]
         agent.set_management(False)
-        async for _ in agent.run("退出管理"):
+        async for _ in agent.run("退出超管"):
             pass
         assert "dispatch_task" not in {tool.name for tool in stream.requests[-1].tools}
-        assert (
-            len([s for s in users(stream.requests[-1].messages) if s.startswith("source=subagent")])
-            == 2
-        )
         await agent.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))

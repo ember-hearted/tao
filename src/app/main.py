@@ -19,7 +19,14 @@ from ai.sse import EventRelay
 from .agents import resolve_profile
 from .print_mode import PrintOptions, run_print
 from .repl import THINKING_LEVELS, ReplOptions, run_repl
-from .settings import configure_tools, event_relay, load_settings, mcp_servers, session_backend
+from .settings import (
+    approval_mode,
+    configure_tools,
+    event_relay,
+    load_settings,
+    mcp_servers,
+    session_backend,
+)
 from .web import DEFAULT_FORMAT, DEFAULT_PORT, HOST, ServeOptions, format_names, run_web
 
 DEFAULT_PROVIDER = "tai-test"
@@ -50,7 +57,9 @@ class _ShellArgs(argparse.Namespace):
     cwd: str
     system: str
     timeout: float
+    approval_arg: ApprovalMode | None
     approval: ApprovalMode
+    approval_locked: bool
     extension: list[str]
     skills: list[str]
     host: str
@@ -90,8 +99,9 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--timeout", type=float, default=60.0, help="请求超时秒数")
     parser.add_argument(
         "--approval",
+        dest="approval_arg",
         choices=APPROVAL_MODES,
-        default="ask",
+        default=None,
         help=(
             "写与执行的审批方式: ask 询问后执行, allow 直接执行, read-only 只给只读工具. "
             "print 与 serve 没有确认通道, ask 会拒绝调用"
@@ -102,8 +112,8 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造 `app print`, `app run` 与 `app serve` 的命令行解析器."""
-    parser = argparse.ArgumentParser(prog="app", description="tao 应用层")
+    """构造 `tao print`, `tao run` 与 `tao serve` 的命令行解析器."""
+    parser = argparse.ArgumentParser(prog="tao", description="tao 应用层")
     commands = parser.add_subparsers(dest="command", required=True)
     printer = commands.add_parser("print", help="一次性打印模式")
     printer.add_argument("prompt", nargs="?", default=None, help="要发送的 prompt; 缺省读 stdin")
@@ -115,7 +125,11 @@ def build_parser() -> argparse.ArgumentParser:
     session.add_argument(
         "--continue", dest="continue_latest", action="store_true", help="续跑最近一个会话文件"
     )
-    session.add_argument("--new", action="store_true", help="用时间戳新建会话文件, 不删旧文件")
+    session.add_argument(
+        "--new",
+        action="store_true",
+        help="新建带会话 ID 的时间戳会话文件, 不删旧文件",
+    )
     _add_common_options(runner)
     server = commands.add_parser("serve", help="Web 外壳")
     session = server.add_mutually_exclusive_group()
@@ -123,7 +137,11 @@ def build_parser() -> argparse.ArgumentParser:
     session.add_argument(
         "--continue", dest="continue_latest", action="store_true", help="续跑最近一个会话文件"
     )
-    session.add_argument("--new", action="store_true", help="用时间戳新建会话文件, 不删旧文件")
+    session.add_argument(
+        "--new",
+        action="store_true",
+        help="新建带会话 ID 的时间戳会话文件, 不删旧文件",
+    )
     server.add_argument("--relay", choices=("memory", "redis"))
     server.add_argument("--redis-url")
     server.add_argument("--redis-prefix")
@@ -239,6 +257,7 @@ def _serve_options(args: _ShellArgs) -> ServeOptions:
         extensions=tuple(args.extension),
         skills=_skills_option(args),
         timeout=args.timeout,
+        approval_locked=args.approval_locked,
         format_name=args.format_name,
         relay=args.events,
     )
@@ -257,6 +276,8 @@ def main(argv: list[str] | None = None) -> int:
     with ExitStack() as stack:
         try:
             config = load_settings()
+            args.approval_locked = args.approval_arg is not None
+            args.approval = args.approval_arg or approval_mode(config.get("approval", "ask"))
             args.backend = session_backend(
                 args.session_backend or config.get("session_backend", "jsonl"),
                 args.sessions_dir or config.get("sessions_dir"),

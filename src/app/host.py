@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import secrets
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +18,13 @@ from agent.im import FileImAdapter, ImMessage, ImService
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
 from agent.schedule import ScheduledTask, ScheduleService
-from agent.session import JsonlBackend, SessionBackend, SessionError, SessionStore
+from agent.session import (
+    JsonlBackend,
+    SessionBackend,
+    SessionError,
+    SessionStore,
+    new_session_id,
+)
 from agent.skills import SkillCatalog
 from ai.stream import StreamFn
 
@@ -115,10 +120,9 @@ class AgentHost:
 
     def _new_session_path(self, cwd: str | None, prefix: str) -> Path:
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        token = secrets.token_hex(3)
         directory = self.session_backend.directory
         directory.mkdir(parents=True, exist_ok=True)
-        return directory / f"{prefix}-{stamp}-{token}.jsonl"
+        return directory / f"{prefix}-{stamp}-{new_session_id()}.jsonl"
 
     def _resolve_session_path(self, raw: str, cwd: str | None) -> Path:
         path = Path(raw)
@@ -129,7 +133,7 @@ class AgentHost:
     def _find_session_path(self, session_id: str, cwd: str | None) -> Path:
         """按会话 header id 找回已有会话文件; 会话改名后仍能命中."""
         base = self._base(cwd)
-        for _, _, path, _ in sorted(self.session_backend.files(), reverse=True):
+        for _, _, path, _ in sorted(self.session_backend.files(archived=None), reverse=True):
             try:
                 header = SessionStore(path, cwd=str(base), backend=self.session_backend).header
             except (OSError, SessionError):

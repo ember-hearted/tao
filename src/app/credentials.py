@@ -30,8 +30,8 @@ def load_refs(path: Path) -> dict[str, str]:
     return refs
 
 
-def credentials_env(*, required: bool = True) -> dict[str, str]:
-    """合并进程环境与凭据文件的 refs. Web 允许只使用环境变量."""
+def credentials_env(*, required: bool = False) -> dict[str, str]:
+    """合并进程环境与凭据文件的 refs. 没有凭据文件时, 可由环境变量或模型配置提供密钥."""
     path = Path(os.environ.get("DSH_CREDENTIALS", str(DEFAULT_CREDENTIALS))).expanduser()
     if not path.exists():
         if not required:

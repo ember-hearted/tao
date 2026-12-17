@@ -121,12 +121,7 @@ async def run_print(
 
     if stream is None:
         if env is None:
-            try:
-                env = credentials_env()
-            except SystemExit as error:
-                err.write(f"{error}\n")
-                err.flush()
-                return 2
+            env = credentials_env(required=False)
         try:
             stream = create_stream(
                 provider=options.provider,

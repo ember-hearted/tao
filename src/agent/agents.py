@@ -15,7 +15,8 @@ SubagentManager 把注册表接上后台执行: 用 asyncio task 跑子 Runtime,
 失败与中止都收尾, 向父会话追加一条 user 角色通知并唤醒父的 wait_for_idle.
 管理器另外提供三件事: send_message 按忙闲投递消息, list_agents 给出表格行,
 wait_agent 等收尾; 已收尾或离线登记的子代理按描述符冷恢复 Runtime 再投递.
-管理模式的 dispatch 按职责复用句柄, 每个句柄串行消费任务板条目。
+超管模式的 dispatch 按职责复用句柄, 每个句柄串行消费任务板条目; 派单立即返回,
+子代理结果异步回传, 不阻塞主代理轮次。
 队满后从原子代理最近闭合的回答分流, 不复制队列或进行中的工具调用。
 """
 
@@ -24,7 +25,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
-import secrets
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
@@ -42,7 +42,7 @@ from .entry import Event, MessageEntry
 from .extensions import ExtensionRegistry
 from .loop import ThreadedStream
 from .runtime import Runtime
-from .session import SessionStore
+from .session import SessionStore, new_session_id
 from .skills import SkillCatalog
 
 if TYPE_CHECKING:
@@ -84,7 +84,7 @@ type SubagentStatus = Literal["completed", "failed", "aborted"]
 type SubagentLifecycle = Literal["idle", "running", "completed", "failed", "aborted"]
 # wait_agent 行状态. pending 表示超时仍未收尾.
 type WaitStatus = Literal["idle", "running", "completed", "failed", "aborted", "pending"]
-# 普通模式插话或唤醒; 管理模式按任务排队或分流.
+# 普通模式插话或唤醒; 超管模式按任务排队或分流.
 type DeliveryMode = Literal["steered", "followed-up", "recovered", "queued", "forked"]
 # 子代理流工厂: 全名与解析后的 provider/model 造一条流.
 type SubagentStreamFactory = Callable[[str, str, str], StreamFn]
@@ -428,6 +428,7 @@ class SubagentManager:
         permissions: Permissions | None = None,
         stream_for: SubagentStreamFactory | None = None,
         board: TeamBoard | None = None,
+        on_idle_results: Callable[[], None] | None = None,
     ) -> None:
         self._registry = registry
         self._parent = parent
@@ -442,6 +443,7 @@ class SubagentManager:
         self.management = False
         self._results: deque[UserMessage] = deque()
         self._offline: dict[str, AgentDescriptor] = {}
+        self._on_idle_results = on_idle_results
 
     @property
     def running(self) -> tuple[str, ...]:
@@ -486,7 +488,7 @@ class SubagentManager:
         """无 await 的入队操作。一个名字只有一个消费任务。"""
         board = self._board
         if not self.management or board is None or not board.enabled:
-            raise AgentRegistryError("未开启管理模式")
+            raise AgentRegistryError("未开启超管模式")
         if not task.strip() or not _NAME_PATTERN.fullmatch(name) or name == LEAD_NAME:
             raise AgentRegistryError("需要稳定的子代理短名和非空任务")
         if board.active_count >= board.max_tasks:
@@ -574,11 +576,9 @@ class SubagentManager:
         return self._registry.register(handle)
 
     async def collect_results(self) -> list[Message]:
+        """只取已完成的子代理结果, 不等仍在跑的子代理."""
         if not self.management:
             return []
-        # 工具批已经闭合, 通知此时落盘才不会插入 tool_call 与 tool_result 之间。
-        while self.running:
-            await asyncio.wait(tuple(self._tasks.values()))
         return self.flush_results()
 
     def flush_results(self) -> list[Message]:
@@ -616,7 +616,7 @@ class SubagentManager:
         parent = self._require_parent()
         if self.management:
             if mode != "spawn" or preset is not None:
-                raise AgentRegistryError("管理模式按职责派单, 不支持手动 fork 或指定 preset")
+                raise AgentRegistryError("超管模式按职责派单, 不支持手动 fork 或指定 preset")
             return self.dispatch(name or "worker", task).name
         chosen = name if name is not None else self._auto_name()
         full_name = f"{self._parent}/{chosen}"
@@ -969,8 +969,8 @@ class SubagentManager:
             summary=f"[{item.id}] {item.subject}\n{summary}",
         )
         self._results.append(notice.to_message(timestamp=int(time.time() * 1000)))
-        if not parent.is_streaming:
-            self.flush_results()
+        if not parent.is_streaming and self.flush_results() and self._on_idle_results is not None:
+            self._on_idle_results()
 
     def _settle(
         self,
@@ -1029,9 +1029,9 @@ def descriptors_from_events(events: Sequence[Event]) -> list[AgentDescriptor]:
 
 
 def _child_path(parent_path: Path, name: str) -> Path:
-    """派生新会话文件路径: 与父文件同目录, 文件名带子代理短名与随机串."""
+    """派生新会话文件路径: 与父文件同目录, 文件名带子代理短名与完整会话 id."""
     suffix = parent_path.suffix or ".jsonl"
-    return parent_path.with_name(f"{parent_path.stem}.{name}-{secrets.token_hex(4)}{suffix}")
+    return parent_path.with_name(f"{parent_path.stem}.{name}-{new_session_id()}{suffix}")
 
 
 def _first_str(primary: str | None, secondary: str | None, fallback: str) -> str:

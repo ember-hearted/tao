@@ -28,8 +28,11 @@ src/app         print、行式 REPL、Web 外壳. 依赖上面三个包
 
 ```powershell
 uv sync
+uv tool install --python 3.14 --editable ".[server]"   # 安装 tao 命令到 ~/.local/bin, 任意目录可启动
 just check     # lint + 类型检查 + 文档检查 + 测试
 ```
+
+`uv tool install --editable` 会让全局 `tao` 命令直接使用当前仓库代码，工作区默认是启动时的当前目录；环境变量和模型配置仍从 `~/.tao`、`~/.dsh` 等用户目录读取。`uv tool install` 会把可执行文件放到 `~/.local/bin`（`uv tool update-shell` 可确保该目录在 PATH 中）。
 
 手动克隆仓库或换机器时，再执行一次初始化：
 
@@ -52,10 +55,16 @@ pre-commit install --hook-type pre-commit --hook-type pre-push --hook-type commi
 just run                                          # 行式 REPL, 每次新建时间戳会话
 just serve                                        # Web 外壳, 缺省 127.0.0.1:8000
 just print "用一句话说明你是哪个模型"             # 一次性打印
-tao.cmd serve                                     # 任意目录启动, 工作区 = 当前目录
+tao serve                                         # 任意目录启动, 工作区 = 当前目录
+tao run                                           # 任意目录启动 REPL
+tao print "你好"                                  # 任意目录一次性打印
 ```
 
-在 Web 输入框左上角点击或滑动「管理模式」。主代理对齐需求、按可验收的成果派单并汇总结果。点「子代理」再点「查看会话」，可在不离开主对话的情况下查看执行记录。开关按会话保存，子代理不会额外获得写文件或执行命令的权限。见 [子代理与任务板](docs/A10.md)。
+未安装全局 `tao` 命令时，仓库内仍可用 `tao.cmd` 作为 Windows 兜底入口。
+
+Web 侧栏的会话操作对有内容的会话只做归档，不删除记录。空会话是临时草稿：不能归档，切换会话时会自动关闭。切到「已归档」可以搜索、只读预览或恢复会话。`--continue` 只续接未归档的会话。
+
+在 Web 输入框上方点击或滑动「超管模式」。主代理对齐需求、按可验收的成果派单并汇总结果；子代理结果异步回传，不会卡住主代理的轮次。在右上角会话概览里查看子代理与执行记录，还可把面板钉住保持可见。开关按会话保存，子代理不会额外获得写文件或执行命令的权限。见 [子代理与任务板](docs/A10.md)。
 
 `--agent` 缺省是内置 profile `default`: 工作区读写、搜索与命令. 也可以传外部声明文件, 或放在 `cwd/.agents/agents/<名字>.py` 与 `~/.agents/agents/<名字>.py`.
 

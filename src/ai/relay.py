@@ -28,6 +28,16 @@ def _result_text(result: ToolResult) -> str:
     return "".join(block.text for block in result.content if isinstance(block, TextContent))
 
 
+def tool_metrics(result: ToolResult | ToolResultMessage) -> dict[str, JsonValue]:
+    """实时流与历史共用执行信息, 不透传工具私有 details."""
+    fields: dict[str, JsonValue] = {}
+    if result.duration_ms is not None:
+        fields["duration_ms"] = result.duration_ms
+    if isinstance(result.details, dict) and result.details.get("code") == "TOOL_ABORTED":
+        fields["stopped"] = True
+    return fields
+
+
 def _message_start(message: Message) -> WireEvent:
     """消息开始的负载: 所有消息带 role, 工具结果多带调用 id 与工具名."""
     data: dict[str, JsonValue] = {"role": message.role}
@@ -91,6 +101,7 @@ class TaoTranslator:
                         "name": event.tool_name,
                         "status": "error" if event.result.is_error else "ok",
                         "text": _result_text(event.result),
+                        **tool_metrics(event.result),
                     },
                 )
             case TurnEnd():

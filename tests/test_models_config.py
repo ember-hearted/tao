@@ -315,7 +315,7 @@ def test_null_clears_existing_key_and_thinking_map(
     assert model.input_limits is None
 
 
-def test_api_key_accepts_only_environment_references(
+def test_api_key_accepts_environment_references_literals_and_null(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -325,6 +325,7 @@ def test_api_key_accepts_only_environment_references(
             "a": _minimal_provider(apiKey="$ONE"),
             "b": _minimal_provider(apiKey="${TWO}"),
             "c": _minimal_provider(apiKey=None),
+            "tai-test": {"apiKey": "inline-test-value"},
         },
     )
     monkeypatch.setenv(MODELS_FILE_ENV, str(path))
@@ -335,7 +336,10 @@ def test_api_key_accepts_only_environment_references(
     assert providers["b"].key_env == "TWO"
     assert providers["c"].key_env is None
 
-    for bad in ("sk-literal-secret", "$", "${}", "!command", "$BAD-NAME"):
+    assert providers["tai-test"].key_env is None
+    assert "inline-test-value" not in repr(providers)
+
+    for bad in ("", "   ", "bad\nkey", "$", "${}", "!command", "$BAD-NAME", 123):
         path = _write_models(
             tmp_path / "bad.json",
             {"bad": _minimal_provider(apiKey=bad)},

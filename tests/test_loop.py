@@ -930,6 +930,7 @@ class LoopTest(unittest.TestCase):
         }
         self.assertEqual(results["c2"].content, [])
         self.assertFalse(results["c2"].is_error)
+        self.assertEqual(results["c2"].details, {"code": "TOOL_ABORTED"})
         self.assertEqual(len(results), 2)
 
     def test_streaming_message_is_partial_assistant_read_only(self) -> None:

@@ -11,6 +11,7 @@ from typing import Any, cast
 
 from agent.jobs import seconds
 from agent.mcp import McpServer
+from agent.permissions import APPROVAL_MODES, ApprovalMode
 from agent.profile import AgentProfile
 from agent.session import JsonlBackend, SessionBackend
 from agent.sql_sessions import PostgresBackend, SQLiteBackend
@@ -36,9 +37,18 @@ def load_settings() -> dict[str, Any]:
     return _object(json.loads(path.read_text(encoding="utf-8-sig")), str(path))
 
 
-def save_format(name: str) -> None:
+def approval_mode(value: object) -> ApprovalMode:
+    if value not in APPROVAL_MODES:
+        raise ValueError("审批模式应为 ask、read-only 或 allow")
+    return value
+
+
+def save_defaults(*, wire: str | None = None, approval: ApprovalMode | None = None) -> None:
     data = load_settings()
-    data["format"] = name
+    if wire is not None:
+        data["format"] = wire
+    if approval is not None:
+        data["approval"] = approval
     path = settings_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)

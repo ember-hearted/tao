@@ -861,11 +861,14 @@ async def _prepare_tool_call(
 ) -> _Prepared | _Finalized:
     """按权限与 before_tool_call 决定能不能执行."""
     if config.signal.aborted:
-        return _Finalized(call=call, result=_error_result("操作已中止"))
+        result = replace(_error_result("操作已中止"), details={"code": "TOOL_ABORTED"})
+        return _Finalized(call=call, result=result)
     # 取消只在准备阶段生效: 摘掉这一次, 结果为空; 已经开始执行的调用不受影响.
     if call.id in config.cancelled_tool_call_ids:
         config.cancelled_tool_call_ids.discard(call.id)
-        return _Finalized(call=call, result=ToolResult(content=[]))
+        return _Finalized(
+            call=call, result=ToolResult(content=[], details={"code": "TOOL_ABORTED"})
+        )
     tool = tools.get(call.name)
     if tool is None:
         return _Finalized(call=call, result=_error_result(f"没有名为 {call.name} 的工具"))
@@ -936,6 +939,8 @@ async def _execute_tool(
         except Exception as error:  # 工具是外部代码, 异常变成错误结果
             result = _error_result(str(error))
     duration = max(0, config.now_ms() - started)
+    if config.signal.aborted and result.is_error and result.details is None:
+        result = replace(result, details={"code": "TOOL_ABORTED"})
     result = replace(result, duration_ms=duration)
     finalized = await _finalize_tool_call(config, call, result, duration, messages)
     queue.put_nowait(_ToolEvent(kind="end", call=call, finalized=finalized))

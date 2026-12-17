@@ -37,8 +37,46 @@ def test_session_backend(backend: SessionBackend) -> None:
     assert reopened.messages() == session.messages()
     assert reopened.recover().events == session.events()
     assert not backend.exists(path)
-    backend.delete(renamed)
-    assert not backend.exists(renamed)
+    records = backend.lines(renamed)
+    for _ in range(2):
+        backend.set_archived(renamed, True)
+        assert backend.exists(renamed) and backend.is_archived(renamed)
+        assert [row[2] for row in backend.files()] == [fork.path]
+        assert [row[2] for row in backend.files(archived=True)] == [renamed]
+        assert len(backend.files(archived=None)) == 2
+        with pytest.raises(OSError):
+            backend.rename(renamed, path)
+        assert backend.lines(renamed) == records
+    for _ in range(2):
+        backend.set_archived(renamed, False)
+        assert not backend.is_archived(renamed)
+        assert len(backend.files()) == 2
+        assert not backend.files(archived=True)
+        assert backend.lines(renamed) == records
+
+
+def test_session_is_empty_ignores_metadata(backend: SessionBackend) -> None:
+    path = backend.directory / "empty.jsonl"
+    session = SessionStore(path, backend=backend, cwd="repo")
+    assert session.is_empty()
+    session.append_model_change("faux", "faux-1")
+    assert SessionStore(path, backend=backend, cwd="repo").is_empty()
+    session.append_custom("tao.management", True)
+    assert SessionStore(path, backend=backend, cwd="repo").is_empty()
+    session.append_message(UserMessage(content="你好", timestamp=1))
+    assert not SessionStore(path, backend=backend, cwd="repo").is_empty()
+
+
+def test_discard_removes_session(backend: SessionBackend) -> None:
+    path = backend.directory / "discard.jsonl"
+    session = SessionStore(path, backend=backend, cwd="repo")
+    session.append_message(UserMessage(content="one", timestamp=1))
+    backend.set_archived(path, True)
+    backend.discard(path)
+    assert not backend.exists(path)
+    assert backend.files(archived=None) == []
+    assert backend.lines(path) == []
+    backend.discard(path)
 
 
 def test_concurrent_append(backend: SessionBackend) -> None:

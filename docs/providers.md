@@ -2,8 +2,27 @@
 
 内置表是 `src/ai/providers/models.json`. 用户文件默认 `~/.tao/models.json`. 环境变量 `TAO_MODELS_FILE` 指向其它文件; 该路径必须存在, 缺文件会报错. 默认路径不存在时只使用内置表.
 
-加载时先读内置表, 再按供应商 id 覆盖, 模型按 id 覆盖, 未写的字段沿用旧值. 密钥只记环境变量名, 不记值.
+加载时先读内置表, 再按供应商 id 覆盖, 模型按 id 覆盖, 未写的字段沿用旧值.
 
-`serve` 不需要先配密钥. 启动后可在网页编辑模型列表或切换模型. 每次请求重新读取 `models.json` 和 `~/.dsh/.credentials.yaml` 的 `refs` (`DSH_CREDENTIALS` 可改路径). 凭据文件可以不存在, 此时使用进程环境. 在服务启动后修改另一个终端的环境变量不会改变现有进程, 可改凭据文件后直接重试.
+## 密钥
+
+例如只覆盖内置供应商的密钥, 在用户文件中写入 (替换示例值, 不要加 `Bearer ` 前缀):
+
+```json
+{
+  "providers": {
+    "tai-test": {"apiKey": "your-api-key"}
+  }
+}
+```
+
+- `apiKey` 是供应商字段, 直接填写的值替换原来的环境变量引用. 也可以写 `"$TAI_TEST_API_KEY"` 或 `"${TAI_TEST_API_KEY}"` 引用环境变量.
+- 不需要鉴权时用 `null`. 省略该字段会继承内置设置. 嵌入时显式传入的 `api_key` 优先于文件配置.
+- 明文密钥只放在当前用户可读的配置文件中, 不要提交到仓库. Web 模型列表不会返回该字段, 只返回 `api_key_env` 与 `has_api_key`, 保存模型列表时保留原值.
+- 网页「设置 → 模型」的「模型配置」区按供应商分组: 先添加供应商 (供应商 ID、Base URL 与可选 API Key), 再在该供应商下添加模型并一起保存. 新增供应商写入用户文件的 `providers.<id>`, 含 `baseUrl`、`api: "openai-completions"`、可选 `apiKey` 和 `models`. 已有供应商可改 Base URL 与 API Key (留空保持原值); 自定义供应商可删除, 内置供应商与当前正在使用的供应商不能删除.
+
+## 加载时机
+
+`serve` 不需要先配密钥. 启动后可在网页编辑模型列表或切换模型. 每次请求重新读取 `models.json` 和 `~/.dsh/.credentials.yaml` 的 `refs` (`DSH_CREDENTIALS` 可改路径). `print`、`run` 和 `serve` 都不要求凭据文件存在. 使用环境变量引用时, `refs` 同名值优先于进程环境. 在服务启动后修改另一个终端的环境变量不会改变现有进程, 可改凭据文件后直接重试.
 
 `print`、`run`、`serve` 的 `--provider` 与 `--model` 缺省时优先默认供应商和默认模型, 否则用表里的第一个可用项.

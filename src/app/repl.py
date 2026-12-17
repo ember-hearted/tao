@@ -4,7 +4,7 @@
 的 /quit 先中止当前轮再退出. 写与执行类工具执行前问一次 [y/N], 默认拒绝, 回答
 与插话共用同一条输入队列. 扩展命令用 /commands 列出, /cmd <名字> [参数] 执行.
 /settings 显示当前 provider/model/thinking, 并可在空闲时换档位或换模型; 运行中
-不接受改设置. 缺省每次新建 ~/.tao/sessions/YYYYMMDD-HHMMSS.jsonl;
+不接受改设置. 缺省每次新建 ~/.tao/sessions/YYYYMMDD-HHMMSS-<会话 id>.jsonl;
 --continue 续最近一个会话文件, --session 用显式路径, --new 也是新建.
 EOF 退出.
 """
@@ -29,7 +29,13 @@ from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
-from agent.session import JsonlBackend, SessionBackend, SessionStore
+from agent.session import (
+    JsonlBackend,
+    SessionBackend,
+    SessionError,
+    SessionStore,
+    new_session_id,
+)
 from agent.skills import SkillCatalog
 from ai.event import AgentEvent, MessageUpdate
 from ai.message import JsonValue
@@ -44,8 +50,8 @@ from .host import AgentHost
 from .print_mode import _ThinkingLine, _write_event
 
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
-# 会话文件名里的时间戳; 同秒重名加 -1, -2 后缀. 旧 live.jsonl 不匹配.
-_STAMP_NAME = re.compile(r"(\d{8}-\d{6})(?:-\d+)?\.jsonl")
+# 会话文件名: 时间戳, 可选完整会话 id (新文件必有), 旧文件同秒重名还有 -1, -2 后缀.
+_STAMP_NAME = re.compile(r"(\d{8}-\d{6})(?:-[0-9a-f]{32})?(?:-\d+)?\.jsonl")
 _QUIT = frozenset({"/quit", "/exit", "exit"})
 _YES = frozenset({"y", "yes"})
 # 要先问一句的工具类别. read 不问, 写与执行都问.
@@ -540,18 +546,16 @@ async def _supervise(
 def _new_session_path(
     directory: Path, stamp: str, *, avoid: Path | None = None, backend: SessionBackend | None = None
 ) -> str:
-    """时间戳文件名; 同秒重名时加 -1, -2 后缀, 不覆盖旧文件.
+    """时间戳加会话 id 文件名; 不覆盖旧文件, 不落到 avoid 上.
 
-    avoid 是还没落盘的当前会话路径: 删掉它之后不能又生成同名文件.
+    avoid 是还没落盘的当前会话路径, 切换时不能生成同名文件.
     """
     avoid_path = None if avoid is None else avoid.resolve()
-    candidate = directory / f"{stamp}.jsonl"
-    suffix = 1
     exists = backend.exists if backend is not None else Path.exists
-    while exists(candidate) or (avoid_path is not None and candidate.resolve() == avoid_path):
-        candidate = directory / f"{stamp}-{suffix}.jsonl"
-        suffix += 1
-    return str(candidate)
+    while True:
+        candidate = directory / f"{stamp}-{new_session_id()}.jsonl"
+        if not exists(candidate) and (avoid_path is None or candidate.resolve() != avoid_path):
+            return str(candidate)
 
 
 def _latest_session_path(backend: SessionBackend) -> Path | None:
@@ -563,8 +567,30 @@ def _latest_session_path(backend: SessionBackend) -> Path | None:
     return max(candidates)[2] if candidates else None
 
 
+def _session_is_empty(path: Path, backend: SessionBackend, cwd: str = "") -> bool:
+    """会话尚无对话消息: 文件不存在、0 字节或只有系统提示与元数据都算空."""
+    if not backend.exists(path):
+        return True
+    try:
+        return SessionStore(path, cwd=cwd, backend=backend).is_empty()
+    except (SessionError, OSError, ValueError):
+        return False
+
+
+def _find_empty_session(backend: SessionBackend, *, exclude: Path | None = None) -> Path | None:
+    """最近的一个未归档空会话; exclude 通常是当前会话."""
+    excluded = None if exclude is None else exclude.resolve()
+    files = sorted(backend.files(archived=False), key=lambda item: (item[0], item[1]), reverse=True)
+    for _mtime, _name, path, size in files:
+        if excluded is not None and path.resolve() == excluded:
+            continue
+        if size == 0 or _session_is_empty(path, backend):
+            return path
+    return None
+
+
 def _session_path(options: ReplOptions) -> str:
-    """显式路径优先; 其次 --continue 的最近文件; 其余都新建时间戳文件."""
+    """显式路径优先; 其次 --continue 的最近文件; 否则优先复用空会话, 没有才新建."""
     if options.session_path is not None:
         return options.session_path
     directory = options.session_backend.directory
@@ -572,6 +598,9 @@ def _session_path(options: ReplOptions) -> str:
         latest = _latest_session_path(options.session_backend)
         if latest is not None:
             return str(latest)
+    empty = None if options.new_session else _find_empty_session(options.session_backend)
+    if empty is not None:
+        return str(empty)
     return _new_session_path(
         directory, datetime.now().strftime(_STAMP_FORMAT), backend=options.session_backend
     )
@@ -662,12 +691,7 @@ async def run_repl(
     if stream is None:
         if factory is None:
             if env is None:
-                try:
-                    env = credentials_env()
-                except SystemExit as error:
-                    err.write(f"{error}\n")
-                    err.flush()
-                    return 2
+                env = credentials_env(required=False)
             factory = _create_stream_factory(env, options.timeout)
         try:
             stream = factory(options.provider, options.model)

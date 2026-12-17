@@ -159,6 +159,18 @@ class TranslatorTest(unittest.TestCase):
             )
         )
         self.assertEqual(failed.data["status"], "error")
+        stopped = self.translator.translate(
+            ToolExecutionEnd(
+                tool_call_id="c2",
+                tool_name="bash",
+                result=ToolResult(
+                    content=[], duration_ms=320, details={"code": "TOOL_ABORTED"}, is_error=True
+                ),
+            )
+        )
+        self.assertEqual(stopped.data["duration_ms"], 320)
+        self.assertIs(stopped.data["stopped"], True)
+        self.assertNotIn("details", stopped.data)
 
     def test_turn_end(self) -> None:
         wire = self.translator.translate(TurnEnd(message=assistant("答"), tool_results=[], turn=3))

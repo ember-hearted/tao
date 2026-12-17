@@ -141,7 +141,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
     def _get_api(self, path: str, query: dict[str, list[str]]) -> None:
         if path == "/api/sessions":
-            self._send_json(200, self.app.sessions())
+            if _first(query, "archived") in ("1", "true"):
+                self._send_json(200, self.app.sessions(archived=True))
+            else:
+                self._send_json(200, self.app.sessions())
             return
         if path == "/api/history":
             self._send_json(200, self.app.history(_first(query, "path")))
@@ -193,8 +196,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.new_session()
         if path == "/api/sessions/rename":
             return self.app.rename_session(payload)
-        if path == "/api/sessions/delete":
-            return self.app.delete_session(payload)
+        if path in ("/api/sessions/archive", "/api/sessions/delete"):
+            return self.app.archive_session(payload, archived=True)
+        if path == "/api/sessions/restore":
+            return self.app.archive_session(payload, archived=False)
         if path == "/api/chat":
             text, images = self._chat_request(payload)
             # 无图时保持旧调用形状, 路由测试的替身只认 WebApp 的公开面.
@@ -206,6 +211,11 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/abort":
             return self.app.abort()
         if path == "/api/settings":
+            if ("approval" in payload or "default_approval" in payload) and (
+                self.headers.get_content_type() != "application/json"
+                or self.headers.get("Sec-Fetch-Site") == "cross-site"
+            ):
+                raise WebRequestError(403, "审批模式只能通过同源 JSON 请求修改")
             return self.app.update_settings(payload)
         if path == "/api/models":
             return self.app.update_models(payload)
@@ -379,6 +389,7 @@ def run_web(
             provider=target.provider,
             model=target.model,
             thinking=target.thinking,
+            approval=target.approval,
             skills=target.skills,
             session_path=target.path,
         )
@@ -402,6 +413,7 @@ def run_web(
         cwd=options.cwd,
         session_path=session_path,
         session_builder=build_session,
+        approval_locked=options.approval_locked,
         session_backend=settings.session_backend,
         services=host if factory is not None and host.can_start else None,
     )

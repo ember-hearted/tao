@@ -1,24 +1,23 @@
-/* 聊天区宽度: 与 layout.js 配套, 单独一层, 不混进 style.css. */
-
-/* ---------- 可拖动宽度 ---------- */
-
 @media (min-width: 901px) {
-  .thread {
-    width: min(var(--chat-w, 760px), calc(100% - 48px));
+  .stage__body {
+    scrollbar-gutter: stable both-edges;
   }
 
-  /* 760 时 72ch 几乎正好; 拉宽后正文若还停在 756px, 右侧会再空出一条.
-     宽度由用户控制, 宽屏下正文跟列同宽; 默认 760 基本不变. */
+  .composer {
+    padding-inline: 0;
+  }
+
+  .thread {
+    width: min(var(--chat-w, 760px), 100%);
+  }
+
   .msg--agent .text {
     max-width: 100%;
   }
 
   .composer__inner {
-    width: min(var(--chat-w, 760px), 100%);
-  }
-
-  .welcome__inner {
-    width: min(var(--chat-w, 760px), 100%);
+    --composer-inset: min(16px, var(--chat-margin, 24px) - 5px);
+    width: min(calc(var(--chat-w, 760px) + 2 * var(--composer-inset) + 2px), 100%);
   }
 }
 
@@ -26,65 +25,149 @@
   position: relative;
 }
 
+.stage__body {
+  position: relative;
+}
+
 .composer {
   z-index: 2;
 }
 
-.width-handle {
-  --handle-glow: var(--scroll-thumb-hover);
+.message-nav {
+  --rail-width: min(32px, var(--chat-margin, 64px) / 2);
+  position: absolute;
+  z-index: 2;
+  top: calc(var(--top-h) + var(--chat-height) / 2);
+  right: var(--scroll-gap, 0px);
+  transform: translateY(-50%);
+  width: var(--rail-width);
+  max-height: calc(var(--chat-height) * 0.6);
+  overflow: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+  border-radius: var(--r-md);
+}
 
+.message-nav button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 28px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: left;
+}
+
+.message-nav button::after {
+  content: "";
+  flex: none;
+  width: min(12px, var(--rail-width) - 4px);
+  height: 2px;
+  margin-inline: auto 2px;
+  border-radius: var(--r-pill);
+  background: var(--faint);
+  opacity: 0.65;
+}
+
+.message-nav button[aria-current]::after {
+  width: min(21px, var(--rail-width) - 2px);
+  height: 3px;
+  background: var(--accent);
+  opacity: 1;
+}
+
+.message-nav span {
+  display: none;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.message-nav:is(:hover, :has(:focus-visible)) {
+  width: min(300px, 85%);
+  background: var(--menu-bg);
+  box-shadow: 0 0 0 1px var(--line), var(--shadow-menu);
+}
+
+.message-nav:is(:hover, :has(:focus-visible)) span {
+  display: block;
+  margin: 0 12px;
+}
+
+.message-nav button[aria-current] {
+  color: var(--accent-text);
+}
+
+.message-nav button:is(:hover, :focus-visible) {
+  background: var(--row-hover);
+  color: var(--ink);
+  outline-offset: -2px;
+}
+
+@media (max-width: 900px) {
+  .message-nav {
+    --rail-width: 16px;
+  }
+}
+
+.message-nav:not([hidden]) ~ .width-handle[data-side="right"] {
+  width: min(24px, var(--chat-margin) / 2);
+  margin-inline: clamp(0px, var(--chat-margin) / 2 - 24px, 14px);
+}
+
+.width-handle {
   position: absolute;
   top: var(--top-h);
-  bottom: 0;
+  height: var(--chat-height);
   z-index: 1;
-  width: 10px;
-  background: transparent;
+  width: min(24px, var(--chat-margin));
+  margin-inline: clamp(0px, var(--chat-margin) - 24px, 14px);
+  opacity: 0;
+  transition: opacity 120ms var(--ease);
   cursor: col-resize;
   touch-action: none;
   user-select: none;
 }
 
-.width-handle::after {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 2px;
-  border-radius: 2px;
-  background: linear-gradient(
-    to bottom,
-    transparent calc(var(--handle-y, 50%) - 36px),
-    var(--handle-glow) calc(var(--handle-y, 50%) - 8px),
-    var(--handle-glow) calc(var(--handle-y, 50%) + 8px),
-    transparent calc(var(--handle-y, 50%) + 36px)
-  );
-  opacity: 0;
-  transition: opacity 150ms var(--ease);
-  content: "";
-  pointer-events: none;
+.width-handle[data-side="left"] {
+  right: calc(50% + var(--chat-w) / 2);
 }
 
-.width-handle[data-side="left"]::after {
-  right: 4px;
+.width-handle[data-side="right"] {
+  left: calc(50% + var(--chat-w) / 2);
 }
 
-.width-handle[data-side="right"]::after {
-  left: 4px;
-}
-
-.width-handle:hover::after,
-.width-handle:focus-visible::after,
-.width-handle[data-dragging="true"]::after {
+.width-handle:hover,
+.width-handle:focus-visible,
+.width-handle[data-dragging="true"] {
   opacity: 1;
 }
 
-.width-handle:focus-visible::after,
-.width-handle[data-dragging="true"]::after {
-  --handle-glow: var(--accent);
+.width-handle::after {
+  position: absolute;
+  top: clamp(22px, var(--handle-y, 50%), 100% - 22px);
+  left: 50%;
+  width: 2px;
+  height: 44px;
+  border-radius: 2px;
+  background: var(--scroll-thumb-hover);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  content: "";
+}
+
+.width-handle[data-dragging="true"]::after,
+.width-handle:focus-visible::after {
+  background: var(--accent);
 }
 
 .width-handle:focus-visible {
-  border-radius: 4px;
-  outline-offset: -1px;
+  outline: none;
+}
+
+.width-handle:focus-visible::after {
+  top: 50%;
+  box-shadow: var(--focus-ring);
 }
 
 body.is-resizing,
