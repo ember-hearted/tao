@@ -1222,6 +1222,8 @@ class WebApp:
             "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
             "management_available": isinstance(self.runtime, GeneralAgent)
             and self.runtime.management_available,
+            "brief": isinstance(self.runtime, GeneralAgent) and self.runtime.brief,
+            "brief_available": isinstance(self.runtime, GeneralAgent),
         }
 
     def update_settings(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
@@ -1264,6 +1266,17 @@ class WebApp:
                 raise WebRequestError(400, "当前代理不支持超管模式")
             try:
                 self.runtime.set_management(enabled)
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+            return self.settings()
+        if "brief" in payload:
+            enabled = payload["brief"]
+            if not isinstance(enabled, bool) or len(payload) != 1:
+                raise WebRequestError(400, "brief 需要单独提交布尔值")
+            if not isinstance(self.runtime, GeneralAgent):
+                raise WebRequestError(400, "当前代理不支持人话模式")
+            try:
+                self.runtime.set_brief(enabled)
             except ValueError as error:
                 raise WebRequestError(400, str(error)) from error
             return self.settings()

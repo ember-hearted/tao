@@ -1372,6 +1372,15 @@ class SettingsTest(ServerTest):
         self.assertIn("运行中", cast(str, payload["error"]))
         self.post_json(server, "/api/abort")
 
+    def test_brief_requires_general_agent(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        payload = self.post_json(server, "/api/settings", {})[1]
+        self.assertIs(payload["brief"], False)
+        self.assertIs(payload["brief_available"], False)
+        status, error = self.post_json(server, "/api/settings", {"brief": True})
+        self.assertEqual(status, 400)
+        self.assertIn("不支持人话模式", cast(str, error["error"]))
+
 
 class ModelsConfigTest(ServerTest):
     def setUp(self) -> None:
@@ -3406,6 +3415,32 @@ class RunWebTest(ServerTest):
         self.assertIs(self.post_json(server, settings, {})[1]["management"], True)
         for name in ("lead", "../lead.jsonl", "lead/missing"):
             self.assertEqual(self.get_json(server, f"/api/subagents/history?name={name}")[0], 404)
+
+    def test_brief_is_per_session_and_survives_read_only(self) -> None:
+        server = self.start_without_credentials(env={})
+        settings = "/api/settings"
+        initial = self.post_json(server, settings, {})[1]
+        self.assertIs(initial["brief"], False)
+        self.assertIs(initial["brief_available"], True)
+        for invalid in ("true", None, 1):
+            self.assertEqual(self.post_json(server, settings, {"brief": invalid})[0], 400)
+        self.assertEqual(
+            self.post_json(server, settings, {"brief": True, "management": False})[0], 400
+        )
+        self.assertIs(self.post_json(server, settings, {"brief": True})[1]["brief"], True)
+        path = self.get_json(server, "/api/sessions")[1]["current"]
+        self.assertEqual(self.post_json(server, settings, {"approval": "read-only"})[0], 200)
+        restricted = self.post_json(server, settings, {})[1]
+        self.assertIs(restricted["brief"], True)
+        self.assertIs(restricted["brief_available"], True)
+        self.assertEqual(self.post_json(server, settings, {"approval": "ask"})[0], 200)
+        SessionStore(str(path), cwd=str(self.root)).append_message(
+            UserMessage(content="旧问题", timestamp=0)
+        )
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["brief"], False)
+        self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["brief"], True)
 
     def test_web_defaults_to_high_and_respects_saved_and_explicit_thinking(self) -> None:
         path = self.root / "thinking.jsonl"
