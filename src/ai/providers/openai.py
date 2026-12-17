@@ -1,0 +1,614 @@
+"""OpenAI chat completions 协议适配器.
+
+一份覆盖所有兼容 OpenAI 的端点. 只做五件事: 地址与鉴权, 消息翻译,
+SSE 解析与工具调用参数拼接, 重试, 用量归一. 循环不接触任何供应商字段.
+
+工具调用参数是最容易出岔子的地方. 各家都把 JSON 字符串切成片吐过来,
+拼接只能在这里做, 对外只给完整调用一种形态.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from datetime import datetime
+from email.message import Message as HeadersMessage
+from email.utils import parsedate_to_datetime
+from typing import cast
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from ..images import resize_image
+from ..message import (
+    AssistantMessage,
+    ImageContent,
+    JsonValue,
+    Message,
+    StopReason,
+    SystemMessage,
+    TextContent,
+    ThinkingContent,
+    ToolCall,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
+from ..stream import StreamChunk, StreamDone, StreamRequest, TextDelta, ThinkingDelta
+from ..tool import ToolDeclaration
+from .config import ImageResizeOptions, ModelInfo, ProviderConfig, ProviderError
+
+# 上游的结束原因 -> 我们的结束原因. 表里没有的一律当正常停.
+_FINISH_REASONS: dict[str, StopReason] = {
+    "stop": "stop",
+    "length": "length",
+    "tool_calls": "toolUse",
+}
+
+# 只对 429 与 5xx 重试.
+_MAX_RETRY_DELAY = 60.0
+
+PayloadHook = Callable[[dict[str, object], ModelInfo], dict[str, object] | None]
+ResponseHook = Callable[[int, Mapping[str, str]], None]
+
+
+class OpenAIChatStream:
+    """一个流函数. 构造时固定供应商与模型; 密钥可在构造时给, 也可由每轮请求覆盖."""
+
+    def __init__(
+        self,
+        *,
+        config: ProviderConfig,
+        model: ModelInfo,
+        api_key: str = "",
+        timeout: float = 60.0,
+        max_retries: int = 2,
+        max_retry_delay: float = _MAX_RETRY_DELAY,
+        on_payload: PayloadHook | None = None,
+        on_response: ResponseHook | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        jitter: Callable[[], float] = random.random,
+    ) -> None:
+        self._config = config
+        self._model = model
+        self._api_key = api_key
+        self._timeout = timeout
+        self._max_retries = max_retries
+        self._max_retry_delay = max_retry_delay
+        self._on_payload = on_payload
+        self._on_response = on_response
+        self._sleep = sleep
+        self._jitter = jitter
+        self._url = f"{config.base_url.rstrip('/')}/chat/completions"
+
+    def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+        payload = _payload(request, self._model)
+        if self._on_payload is not None:
+            replacement = self._on_payload(payload, self._model)
+            if replacement is not None:
+                payload = replacement
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        yield from self._request(request, body)
+
+    def _request(self, request: StreamRequest, body: bytes) -> Iterator[StreamChunk]:
+        # 密钥优先用请求里的, 没有则退回构造时解析好的值(显式传参或环境变量).
+        api_key = request.api_key or self._api_key
+        attempt = 0
+        while True:
+            http_request = Request(
+                self._url,
+                data=body,
+                headers=self._headers(api_key),
+                method="POST",
+            )
+            try:
+                with urlopen(http_request, timeout=self._timeout) as response:
+                    self._notify(response.status, _response_headers(response.headers))
+                    yield from _parse_sse(response, self._model)
+                return
+            except HTTPError as error:
+                status = error.code
+                headers = _response_headers(error.headers)
+                self._notify(status, headers)
+                detail = _error_body(error)
+                if attempt >= self._max_retries or not _retryable(status):
+                    raise ProviderError(
+                        f"{self._config.id} 返回 HTTP {status}: {detail}",
+                        status=status,
+                        body=detail,
+                    ) from error
+                delay = _retry_delay(headers, attempt, self._jitter)
+                if delay > self._max_retry_delay:
+                    raise ProviderError(
+                        f"{self._config.id} 服务端要求等待 {delay:.1f}s, "
+                        f"超过上限 {self._max_retry_delay:.0f}s: {detail}",
+                        status=status,
+                        body=detail,
+                    ) from error
+                self._sleep(delay)
+                attempt += 1
+            except URLError as error:
+                raise ProviderError(
+                    f"{self._config.id} 连不上 {self._url}: {error.reason}"
+                ) from error
+            except OSError as error:
+                raise ProviderError(f"{self._config.id} 读流失败: {error}") from error
+
+    def _notify(self, status: int, headers: Mapping[str, str]) -> None:
+        if self._on_response is not None:
+            self._on_response(status, headers)
+
+    def _headers(self, api_key: str) -> dict[str, str]:
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+
+def _payload(request: StreamRequest, model: ModelInfo) -> dict[str, object]:
+    prompt, tools = _replay(request)
+    messages: list[dict[str, object]] = []
+    if prompt:
+        messages.append(
+            {"role": _instruction_role(model), "content": prompt},
+        )
+    for message in request.messages:
+        messages.extend(_encode_message(message, model))
+    payload: dict[str, object] = {
+        "model": model.id,
+        "stream": True,
+        "messages": messages,
+    }
+    if model.compat.stream_usage:
+        payload["stream_options"] = {"include_usage": True}
+    if model.compat.prompt_cache_key and request.session_id:
+        payload["prompt_cache_key"] = request.session_id
+    if request.temperature is not None:
+        payload["temperature"] = request.temperature
+    if request.max_tokens is not None:
+        field = "max_completion_tokens" if model.compat.max_completion_tokens else "max_tokens"
+        payload[field] = request.max_tokens
+    level = request.thinking_level
+    if level is not None and model.reasoning_efforts is not None:
+        if level not in model.reasoning_efforts:
+            raise ProviderError(f"模型 {model.id} 没有思考档位 {level}")
+        effort = model.reasoning_efforts[level]
+        field = model.compat.reasoning_effort_field
+        if effort is not None and field is not None:
+            payload[field] = effort
+    if tools and model.tools:
+        payload["tools"] = [_tool(declaration) for declaration in tools]
+    return payload
+
+
+def _instruction_role(model: ModelInfo) -> str:
+    return "developer" if model.compat.developer_role else "system"
+
+
+def _replay(request: StreamRequest) -> tuple[str, list[ToolDeclaration]]:
+    """回放全部 system 消息, 得到最终提示文本与工具集.
+
+    complete 消息表示整份提示, 先清空此前正文与段, 只发新提示.
+    """
+    parts: list[str] = []
+    sections: dict[str, str] = {}
+    tools: dict[str, ToolDeclaration] = {}
+    for declaration in request.tools:
+        tools[declaration.name] = declaration
+    for message in request.messages:
+        if not isinstance(message, SystemMessage):
+            continue
+        if message.complete:
+            parts.clear()
+            sections.clear()
+        text = _content_text(message.content)
+        if text:
+            parts.append(text)
+        for name, value in (message.sections or {}).items():
+            if value is None:
+                sections.pop(name, None)
+            else:
+                sections[name] = value
+        for declaration in message.tools_added or []:
+            tools[declaration.name] = declaration
+        for name in message.tools_removed or []:
+            tools.pop(name, None)
+    prompt = "\n\n".join(parts + list(sections.values()))
+    return prompt, list(tools.values())
+
+
+def _content_text(content: str | list[TextContent]) -> str:
+    if isinstance(content, str):
+        return content
+    return "\n".join(block.text for block in content if block.text)
+
+
+def _encode_message(
+    message: Message,
+    model: ModelInfo,
+) -> list[dict[str, object]]:
+    if isinstance(message, SystemMessage):
+        return []
+    if isinstance(message, UserMessage):
+        return [
+            {
+                "role": "user",
+                "content": _user_content(message.content, model),
+            }
+        ]
+    if isinstance(message, AssistantMessage):
+        return _assistant_message(message, model)
+    return _tool_result_message(message, model)
+
+
+def _user_content(
+    content: str | list[TextContent | ImageContent],
+    model: ModelInfo,
+) -> object:
+    if isinstance(content, str):
+        return content
+    parts: list[dict[str, object]] = []
+    for block in content:
+        if isinstance(block, TextContent):
+            if block.text:
+                parts.append({"type": "text", "text": block.text})
+        elif model.supports_image:
+            # 图片在这里按模型限制压一遍; 纯函数幂等, 已合规的图原样编码, 不重采样.
+            image = resize_image(block, _resize_options(model))
+            parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{image.mime_type};base64,{image.data}",
+                    },
+                }
+            )
+        else:
+            parts.append({"type": "text", "text": "(image omitted: vision unsupported)"})
+    return parts
+
+
+def _resize_options(model: ModelInfo) -> ImageResizeOptions | None:
+    """模型声明的 resize 选项; 没有声明时交给 images 补 pi 文档的保守默认值."""
+    limits = model.input_limits
+    images = None if limits is None else limits.images
+    return None if images is None else images.resize
+
+
+def _assistant_message(
+    message: AssistantMessage,
+    model: ModelInfo,
+) -> list[dict[str, object]]:
+    texts: list[str] = []
+    thinking: list[str] = []
+    calls: list[ToolCall] = []
+    for block in message.content:
+        if isinstance(block, TextContent):
+            if block.text:
+                texts.append(block.text)
+        elif isinstance(block, ThinkingContent):
+            if block.thinking and not block.redacted:
+                thinking.append(block.thinking)
+        else:
+            calls.append(block)
+    field = model.compat.reasoning_field
+    parts = texts if field is not None else thinking + texts
+    content = "\n\n".join(parts) if parts else None
+    reasoning = "\n".join(thinking) if thinking and field is not None else None
+    if content is None and not calls and reasoning is None:
+        return []
+    item: dict[str, object] = {"role": "assistant", "content": content}
+    if reasoning is not None and field is not None:
+        item[field] = reasoning
+    if calls:
+        item["tool_calls"] = [_tool_call(call) for call in calls]
+    return [item]
+
+
+def _tool_call(call: ToolCall) -> dict[str, object]:
+    return {
+        "id": call.id,
+        "type": "function",
+        "function": {
+            "name": call.name,
+            "arguments": json.dumps(call.arguments, ensure_ascii=False),
+        },
+    }
+
+
+def _tool_result_message(
+    message: ToolResultMessage,
+    model: ModelInfo,
+) -> list[dict[str, object]]:
+    texts: list[str] = []
+    images: list[ImageContent] = []
+    for block in message.content:
+        if isinstance(block, TextContent):
+            if block.text:
+                texts.append(block.text)
+        else:
+            images.append(block)
+    text = "\n".join(texts)
+    if not text and images:
+        text = "(see attached image)" if model.supports_image else "(no tool output)"
+    items: list[dict[str, object]] = [
+        {
+            "role": "tool",
+            "tool_call_id": message.tool_call_id,
+            "content": text,
+        }
+    ]
+    if not images:
+        return items
+    if model.supports_image:
+        parts: list[dict[str, object]] = [
+            {"type": "text", "text": "Attached image(s) from tool result:"}
+        ]
+        for image in images:
+            resized = resize_image(image, _resize_options(model))
+            parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": f"data:{resized.mime_type};base64,{resized.data}",
+                    },
+                }
+            )
+        items.append({"role": "user", "content": parts})
+    else:
+        items[0]["content"] = f"{text}\n(image omitted: vision unsupported)"
+    return items
+
+
+def _tool(declaration: ToolDeclaration) -> dict[str, object]:
+    parameters: dict[str, object] = {
+        "type": "object",
+        "properties": declaration.parameters.properties,
+        "required": list(declaration.parameters.required),
+        "additionalProperties": declaration.parameters.additional_properties,
+    }
+    return {
+        "type": "function",
+        "function": {
+            "name": declaration.name,
+            "description": declaration.description,
+            "parameters": parameters,
+        },
+    }
+
+
+def _parse_sse(lines: Iterable[bytes], model: ModelInfo) -> Iterator[StreamChunk]:
+    """把 SSE 行流翻译成我们的片段. 工具调用参数与思考增量都在这里拼完整."""
+    content_parts: list[str] = []
+    thinking_parts: list[str] = []
+    calls: dict[int, dict[str, str]] = {}
+    stop_reason: StopReason = "stop"
+    usage = Usage(input=0, output=0)
+    for raw in lines:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:") :].strip()
+        if data == "[DONE]":
+            break
+        try:
+            parsed: object = json.loads(data)
+        except json.JSONDecodeError as error:
+            raise ProviderError(f"响应不是合法 JSON: {error.msg}") from error
+        chunk = _as_dict(parsed)
+        usage = _usage(chunk, usage, model)
+        choices = _as_list(chunk.get("choices"))
+        if not choices:
+            continue
+        choice = _as_dict(choices[0])
+        finish = choice.get("finish_reason")
+        if isinstance(finish, str):
+            stop_reason = _FINISH_REASONS.get(finish, "stop")
+        delta = _as_dict(choice.get("delta") or {})
+        thinking = _reasoning_delta(delta, model)
+        if thinking is not None:
+            thinking_parts.append(thinking)
+            yield ThinkingDelta(text=thinking)
+        text = delta.get("content")
+        if isinstance(text, str) and text:
+            content_parts.append(text)
+            yield TextDelta(text=text)
+        _merge_tool_calls(delta.get("tool_calls"), calls)
+    yield StreamDone(
+        content="".join(content_parts),
+        tool_calls=_tool_calls(calls),
+        stop_reason=stop_reason,
+        usage=usage,
+        thinking="".join(thinking_parts),
+    )
+
+
+def _reasoning_delta(delta: dict[str, object], model: ModelInfo) -> str | None:
+    """按兼容开关读出这一步的思考增量. 字段为 None 或值为空时不解析."""
+    field = model.compat.reasoning_delta_field
+    if field is None:
+        return None
+    value = delta.get(field)
+    if isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _merge_tool_calls(value: object, calls: dict[int, dict[str, str]]) -> None:
+    for raw_call in _as_list(value):
+        call = _as_dict(raw_call)
+        index = call.get("index")
+        slot = calls.setdefault(
+            index if isinstance(index, int) else 0,
+            {"id": "", "name": "", "arguments": ""},
+        )
+        call_id = call.get("id")
+        if isinstance(call_id, str) and call_id:
+            slot["id"] = call_id
+        function = _as_dict(call.get("function") or {})
+        name = function.get("name")
+        if isinstance(name, str) and name:
+            slot["name"] = slot["name"] + name
+        arguments = function.get("arguments")
+        if isinstance(arguments, str):
+            slot["arguments"] = slot["arguments"] + arguments
+
+
+def _tool_calls(calls: dict[int, dict[str, str]]) -> list[ToolCall]:
+    result: list[ToolCall] = []
+    for index in sorted(calls):
+        slot = calls[index]
+        name = slot["name"]
+        if not name:
+            continue
+        arguments, error = _arguments(name, slot["arguments"])
+        result.append(
+            ToolCall(
+                id=slot["id"] or f"call_{index}",
+                name=name,
+                arguments=arguments,
+                arguments_error=error,
+            )
+        )
+    return result
+
+
+def _arguments(name: str, raw: str) -> tuple[dict[str, JsonValue], str | None]:
+    if not raw.strip():
+        return {}, None
+    try:
+        parsed: object = json.loads(raw)
+    except json.JSONDecodeError as error:
+        return {}, f"工具 {name} 的参数不是合法 JSON: {error.msg}"
+    if not isinstance(parsed, dict):
+        return {}, f"工具 {name} 的参数不是对象"
+    return cast("dict[str, JsonValue]", parsed), None
+
+
+def _usage(chunk: dict[str, object], current: Usage, model: ModelInfo) -> Usage:
+    raw = chunk.get("usage")
+    if not isinstance(raw, dict):
+        return current
+    usage = cast("dict[str, object]", raw)
+    prompt = _as_int(usage.get("prompt_tokens"))
+    if prompt is None:
+        return current
+    completion = _as_int(usage.get("completion_tokens"))
+    details = usage.get("prompt_tokens_details")
+    cached = None
+    cache_write = 0
+    if isinstance(details, dict):
+        detail = cast("dict[str, object]", details)
+        cached = _as_int(detail.get("cached_tokens"))
+        cache_write = _as_int(detail.get("cache_write_tokens")) or 0
+    cache_read = cached
+    if cache_read is None:
+        cache_read = _as_int(usage.get("prompt_cache_hit_tokens"))
+    if cache_read is None:
+        cache_read = _as_int(usage.get("cached_tokens"))
+    if cache_read is None:
+        cache_read = 0
+    completion_details = usage.get("completion_tokens_details")
+    reasoning = None
+    if isinstance(completion_details, dict):
+        detail = cast("dict[str, object]", completion_details)
+        reasoning = _as_int(detail.get("reasoning_tokens"))
+    if reasoning is None:
+        reasoning = _as_int(usage.get("reasoning_tokens"))
+    output = completion if completion is not None else 0
+    input_tokens = max(0, prompt - cache_read - cache_write)
+    total = input_tokens + output + cache_read + cache_write
+    return Usage(
+        input=input_tokens,
+        output=output,
+        cache_read=cache_read,
+        cache_write=cache_write,
+        total_tokens=total,
+        cost_total=_cost(model, input_tokens, output, cache_read + cache_write),
+        reasoning=reasoning if reasoning is not None else current.reasoning,
+    )
+
+
+def _cost(
+    model: ModelInfo,
+    input_tokens: int,
+    output_tokens: int,
+    cache_tokens: int,
+) -> float | None:
+    """按 ModelInfo 单价估算美元成本. ModelInfo 无价格时返回 None."""
+    if model.price_in == 0 and model.price_out == 0:
+        return None
+    total_input = input_tokens + cache_tokens
+    return total_input / 1_000_000 * model.price_in + output_tokens / 1_000_000 * model.price_out
+
+
+def _as_int(value: object) -> int | None:
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _as_dict(value: object) -> dict[str, object]:
+    if not isinstance(value, dict):
+        raise ProviderError(f"响应里该是对象的位置出现了 {type(value).__name__}")
+    return cast("dict[str, object]", value)
+
+
+def _as_list(value: object) -> list[object]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ProviderError(f"响应里该是数组的位置出现了 {type(value).__name__}")
+    return cast("list[object]", value)
+
+
+def _response_headers(headers: HeadersMessage | None) -> dict[str, str]:
+    if headers is None:
+        return {}
+    return {str(name).lower(): str(value) for name, value in headers.items()}
+
+
+def _error_body(error: HTTPError) -> str:
+    try:
+        raw = error.read()
+    except OSError:
+        return ""
+    return raw.decode("utf-8", "replace")[:400]
+
+
+def _retryable(status: int) -> bool:
+    return status == 429 or 500 <= status <= 599
+
+
+def _retry_delay(
+    headers: Mapping[str, str],
+    attempt: int,
+    jitter: Callable[[], float],
+) -> float:
+    milliseconds = _parse_float(headers.get("retry-after-ms"))
+    if milliseconds is not None:
+        return max(0.0, milliseconds / 1000.0)
+    after = headers.get("retry-after")
+    if after is not None:
+        seconds = _parse_float(after)
+        if seconds is not None:
+            return max(0.0, seconds)
+        try:
+            target: datetime | None = parsedate_to_datetime(after)
+        except (TypeError, ValueError):
+            target = None
+        if target is not None:
+            delay = target.timestamp() - time.time()
+            return max(0.0, delay)
+    delay = min(0.5 * 2**attempt, 8.0)
+    return delay * (1.0 - 0.25 * jitter())
+
+
+def _parse_float(value: str | None) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None

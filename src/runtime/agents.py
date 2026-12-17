@@ -1,0 +1,908 @@
+"""子代理: 描述符, 句柄, 注册表, 子会话工厂与后台运行臂.
+
+根代理叫 lead, 深度 0. 它派生的子代理全名 lead/<名字>, 深度 1; 默认
+max_depth=1, 不再往下派生. 同一父下名字唯一, 同时活跃的子代理上限 4.
+
+每个子代理有自己的描述符、Runtime、会话与状态:
+- spawn 建一个新会话文件, 没有历史;
+- fork 从父会话当前叶子复制分支前缀到新文件, 之后两边各自追加.
+
+Runtime 各自绑定独立 SessionStore 与投影, 消息互不影响. 父会话事件日志里
+追加一条 subagent/descriptor (log-only, 不进条目树, 不移动叶子); 冷重载时
+从这些事件恢复描述符.
+
+SubagentManager 把注册表接上后台执行: 用 asyncio task 跑子 Runtime, 成功,
+失败与中止都收尾, 向父会话追加一条 user 角色通知并唤醒父的 wait_for_idle.
+管理器另外提供三件事: send_message 按忙闲投递消息, list_agents 给出表格行,
+wait_agent 等收尾; 已收尾或离线登记的子代理按描述符冷恢复 Runtime 再投递.
+三个工具在 runtime/multiagent/send_message.py, list_agents.py 与 wait_agent.py,
+只按结构协议调用本模块的管理器. 不做 team 与界面.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+import secrets
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, Self
+
+from agent.permissions import Permissions
+from ai.message import AssistantMessage, JsonValue, Message, TextContent, UserMessage
+from ai.providers.registry import create_stream
+from ai.stream import StreamFn
+from ai.tool import Tool
+
+from .entry import Event
+from .extensions import ExtensionRegistry
+from .runtime import Runtime
+from .session import SessionStore
+from .skills import SkillCatalog
+
+# 根代理的保留名.
+LEAD_NAME = "lead"
+# 子代理的深度上限. lead 是 0, 直接子代理是 1, 再往下就拒绝.
+MAX_DEPTH = 1
+# 同时活跃的子代理上限. lead 不计入.
+MAX_ACTIVE = 4
+
+# 名字段: 小写字母开头, 之后小写字母、数字或连字符.
+_NAME_PATTERN = re.compile(r"[a-z][a-z0-9-]*")
+
+# 输出摘要的字符上限. 完成通知要短, 摘要超出就截掉.
+SUBAGENT_SUMMARY_LIMIT = 500
+# list_agents 行的描述上限. 派生任务文本可能很长, 表格只看开头.
+SUBAGENT_DESCRIPTION_LIMIT = 120
+
+# 派生子代理的两种方式. spawn 是空会话, fork 复制父会话前缀.
+type SpawnMode = Literal["spawn", "fork"]
+# 句柄状态. active 占活跃名额, ended 释放.
+type AgentStatus = Literal["active", "ended"]
+# 子代理收尾状态. 成功, 失败, 中止都要通知父会话.
+type SubagentStatus = Literal["completed", "failed", "aborted"]
+# 子代理运行状态. idle 是句柄在但没在跑, 收尾后停在三个终态之一.
+type SubagentLifecycle = Literal["idle", "running", "completed", "failed", "aborted"]
+# wait_agent 行状态. pending 表示超时仍未收尾.
+type WaitStatus = Literal["idle", "running", "completed", "failed", "aborted", "pending"]
+# send_message 的三种投递方式.
+type DeliveryMode = Literal["steered", "followed-up", "recovered"]
+# 子代理流工厂: 全名与解析后的 provider/model 造一条流.
+type SubagentStreamFactory = Callable[[str, str, str], StreamFn]
+
+
+class AgentRegistryError(Exception):
+    """子代理名字、深度、数量或日志恢复不合规. 一律带违规名与规则, 不吞."""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AgentScope:
+    """一个子代理的 scoped context: 独立工具、扩展、技能与权限."""
+
+    tools: Mapping[str, Tool] | None = None
+    extensions: ExtensionRegistry | Sequence[str | Path] | None = None
+    skills: SkillCatalog | Sequence[str | Path] | None = None
+    permissions: Permissions | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AgentPreset:
+    """具名的 scoped context 组合.
+
+    spawn 的显式参数逐项覆盖 preset 的同名项; preset 只给组合, 不复制
+    父代理的上下文.
+    """
+
+    name: str
+    provider: str | None = None
+    model: str | None = None
+    cwd: str | None = None
+    tools: Mapping[str, Tool] | None = None
+    extensions: ExtensionRegistry | Sequence[str | Path] | None = None
+    skills: SkillCatalog | Sequence[str | Path] | None = None
+    permissions: Permissions | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AgentDescriptor:
+    """一个子代理的静态身份. session_path 是它自己的会话文件."""
+
+    name: str
+    parent: str | None
+    provider: str
+    model: str
+    cwd: str
+    preset: str | None
+    session_path: str
+
+    def to_payload(self) -> dict[str, JsonValue]:
+        """描述符转成事件载荷字段. 不含派生方式, 那由事件单独补."""
+        return {
+            "name": self.name,
+            "parent": self.parent,
+            "provider": self.provider,
+            "model": self.model,
+            "cwd": self.cwd,
+            "preset": self.preset,
+            "session_path": self.session_path,
+        }
+
+    @classmethod
+    def from_payload(cls, data: dict[str, JsonValue]) -> Self:
+        """从事件载荷解出描述符. 载荷只信任这一处入口, 形状不对就报错."""
+        return cls(
+            name=_payload_str(data, "name"),
+            parent=_payload_optional_str(data, "parent"),
+            provider=_payload_str(data, "provider"),
+            model=_payload_str(data, "model"),
+            cwd=_payload_str(data, "cwd"),
+            preset=_payload_optional_str(data, "preset"),
+            session_path=_payload_str(data, "session_path"),
+        )
+
+
+@dataclass(slots=True)
+class AgentHandle:
+    """一个活着的子代理: 描述符、Runtime、会话、scoped context 与状态."""
+
+    descriptor: AgentDescriptor
+    runtime: Runtime
+    session: SessionStore | None = None
+    scope: AgentScope | None = None
+    status: AgentStatus = "active"
+    description: str = ""
+    task: asyncio.Task[None] | None = None
+    run_status: SubagentLifecycle = "idle"
+    notified: bool = False
+
+    def end(self) -> None:
+        """把句柄标为结束, 释放一个活跃名额. 运行中的 Runtime 不因此停下."""
+        self.status = "ended"
+
+    def start(self, task: asyncio.Task[None]) -> None:
+        """记下这次后台运行的 asyncio 任务, 运行状态转 running."""
+        self.task = task
+        self.run_status = "running"
+
+    def settle(self, status: SubagentStatus) -> bool:
+        """记终态并认领一次通知. 已认领过返回 False, 通知因此只发一次."""
+        if self.notified:
+            return False
+        self.notified = True
+        self.run_status = status
+        return True
+
+    def reopen(self) -> None:
+        """把已收尾的句柄重新接一次投递: 清通知标记, 运行状态回到 idle."""
+        self.notified = False
+        self.run_status = "idle"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SubagentNotice:
+    """一条子代理收尾通知. 以 user 角色追加进父会话."""
+
+    name: str
+    status: SubagentStatus
+    summary: str
+
+    def text(self) -> str:
+        """通知正文: 首行是来源, 名字与状态, 空行后是输出摘要."""
+        return f"source=subagent name={self.name} status={self.status}\n\n{self.summary}"
+
+    def to_message(self, *, timestamp: int) -> UserMessage:
+        return UserMessage(content=self.text(), timestamp=timestamp)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AgentInfo:
+    """list_agents 的一行. status 是运行状态, active 表示占活跃名额."""
+
+    name: str
+    parent: str | None
+    status: SubagentLifecycle
+    description: str
+    preset: str | None
+    session_path: str
+    active: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AgentWaitInfo:
+    """wait_agent 的一行. pending 表示超时仍未收尾."""
+
+    name: str
+    status: WaitStatus
+    summary: str
+    pending: bool
+
+
+class AgentRegistry:
+    """子代理表. 注册与派生两个入口共用同一份名字、深度与数量规则."""
+
+    def __init__(self) -> None:
+        self._handles: dict[str, AgentHandle] = {}
+
+    def register(self, handle: AgentHandle) -> AgentHandle:
+        """登记一个现成的句柄. 违规的名字、深度、重名或数量上限都拒绝."""
+        descriptor = handle.descriptor
+        self._validate_new(descriptor.name, descriptor.parent, handle.status)
+        self._handles[descriptor.name] = handle
+        return handle
+
+    def get(self, name: str) -> AgentHandle | None:
+        """按全名取句柄; 没有则为 None."""
+        return self._handles.get(name)
+
+    def list(self) -> list[AgentHandle]:
+        """按登记顺序返回全部句柄, 含 lead."""
+        return list(self._handles.values())
+
+    @property
+    def active_count(self) -> int:
+        """当前活跃的子代理数量. lead 与已结束的不计."""
+        return sum(
+            1
+            for handle in self._handles.values()
+            if handle.descriptor.parent is not None and handle.status == "active"
+        )
+
+    def end(self, name: str) -> AgentHandle:
+        """结束一个子代理句柄并返回它. lead 不能结束."""
+        handle = self._require_handle(name)
+        if handle.descriptor.parent is None:
+            raise AgentRegistryError(f"{LEAD_NAME} 不能结束")
+        handle.end()
+        return handle
+
+    def spawn(
+        self,
+        *,
+        name: str,
+        stream: StreamFn,
+        parent: str = LEAD_NAME,
+        mode: SpawnMode = "spawn",
+        provider: str | None = None,
+        model: str | None = None,
+        cwd: str | None = None,
+        preset: AgentPreset | None = None,
+        tools: Mapping[str, Tool] | None = None,
+        extensions: ExtensionRegistry | Sequence[str | Path] | None = None,
+        skills: SkillCatalog | Sequence[str | Path] | None = None,
+        permissions: Permissions | None = None,
+    ) -> AgentHandle:
+        """派生一个子代理. name 是短名, 描述符里存全名 父/子.
+
+        显式参数覆盖 preset, preset 覆盖父描述符的 provider/model/cwd;
+        工具、扩展、技能与权限不继承父代理, 只来自 preset 或显式参数.
+        """
+        parent_handle = self._require_handle(parent)
+        full_name = f"{parent}/{name}"
+        self._validate_new(full_name, parent, "active")
+        parent_session = parent_handle.session
+        if parent_session is None:
+            raise AgentRegistryError(f"父代理 {parent} 没有会话, 不能派生")
+        resolved_provider, resolved_model, resolved_cwd = _resolved_defaults(
+            parent=parent_handle,
+            provider=provider,
+            model=model,
+            cwd=cwd,
+            preset=preset,
+        )
+        scope = _merged_scope(
+            preset=preset,
+            tools=tools,
+            extensions=extensions,
+            skills=skills,
+            permissions=permissions,
+        )
+        child_session = self._child_session(parent_session, name, mode, resolved_cwd)
+        descriptor = AgentDescriptor(
+            name=full_name,
+            parent=parent,
+            provider=resolved_provider,
+            model=resolved_model,
+            cwd=resolved_cwd,
+            preset=preset.name if preset is not None else None,
+            session_path=str(child_session.path),
+        )
+        runtime = Runtime(
+            stream=stream,
+            provider=resolved_provider,
+            model=resolved_model,
+            cwd=resolved_cwd,
+            session=child_session,
+            tools=scope.tools,
+            extensions=scope.extensions,
+            skills=scope.skills,
+            permissions=scope.permissions,
+        )
+        handle = AgentHandle(
+            descriptor=descriptor, runtime=runtime, session=child_session, scope=scope
+        )
+        parent_session.append_event(descriptor_event(descriptor, mode))
+        return self.register(handle)
+
+    def recover(self, events: Sequence[Event]) -> list[AgentDescriptor]:
+        """冷重载: 从父日志恢复派生的描述符, 不重建 Runtime.
+
+        同一日志里重名说明父日志被写坏, 拒绝恢复; Runtime 的重新接线由
+        调用方负责, 本模块不启动 LLM.
+        """
+        descriptors = descriptors_from_events(events)
+        seen: set[str] = set()
+        for descriptor in descriptors:
+            if descriptor.name in seen:
+                raise AgentRegistryError(f"父日志里子代理重名: {descriptor.name!r}")
+            seen.add(descriptor.name)
+        return descriptors
+
+    def _child_session(
+        self,
+        parent_session: SessionStore,
+        name: str,
+        mode: SpawnMode,
+        cwd: str,
+    ) -> SessionStore:
+        if mode == "spawn":
+            return SessionStore(_child_path(parent_session.path, name), cwd=cwd)
+        if parent_session.leaf is None:
+            raise AgentRegistryError(f"父会话 {parent_session.path} 没有可复制的叶子")
+        return parent_session.fork(parent_session.leaf)
+
+    def _require_handle(self, name: str) -> AgentHandle:
+        handle = self.get(name)
+        if handle is None:
+            raise AgentRegistryError(f"没有这个子代理: {name!r}")
+        return handle
+
+    def _validate_new(self, name: str, parent: str | None, status: AgentStatus) -> None:
+        """校验一条待登记的 descriptor. 只读表, 不产生副作."""
+        if parent is None:
+            if name != LEAD_NAME:
+                raise AgentRegistryError(f"根代理只能叫 {LEAD_NAME!r}: {name!r}")
+        else:
+            if parent not in self._handles:
+                raise AgentRegistryError(f"父代理未注册: {parent!r}")
+            segment = name.rsplit("/", 1)[-1]
+            if name != f"{parent}/{segment}":
+                raise AgentRegistryError(f"全名必须是 父/子: {name!r}")
+            if not _NAME_PATTERN.fullmatch(segment):
+                raise AgentRegistryError(
+                    f"子代理名只能小写字母开头、小写字母数字连字符: {segment!r}"
+                )
+            if segment == LEAD_NAME:
+                raise AgentRegistryError(f"名字 {LEAD_NAME!r} 保留给根代理")
+            if name.count("/") > MAX_DEPTH:
+                raise AgentRegistryError(f"深度超过上限 {MAX_DEPTH}: {name!r}")
+        if name in self._handles:
+            raise AgentRegistryError(f"子代理已注册: {name!r}")
+        if parent is not None and status == "active" and self.active_count >= MAX_ACTIVE:
+            raise AgentRegistryError(f"活跃子代理已达上限 {MAX_ACTIVE}")
+
+
+class SubagentManager:
+    """把注册表接上后台运行与收尾通知. 一个父代理一份.
+
+    子代理的工具, 扩展, 技能与权限只来自这里显式给的配置或具名 preset,
+    从不继承父代理. 每次派生在 asyncio 任务里跑子 Runtime, 立即返回全名.
+    """
+
+    def __init__(
+        self,
+        *,
+        registry: AgentRegistry,
+        parent: str = LEAD_NAME,
+        presets: Mapping[str, AgentPreset] | None = None,
+        tools: Mapping[str, Tool] | None = None,
+        extensions: ExtensionRegistry | Sequence[str | Path] | None = None,
+        skills: SkillCatalog | Sequence[str | Path] | None = None,
+        permissions: Permissions | None = None,
+        stream_for: SubagentStreamFactory | None = None,
+    ) -> None:
+        self._registry = registry
+        self._parent = parent
+        self._presets = dict(presets) if presets is not None else {}
+        self._tools = tools
+        self._extensions = extensions
+        self._skills = skills
+        self._permissions = permissions
+        self._stream_for = stream_for if stream_for is not None else _default_stream_for
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+
+    @property
+    def running(self) -> tuple[str, ...]:
+        """还没收尾的子代理全名, 按派生顺序."""
+        return tuple(name for name, task in self._tasks.items() if not task.done())
+
+    async def spawn(
+        self,
+        *,
+        task: str,
+        name: str | None = None,
+        mode: SpawnMode = "spawn",
+        preset: str | None = None,
+    ) -> str:
+        """派生一个子代理并在后台开跑, 立即返回它的全名.
+
+        名字, 深度与活跃上限在注册表里校验; 流按解析后的 provider/model
+        现造, 造流失败不会留下会话或描述符. 收尾时向父会话追加通知.
+        """
+        parent = self._require_parent()
+        chosen = name if name is not None else self._auto_name()
+        full_name = f"{self._parent}/{chosen}"
+        # 先校验名字, 深度与数量, 免得为非法派生造流或留下会话与描述符.
+        self._registry._validate_new(full_name, self._parent, "active")
+        preset_value = self._resolve_preset(preset)
+        provider, model, _cwd = _resolved_defaults(
+            parent=parent,
+            provider=None,
+            model=None,
+            cwd=None,
+            preset=preset_value,
+        )
+        handle = self._registry.spawn(
+            name=chosen,
+            stream=self._stream_for(full_name, provider, model),
+            parent=self._parent,
+            mode=mode,
+            preset=preset_value,
+            tools=self._tools,
+            extensions=self._extensions,
+            skills=self._skills,
+            permissions=self._permissions,
+        )
+        handle.description = _limit_description(task)
+        self._start(parent, handle, task)
+        return handle.descriptor.name
+
+    async def end(self, name: str) -> None:
+        """结束一个子代理: 释放活跃名额并中止它的运行; lead 与未知名报错."""
+        handle = self._registry.end(name)
+        await handle.runtime.abort()
+
+    async def send_message(self, *, name: str, text: str) -> DeliveryMode:
+        """给一个子代理投递一句话, 返回投递方式.
+
+        正在跑的子代理走 steer, 在当前工具批之后插进来; 空闲的走 follow_up
+        并唤醒一次 run(None); 已收尾或离线登记的子代理先按描述符冷恢复
+        Runtime 再投递. lead 与未知名报错.
+        """
+        if name == LEAD_NAME:
+            raise AgentRegistryError(f"{LEAD_NAME} 不能接收 send_message")
+        handle = self._registry.get(name)
+        if handle is None:
+            # 离线子代理: 先按父日志里的描述符恢复并登记, 再走冷恢复投递.
+            handle = self._register_restored(self._descriptor_for(name))
+        else:
+            lifecycle = self._lifecycle(handle)
+            if lifecycle == "running":
+                await handle.runtime.steer(text)
+                return "steered"
+            if lifecycle == "idle":
+                await handle.runtime.follow_up(text)
+                self._start(self._require_parent(), handle, None)
+                return "followed-up"
+            # 已收尾的句柄: 从描述符重新建 Runtime, 投递内容落进它的会话.
+            self._restore_runtime(handle)
+        session = handle.session
+        assert session is not None
+        session.append_message(UserMessage(content=text, timestamp=int(time.time() * 1000)))
+        self._start(self._require_parent(), handle, None)
+        return "recovered"
+
+    def list_agents(self) -> tuple[AgentInfo, ...]:
+        """按登记顺序列出根代理与全部子代理, 含运行状态与活跃标记."""
+        return tuple(
+            AgentInfo(
+                name=handle.descriptor.name,
+                parent=handle.descriptor.parent,
+                status=self._lifecycle(handle),
+                description=handle.description,
+                preset=handle.descriptor.preset,
+                session_path=handle.descriptor.session_path,
+                active=handle.descriptor.parent is not None and handle.status == "active",
+            )
+            for handle in self._registry.list()
+        )
+
+    async def wait_agent(
+        self,
+        *,
+        names: Sequence[str] | None = None,
+        timeout: float | None = None,
+    ) -> tuple[AgentWaitInfo, ...]:
+        """等指定的子代理或全部子代理收尾, 最多等 timeout 秒.
+
+        收尾的返回状态与输出摘要; 超时的行以 pending 返回, 调用方不会挂住.
+        names 缺省表示全部子代理; lead 与未知名报错.
+        """
+        handles = self._wait_targets(names)
+        jobs: list[asyncio.Task[None]] = []
+        owned: set[asyncio.Task[None]] = set()
+        for handle in handles:
+            job = _wait_job(handle)
+            if job is None:
+                continue
+            jobs.append(job)
+            if job is not handle.task:
+                owned.add(job)
+        if jobs:
+            _done, still = await asyncio.wait(jobs, timeout=timeout)
+            for job in still:
+                if job in owned:
+                    job.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await job
+        return tuple(self._wait_info(handle) for handle in handles)
+
+    def _require_parent(self) -> AgentHandle:
+        parent = self._registry.get(self._parent)
+        if parent is None:
+            raise AgentRegistryError(f"父代理未注册: {self._parent!r}")
+        return parent
+
+    def _parent_session(self) -> SessionStore:
+        session = self._require_parent().session
+        if session is None:
+            raise AgentRegistryError(f"父代理 {self._parent} 没有会话")
+        return session
+
+    def _start(self, parent: AgentHandle, handle: AgentHandle, task_text: str | None) -> None:
+        """在后台开一次子运行并记账: 父等待计数加一, 句柄记下任务与 running."""
+        job = asyncio.create_task(
+            self._run_child(parent.runtime, self._parent_session(), handle, task_text)
+        )
+        self._tasks[handle.descriptor.name] = job
+        handle.start(job)
+        parent.runtime._subagent_started()
+
+    def _lifecycle(self, handle: AgentHandle) -> SubagentLifecycle:
+        """句柄的运行状态. 终态优先, 其次看任务与 Runtime 是否还在跑."""
+        if handle.run_status in ("completed", "failed", "aborted"):
+            return handle.run_status
+        if handle.runtime.is_streaming or (handle.task is not None and not handle.task.done()):
+            return "running"
+        return "idle"
+
+    def _wait_info(self, handle: AgentHandle) -> AgentWaitInfo:
+        """把句柄折成 wait_agent 的一行: 终态带摘要, 还在跑就是 pending."""
+        status = self._lifecycle(handle)
+        name = handle.descriptor.name
+        if status == "running":
+            return AgentWaitInfo(name=name, status="pending", summary="", pending=True)
+        if status == "idle":
+            return AgentWaitInfo(name=name, status="idle", summary="", pending=False)
+        return AgentWaitInfo(
+            name=name,
+            status=status,
+            summary=_summary(handle.runtime, status, None),
+            pending=False,
+        )
+
+    def _wait_targets(self, names: Sequence[str] | None) -> tuple[AgentHandle, ...]:
+        """把 wait_agent 的目标解析成句柄. 缺省是全部子代理, 不含 lead."""
+        if names is None:
+            return tuple(
+                handle for handle in self._registry.list() if handle.descriptor.parent is not None
+            )
+        handles: list[AgentHandle] = []
+        for name in names:
+            if name == LEAD_NAME:
+                raise AgentRegistryError(f"{LEAD_NAME} 不能等待")
+            handle = self._registry.get(name)
+            if handle is None or handle.descriptor.parent is None:
+                raise AgentRegistryError(f"没有这个子代理: {name!r}")
+            handles.append(handle)
+        return tuple(handles)
+
+    def _descriptor_for(self, name: str) -> AgentDescriptor:
+        """从父日志找回一个离线子代理的描述符; 没有就报未知名."""
+        for descriptor in descriptors_from_events(self._parent_session().events()):
+            if descriptor.name == name:
+                return descriptor
+        raise AgentRegistryError(f"没有这个子代理: {name!r}")
+
+    def _register_restored(self, descriptor: AgentDescriptor) -> AgentHandle:
+        """冷恢复一个离线子代理并登记. 不占活跃名额, 名额只给 spawn."""
+        handle = self._restored_handle(descriptor)
+        handle.status = "ended"
+        return self._registry.register(handle)
+
+    def _restore_runtime(self, handle: AgentHandle) -> None:
+        """把已收尾句柄的 Runtime 换成本进程内新造的一份, 并清终态与通知标记.
+
+        中止信号随旧 Runtime 一起丢掉; 新 Runtime 绑同一个会话文件, 历史还在.
+        """
+        restored = self._restored_handle(handle.descriptor)
+        handle.runtime = restored.runtime
+        handle.session = restored.session
+        handle.scope = restored.scope
+        handle.reopen()
+
+    def _restored_handle(self, descriptor: AgentDescriptor) -> AgentHandle:
+        """按描述符造一份 Runtime 与会话. provider/model/cwd 取描述符, 不重解析."""
+        preset = self._presets.get(descriptor.preset) if descriptor.preset is not None else None
+        scope = _merged_scope(
+            preset=preset,
+            tools=self._tools,
+            extensions=self._extensions,
+            skills=self._skills,
+            permissions=self._permissions,
+        )
+        session = SessionStore(Path(descriptor.session_path), cwd=descriptor.cwd)
+        runtime = Runtime(
+            stream=self._stream_for(descriptor.name, descriptor.provider, descriptor.model),
+            provider=descriptor.provider,
+            model=descriptor.model,
+            cwd=descriptor.cwd,
+            session=session,
+            tools=scope.tools,
+            extensions=scope.extensions,
+            skills=scope.skills,
+            permissions=scope.permissions,
+        )
+        return AgentHandle(descriptor=descriptor, runtime=runtime, session=session, scope=scope)
+
+    def _auto_name(self) -> str:
+        """从 scout 起依次挑一个没被占用的短名."""
+        index = 1
+        while True:
+            candidate = "scout" if index == 1 else f"scout-{index}"
+            if self._registry.get(f"{self._parent}/{candidate}") is None:
+                return candidate
+            index += 1
+
+    def _resolve_preset(self, name: str | None) -> AgentPreset | None:
+        if name is None:
+            return None
+        preset = self._presets.get(name)
+        if preset is None:
+            raise AgentRegistryError(f"没有这个 preset: {name!r}")
+        return preset
+
+    async def _run_child(
+        self,
+        parent_runtime: Runtime,
+        parent_session: SessionStore,
+        handle: AgentHandle,
+        task: str | None,
+    ) -> None:
+        """后台跑一个子代理. 循环内的失败已由 Agent 收成消息, 这里兜底收尾.
+
+        task 为 None 是空闲投递: 只跑 run(None), 由排队的 follow-up 带出内容.
+        """
+        try:
+            async for _ in handle.runtime.run(task):
+                pass
+        except Exception as error:  # 子 Runtime 自身失败, 例如落盘出错
+            self._settle(parent_runtime, parent_session, handle, "failed", str(error))
+        else:
+            self._settle(
+                parent_runtime,
+                parent_session,
+                handle,
+                _settle_status(handle.runtime),
+                None,
+            )
+
+    def _settle(
+        self,
+        parent_runtime: Runtime,
+        parent_session: SessionStore,
+        handle: AgentHandle,
+        status: SubagentStatus,
+        error_text: str | None,
+    ) -> None:
+        """记一句收尾, 向父会话追加通知, 最后唤醒父的等待者.
+
+        通知按句柄去重: 同一个句柄收尾两次只发一条, 计数也只减一次.
+        """
+        if not handle.settle(status):
+            return
+        name = handle.descriptor.name
+        self._tasks.pop(name, None)
+        notice = SubagentNotice(
+            name=name,
+            status=status,
+            summary=_summary(handle.runtime, status, error_text),
+        )
+        try:
+            parent_session.append_message(notice.to_message(timestamp=int(time.time() * 1000)))
+        finally:
+            parent_runtime._subagent_settled()
+
+
+def descriptor_event(descriptor: AgentDescriptor, mode: SpawnMode) -> Event:
+    """把描述符包成一条 log-only 事件. seq/id/parent/at 由会话层补."""
+    payload = descriptor.to_payload()
+    payload["mode"] = mode
+    return Event(
+        type="subagent/descriptor",
+        seq=None,
+        at="",
+        payload=payload,
+        id="",
+        parent_id=None,
+    )
+
+
+def descriptors_from_events(events: Sequence[Event]) -> list[AgentDescriptor]:
+    """从日志里按顺序取出全部 subagent/descriptor 描述符."""
+    descriptors: list[AgentDescriptor] = []
+    for event in events:
+        if event.type != "subagent/descriptor":
+            continue
+        try:
+            descriptors.append(AgentDescriptor.from_payload(event.payload))
+        except ValueError as error:
+            raise AgentRegistryError(
+                f"subagent/descriptor seq {event.seq} 描述符解码失败: {error}"
+            ) from error
+    return descriptors
+
+
+def _child_path(parent_path: Path, name: str) -> Path:
+    """派生新会话文件路径: 与父文件同目录, 文件名带子代理短名与随机串."""
+    suffix = parent_path.suffix or ".jsonl"
+    return parent_path.with_name(f"{parent_path.stem}.{name}-{secrets.token_hex(4)}{suffix}")
+
+
+def _first_str(primary: str | None, secondary: str | None, fallback: str) -> str:
+    """显式参数优先, 其次 preset, 最后父描述符; fallback 保证有值."""
+    if primary is not None:
+        return primary
+    if secondary is not None:
+        return secondary
+    return fallback
+
+
+def _resolved_defaults(
+    *,
+    parent: AgentHandle,
+    provider: str | None,
+    model: str | None,
+    cwd: str | None,
+    preset: AgentPreset | None,
+) -> tuple[str, str, str]:
+    """解析一个子代理的 provider, model 与 cwd. 注册表与管理器共用一处优先级."""
+    preset_provider = preset.provider if preset is not None else None
+    preset_model = preset.model if preset is not None else None
+    preset_cwd = preset.cwd if preset is not None else None
+    return (
+        _first_str(provider, preset_provider, parent.descriptor.provider),
+        _first_str(model, preset_model, parent.descriptor.model),
+        _first_str(cwd, preset_cwd, parent.descriptor.cwd),
+    )
+
+
+def _merged_scope(
+    *,
+    preset: AgentPreset | None,
+    tools: Mapping[str, Tool] | None,
+    extensions: ExtensionRegistry | Sequence[str | Path] | None,
+    skills: SkillCatalog | Sequence[str | Path] | None,
+    permissions: Permissions | None,
+) -> AgentScope:
+    """显式参数逐项覆盖 preset; 两者都没有就是空 scope. 派生与冷恢复共用."""
+    return AgentScope(
+        tools=tools if tools is not None else (preset.tools if preset is not None else None),
+        extensions=(
+            extensions
+            if extensions is not None
+            else (preset.extensions if preset is not None else None)
+        ),
+        skills=skills if skills is not None else (preset.skills if preset is not None else None),
+        permissions=(
+            permissions
+            if permissions is not None
+            else (preset.permissions if preset is not None else None)
+        ),
+    )
+
+
+def _wait_job(handle: AgentHandle) -> asyncio.Task[None] | None:
+    """等一个句柄收尾的任务: 优先它自己的后台 task, 否则等 Runtime 自己空闲."""
+    if handle.task is not None and not handle.task.done():
+        return handle.task
+    if handle.runtime.is_streaming:
+        return asyncio.create_task(handle.runtime.wait_for_idle())
+    return None
+
+
+def _limit_description(text: str) -> str:
+    """列表行里的描述: 取任务文本首行, 超出上限截断并加 ..."""
+    first_line = text.strip().splitlines()[0] if text.strip() else ""
+    if len(first_line) <= SUBAGENT_DESCRIPTION_LIMIT:
+        return first_line
+    return first_line[:SUBAGENT_DESCRIPTION_LIMIT] + "..."
+
+
+def _default_stream_for(full_name: str, provider: str, model: str) -> StreamFn:
+    """默认流工厂: 按供应商注册表现造一条真流. 全名只用于调用方定位, 造流不用."""
+    del full_name
+    return create_stream(provider=provider, model=model)
+
+
+def _settle_status(runtime: Runtime) -> SubagentStatus:
+    """收尾状态: 先看中止, 再看错误文本, 都没有才算正常完成."""
+    if runtime.aborted:
+        return "aborted"
+    if runtime.error_message is not None:
+        return "failed"
+    return "completed"
+
+
+def _summary(runtime: Runtime, status: SubagentStatus, error_text: str | None) -> str:
+    """通知里的输出摘要: 失败的给错误文本, 完成的给最后一条助手文本."""
+    if status == "aborted":
+        text = runtime.error_message or "已中止"
+    elif status == "failed":
+        text = runtime.error_message or error_text or "子代理失败"
+    else:
+        text = _last_assistant_text(runtime.messages) or "(无输出)"
+    return _limit_summary(text)
+
+
+def _last_assistant_text(messages: Sequence[Message]) -> str:
+    """从尾部找第一条有文本的助手消息. 工具结果与空助手消息都跳过."""
+    for message in reversed(messages):
+        if not isinstance(message, AssistantMessage):
+            continue
+        text = "".join(block.text for block in message.content if isinstance(block, TextContent))
+        if text:
+            return text
+    return ""
+
+
+def _limit_summary(text: str) -> str:
+    if len(text) <= SUBAGENT_SUMMARY_LIMIT:
+        return text
+    return text[:SUBAGENT_SUMMARY_LIMIT] + "..."
+
+
+def _payload_str(data: dict[str, JsonValue], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str):
+        raise ValueError(f"字段 {key} 应为字符串")
+    return value
+
+
+def _payload_optional_str(data: dict[str, JsonValue], key: str) -> str | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"字段 {key} 应为字符串或 null")
+    return value
+
+
+__all__ = (
+    "LEAD_NAME",
+    "MAX_ACTIVE",
+    "MAX_DEPTH",
+    "SUBAGENT_DESCRIPTION_LIMIT",
+    "SUBAGENT_SUMMARY_LIMIT",
+    "AgentDescriptor",
+    "AgentHandle",
+    "AgentInfo",
+    "AgentPreset",
+    "AgentRegistry",
+    "AgentRegistryError",
+    "AgentScope",
+    "AgentStatus",
+    "AgentWaitInfo",
+    "DeliveryMode",
+    "SpawnMode",
+    "SubagentLifecycle",
+    "SubagentManager",
+    "SubagentNotice",
+    "SubagentStatus",
+    "SubagentStreamFactory",
+    "WaitStatus",
+    "descriptor_event",
+    "descriptors_from_events",
+)

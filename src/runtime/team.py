@@ -1,0 +1,554 @@
+"""team 任务板: 任务快照, 协作规则, 事件持久化与冷重载.
+
+任务板是根会话里的一份共享计划. 一条任务有 id, 标题, 详情, 状态, owner,
+依赖, 写域与 revision; 状态在 pending/in_progress/completed/retired 之间走.
+
+规则:
+- 默认关闭; 只有 enabled=True 的板子接受写操作, 关闭时一律拒绝.
+- 领取只允许 pending 且依赖全部 completed 的任务, 离完成最近的一步先走.
+- 每条变更都带 expected_revision; 版本对不上返回 STALE_REVISION, 不覆盖别人的改动.
+- 只有 owner 能完成自己的任务; 重派只有根代理 lead 能做; 写域重叠只做警告.
+- 依赖必须已存在且不能成环; 依赖还没完成的任务不能领取.
+- 删除是墓碑: 任务标 retired 留在板子上, revision 继续加, 不占任务数上限.
+- 板子最多 max_tasks 条非墓碑任务.
+
+持久化: 每次变更在 root 会话追加一条 log-only `team/task` 事件, 载荷是任务
+全量快照加 op. 事件占 seq, 不进条目树, 不移动叶子. 冷重载时按事件顺序重放,
+同一 id 以后写为准; 依赖缺失或成环的日志拒绝恢复. 事件名字在 entry.py 的
+EVENT_TYPES 里登记.
+
+工具在 runtime/multiagent/team_task.py, 只按结构协议调用本模块, 不导入本模块实现.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from typing import Literal, Self, cast
+
+from ai.message import JsonValue
+
+from .agents import LEAD_NAME
+from .entry import Event
+from .session import SessionStore
+
+# 一个板子容纳的非墓碑任务上限. 墓碑不占名额, 删掉旧任务才能腾位置.
+MAX_TASKS = 256
+
+# 任务状态. retired 是墓碑, 只由 delete 产生, 不能回到别的状态.
+type TeamTaskStatus = Literal["pending", "in_progress", "completed", "retired"]
+# 拒绝原因码. 工具与测试靠它区分规则, 不解析文案.
+type TeamErrorReason = Literal[
+    "DISABLED",
+    "NOT_FOUND",
+    "DUPLICATE_ID",
+    "STALE_REVISION",
+    "WRONG_STATUS",
+    "OWNER_ONLY",
+    "LEAD_ONLY",
+    "DEP_NOT_COMPLETED",
+    "DEP_CYCLE",
+    "BOARD_FULL",
+    "BAD_PAYLOAD",
+]
+# 一次变更的操作名, 只写进事件的 op 字段供审计, 不参与重放.
+type TeamEventOp = Literal[
+    "add",
+    "claim",
+    "complete",
+    "release",
+    "reopen",
+    "reassign",
+    "delete",
+]
+
+
+class TeamBoardError(Exception):
+    """任务板规则拒绝. 一律带原因码与任务 id, 不吞."""
+
+    def __init__(self, reason: TeamErrorReason, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+    def __str__(self) -> str:
+        """文案前带原因码, 日志与工具结果都能直接看到为什么被拒."""
+        return f"{self.reason}: {super().__str__()}"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TeamTask:
+    """一条任务的完整快照. revision 每次变更加一, 用作比较交换的版本号."""
+
+    id: str
+    subject: str
+    description: str
+    status: TeamTaskStatus
+    owner: str | None
+    deps: tuple[str, ...]
+    write_scopes: tuple[str, ...]
+    revision: int
+
+    def to_payload(self) -> dict[str, JsonValue]:
+        """转成事件载荷字段. 不含 op, 那由事件单独补."""
+        return {
+            "id": self.id,
+            "subject": self.subject,
+            "description": self.description,
+            "status": self.status,
+            "owner": self.owner,
+            "deps": cast(JsonValue, list(self.deps)),
+            "write_scopes": cast(JsonValue, list(self.write_scopes)),
+            "revision": self.revision,
+        }
+
+    @classmethod
+    def from_payload(cls, data: dict[str, JsonValue]) -> Self:
+        """从事件载荷解出任务快照. 载荷只信任这一处入口, 形状不对就报错."""
+        return cls(
+            id=_payload_str(data, "id"),
+            subject=_payload_str(data, "subject"),
+            description=_payload_str(data, "description"),
+            status=_payload_status(data.get("status")),
+            owner=_payload_optional_str(data, "owner"),
+            deps=_payload_str_tuple(data, "deps"),
+            write_scopes=_payload_str_tuple(data, "write_scopes"),
+            revision=_payload_int(data, "revision"),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TeamClaim:
+    """一次领取的结果: 领到的任务与写域重叠警告的其它任务 id."""
+
+    task: TeamTask
+    overlaps: tuple[str, ...] = ()
+
+
+class TeamBoard:
+    """任务板. 默认关闭, 显式 enabled=True 才接受写操作.
+
+    构造时若给了 root 会话, 先从会话事件里重放已有任务; 之后每次变更先追加
+    一条 `team/task` 事件, 再改内存, 写盘失败不会留下半个变更.
+    """
+
+    def __init__(
+        self,
+        *,
+        session: SessionStore | None = None,
+        enabled: bool = False,
+        max_tasks: int = MAX_TASKS,
+    ) -> None:
+        if max_tasks < 1:
+            raise ValueError(f"max_tasks 必须为正整数: {max_tasks}")
+        self._session = session
+        self._enabled = enabled
+        self._max_tasks = max_tasks
+        self._tasks: dict[str, TeamTask] = {}
+        if session is not None:
+            self._replay(session.events())
+
+    @classmethod
+    def recover(
+        cls,
+        events: Sequence[Event],
+        *,
+        enabled: bool = False,
+        max_tasks: int = MAX_TASKS,
+    ) -> Self:
+        """从一条日志的事件重放板子. 依赖缺失或成环的日志拒绝恢复."""
+        board = cls(enabled=enabled, max_tasks=max_tasks)
+        board._replay(events)
+        return board
+
+    @property
+    def enabled(self) -> bool:
+        """team 模式是否打开. 关闭时写操作一律拒绝, 读照常."""
+        return self._enabled
+
+    @property
+    def max_tasks(self) -> int:
+        """非墓碑任务数上限."""
+        return self._max_tasks
+
+    @property
+    def active_count(self) -> int:
+        """非墓碑任务数. 墓碑不占上限."""
+        return sum(1 for task in self._tasks.values() if task.status != "retired")
+
+    def get(self, task_id: str) -> TeamTask | None:
+        """按 id 取任务快照, 含墓碑; 没有则为 None."""
+        return self._tasks.get(task_id)
+
+    def list(
+        self,
+        *,
+        status: TeamTaskStatus | None = None,
+        owner: str | None = None,
+        include_retired: bool = False,
+    ) -> list[TeamTask]:
+        """按登记顺序返回任务快照. 默认不列墓碑, 可按状态与 owner 过滤."""
+        result: list[TeamTask] = []
+        for task in self._tasks.values():
+            if not include_retired and task.status == "retired":
+                continue
+            if status is not None and task.status != status:
+                continue
+            if owner is not None and task.owner != owner:
+                continue
+            result.append(task)
+        return result
+
+    def add(
+        self,
+        *,
+        subject: str,
+        description: str = "",
+        deps: Sequence[str] = (),
+        write_scopes: Sequence[str] = (),
+        task_id: str | None = None,
+    ) -> TeamTask:
+        """新增一条 pending 任务. id 缺省自动生成; 依赖必须已存在且不成环."""
+        self._require_enabled()
+        clean_subject = _required_text(subject, "subject")
+        if self.active_count >= self._max_tasks:
+            raise TeamBoardError("BOARD_FULL", f"任务板已满 {self._max_tasks} 条")
+        ident = _required_text(task_id, "task_id") if task_id is not None else self._fresh_id()
+        if ident in self._tasks:
+            raise TeamBoardError("DUPLICATE_ID", f"任务 id 已存在: {ident!r}")
+        dep_ids = _unique(deps, "deps")
+        for dep in dep_ids:
+            if dep == ident:
+                raise TeamBoardError("DEP_CYCLE", f"任务 {ident!r} 依赖了自己")
+            if dep not in self._tasks:
+                raise TeamBoardError("NOT_FOUND", f"依赖的任务不存在: {dep!r}")
+        self._reject_cycle(ident, dep_ids)
+        task = TeamTask(
+            id=ident,
+            subject=clean_subject,
+            description=description,
+            status="pending",
+            owner=None,
+            deps=dep_ids,
+            write_scopes=_unique(write_scopes, "write_scopes"),
+            revision=1,
+        )
+        self._commit(task, "add")
+        return task
+
+    def claim(self, *, task_id: str, owner: str, expected_revision: int) -> TeamClaim:
+        """领取一条任务. 只有 pending 且依赖全部 completed 才能领."""
+        self._require_enabled()
+        task = self._require_task(task_id)
+        self._require_revision(task, expected_revision)
+        if task.status != "pending":
+            raise TeamBoardError(
+                "WRONG_STATUS", f"任务 {task.id} 是 {task.status}, 只有 pending 能领取"
+            )
+        unfinished = self._unfinished_deps(task)
+        if unfinished:
+            raise TeamBoardError(
+                "DEP_NOT_COMPLETED",
+                f"任务 {task.id} 的依赖还没完成: {', '.join(unfinished)}",
+            )
+        claimed = replace(
+            task,
+            status="in_progress",
+            owner=_required_text(owner, "owner"),
+            revision=task.revision + 1,
+        )
+        self._commit(claimed, "claim")
+        return TeamClaim(task=claimed, overlaps=self._scope_overlaps(claimed))
+
+    def complete(self, *, task_id: str, owner: str, expected_revision: int) -> TeamTask:
+        """完成一条自己领的任务. 只有 owner 能完成."""
+        self._require_enabled()
+        task = self._require_task(task_id)
+        self._require_revision(task, expected_revision)
+        if task.status != "in_progress":
+            raise TeamBoardError(
+                "WRONG_STATUS", f"任务 {task.id} 是 {task.status}, 只有 in_progress 能完成"
+            )
+        assigned = _required_text(owner, "owner")
+        if task.owner != assigned:
+            raise TeamBoardError(
+                "OWNER_ONLY", f"任务 {task.id} 的 owner 是 {task.owner!r}, 只有 owner 能完成"
+            )
+        done = replace(task, status="completed", revision=task.revision + 1)
+        self._commit(done, "complete")
+        return done
+
+    def release(self, *, task_id: str, owner: str, expected_revision: int) -> TeamTask:
+        """把自己领的任务放回 pending, 清掉 owner, 让别的代理可以领."""
+        self._require_enabled()
+        task = self._require_task(task_id)
+        self._require_revision(task, expected_revision)
+        if task.status != "in_progress":
+            raise TeamBoardError(
+                "WRONG_STATUS", f"任务 {task.id} 是 {task.status}, 只有 in_progress 能释放"
+            )
+        assigned = _required_text(owner, "owner")
+        if task.owner != assigned:
+            raise TeamBoardError(
+                "OWNER_ONLY", f"任务 {task.id} 的 owner 是 {task.owner!r}, 只有 owner 能释放"
+            )
+        released = replace(task, status="pending", owner=None, revision=task.revision + 1)
+        self._commit(released, "release")
+        return released
+
+    def reopen(self, *, task_id: str, expected_revision: int) -> TeamTask:
+        """把已完成的任务重开成 pending, 清掉 owner. 墓碑不能重开."""
+        self._require_enabled()
+        task = self._require_task(task_id)
+        self._require_revision(task, expected_revision)
+        if task.status != "completed":
+            raise TeamBoardError(
+                "WRONG_STATUS", f"任务 {task.id} 是 {task.status}, 只有 completed 能重开"
+            )
+        opened = replace(task, status="pending", owner=None, revision=task.revision + 1)
+        self._commit(opened, "reopen")
+        return opened
+
+    def reassign(
+        self,
+        *,
+        task_id: str,
+        owner: str,
+        expected_revision: int,
+        by: str = LEAD_NAME,
+    ) -> TeamTask:
+        """由 lead 把任务指派给另一个代理. pending 任务要先满足依赖."""
+        self._require_enabled()
+        task = self._require_task(task_id)
+        self._require_revision(task, expected_revision)
+        if by != LEAD_NAME:
+            raise TeamBoardError("LEAD_ONLY", f"只有 {LEAD_NAME} 能重派, 收到 {by!r}")
+        if task.status not in ("pending", "in_progress"):
+            raise TeamBoardError(
+                "WRONG_STATUS", f"任务 {task.id} 是 {task.status}, 只有待办或进行中能重派"
+            )
+        if task.status == "pending":
+            unfinished = self._unfinished_deps(task)
+            if unfinished:
+                raise TeamBoardError(
+                    "DEP_NOT_COMPLETED",
+                    f"任务 {task.id} 的依赖还没完成: {', '.join(unfinished)}",
+                )
+        assigned = replace(
+            task,
+            status="in_progress",
+            owner=_required_text(owner, "owner"),
+            revision=task.revision + 1,
+        )
+        self._commit(assigned, "reassign")
+        return assigned
+
+    def delete(self, *, task_id: str, expected_revision: int) -> TeamTask:
+        """墓碑删除. 任务留在板子上, 状态改为 retired, 不占任务数上限.
+
+        对已删除的任务用当前 revision 再删一次是幂等的: 原样返回, 不重复写事件.
+        """
+        self._require_enabled()
+        task = self._require_task(task_id)
+        self._require_revision(task, expected_revision)
+        if task.status == "retired":
+            return task
+        retired = replace(task, status="retired", owner=None, revision=task.revision + 1)
+        self._commit(retired, "delete")
+        return retired
+
+    # ---- 内部 ----
+
+    def _replay(self, events: Sequence[Event]) -> None:
+        tasks = tasks_from_events(events)
+        self._tasks = {task.id: task for task in tasks}
+        for task in tasks:
+            for dep in task.deps:
+                if dep not in self._tasks:
+                    raise TeamBoardError(
+                        "BAD_PAYLOAD",
+                        f"任务 {task.id} 的依赖 {dep!r} 在日志里不存在",
+                    )
+            self._reject_cycle(task.id, task.deps)
+
+    def _commit(self, task: TeamTask, op: TeamEventOp) -> None:
+        """先写事件再改内存. 写盘失败时板子保持原样."""
+        if self._session is not None:
+            self._session.append_event(task_event(task, op))
+        self._tasks[task.id] = task
+
+    def _require_enabled(self) -> None:
+        if not self._enabled:
+            raise TeamBoardError(
+                "DISABLED", "team 模式未开启; 任务板写操作需要 TeamBoard(enabled=True)"
+            )
+
+    def _require_task(self, task_id: str) -> TeamTask:
+        task = self._tasks.get(task_id)
+        if task is None:
+            raise TeamBoardError("NOT_FOUND", f"没有这个任务: {task_id!r}")
+        return task
+
+    def _require_revision(self, task: TeamTask, expected_revision: int) -> None:
+        if task.revision != expected_revision:
+            raise TeamBoardError(
+                "STALE_REVISION",
+                f"任务 {task.id} 的 revision 是 {task.revision}, 期望 {expected_revision}",
+            )
+
+    def _unfinished_deps(self, task: TeamTask) -> list[str]:
+        """依赖里还没完成的 id. 不存在的依赖也算没完成, 领取时一并报出来."""
+        unfinished: list[str] = []
+        for dep in task.deps:
+            known = self._tasks.get(dep)
+            if known is None or known.status != "completed":
+                unfinished.append(dep)
+        return unfinished
+
+    def _reject_cycle(self, start: str, deps: Sequence[str]) -> None:
+        """从 start 的依赖往下走, 回到 start 就说明成环."""
+        seen: set[str] = set()
+        stack = list(deps)
+        while stack:
+            current = stack.pop()
+            if current == start:
+                raise TeamBoardError("DEP_CYCLE", f"依赖成环: {start!r}")
+            if current in seen:
+                continue
+            seen.add(current)
+            known = self._tasks.get(current)
+            if known is not None:
+                stack.extend(known.deps)
+
+    def _scope_overlaps(self, task: TeamTask) -> tuple[str, ...]:
+        """和别的进行中任务比写域, 只警告, 不拒绝."""
+        overlaps: list[str] = []
+        for other in self._tasks.values():
+            if other.id == task.id or other.status != "in_progress":
+                continue
+            if _scopes_overlap(task.write_scopes, other.write_scopes):
+                overlaps.append(other.id)
+        return tuple(overlaps)
+
+    def _fresh_id(self) -> str:
+        """按板子上的条数取下一个 task-N, 被显式 id 占了就往后顺延."""
+        index = len(self._tasks) + 1
+        while f"task-{index}" in self._tasks:
+            index += 1
+        return f"task-{index}"
+
+
+def task_event(task: TeamTask, op: TeamEventOp) -> Event:
+    """把任务全量快照包成一条 log-only team/task 事件. seq/id/parent/at 由会话层补."""
+    payload = task.to_payload()
+    payload["op"] = op
+    return Event(type="team/task", seq=None, at="", payload=payload, id="", parent_id=None)
+
+
+def tasks_from_events(events: Sequence[Event]) -> list[TeamTask]:
+    """按事件顺序重放全部 team/task 快照, 同一 id 以后写为准."""
+    latest: dict[str, TeamTask] = {}
+    for event in events:
+        if event.type != "team/task":
+            continue
+        try:
+            task = TeamTask.from_payload(event.payload)
+        except ValueError as error:
+            raise TeamBoardError(
+                "BAD_PAYLOAD",
+                f"team/task seq {event.seq} 任务解码失败: {error}",
+            ) from error
+        latest[task.id] = task
+    return list(latest.values())
+
+
+def _scopes_overlap(left: Sequence[str], right: Sequence[str]) -> bool:
+    for left_scope in left:
+        for right_scope in right:
+            if _scope_contains(left_scope, right_scope):
+                return True
+    return False
+
+
+def _scope_contains(left: str, right: str) -> bool:
+    """同一写域或互为父子路径都算重叠. 比较前统一斜杠并去掉尾部斜杠."""
+    first = _normalize_scope(left)
+    second = _normalize_scope(right)
+    return first == second or first.startswith(f"{second}/") or second.startswith(f"{first}/")
+
+
+def _normalize_scope(scope: str) -> str:
+    return scope.replace("\\", "/").rstrip("/")
+
+
+def _payload_status(value: JsonValue) -> TeamTaskStatus:
+    match value:
+        case "pending" | "in_progress" | "completed" | "retired":
+            return value
+        case _:
+            raise ValueError(f"字段 status 不是已知状态: {value!r}")
+
+
+def _payload_str(data: dict[str, JsonValue], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str):
+        raise ValueError(f"字段 {key} 应为字符串")
+    return value
+
+
+def _payload_optional_str(data: dict[str, JsonValue], key: str) -> str | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"字段 {key} 应为字符串或 null")
+    return value
+
+
+def _payload_int(data: dict[str, JsonValue], key: str) -> int:
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"字段 {key} 应为整数")
+    return value
+
+
+def _payload_str_tuple(data: dict[str, JsonValue], key: str) -> tuple[str, ...]:
+    value = data.get(key)
+    if not isinstance(value, list):
+        raise ValueError(f"字段 {key} 应为字符串列表")
+    items: list[str] = []
+    for raw in cast(list[JsonValue], value):
+        if not isinstance(raw, str):
+            raise ValueError(f"字段 {key} 的元素应为字符串")
+        items.append(raw)
+    return tuple(items)
+
+
+def _required_text(value: str, label: str) -> str:
+    clean = value.strip()
+    if not clean:
+        raise ValueError(f"{label} 必须是非空字符串")
+    return clean
+
+
+def _unique(items: Sequence[str], label: str) -> tuple[str, ...]:
+    result: list[str] = []
+    for item in items:
+        clean = _required_text(item, label)
+        if clean not in result:
+            result.append(clean)
+    return tuple(result)
+
+
+__all__ = (
+    "LEAD_NAME",
+    "MAX_TASKS",
+    "TeamBoard",
+    "TeamBoardError",
+    "TeamClaim",
+    "TeamErrorReason",
+    "TeamEventOp",
+    "TeamTask",
+    "TeamTaskStatus",
+    "task_event",
+    "tasks_from_events",
+)

@@ -1,0 +1,213 @@
+"""通用 agent 的长期宿主: 定时任务与 IM 的后台投递.
+
+宿主只在长驻外壳 (run / serve) 里启动; print 仍然可以创建/查看任务与操作 IM,
+但不会在进程退出后继续投递. 后台投递为每个目标会话新建一次 GeneralAgent,
+并通过每会话一把 asyncio 锁串行跑轮次; 助手文本只落在会话里, 不会自动发到 IM.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import secrets
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+
+from agent.permissions import ApprovalMode
+from ai.stream import StreamFn
+from runtime.general import GeneralAgent
+from runtime.im import FileImAdapter, ImMessage, ImService
+from runtime.profile import AgentProfile
+from runtime.schedule import ScheduledTask, ScheduleService
+from runtime.session import SessionError, SessionStore
+from runtime.skills import SkillCatalog
+
+from .agents import build_general_agent
+
+type StreamFactory = Callable[[str, str], StreamFn]
+
+
+class AgentHost:
+    """工作区的后台服务: 持久定时任务库 + IM 消息库 + 文件适配器."""
+
+    def __init__(
+        self,
+        *,
+        profile: AgentProfile,
+        provider: str,
+        model: str,
+        cwd: str,
+        system: str = "",
+        approval: ApprovalMode = "ask",
+        extensions: Sequence[str] = (),
+        skills: SkillCatalog | None = None,
+        thinking: str | None = None,
+        stream_factory: StreamFactory | None = None,
+    ) -> None:
+        self.profile = profile
+        self.provider = provider
+        self.model = model
+        self.cwd = cwd
+        self.system = system
+        self.approval: ApprovalMode = approval
+        self.extensions = tuple(extensions)
+        self.skills = skills
+        self.thinking = thinking
+        self._stream_factory = stream_factory
+        root = Path(cwd).resolve() / ".learn"
+        self.schedule = ScheduleService(root / "schedule.json")
+        self.im_root = root / "im"
+        self.im = ImService(self.im_root)
+        self.im.register_adapter(FileImAdapter(self.im_root), default=True)
+        self.im.set_inbound_handler(self._on_im_message)
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._schedule_task: asyncio.Task[None] | None = None
+        self._started = False
+        self.last_error: str | None = None
+
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    @property
+    def can_start(self) -> bool:
+        """没有流工厂时只能提供工具, 不能后台驱动模型."""
+        return self._stream_factory is not None
+
+    async def start(self) -> None:
+        """在当前事件循环里启动 IM 适配器与定时任务循环; 可重复调用."""
+        if self._started:
+            return
+        if self._stream_factory is None:
+            raise RuntimeError("AgentHost 没有流工厂, 不能后台投递")
+        self._started = True
+        await self.im.start()
+        self._schedule_task = asyncio.create_task(
+            self.schedule.run_forever(self._deliver_schedule),
+            name="learn-schedule",
+        )
+
+    async def stop(self) -> None:
+        """停止后台任务并取消调度循环; 可重复调用."""
+        if not self._started:
+            return
+        self._started = False
+        task = self._schedule_task
+        self._schedule_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await self.im.stop()
+
+    # ---- 会话 ----
+
+    def _base(self, cwd: str | None) -> Path:
+        raw = Path(cwd) if cwd is not None else Path(self.cwd)
+        if raw.is_absolute():
+            return raw
+        return (Path(self.cwd).resolve() / raw).resolve()
+
+    def _new_session_path(self, cwd: str | None, prefix: str) -> Path:
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        token = secrets.token_hex(3)
+        directory = self._base(cwd) / ".learn" / "sessions"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory / f"{prefix}-{stamp}-{token}.jsonl"
+
+    def _resolve_session_path(self, raw: str, cwd: str | None) -> Path:
+        path = Path(raw)
+        if path.is_absolute():
+            return path
+        return self._base(cwd) / path
+
+    def _find_session_path(self, session_id: str, cwd: str | None) -> Path:
+        """按会话 header id 找回已有会话文件; 会话改名后仍能命中."""
+        base = self._base(cwd)
+        directory = base / ".learn" / "sessions"
+        if not directory.is_dir():
+            raise RuntimeError(f"找不到会话 id={session_id}: 会话目录不存在")
+        candidates = sorted(
+            directory.glob("*.jsonl"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        for path in candidates:
+            try:
+                header = SessionStore(path, cwd=str(base)).header
+            except (OSError, SessionError):
+                continue
+            if header is not None and header.id == session_id:
+                return path
+        raise RuntimeError(f"找不到会话 id={session_id}")
+
+    async def _run_turn(self, session_path: Path, text: str) -> None:
+        """在一个独立会话里跑一轮; 同一会话路径串行, 不把输出发往外部."""
+        key = str(session_path.resolve())
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        async with lock:
+            runtime = self._build_runtime(session_path)
+            async for _event in runtime.run(text):
+                pass
+            if runtime.error_message is not None:
+                self.last_error = runtime.error_message
+
+    def _build_runtime(self, session_path: Path) -> GeneralAgent:
+        if self._stream_factory is None:
+            raise RuntimeError("AgentHost 没有流工厂")
+        stream = self._stream_factory(self.provider, self.model)
+        return build_general_agent(
+            profile=self.profile,
+            stream=stream,
+            provider=self.provider,
+            model=self.model,
+            cwd=self.cwd,
+            system=self.system,
+            approval=self.approval,
+            extensions=self.extensions,
+            skills=self.skills,
+            thinking=self.thinking,
+            session=SessionStore(session_path, cwd=self.cwd),
+            stream_factory=self._stream_factory,
+            schedule=self.schedule,
+            im=self.im,
+        )
+
+    # ---- 定时任务投递 ----
+
+    async def _deliver_schedule(self, task: ScheduledTask) -> str:
+        target = task.target
+        if target.kind == "session":
+            if target.session_path is not None:
+                session_path = self._resolve_session_path(target.session_path, target.cwd)
+            elif target.session_id is not None:
+                session_path = self._find_session_path(target.session_id, target.cwd)
+            else:
+                raise RuntimeError("session 目标缺少 session_path 或 session_id")
+        else:
+            session_path = self._new_session_path(target.cwd, f"schedule-{task.id}")
+        text = f"[SCHEDULE REMINDER]\nThis is a scheduled message from the user.\n\n{task.prompt}"
+        await self._run_turn(session_path, text)
+        return str(session_path)
+
+    # ---- IM 入站投递 ----
+
+    async def _on_im_message(self, chat: str, message: ImMessage, session_path: str) -> None:
+        path = self._resolve_session_path(session_path, None)
+        text = (
+            "[IM MESSAGE]\n"
+            f"chat={chat}\n"
+            f"message_id={message.id}\n"
+            f"sender={message.sender}\n\n"
+            f"{message.text}\n\n"
+            "Your final text is private. To answer in IM, call im_reply or im_send "
+            f"and pass chat={chat}."
+        )
+        await self._run_turn(path, text)
+
+
+__all__ = ("AgentHost", "StreamFactory")

@@ -1,0 +1,730 @@
+"""行式 REPL. 同一进程连续对话: 读一行, 跑一轮, 文本写 out, 思考与工具状态写 err.
+
+运行中继续收输入: 助手开始出字后, 普通行作为 steering 插话交给 Runtime; 运行中
+的 /quit 先中止当前轮再退出. 写与执行类工具执行前问一次 [y/N], 默认拒绝, 回答
+与插话共用同一条输入队列. 扩展命令用 /commands 列出, /cmd <名字> [参数] 执行.
+/settings 显示当前 provider/model/thinking, 并可在空闲时换档位或换模型; 运行中
+不接受改设置. 缺省每次新建 cwd/.learn/sessions/YYYYMMDD-HHMMSS.jsonl;
+--continue 续最近一个会话文件, --session 用显式路径, --new 也是新建.
+EOF 退出.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import re
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Literal, TextIO
+
+from agent.loop import BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult
+from agent.permissions import ApprovalMode
+from ai.event import AgentEvent, MessageUpdate
+from ai.message import JsonValue
+from ai.providers.config import ProviderError
+from ai.providers.registry import create_stream
+from ai.stream import StreamFn
+from ai.tool import AbortHandle, Tool
+from runtime.general import ConfirmTool
+from runtime.im import ImService
+from runtime.profile import AgentProfile
+from runtime.runtime import Runtime
+from runtime.schedule import ScheduleService
+from runtime.session import SessionStore
+from runtime.skills import SkillCatalog
+
+from .agents import build_general_agent, resolve_agent_skills, resolve_profile
+from .credentials import credentials_env
+from .host import AgentHost
+from .print_mode import _ThinkingLine, _write_event
+
+SESSIONS_DIR = Path(".learn") / "sessions"
+_STAMP_FORMAT = "%Y%m%d-%H%M%S"
+# 会话文件名里的时间戳; 同秒重名加 -1, -2 后缀. 旧 live.jsonl 不匹配.
+_STAMP_NAME = re.compile(r"(\d{8}-\d{6})(?:-\d+)?\.jsonl")
+_QUIT = frozenset({"/quit", "/exit", "exit"})
+_YES = frozenset({"y", "yes"})
+# 要先问一句的工具类别. read 不问, 写与执行都问.
+_CONFIRM_CATEGORIES = frozenset({"write", "exec"})
+_ARGS_PREVIEW = 200
+# /settings 与命令行 --thinking 共用的档位. 每一档实际发什么参数由供应商映射表决定.
+THINKING_LEVELS = ("off", "low", "medium", "high")
+# 按 (provider, model) 造一条流; /settings model 用它验证目标并取新流.
+type StreamFactory = Callable[[str, str], StreamFn]
+_HELP = (
+    "命令:\n"
+    "  /help               显示这段帮助\n"
+    "  /settings           显示当前 provider/model/thinking\n"
+    "  /settings thinking <off|low|medium|high>\n"
+    "                      换思考档位, 下一轮生效\n"
+    "  /settings model <provider>/<model>\n"
+    "                      换模型, 下一轮生效\n"
+    "  /commands           列出扩展命令\n"
+    "  /cmd <名字> [参数]  执行一条扩展命令\n"
+    "  /quit               退出; /exit 与 exit 同效\n"
+    "  Ctrl+C              中止当前轮; 连按两次退出\n"
+    "空行忽略; 输入一行文字即发送一轮.\n"
+    "运行中再输入一行是插话 (steering); --approval ask (默认) 时写与执行类"
+    "工具执行前会问 [y/N], allow 不问, read-only 只给只读工具.\n"
+    "运行中不接受 /settings, 等这一轮结束再改.\n"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Line:
+    """从输入队列读到的一行; 换行在分派时去掉."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Eof:
+    """输入流读到底."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Interrupt:
+    """读输入时按了 Ctrl+C."""
+
+
+type _InputEvent = _Line | _Eof | _Interrupt
+# 一行输入的去向: quit 退出, handled 已由内建或扩展命令处理, text 该跑一轮.
+type _Dispatch = Literal["quit", "handled", "text"]
+
+
+@dataclass(slots=True)
+class _Settings:
+    """REPL 当前生效的供应商与模型. 只有 /settings model 成功时才改它."""
+
+    provider: str
+    model: str
+    factory: StreamFactory | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReplOptions:
+    """一次行式 REPL 的全部输入."""
+
+    provider: str
+    model: str
+    # 领域 agent: 内置名 (coding) 或外部声明路径.
+    agent: str = "coding"
+    # 显式会话路径, 优先级最高; None 表示按下面两个开关挑.
+    session_path: str | None = None
+    # 续 .learn/sessions 下最近一个会话文件; 与显式路径, new_session 互斥.
+    continue_latest: bool = False
+    # 显式新建时间戳文件; 缺省也新建, 所以它只影响可读性, 不改变结果.
+    new_session: bool = False
+    cwd: str = "."
+    system: str = ""
+    # 思考档位. None 表示不指定, 由供应商默认值决定.
+    thinking: str | None = None
+    # 写与执行的审批方式: ask 逐个问 [y/N], allow 不问, read-only 只给只读工具.
+    approval: ApprovalMode = "ask"
+    extensions: tuple[str, ...] = ()
+    # 已加载的技能目录, 技能根目录序列, 或 None 表示按默认根发现.
+    skills: SkillCatalog | Sequence[str | Path] | None = None
+    timeout: float = 60.0
+    # 按 (provider, model) 造流; None 表示 run_repl 用 create_stream 加凭据文件自建.
+    stream_factory: StreamFactory | None = None
+
+
+class _InputPump:
+    """按需在后台线程读一行, 行交给同一个 future.
+
+    同一时刻最多一个读取: next_event 只在没有等待中的 future 时开新的读取.
+    调用方可以先离开 (比如当前轮先结束) 再回来等, 已读到的行留在那个 future
+    上, 不会丢. EOF 与 Ctrl+C 各成一个事件.
+    """
+
+    def __init__(self, input_fn: Callable[[str], str]) -> None:
+        self._input = input_fn
+        self._pending: asyncio.Future[_InputEvent] | None = None
+        # 持有后台读任务, 免得事件循环把它当临时对象回收.
+        self._reader: asyncio.Task[None] | None = None
+
+    def next_event(self) -> asyncio.Future[_InputEvent]:
+        """下一次输入. 已有等待中的 future 就复用; 没有就开始一次后台读."""
+        if self._pending is None:
+            self._pending = asyncio.get_running_loop().create_future()
+            self._reader = asyncio.create_task(self._read_one())
+        assert self._pending is not None
+        return self._pending
+
+    def ack(self) -> None:
+        """领走当前事件. 下一次 next_event 会开始新的读取."""
+        self._pending = None
+
+    async def _read_one(self) -> None:
+        event: _InputEvent
+        try:
+            text = await asyncio.to_thread(self._input, "> ")
+        except EOFError:
+            event = _Eof()
+        except KeyboardInterrupt:
+            event = _Interrupt()
+        else:
+            event = _Line(text=text)
+        self._deliver(event)
+
+    def _deliver(self, event: _InputEvent) -> None:
+        future = self._pending
+        assert future is not None
+        future.set_result(event)
+
+
+class _ConfirmGate:
+    """一次待回答的确认. 回答由输入分派循环从同一条输入队列交进来."""
+
+    def __init__(self) -> None:
+        self._answer: asyncio.Future[str] | None = None
+        self._wakeup: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    @property
+    def pending(self) -> bool:
+        return self._answer is not None and not self._answer.done()
+
+    @property
+    def wakeup(self) -> asyncio.Future[None]:
+        """有新确认请求时完成; 输入分派循环靠它开始读下一行."""
+        return self._wakeup
+
+    def ask(self) -> asyncio.Future[str]:
+        """登记一次等待. 同一时刻只有一个工具准备阶段在等."""
+        answer = asyncio.get_running_loop().create_future()
+        self._answer = answer
+        if not self._wakeup.done():
+            self._wakeup.set_result(None)
+        return answer
+
+    def answer(self, text: str) -> None:
+        if not self.pending:
+            return
+        assert self._answer is not None
+        self._answer.set_result(text)
+        self._wakeup = asyncio.get_running_loop().create_future()
+
+    def deny(self) -> None:
+        """没人会再回答时按拒绝收尾, 让钩子不悬着."""
+        self.answer("n")
+
+
+def _preview_args(args: dict[str, JsonValue]) -> str:
+    """一行参数预览; 太长截断. 只用于确认提示, 不发模型."""
+    text = json.dumps(args, ensure_ascii=False, sort_keys=True)
+    if len(text) > _ARGS_PREVIEW:
+        return f"{text[:_ARGS_PREVIEW]}..."
+    return text
+
+
+def _confirm_hook(tools: Mapping[str, Tool], gate: _ConfirmGate, err: TextIO) -> BeforeToolCallHook:
+    """写与执行类工具执行前问 [y/N]; 只读工具直接放行."""
+
+    async def confirm(
+        context: BeforeToolCallContext, signal: AbortHandle
+    ) -> BeforeToolCallResult | None:
+        del signal
+        tool = tools.get(context.tool_call.name)
+        if tool is None or tool.category not in _CONFIRM_CATEGORIES:
+            return None
+        err.write(f"[confirm] {tool.name} {_preview_args(context.args)}\n[y/N] ")
+        err.flush()
+        answer = await gate.ask()
+        if answer.strip().lower() in _YES:
+            err.write("(allow)\n")
+            err.flush()
+            return None
+        err.write("(deny)\n")
+        err.flush()
+        return BeforeToolCallResult(block=True, reason=f"用户拒绝对 {tool.name} 的执行")
+
+    return confirm
+
+
+def _describe_commands(runtime: Runtime, out: TextIO) -> None:
+    """列出扩展注册的命令与描述. 没有扩展或没注册命令时报一行."""
+    registry = runtime.extensions
+    commands = {} if registry is None else registry.commands()
+    if not commands:
+        out.write("没有可用的扩展命令\n")
+        out.flush()
+        return
+    for name in sorted(commands):
+        command = commands[name]
+        if command.description:
+            out.write(f"{name}  {command.description}\n")
+        else:
+            out.write(f"{name}\n")
+    out.flush()
+
+
+async def _run_extension_command(runtime: Runtime, text: str, out: TextIO, err: TextIO) -> None:
+    """执行 /cmd <名字> [参数]; 未知命令与处理器失败只报错, 不退出."""
+    body = text[len("/cmd") :].strip()
+    if not body:
+        err.write("用法: /cmd <名字> [参数]\n")
+        err.flush()
+        return
+    name, _, args = body.partition(" ")
+    registry = runtime.extensions
+    command = None if registry is None else registry.commands().get(name)
+    if command is None:
+        err.write(f"未知命令: {name}\n")
+        err.flush()
+        return
+    try:
+        outcome = command.handler(args)
+        if inspect.isawaitable(outcome):
+            result = await outcome
+        else:
+            result = outcome
+    except Exception as error:  # 命令是外部代码, 失败只报一行
+        err.write(f"命令 {name} 失败: {error}\n")
+        err.flush()
+        return
+    if result:
+        out.write(f"{result}\n")
+        out.flush()
+
+
+def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
+    """打印当前 provider/model/thinking. 档位没指定时写一行说明."""
+    level = runtime.thinking_level
+    thinking = level if level is not None else "未指定"
+    out.write(f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n")
+    out.flush()
+
+
+def _change_thinking(runtime: Runtime, level: str, out: TextIO, err: TextIO) -> None:
+    """换思考档位. 非法值只报错, 当前档位不动."""
+    if not level:
+        err.write("用法: /settings thinking <off|low|medium|high>\n")
+        err.flush()
+        return
+    if level not in THINKING_LEVELS:
+        err.write(f"未知思考档位: {level}; 可选 {', '.join(THINKING_LEVELS)}\n")
+        err.flush()
+        return
+    runtime.set_thinking_level(level)
+    out.write(f"thinking: {level}\n")
+    out.flush()
+
+
+def _change_model(
+    runtime: Runtime, settings: _Settings, target: str, out: TextIO, err: TextIO
+) -> None:
+    """换模型: 先用工厂造新流, 成功才动 Runtime; 失败保留当前模型与流."""
+    provider, _, model = target.partition("/")
+    provider, model = provider.strip(), model.strip()
+    if not provider or not model:
+        err.write("用法: /settings model <provider>/<model>\n")
+        err.flush()
+        return
+    if settings.factory is None:
+        err.write("没有可用的流工厂, 不能切换模型\n")
+        err.flush()
+        return
+    # 先造新流再改 Runtime: 工厂失败时不会留下半套设置.
+    try:
+        stream = settings.factory(provider, model)
+    except Exception as error:  # 工厂是外部实现, 失败只报一行
+        err.write(f"切换模型失败: {error}\n")
+        err.flush()
+        return
+    runtime.set_model(provider, model)
+    runtime.set_stream(stream)
+    settings.provider = provider
+    settings.model = model
+    out.write(f"model: {provider}/{model}\n")
+    out.flush()
+
+
+def _handle_settings(
+    text: str, runtime: Runtime, settings: _Settings, out: TextIO, err: TextIO
+) -> None:
+    """执行 /settings. 运行中拒绝: 当前轮已经按旧设置发了请求, 中途改容易打架."""
+    if runtime.is_streaming:
+        err.write("运行中不能改设置; 等这一轮结束再试\n")
+        err.flush()
+        return
+    body = text[len("/settings") :].strip()
+    if not body:
+        _write_settings(settings, runtime, out)
+        return
+    name, _, argument = body.partition(" ")
+    argument = argument.strip()
+    if name == "thinking":
+        _change_thinking(runtime, argument, out, err)
+    elif name == "model":
+        _change_model(runtime, settings, argument, out, err)
+    else:
+        err.write("用法: /settings [thinking <off|low|medium|high> | model <provider>/<model>]\n")
+        err.flush()
+
+
+async def _dispatch(
+    text: str, runtime: Runtime, settings: _Settings, out: TextIO, err: TextIO
+) -> _Dispatch:
+    """内建命令与扩展命令的分派; text 表示这不是命令, 该跑一轮."""
+    if text in _QUIT:
+        return "quit"
+    if text == "/help":
+        out.write(_HELP)
+        out.flush()
+        return "handled"
+    if text == "/settings" or text.startswith("/settings "):
+        _handle_settings(text, runtime, settings, out, err)
+        return "handled"
+    if text == "/commands":
+        _describe_commands(runtime, out)
+        return "handled"
+    if text == "/cmd" or text.startswith("/cmd "):
+        await _run_extension_command(runtime, text, out, err)
+        return "handled"
+    return "text"
+
+
+def _shows_text(event: AgentEvent) -> bool:
+    """助手开始出字. 用户看得见文字时 REPL 才开始读下一行."""
+    return isinstance(event, MessageUpdate) and bool(event.delta)
+
+
+async def _run_turn(
+    runtime: Runtime,
+    text: str,
+    out: TextIO,
+    err: TextIO,
+    started: asyncio.Future[None],
+) -> bool:
+    """跑一轮并分流事件. 返回是否正常跑完; 流里按 Ctrl+C 时先中止再返回 False."""
+    thinking = _ThinkingLine(err)
+    try:
+        async for event in runtime.run(text):
+            if not started.done() and _shows_text(event):
+                started.set_result(None)
+            _write_event(event, out, err, thinking)
+    except KeyboardInterrupt:
+        await runtime.abort()
+        return False
+    finally:
+        # 流被中断时可能没有 MessageEnd, 思考行仍要收尾.
+        thinking.close()
+    return True
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _TurnOutcome:
+    """一轮跑完时 REPL 需要的状态."""
+
+    interrupted: bool
+    exit: bool
+    # 已写过中止提示; 不再补 runtime.error_message.
+    reported: bool
+
+
+def _finished(completed: bool, *, interrupted: bool, err: TextIO) -> _TurnOutcome:
+    """一轮结束时按连按两次 Ctrl+C 的语义收尾."""
+    if completed:
+        return _TurnOutcome(interrupted=False, exit=False, reported=False)
+    if interrupted:
+        return _TurnOutcome(interrupted=True, exit=True, reported=True)
+    err.write("\n(已中止当前轮; 再按一次 Ctrl+C 退出)\n")
+    err.flush()
+    return _TurnOutcome(interrupted=True, exit=False, reported=True)
+
+
+async def _supervise(
+    run_task: asyncio.Task[bool],
+    runtime: Runtime,
+    settings: _Settings,
+    pump: _InputPump,
+    gate: _ConfirmGate | None,
+    started: asyncio.Future[None],
+    *,
+    interrupted: bool,
+    out: TextIO,
+    err: TextIO,
+) -> _TurnOutcome:
+    """一轮运行中继续收输入: 插话, 命令, 确认回答, 中止与退出."""
+    line_event: asyncio.Future[_InputEvent] | None = None
+    while True:
+        if line_event is not None:
+            await asyncio.wait([run_task, line_event], return_when=asyncio.FIRST_COMPLETED)
+        elif gate is not None:
+            await asyncio.wait(
+                [run_task, started, gate.wakeup], return_when=asyncio.FIRST_COMPLETED
+            )
+        else:
+            await asyncio.wait([run_task, started], return_when=asyncio.FIRST_COMPLETED)
+        # 一轮已经结束就先收轮: 同时到的行留给下一轮, 不丢也不当插话.
+        if run_task.done():
+            return _finished(run_task.result(), interrupted=interrupted, err=err)
+        if line_event is None:
+            line_event = pump.next_event()
+            continue
+        event = line_event.result()
+        pump.ack()
+        line_event = None
+        if isinstance(event, _Eof):
+            # 输入读到底: 有确认在等就按拒绝收尾并中止, 否则让这一轮自己跑完再退出.
+            if gate is not None and gate.pending:
+                gate.deny()
+                await runtime.abort()
+            await run_task
+            return _TurnOutcome(interrupted=interrupted, exit=True, reported=False)
+        if isinstance(event, _Interrupt):
+            if gate is not None:
+                gate.deny()
+            await runtime.abort()
+            await run_task
+            return _finished(False, interrupted=interrupted, err=err)
+        text = event.text.strip()
+        if not text:
+            continue
+        # 有待回答的确认时, 这一行是回答, 不是插话; /quit 仍然优先.
+        if gate is not None and gate.pending and text not in _QUIT:
+            gate.answer(text)
+            continue
+        action = await _dispatch(text, runtime, settings, out, err)
+        if action == "quit":
+            if gate is not None:
+                gate.deny()
+            await runtime.abort()
+            await run_task
+            return _TurnOutcome(interrupted=interrupted, exit=True, reported=False)
+        if action == "text":
+            await runtime.steer(text)
+            err.write(f"(steering) {text}\n")
+            err.flush()
+
+
+def _new_session_path(directory: Path, stamp: str, *, avoid: Path | None = None) -> str:
+    """时间戳文件名; 同秒重名时加 -1, -2 后缀, 不覆盖旧文件.
+
+    avoid 是还没落盘的当前会话路径: 删掉它之后不能又生成同名文件.
+    """
+    avoid_path = None if avoid is None else avoid.resolve()
+    candidate = directory / f"{stamp}.jsonl"
+    suffix = 1
+    while candidate.exists() or (avoid_path is not None and candidate.resolve() == avoid_path):
+        candidate = directory / f"{stamp}-{suffix}.jsonl"
+        suffix += 1
+    return str(candidate)
+
+
+def _session_stamp(path: Path) -> str:
+    """会话的排序时间: 文件名里的时间戳; 没有时间戳的旧文件用最后修改时间."""
+    match = _STAMP_NAME.fullmatch(path.name)
+    if match is not None:
+        return match.group(1)
+    return datetime.fromtimestamp(path.stat().st_mtime).strftime(_STAMP_FORMAT)
+
+
+def _latest_session_path(directory: Path) -> Path | None:
+    """目录里最近一个会话文件; 目录不存在或没有会话文件时返回 None.
+
+    先按文件名时间戳排; 同一秒的多个文件按最后修改时间, 再按文件名定序.
+    没有时间戳的旧文件 (如 live.jsonl) 用最后修改时间参与比较, 所以目录里只有
+    旧文件时 --continue 也能接上.
+    """
+    if not directory.is_dir():
+        return None
+    candidates = [path for path in directory.glob("*.jsonl") if path.is_file()]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: (_session_stamp(path), path.stat().st_mtime, path.name))
+
+
+def _session_path(options: ReplOptions) -> str:
+    """显式路径优先; 其次 --continue 的最近文件; 其余都新建时间戳文件."""
+    if options.session_path is not None:
+        return options.session_path
+    directory = Path(options.cwd) / SESSIONS_DIR
+    if options.continue_latest:
+        latest = _latest_session_path(directory)
+        if latest is not None:
+            return str(latest)
+    return _new_session_path(directory, datetime.now().strftime(_STAMP_FORMAT))
+
+
+def _build_runtime(
+    options: ReplOptions,
+    stream: StreamFn,
+    *,
+    gate: _ConfirmGate | None = None,
+    err: TextIO = sys.stderr,
+    stream_factory: StreamFactory | None = None,
+    schedule: ScheduleService | None = None,
+    im: ImService | None = None,
+    profile: AgentProfile | None = None,
+    resolved_skills: SkillCatalog | None = None,
+) -> Runtime:
+    """组装领域 agent 与默认会话; 通用能力由 GeneralAgent 统一接管."""
+    profile = profile if profile is not None else resolve_profile(options.agent, options.cwd)
+    skills = (
+        resolved_skills
+        if resolved_skills is not None
+        else resolve_agent_skills(profile, options.skills, cwd=options.cwd)
+    )
+    confirm = None if gate is None else _confirm_callback(gate, err)
+    return build_general_agent(
+        profile=profile,
+        stream=stream,
+        provider=options.provider,
+        model=options.model,
+        cwd=options.cwd,
+        system=options.system,
+        approval=options.approval,
+        extensions=options.extensions,
+        skills=skills,
+        thinking=options.thinking,
+        session=SessionStore(_session_path(options), cwd=options.cwd),
+        confirm=confirm,
+        stream_factory=stream_factory,
+        schedule=schedule,
+        im=im,
+    )
+
+
+def _confirm_callback(gate: _ConfirmGate, err: TextIO) -> ConfirmTool:
+    """把确认门的回答转成 GeneralAgent 需要的确认回调."""
+
+    async def confirm(name: str, args: dict[str, JsonValue]) -> bool:
+        err.write(f"[confirm] {name} {_preview_args(args)}\n[y/N] ")
+        err.flush()
+        answer = await gate.ask()
+        if answer.strip().lower() in _YES:
+            err.write("(allow)\n")
+            err.flush()
+            return True
+        err.write("(deny)\n")
+        err.flush()
+        return False
+
+    return confirm
+
+
+def _create_stream_factory(env: Mapping[str, str], timeout: float) -> StreamFactory:
+    """缺省流工厂: create_stream 加上进程凭据. 换模型沿用同一份 env, 不再读文件."""
+
+    def create(provider: str, model: str) -> StreamFn:
+        return create_stream(provider=provider, model=model, env=env, timeout=timeout)
+
+    return create
+
+
+async def run_repl(
+    options: ReplOptions,
+    *,
+    stream: StreamFn | None = None,
+    env: Mapping[str, str] | None = None,
+    input_fn: Callable[[str], str] = input,
+    out: TextIO = sys.stdout,
+    err: TextIO = sys.stderr,
+) -> int:
+    """跑到 EOF 或退出命令. 返回 0; 凭据与参数问题返回 2."""
+    factory = options.stream_factory
+    if stream is None:
+        if factory is None:
+            if env is None:
+                try:
+                    env = credentials_env()
+                except SystemExit as error:
+                    err.write(f"{error}\n")
+                    err.flush()
+                    return 2
+            factory = _create_stream_factory(env, options.timeout)
+        try:
+            stream = factory(options.provider, options.model)
+        except ProviderError as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return 2
+
+    settings = _Settings(provider=options.provider, model=options.model, factory=factory)
+    gate = _ConfirmGate() if options.approval == "ask" else None
+    profile = resolve_profile(options.agent, options.cwd)
+    skills = resolve_agent_skills(profile, options.skills, cwd=options.cwd)
+    host = AgentHost(
+        profile=profile,
+        provider=options.provider,
+        model=options.model,
+        cwd=options.cwd,
+        system=options.system,
+        approval=options.approval,
+        extensions=options.extensions,
+        skills=skills,
+        thinking=options.thinking,
+        stream_factory=factory,
+    )
+    runtime = _build_runtime(
+        options,
+        stream,
+        gate=gate,
+        err=err,
+        stream_factory=factory,
+        schedule=host.schedule,
+        im=host.im,
+        profile=profile,
+        resolved_skills=skills,
+    )
+    pump = _InputPump(input_fn)
+    interrupted = False
+    started_host = False
+    if host.can_start:
+        await host.start()
+        started_host = True
+    try:
+        while True:
+            event = await pump.next_event()
+            pump.ack()
+            if isinstance(event, _Eof):
+                break
+            if isinstance(event, _Interrupt):
+                if interrupted:
+                    break
+                interrupted = True
+                err.write("\n(再按一次 Ctrl+C 退出)\n")
+                err.flush()
+                continue
+            text = event.text.strip()
+            if not text:
+                continue
+            action = await _dispatch(text, runtime, settings, out, err)
+            if action == "quit":
+                break
+            if action == "handled":
+                continue
+            started: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            run_task: asyncio.Task[bool] = asyncio.create_task(
+                _run_turn(runtime, text, out, err, started)
+            )
+            outcome = await _supervise(
+                run_task,
+                runtime,
+                settings,
+                pump,
+                gate,
+                started,
+                interrupted=interrupted,
+                out=out,
+                err=err,
+            )
+            interrupted = outcome.interrupted
+            if not outcome.reported and runtime.error_message is not None:
+                err.write(f"{runtime.error_message}\n")
+                err.flush()
+            if outcome.exit:
+                break
+    finally:
+        if started_host:
+            await host.stop()
+    return 0
+
+
+__all__ = ("THINKING_LEVELS", "ReplOptions", "StreamFactory", "run_repl")

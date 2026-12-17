@@ -1,0 +1,231 @@
+"""上下文压缩. 估算 token, 决定何时压, 把旧段折成一段摘要.
+
+不删历史: 压缩只往会话里追加一条摘要条目, 原条目仍在磁盘上.
+投影时以摘要开头, 再从 first_kept 条目往后取消息.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+from ai.message import (
+    AssistantMessage,
+    ImageContent,
+    Message,
+    SystemMessage,
+    TextContent,
+    ThinkingContent,
+    ToolCall,
+    ToolResultMessage,
+    UserMessage,
+)
+from ai.stream import StreamFn, StreamRequest, TextDelta
+from ai.tool import AbortHandle
+
+# 粗算: 四个字符一个 token. 不做分词, 只用来判断"该压了".
+CHARS_PER_TOKEN = 4
+# 一张图片的粗算字符数. 与 pi 的 ESTIMATED_IMAGE_CHARS 一致, 否则图片在
+# 估算里等于零, 压缩会触发太晚.
+ESTIMATED_IMAGE_CHARS = 4800
+DEFAULT_THRESHOLD = 0.8
+DEFAULT_KEEP_RATIO = 0.4
+
+
+def _content_chars(content: str | Sequence[object]) -> int:
+    """估算一段消息内容的字符数. 文本、思考、工具调用、图片都算."""
+    if isinstance(content, str):
+        return len(content)
+    chars = 0
+    for block in content:
+        if isinstance(block, TextContent):
+            chars += len(block.text)
+        elif isinstance(block, ThinkingContent):
+            chars += len(block.thinking)
+        elif isinstance(block, ToolCall):
+            chars += len(block.name) + len(str(block.arguments))
+        elif isinstance(block, ImageContent):
+            chars += ESTIMATED_IMAGE_CHARS
+    return chars
+
+
+def _first_line(content: str | Sequence[object]) -> str:
+    if isinstance(content, str):
+        text = content
+    else:
+        pieces: list[str] = []
+        for block in content:
+            if isinstance(block, TextContent):
+                pieces.append(block.text)
+            elif isinstance(block, ThinkingContent):
+                pieces.append(block.thinking)
+        text = "".join(pieces)
+    if not text:
+        return ""
+    return text.splitlines()[0][:120]
+
+
+def _message_chars(message: Message) -> int:
+    if isinstance(message, SystemMessage):
+        chars = _content_chars(message.content)
+        for text in (message.sections or {}).values():
+            if isinstance(text, str):
+                chars += len(text)
+        for declaration in message.tools_added or []:
+            chars += len(declaration.name) + len(declaration.description)
+        return chars
+    return _content_chars(message.content)
+
+
+def estimate_tokens(messages: list[Message]) -> int:
+    return sum(max(1, _message_chars(message) // CHARS_PER_TOKEN) for message in messages)
+
+
+def tokens_before(messages: list[Message]) -> int:
+    """最近一次助手消息的真实用量. 没有则退回四字符一 token 的估算."""
+    for message in reversed(messages):
+        if isinstance(message, AssistantMessage):
+            total = message.usage.total_tokens
+            if not total:
+                total = message.usage.input + message.usage.output
+            if total:
+                return total
+    return estimate_tokens(messages)
+
+
+def should_compact(
+    messages: list[Message], context_window: int, threshold: float = DEFAULT_THRESHOLD
+) -> bool:
+    if context_window <= 0:
+        return False
+    return estimate_tokens(messages) >= int(context_window * threshold)
+
+
+def keep_start_index(messages: list[Message], keep_tokens: int) -> int:
+    """从后往前留够预算, 返回第一条被保留消息的下标."""
+    used = 0
+    for index in range(len(messages) - 1, -1, -1):
+        used += max(1, _message_chars(messages[index]) // CHARS_PER_TOKEN)
+        if used > keep_tokens:
+            return min(index + 1, len(messages))
+    return 0
+
+
+def plan_compaction(
+    message_entry_ids: list[str],
+    keep_messages: int,
+    has_summary: bool,
+) -> tuple[int, str] | None:
+    """纯函数: 决定压缩切分点.
+
+    返回 (保留的前缀条数, first_kept_entry_id); 没有可压缩前缀时返回 None.
+    边界与旧 compact 一致: keep<=0、keep>=总数、summary 占一条.
+    """
+    total = len(message_entry_ids)
+    projection_count = total + (1 if has_summary else 0)
+    if keep_messages <= 0 or keep_messages >= projection_count:
+        return None
+    summary_offset = 1 if has_summary else 0
+    keep_entries = keep_messages - summary_offset
+    if keep_entries <= 0 or keep_entries >= total:
+        return None
+    start = projection_count - keep_messages
+    first_kept = message_entry_ids[total - keep_entries]
+    return start, first_kept
+
+
+def default_summarizer(messages: list[Message]) -> str:
+    """本地摘要. 不调模型, 结果确定, 供测试与离线场景用."""
+    lines: list[str] = []
+    for message in messages:
+        if isinstance(message, UserMessage):
+            lines.append(f"用户: {_first_line(message.content)}")
+        elif isinstance(message, AssistantMessage):
+            first = _first_line(message.content)
+            calls = ", ".join(
+                block.name for block in message.content if isinstance(block, ToolCall)
+            )
+            suffix = f" 调用 {calls}" if calls else ""
+            lines.append(f"助手: {first}{suffix}")
+        elif isinstance(message, ToolResultMessage):
+            first = _first_line(message.content)
+            state = "失败" if message.is_error else "成功"
+            lines.append(f"工具 {message.tool_name} {state}: {first}")
+        else:
+            lines.append(f"系统: {_first_line(message.content)}")
+    return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class SummaryOutcome:
+    """摘要结果. text 是正文, fallback_reason 是回退原因(成功为 None)."""
+
+    text: str
+    fallback_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class Summarizer:
+    """同一个模型做摘要. 失败时退回本地摘要, 原因随返回值一起交出."""
+
+    stream: StreamFn
+    provider: str
+    model: str
+    signal: AbortHandle
+    timeout_message: str = "请把上面的对话压缩成简明摘要, 保留结论、改动与未决问题."
+
+    def __call__(self, messages: list[Message]) -> SummaryOutcome:
+        transcript = default_summarizer(messages)
+        request = StreamRequest(
+            messages=[UserMessage(content=f"{self.timeout_message}\n\n{transcript}", timestamp=0)],
+            tools=[],
+        )
+        try:
+            text = "".join(
+                chunk.text for chunk in self.stream(request) if isinstance(chunk, TextDelta)
+            )
+        except Exception as error:  # 摘要失败不能拖垮主流程
+            return SummaryOutcome(transcript, f"{type(error).__name__}: {error}")
+        stripped = text.strip()
+        if not stripped:
+            return SummaryOutcome(transcript, "empty summary")
+        return SummaryOutcome(stripped)
+
+
+def llm_summarizer(
+    stream: StreamFn,
+    *,
+    provider: str,
+    model: str,
+    signal: AbortHandle,
+    timeout_message: str = "请把上面的对话压缩成简明摘要, 保留结论、改动与未决问题.",
+) -> Callable[[list[Message]], str | SummaryOutcome]:
+    """用同一个模型做摘要. 失败时退回本地摘要, 不让压缩阻塞主流程."""
+    return Summarizer(
+        stream=stream,
+        provider=provider,
+        model=model,
+        signal=signal,
+        timeout_message=timeout_message,
+    )
+
+
+def build_summary_message(summary: str, *, timestamp: int = 0) -> UserMessage:
+    return UserMessage(content=f"(之前的对话摘要)\n{summary}", timestamp=timestamp)
+
+
+__all__ = (
+    "CHARS_PER_TOKEN",
+    "DEFAULT_KEEP_RATIO",
+    "DEFAULT_THRESHOLD",
+    "Summarizer",
+    "SummaryOutcome",
+    "build_summary_message",
+    "default_summarizer",
+    "estimate_tokens",
+    "keep_start_index",
+    "llm_summarizer",
+    "plan_compaction",
+    "should_compact",
+    "tokens_before",
+)

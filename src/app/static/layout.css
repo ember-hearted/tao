@@ -1,0 +1,103 @@
+/* 聊天区宽度: 与 layout.js 配套, 单独一层, 不混进 style.css. */
+
+/* ---------- 可拖动宽度 ---------- */
+
+@media (min-width: 901px) {
+  .thread {
+    width: min(var(--chat-w, 760px), calc(100% - 48px));
+  }
+
+  /* 760 时 72ch 几乎正好; 拉宽后正文若还停在 756px, 右侧会再空出一条.
+     宽度由用户控制, 宽屏下正文跟列同宽; 默认 760 基本不变. */
+  .msg--agent .text {
+    max-width: 100%;
+  }
+
+  .composer__inner {
+    width: min(var(--chat-w, 760px), 100%);
+  }
+
+  .welcome__inner {
+    width: min(var(--chat-w, 760px), 100%);
+  }
+}
+
+.stage {
+  position: relative;
+}
+
+.composer {
+  z-index: 2;
+}
+
+.width-handle {
+  --handle-glow: var(--scroll-thumb-hover);
+
+  position: absolute;
+  top: var(--top-h);
+  bottom: 0;
+  z-index: 1;
+  width: 10px;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.width-handle::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(
+    to bottom,
+    transparent calc(var(--handle-y, 50%) - 36px),
+    var(--handle-glow) calc(var(--handle-y, 50%) - 8px),
+    var(--handle-glow) calc(var(--handle-y, 50%) + 8px),
+    transparent calc(var(--handle-y, 50%) + 36px)
+  );
+  opacity: 0;
+  transition: opacity 150ms var(--ease);
+  content: "";
+  pointer-events: none;
+}
+
+.width-handle[data-side="left"]::after {
+  right: 4px;
+}
+
+.width-handle[data-side="right"]::after {
+  left: 4px;
+}
+
+.width-handle:hover::after,
+.width-handle:focus-visible::after,
+.width-handle[data-dragging="true"]::after {
+  opacity: 1;
+}
+
+.width-handle:focus-visible::after,
+.width-handle[data-dragging="true"]::after {
+  --handle-glow: var(--accent);
+}
+
+.width-handle:focus-visible {
+  border-radius: 4px;
+  outline-offset: -1px;
+}
+
+body.is-resizing,
+body.is-resizing * {
+  cursor: col-resize !important;
+}
+
+body.is-resizing {
+  user-select: none;
+}
+
+@media (max-width: 900px) {
+  .width-handle {
+    display: none;
+  }
+}

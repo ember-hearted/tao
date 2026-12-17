@@ -1,0 +1,80 @@
+# 检查分层(全部 local, 不依赖 GitHub):
+#   commit     秒级: ruff lint + format + 文档一致性 + 提交时文档同步 + 分支保护 + 密钥扫描
+#   commit-msg 消息格式: Conventional Commits header + body 标签完整性
+#   pre-push   全量: 类型检查 + 单测; 依赖审计需出网, 放 manual stage
+#
+# 密钥扫描需要本机安装 gitleaks; 没有时用 SKIP=gitleaks 临时跳过并记录原因.
+
+default_install_hook_types: [pre-commit, pre-push, commit-msg]
+
+repos:
+  - repo: local
+    hooks:
+      # ---- Python: ruff lint + format (commit) ----
+      - id: ruff
+        name: ruff lint
+        entry: uv --directory . run ruff check --fix
+        language: system
+        types: [python]
+        require_serial: true
+      - id: ruff-format
+        name: ruff format
+        entry: uv --directory . run ruff format
+        language: system
+        types: [python]
+        require_serial: true
+
+      # ---- 文档一致性 (commit) ----
+      # 结构、规范集合数量、文档地图与引用; 代码前进而文档没跟上会失败.
+      - id: docs-check
+        name: docs 一致性
+        entry: uv --directory . run python scripts/check_docs.py
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # ---- 代码改动必须同时更新文档 (commit) ----
+      # src/ 改动而没有 staged 文档时失败, 并给出按路径推断的目标文档.
+      - id: docs-sync
+        name: 代码改动同步文档
+        entry: uv --directory . run python scripts/check_docs_sync.py
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      # ---- 密钥扫描 (commit) ----
+      - id: gitleaks
+        name: gitleaks 密钥扫描
+        entry: gitleaks protect --verbose --redact --staged
+        language: system
+        pass_filenames: false
+
+      # ---- 提交信息: header + body (commit-msg) ----
+      - id: commit-message
+        name: commit message 格式与内容
+        entry: uv --directory . run python scripts/git/commit-message-body.py
+        language: system
+        stages: [commit-msg]
+
+      # ---- 全量检查 (pre-push) ----
+      - id: pyright
+        name: pyright 类型检查
+        entry: uv --directory . run pyright
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
+      - id: pytest
+        name: pytest 单元测试
+        entry: uv --directory . run pytest -q
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
+      - id: pip-audit
+        name: pip-audit 依赖审计 (需出网, 手动跑)
+        entry: uv --directory . run pip-audit --timeout 5
+        language: system
+        stages: [manual]
+        pass_filenames: false
+        always_run: true

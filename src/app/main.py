@@ -1,0 +1,237 @@
+"""打印模式, 行式 REPL 与 Web 外壳的命令行入口. 只做参数解析与一次运行."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import sys
+from typing import cast
+
+from agent.permissions import APPROVAL_MODES, ApprovalMode
+from ai.providers.config import ProviderError, load_providers
+
+from .print_mode import PrintOptions, run_print
+from .repl import THINKING_LEVELS, ReplOptions, run_repl
+from .web import DEFAULT_FORMAT, DEFAULT_PORT, HOST, ServeOptions, format_names, run_web
+
+DEFAULT_PROVIDER = "tai-test"
+DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
+
+
+class _ShellArgs(argparse.Namespace):
+    """print, run 与 serve 子命令的解析结果. 字段由 argparse 按 add_argument 填充."""
+
+    command: str
+    prompt: str | None
+    agent: str
+    provider: str
+    model: str
+    thinking: str | None
+    session: str | None
+    new: bool
+    continue_latest: bool
+    cwd: str
+    system: str
+    timeout: float
+    approval: ApprovalMode
+    extension: list[str]
+    skills: list[str]
+    host: str
+    port: int
+    format_name: str
+
+
+def _add_common_options(parser: argparse.ArgumentParser) -> None:
+    """print, run 与 serve 共用的模型, 工具与会话开关."""
+    parser.add_argument(
+        "--provider",
+        default=None,
+        help="供应商 id; 缺省优先默认供应商, 不在 models.json 里时用第一个可用供应商",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="模型 id; 缺省优先默认模型, 不在所选供应商里时用它的第一个模型",
+    )
+    parser.add_argument(
+        "--thinking",
+        choices=THINKING_LEVELS,
+        default=None,
+        help="思考档位; 缺省不指定, 由供应商默认值决定",
+    )
+    parser.add_argument("--cwd", default=".", help="工作目录")
+    parser.add_argument(
+        "--agent",
+        default="coding",
+        help="领域 agent: 内置名 coding, 或外部声明文件/目录路径",
+    )
+    parser.add_argument("--system", default="", help="附加的系统提示")
+    parser.add_argument("--timeout", type=float, default=60.0, help="请求超时秒数")
+    parser.add_argument(
+        "--approval",
+        choices=APPROVAL_MODES,
+        default="ask",
+        help=(
+            "写与执行的审批方式: ask 询问后执行, allow 直接执行, read-only 只给只读工具. "
+            "print 与 serve 没有确认通道, ask 等同 allow"
+        ),
+    )
+    parser.add_argument("--extension", action="append", default=[], help="扩展目录, 可重复")
+    parser.add_argument("--skills", action="append", default=[], help="技能目录, 可重复")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构造 `app print`, `app run` 与 `app serve` 的命令行解析器."""
+    parser = argparse.ArgumentParser(prog="app", description="learn 应用层")
+    commands = parser.add_subparsers(dest="command", required=True)
+    printer = commands.add_parser("print", help="一次性打印模式")
+    printer.add_argument("prompt", nargs="?", default=None, help="要发送的 prompt; 缺省读 stdin")
+    printer.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
+    _add_common_options(printer)
+    runner = commands.add_parser("run", help="行式 REPL")
+    session = runner.add_mutually_exclusive_group()
+    session.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
+    session.add_argument(
+        "--continue", dest="continue_latest", action="store_true", help="续跑最近一个会话文件"
+    )
+    session.add_argument("--new", action="store_true", help="用时间戳新建会话文件, 不删旧文件")
+    _add_common_options(runner)
+    server = commands.add_parser("serve", help="Web 外壳")
+    session = server.add_mutually_exclusive_group()
+    session.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
+    session.add_argument(
+        "--continue", dest="continue_latest", action="store_true", help="续跑最近一个会话文件"
+    )
+    session.add_argument("--new", action="store_true", help="用时间戳新建会话文件, 不删旧文件")
+    server.add_argument("--host", default=HOST, help="监听地址")
+    server.add_argument("--port", type=int, default=DEFAULT_PORT, help="监听端口; 0 为随机端口")
+    server.add_argument(
+        "--format",
+        dest="format_name",
+        choices=format_names(),
+        default=DEFAULT_FORMAT,
+        help="SSE 线协议名",
+    )
+    _add_common_options(server)
+    return parser
+
+
+def _skills_option(args: _ShellArgs) -> tuple[str, ...] | None:
+    """没给 --skills 返回 None, 让外壳按默认根发现; 给了就只按给定根加载."""
+    return tuple(args.skills) if args.skills else None
+
+
+def resolve_model_selection(provider: str | None, model: str | None) -> tuple[str, str]:
+    """把缺省的 --provider/--model 解析成 models.json 里存在的组合.
+
+    两个都显式给出时原样返回, 由 create_stream 校验, 这样测试替身与自定义
+    供应商不会被 main 提前拦住. 只缺一半时补齐那一半; 两个都缺时优先
+    DEFAULT_PROVIDER/DEFAULT_MODEL, 默认模型被改名或删除后退回该供应商的
+    第一个模型, 再退回按 id 排序的第一个有模型的供应商.
+    """
+    if provider is not None and model is not None:
+        return provider, model
+    configs = load_providers()
+    if provider is None and model is None:
+        preferred = configs.get(DEFAULT_PROVIDER)
+        if preferred is not None and preferred.models:
+            ids = [item.id for item in preferred.models]
+            return preferred.id, DEFAULT_MODEL if DEFAULT_MODEL in ids else ids[0]
+        for provider_id in sorted(configs):
+            config = configs[provider_id]
+            if config.models:
+                return config.id, config.models[0].id
+        raise ProviderError("models.json 里没有可用的模型")
+    if provider is not None:
+        config = configs.get(provider)
+        if config is None:
+            raise ProviderError(f"没有名为 {provider} 的供应商")
+        if not config.models:
+            raise ProviderError(f"{provider} 没有模型")
+        ids = [item.id for item in config.models]
+        return provider, DEFAULT_MODEL if DEFAULT_MODEL in ids else ids[0]
+    for provider_id in (DEFAULT_PROVIDER, *sorted(configs)):
+        config = configs.get(provider_id)
+        if config is not None and any(item.id == model for item in config.models):
+            return config.id, cast(str, model)
+    raise ProviderError(f"没有供应商提供模型 {model}")
+
+
+def _print_options(args: _ShellArgs) -> PrintOptions:
+    """print 子命令的参数转成一次打印输入."""
+    return PrintOptions(
+        agent=args.agent,
+        provider=args.provider,
+        model=args.model,
+        prompt=args.prompt,
+        thinking=args.thinking,
+        session_path=args.session,
+        cwd=args.cwd,
+        system=args.system,
+        approval=args.approval,
+        extensions=tuple(args.extension),
+        skills=_skills_option(args),
+        timeout=args.timeout,
+    )
+
+
+def _repl_options(args: _ShellArgs) -> ReplOptions:
+    """run 子命令的参数转成一次 REPL 输入."""
+    return ReplOptions(
+        agent=args.agent,
+        provider=args.provider,
+        model=args.model,
+        session_path=args.session,
+        continue_latest=args.continue_latest,
+        new_session=args.new,
+        thinking=args.thinking,
+        cwd=args.cwd,
+        system=args.system,
+        approval=args.approval,
+        extensions=tuple(args.extension),
+        skills=_skills_option(args),
+        timeout=args.timeout,
+    )
+
+
+def _serve_options(args: _ShellArgs) -> ServeOptions:
+    """serve 子命令的参数转成一次 Web 外壳输入."""
+    return ServeOptions(
+        agent=args.agent,
+        provider=args.provider,
+        model=args.model,
+        host=args.host,
+        port=args.port,
+        session_path=args.session,
+        continue_latest=args.continue_latest,
+        new_session=args.new,
+        thinking=args.thinking,
+        cwd=args.cwd,
+        system=args.system,
+        approval=args.approval,
+        extensions=tuple(args.extension),
+        skills=_skills_option(args),
+        timeout=args.timeout,
+        format_name=args.format_name,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """解析参数并跑 print, run 或 serve, 返回退出码."""
+    # argparse 只返回 Namespace; 字段由 add_argument 的 default 与 type 保证,
+    # 这里按子类收窄, 让后面的构造不再碰 Any.
+    args = cast(_ShellArgs, build_parser().parse_args(argv))
+    try:
+        args.provider, args.model = resolve_model_selection(args.provider, args.model)
+    except ProviderError as error:
+        sys.stderr.write(f"{error}\n")
+        return 2
+    if args.command == "run":
+        return asyncio.run(run_repl(_repl_options(args)))
+    if args.command == "serve":
+        return run_web(_serve_options(args))
+    return asyncio.run(run_print(_print_options(args)))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

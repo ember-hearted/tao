@@ -1,0 +1,509 @@
+"""行式 REPL 自检. 用脚本化 input_fn 与 FauxStream 注入, 不碰真网络.
+
+覆盖: 多轮历史, 退出命令, EOF, 空行, 工具事件走 err, 缺省新建会话与
+--continue/--session/--new 的取路, 运行失败不退出 REPL, 凭据问题退出 2,
+Ctrl+C 中止当前轮, CLI 参数装配.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import os
+import unittest
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import mock
+
+from agent.permissions import ApprovalMode
+from ai.message import AssistantMessage, TextContent, ToolCall, UserMessage
+from ai.providers.faux import FauxStep, FauxStream
+from ai.stream import StreamChunk, StreamRequest
+from app.main import DEFAULT_MODEL, DEFAULT_PROVIDER, build_parser, main
+from app.print_mode import PrintOptions
+from app.repl import ReplOptions, _new_session_path, run_repl
+from runtime.session import SessionStore
+
+
+def scripted_input(lines: list[str]) -> tuple[Callable[[str], str], list[str]]:
+    """按脚本逐行返回; 脚本用尽后抛 EOFError. 返回读取函数与收到的 prompt."""
+    pending = list(lines)
+    prompts: list[str] = []
+
+    def read(prompt: str) -> str:
+        prompts.append(prompt)
+        if not pending:
+            raise EOFError
+        return pending.pop(0)
+
+    return read, prompts
+
+
+class InterruptingStream:
+    """第一次请求就抛 KeyboardInterrupt, 模拟流中被 Ctrl+C 打断."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+        del request
+        self.calls += 1
+        raise KeyboardInterrupt
+
+
+def assistant_texts(messages: Sequence[object]) -> list[str]:
+    """从请求消息里取助手文本块, 用来断言上一轮回答进了下一轮请求."""
+    return [
+        block.text
+        for message in messages
+        if isinstance(message, AssistantMessage)
+        for block in message.content
+        if isinstance(block, TextContent)
+    ]
+
+
+class ReplTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def options(
+        self,
+        *,
+        provider: str = "faux",
+        model: str = "faux-1",
+        session_path: str | None = None,
+        continue_latest: bool = False,
+        new_session: bool = False,
+        approval: ApprovalMode = "ask",
+    ) -> ReplOptions:
+        return ReplOptions(
+            provider=provider,
+            model=model,
+            session_path=session_path,
+            continue_latest=continue_latest,
+            new_session=new_session,
+            cwd=str(self.root),
+            system="你是测试助手.",
+            approval=approval,
+        )
+
+    def session_files(self) -> list[Path]:
+        """临时目录里落下的会话文件, 按文件名排序."""
+        return sorted((self.root / ".learn" / "sessions").glob("*.jsonl"))
+
+    def execute(
+        self,
+        options: ReplOptions,
+        lines: list[str],
+        stream: FauxStream | InterruptingStream | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> tuple[int, str, str, list[str]]:
+        input_fn, prompts = scripted_input(lines)
+        out = io.StringIO()
+        err = io.StringIO()
+        code = asyncio.run(
+            run_repl(options, stream=stream, env=env, input_fn=input_fn, out=out, err=err)
+        )
+        return code, out.getvalue(), err.getvalue(), prompts
+
+    def test_second_turn_sees_the_first_turn(self) -> None:
+        stream = FauxStream([FauxStep(text="答一"), FauxStep(text="答二")])
+        code, out, err, prompts = self.execute(
+            self.options(), ["第一问", "第二问", "/quit"], stream
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "答一\n答二\n")
+        self.assertEqual(err, "")
+        self.assertEqual(prompts, ["> ", "> ", "> "])
+        self.assertEqual(len(stream.requests), 2)
+        second = stream.requests[1].messages
+        self.assertIn("第一问", [m.content for m in second if isinstance(m, UserMessage)])
+        self.assertIn("答一", assistant_texts(second))
+
+    def test_quit_commands_exit_without_running(self) -> None:
+        for command in ("/quit", "/exit", "exit"):
+            with self.subTest(command=command):
+                stream = FauxStream([FauxStep(text="不该出现")])
+                code, out, err, prompts = self.execute(self.options(), [command, "第二行"], stream)
+                self.assertEqual(code, 0)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "")
+                self.assertEqual(prompts, ["> "])
+                self.assertEqual(stream.requests, [])
+
+    def test_eof_exits_zero_without_running(self) -> None:
+        stream = FauxStream([])
+        code, out, err, prompts = self.execute(self.options(), [], stream)
+        self.assertEqual(code, 0)
+        self.assertEqual((out, err, prompts), ("", "", ["> "]))
+        self.assertEqual(stream.requests, [])
+
+    def test_blank_lines_are_ignored(self) -> None:
+        stream = FauxStream([FauxStep(text="好")])
+        code, out, _, _ = self.execute(self.options(), ["", "   ", "\t", "你好", "/quit"], stream)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "好\n")
+        self.assertEqual(len(stream.requests), 1)
+        last = stream.requests[0].messages[-1]
+        assert isinstance(last, UserMessage)
+        self.assertEqual(last.content, "你好")
+
+    def test_tool_events_go_to_err(self) -> None:
+        note = self.root / "note.txt"
+        note.write_text("第一行\n", encoding="utf-8")
+        call = ToolCall(id="call-read", name="read", arguments={"path": str(note)})
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="读完了")]
+        )
+        code, out, err, _ = self.execute(self.options(), ["读一下", "/quit"], stream)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "\n读完了\n")
+        self.assertIn("[tool] read\n", err)
+        self.assertIn("[tool] read ok\n", err)
+
+    def test_help_lists_commands_without_running(self) -> None:
+        code, out, err, prompts = self.execute(self.options(), ["/help", "/quit"], FauxStream([]))
+        self.assertEqual(code, 0)
+        self.assertIn("/quit", out)
+        self.assertIn("Ctrl+C", out)
+        self.assertEqual(err, "")
+        self.assertEqual(prompts, ["> ", "> "])
+
+    def test_default_session_gets_a_timestamped_file(self) -> None:
+        stream = FauxStream([FauxStep(text="记住了")])
+        code, _, _, _ = self.execute(self.options(), ["记住", "/quit"], stream)
+        files = self.session_files()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(files), 1)
+        self.assertRegex(files[0].name, r"^\d{8}-\d{6}(?:-\d+)?\.jsonl$")
+        store = SessionStore(files[0], cwd=str(self.root))
+        self.assertGreaterEqual(len(store.messages()), 2)
+
+    def test_consecutive_default_runs_do_not_share_a_file(self) -> None:
+        first = FauxStream([FauxStep(text="一")])
+        second = FauxStream([FauxStep(text="二")])
+        self.assertEqual(self.execute(self.options(), ["第一问", "/quit"], first)[0], 0)
+        self.assertEqual(self.execute(self.options(), ["第二问", "/quit"], second)[0], 0)
+        files = self.session_files()
+        self.assertEqual(len(files), 2)
+        self.assertNotEqual(files[0].name, files[1].name)
+        # 第二轮从空会话开始, 看不到第一轮的问题.
+        self.assertEqual(
+            [m.content for m in second.requests[0].messages if isinstance(m, UserMessage)],
+            ["第二问"],
+        )
+
+    def test_continue_resumes_the_latest_session_file(self) -> None:
+        directory = self.root / ".learn" / "sessions"
+        older = directory / "20200101-000000.jsonl"
+        newer = directory / "20200102-000000.jsonl"
+        for path, question in ((older, "旧问"), (newer, "新问")):
+            code, _, _, _ = self.execute(
+                self.options(session_path=str(path)),
+                [question, "/quit"],
+                FauxStream([FauxStep(text="答")]),
+            )
+            self.assertEqual(code, 0)
+        # 文件名时间戳新的那个文件, 即使旧文件名文件的 mtime 更晚.
+        os.utime(older, (4_000_000_000, 4_000_000_000))
+        stream = FauxStream([FauxStep(text="续答")])
+        code, _, _, _ = self.execute(self.options(continue_latest=True), ["再问", "/quit"], stream)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.session_files(), [older, newer])
+        texts = [m.content for m in stream.requests[0].messages if isinstance(m, UserMessage)]
+        self.assertEqual(texts, ["新问", "再问"])
+        old_texts = [
+            m.content
+            for m in SessionStore(older, cwd=str(self.root)).messages()
+            if isinstance(m, UserMessage)
+        ]
+        self.assertEqual(old_texts, ["旧问"])
+
+    def test_continue_accepts_the_old_live_jsonl(self) -> None:
+        live = self.root / ".learn" / "sessions" / "live.jsonl"
+        self.execute(
+            self.options(session_path=str(live)),
+            ["旧问", "/quit"],
+            FauxStream([FauxStep(text="旧答")]),
+        )
+        stream = FauxStream([FauxStep(text="续答")])
+        code, _, _, _ = self.execute(self.options(continue_latest=True), ["再问", "/quit"], stream)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.session_files(), [live])
+        texts = [m.content for m in stream.requests[0].messages if isinstance(m, UserMessage)]
+        self.assertEqual(texts, ["旧问", "再问"])
+
+    def test_continue_without_a_sessions_dir_creates_a_file(self) -> None:
+        stream = FauxStream([FauxStep(text="新会话")])
+        code, out, _, _ = self.execute(
+            self.options(continue_latest=True), ["你好", "/quit"], stream
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "新会话\n")
+        self.assertEqual(len(self.session_files()), 1)
+        self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}(?:-\d+)?\.jsonl$")
+
+    def test_continue_with_an_empty_sessions_dir_creates_a_file(self) -> None:
+        (self.root / ".learn" / "sessions").mkdir(parents=True)
+        stream = FauxStream([FauxStep(text="新会话")])
+        code, out, _, _ = self.execute(
+            self.options(continue_latest=True), ["你好", "/quit"], stream
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "新会话\n")
+        self.assertEqual(len(self.session_files()), 1)
+        self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}(?:-\d+)?\.jsonl$")
+
+    def test_explicit_session_path_wins_over_continue(self) -> None:
+        directory = self.root / ".learn" / "sessions"
+        directory.mkdir(parents=True)
+        existing = directory / "20200101-000000.jsonl"
+        existing.touch()
+        explicit = self.root / "explicit.jsonl"
+        stream = FauxStream([FauxStep(text="显式")])
+        code, _, _, _ = self.execute(
+            self.options(session_path=str(explicit), continue_latest=True),
+            ["问", "/quit"],
+            stream,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(explicit.exists())
+        self.assertEqual(existing.stat().st_size, 0)
+
+    def test_explicit_session_path_is_resumed(self) -> None:
+        path = self.root / "custom.jsonl"
+        first = FauxStream([FauxStep(text="记得")])
+        code, _, _, _ = self.execute(
+            self.options(session_path=str(path)), ["第一问", "/quit"], first
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(path.exists())
+        second = FauxStream([FauxStep(text="答二")])
+        code, _, _, _ = self.execute(
+            self.options(session_path=str(path)), ["第二问", "/quit"], second
+        )
+        self.assertEqual(code, 0)
+        messages = second.requests[0].messages
+        self.assertIn("第一问", [m.content for m in messages if isinstance(m, UserMessage)])
+
+    def test_new_session_uses_a_timestamped_file(self) -> None:
+        first = self.execute(
+            self.options(new_session=True), ["一", "/quit"], FauxStream([FauxStep(text="一")])
+        )
+        second = self.execute(
+            self.options(new_session=True), ["二", "/quit"], FauxStream([FauxStep(text="二")])
+        )
+        self.assertEqual(first[0], 0)
+        self.assertEqual(second[0], 0)
+        sessions = sorted((self.root / ".learn" / "sessions").glob("*.jsonl"))
+        self.assertEqual(len(sessions), 2)
+        self.assertNotEqual(sessions[0], sessions[1])
+        self.assertNotIn("live.jsonl", [path.name for path in sessions])
+
+    def test_new_session_path_avoids_existing_files(self) -> None:
+        directory = self.root / "sessions"
+        directory.mkdir()
+        first = Path(_new_session_path(directory, "20261210-143000"))
+        first.touch()
+        second = Path(_new_session_path(directory, "20261210-143000"))
+        self.assertEqual(first.name, "20261210-143000.jsonl")
+        self.assertEqual(second.name, "20261210-143000-1.jsonl")
+
+    def test_new_session_path_avoids_an_unwritten_current_session(self) -> None:
+        directory = self.root / "sessions"
+        directory.mkdir()
+        avoid = directory / "20261210-143000.jsonl"
+        picked = Path(_new_session_path(directory, "20261210-143000", avoid=avoid))
+        self.assertEqual(picked.name, "20261210-143000-1.jsonl")
+
+    def test_runtime_error_is_reported_without_exiting(self) -> None:
+        stream = FauxStream([])
+        code, out, err, prompts = self.execute(self.options(), ["第一问", "/quit"], stream)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "\n")
+        self.assertIn("剧本用完了", err)
+        self.assertEqual(prompts, ["> ", "> "])
+
+    def test_ctrl_c_at_prompt_continues_then_second_exits(self) -> None:
+        calls = 0
+
+        def read(prompt: str) -> str:
+            nonlocal calls
+            del prompt
+            calls += 1
+            raise KeyboardInterrupt
+
+        out = io.StringIO()
+        err = io.StringIO()
+        code = asyncio.run(
+            run_repl(self.options(), stream=FauxStream([]), input_fn=read, out=out, err=err)
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, 2)
+        self.assertIn("Ctrl+C", err.getvalue())
+
+    def test_ctrl_c_during_run_aborts_and_keeps_reading(self) -> None:
+        stream = InterruptingStream()
+        code, out, err, prompts = self.execute(
+            self.options(), ["第一问", "第二问", "/quit"], stream
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertEqual(stream.calls, 1)
+        self.assertEqual(prompts, ["> ", "> ", "> "])
+        self.assertIn("Ctrl+C", err)
+        self.assertTrue(err.endswith("已中止\n"))
+
+    def test_second_ctrl_c_during_run_exits(self) -> None:
+        calls = 0
+
+        def read(prompt: str) -> str:
+            nonlocal calls
+            del prompt
+            calls += 1
+            if calls == 1:
+                raise KeyboardInterrupt
+            return "你好"
+
+        stream = InterruptingStream()
+        out = io.StringIO()
+        err = io.StringIO()
+        code = asyncio.run(run_repl(self.options(), stream=stream, input_fn=read, out=out, err=err))
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, 2)
+        self.assertEqual(stream.calls, 1)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_missing_credentials_file_returns_two(self) -> None:
+        missing = self.root / "absent.yaml"
+        previous = os.environ.get("DSH_CREDENTIALS")
+        os.environ["DSH_CREDENTIALS"] = str(missing)
+        try:
+            code, out, err, prompts = self.execute(self.options(), ["你好"], None)
+        finally:
+            if previous is None:
+                os.environ.pop("DSH_CREDENTIALS", None)
+            else:
+                os.environ["DSH_CREDENTIALS"] = previous
+        self.assertEqual(code, 2)
+        self.assertEqual((out, prompts), ("", []))
+        self.assertIn("DSH_CREDENTIALS", err)
+
+    def test_missing_api_key_returns_two(self) -> None:
+        options = self.options(provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL)
+        code, out, err, prompts = self.execute(options, ["你好"], env={})
+        self.assertEqual(code, 2)
+        self.assertEqual((out, prompts), ("", []))
+        self.assertIn("缺少 API 密钥", err)
+
+    def test_default_stream_is_built_with_create_stream(self) -> None:
+        options = self.options(provider="ollama", model="qwen3")
+        code, out, err, _ = self.execute(options, ["/settings", "/quit"], None, env={})
+        self.assertEqual(code, 0)
+        self.assertIn("provider: ollama\nmodel: qwen3\n", out)
+        self.assertEqual(err, "")
+
+
+class CliTest(unittest.TestCase):
+    def test_run_subcommand_builds_repl_options(self) -> None:
+        captured: list[ReplOptions] = []
+
+        async def fake_repl(options: ReplOptions) -> int:
+            captured.append(options)
+            return 0
+
+        with mock.patch("app.main.run_repl", fake_repl):
+            code = main(
+                [
+                    "run",
+                    "--new",
+                    "--provider",
+                    "faux",
+                    "--model",
+                    "faux-1",
+                    "--approval",
+                    "allow",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(captured), 1)
+        options = captured[0]
+        self.assertTrue(options.new_session)
+        self.assertFalse(options.continue_latest)
+        self.assertIsNone(options.session_path)
+        self.assertEqual((options.provider, options.model), ("faux", "faux-1"))
+        self.assertEqual(options.approval, "allow")
+
+    def test_run_continue_flag_builds_continue_latest(self) -> None:
+        captured: list[ReplOptions] = []
+
+        async def fake_repl(options: ReplOptions) -> int:
+            captured.append(options)
+            return 0
+
+        with mock.patch("app.main.run_repl", fake_repl):
+            code = main(["run", "--continue", "--provider", "faux", "--model", "faux-1"])
+        self.assertEqual(code, 0)
+        options = captured[0]
+        self.assertTrue(options.continue_latest)
+        self.assertFalse(options.new_session)
+        self.assertIsNone(options.session_path)
+
+    def test_run_without_session_flags_starts_a_new_session(self) -> None:
+        captured: list[ReplOptions] = []
+
+        async def fake_repl(options: ReplOptions) -> int:
+            captured.append(options)
+            return 0
+
+        with mock.patch("app.main.run_repl", fake_repl):
+            code = main(["run", "--provider", "faux", "--model", "faux-1"])
+        self.assertEqual(code, 0)
+        options = captured[0]
+        self.assertFalse(options.continue_latest)
+        self.assertFalse(options.new_session)
+        self.assertIsNone(options.session_path)
+
+    def test_print_subcommand_keeps_print_options(self) -> None:
+        captured: list[PrintOptions] = []
+
+        async def fake_print(options: PrintOptions) -> int:
+            captured.append(options)
+            return 0
+
+        with mock.patch("app.main.run_print", fake_print):
+            code = main(["print", "你好"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].prompt, "你好")
+        self.assertEqual(captured[0].provider, DEFAULT_PROVIDER)
+        self.assertEqual(captured[0].model, DEFAULT_MODEL)
+
+    def test_run_rejects_session_with_new(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            build_parser().parse_args(["run", "--new", "--session", "x.jsonl"])
+        self.assertEqual(caught.exception.code, 2)
+
+    def test_run_rejects_session_with_new_through_main(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main(["run", "--new", "--session", "x.jsonl"])
+
+    def test_run_rejects_continue_with_other_session_flags(self) -> None:
+        for flags in (("--continue", "--new"), ("--continue", "--session", "x.jsonl")):
+            with self.subTest(flags=flags):
+                with (
+                    contextlib.redirect_stderr(io.StringIO()),
+                    self.assertRaises(SystemExit) as caught,
+                ):
+                    main(["run", *flags])
+                self.assertEqual(caught.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

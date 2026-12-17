@@ -1,0 +1,393 @@
+"""定时任务的持久存储, 规则推进与后台投递循环.
+
+服务不创建会话也不驱动模型: 调用方给一个异步投递回调, 回调拿到到期的任务,
+把提醒送进会话并返回实际使用的会话路径 (新建目标时由宿主分配). 投递成功后
+服务才推进 scheduled_at 并落盘; 投递失败保留任务, 由下一轮循环重试.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+import threading
+from collections.abc import Awaitable, Callable, Mapping
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import cast
+
+from ai.message import JsonValue
+
+from .model import (
+    ScheduledTask,
+    ScheduleError,
+    ScheduleTarget,
+    ScheduleTiming,
+    TaskStatus,
+    format_instant,
+    parse_instant,
+    utc_now,
+    validate_title,
+)
+
+# 投递回调: 把任务提醒送进某个会话, 返回该会话文件路径 (投递进已有会话时
+# 返回原路径; 新建目标由宿主分配新路径). 返回 None 表示不需要记录路径.
+type Deliver = Callable[[ScheduledTask], Awaitable[str | None]]
+
+
+def _utc(value: datetime) -> datetime:
+    """把注入的时钟结果规范成带 UTC 时区的时刻."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+class ScheduleService:
+    """一条定时任务库. 单文件 JSON 存储, 读写加进程内锁, 落盘用原子替换."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        now: Callable[[], datetime] | None = None,
+        poll_interval: float = 1.0,
+    ) -> None:
+        self.path = Path(path)
+        self._now = now or utc_now
+        self._poll_interval = max(0.01, poll_interval)
+        self._lock = threading.RLock()
+        self._tasks: dict[str, ScheduledTask] = {}
+        self.last_error: str | None = None
+        self._load()
+
+    # ---- 读 ----
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            raw: object = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise ScheduleError("invalid_store", f"读不了任务库 {self.path}: {error}") from error
+        if not isinstance(raw, dict):
+            raise ScheduleError("invalid_store", "任务库顶层必须是对象")
+        raw_tasks = cast(Mapping[str, object], raw).get("tasks", [])
+        if not isinstance(raw_tasks, list):
+            raise ScheduleError("invalid_store", "任务库的 tasks 必须是列表")
+        tasks: dict[str, ScheduledTask] = {}
+        for item in cast(list[JsonValue], raw_tasks):
+            task = ScheduledTask.from_payload(item)
+            if task.id in tasks:
+                raise ScheduleError("invalid_store", f"任务 id 重复: {task.id}")
+            tasks[task.id] = task
+        self._tasks = tasks
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, JsonValue] = {
+            "version": 1,
+            "tasks": [task.to_payload() for _, task in sorted(self._tasks.items())],
+        }
+        temp = self.path.with_name(self.path.name + ".tmp")
+        temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp, self.path)
+
+    def get(self, task_id: str) -> ScheduledTask:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                raise ScheduleError("not_found", f"没有这个定时任务: {task_id}")
+            return task
+
+    def list(self, active: bool | None = None) -> list[ScheduledTask]:
+        with self._lock:
+            tasks = list(self._tasks.values())
+        if active is not None:
+            tasks = [task for task in tasks if (task.status == "active") == active]
+        return sorted(
+            tasks,
+            key=lambda task: (0 if task.status == "active" else 1, task.scheduled_at, task.id),
+        )
+
+    def due(self, now: datetime | None = None) -> list[ScheduledTask]:
+        current = _utc(self._now() if now is None else now)
+        with self._lock:
+            tasks = [
+                task
+                for task in self._tasks.values()
+                if task.status == "active" and task.scheduled_dt <= current
+            ]
+        return sorted(tasks, key=lambda task: (task.scheduled_at, task.id))
+
+    # ---- 写 ----
+
+    def _new_id(self) -> str:
+        for _ in range(100):
+            candidate = f"sch-{secrets.token_hex(4)}"
+            if candidate not in self._tasks:
+                return candidate
+        raise ScheduleError("invalid_state", "无法生成唯一的任务 id")
+
+    def create(
+        self,
+        *,
+        title: str,
+        prompt: str,
+        timing: ScheduleTiming | JsonValue,
+        target: ScheduleTarget | JsonValue = None,
+    ) -> ScheduledTask:
+        current = _utc(self._now())
+        parsed_timing = (
+            timing if isinstance(timing, ScheduleTiming) else ScheduleTiming.from_payload(timing)
+        )
+        parsed_target = (
+            target if isinstance(target, ScheduleTarget) else ScheduleTarget.from_payload(target)
+        )
+        clean_title = validate_title(title)
+        clean_prompt = prompt.strip()
+        if not clean_prompt:
+            raise ScheduleError("invalid_input", "prompt 不能为空")
+        first = parsed_timing.first_occurrence(current)
+        stamp = format_instant(current)
+        with self._lock:
+            task = ScheduledTask(
+                id=self._new_id(),
+                title=clean_title,
+                prompt=clean_prompt,
+                timing=parsed_timing,
+                scheduled_at=format_instant(first),
+                target=parsed_target,
+                status="active",
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            self._tasks[task.id] = task
+            self._save()
+            return task
+
+    def _rebuild(
+        self,
+        task: ScheduledTask,
+        *,
+        title: str,
+        prompt: str,
+        timing: ScheduleTiming,
+        scheduled_at: str,
+        target: ScheduleTarget,
+        status: TaskStatus,
+        updated_at: str,
+        last_delivery: dict[str, JsonValue] | JsonValue = None,
+    ) -> ScheduledTask:
+        return ScheduledTask(
+            id=task.id,
+            title=title,
+            prompt=prompt,
+            timing=timing,
+            scheduled_at=scheduled_at,
+            target=target,
+            status=status,
+            created_at=task.created_at,
+            updated_at=updated_at,
+            last_delivery=cast(dict[str, JsonValue] | None, last_delivery),
+        )
+
+    def update(
+        self,
+        task_id: str,
+        *,
+        title: str | None = None,
+        prompt: str | None = None,
+        timing: ScheduleTiming | JsonValue | None = None,
+        target: ScheduleTarget | JsonValue | None = None,
+    ) -> ScheduledTask:
+        current = _utc(self._now())
+        stamp = format_instant(current)
+        with self._lock:
+            task = self.get(task_id)
+            clean_title = task.title if title is None else validate_title(title)
+            clean_prompt = task.prompt if prompt is None else prompt.strip()
+            if not clean_prompt:
+                raise ScheduleError("invalid_input", "prompt 不能为空")
+            new_timing = task.timing
+            scheduled_at = task.scheduled_at
+            if timing is not None:
+                new_timing = (
+                    timing
+                    if isinstance(timing, ScheduleTiming)
+                    else ScheduleTiming.from_payload(timing)
+                )
+                scheduled_at = format_instant(new_timing.first_occurrence(current))
+            new_target = task.target
+            if target is not None:
+                new_target = (
+                    target
+                    if isinstance(target, ScheduleTarget)
+                    else ScheduleTarget.from_payload(target)
+                )
+            updated = self._rebuild(
+                task,
+                title=clean_title,
+                prompt=clean_prompt,
+                timing=new_timing,
+                scheduled_at=scheduled_at,
+                target=new_target,
+                status=task.status,
+                updated_at=stamp,
+                last_delivery=task.last_delivery,
+            )
+            self._tasks[task_id] = updated
+            self._save()
+            return updated
+
+    def pause(self, task_id: str) -> ScheduledTask:
+        stamp = format_instant(_utc(self._now()))
+        with self._lock:
+            task = self.get(task_id)
+            if task.status == "ended":
+                raise ScheduleError("invalid_state", "已结束的任务不能暂停")
+            updated = self._rebuild(
+                task,
+                title=task.title,
+                prompt=task.prompt,
+                timing=task.timing,
+                scheduled_at=task.scheduled_at,
+                target=task.target,
+                status="paused",
+                updated_at=stamp,
+                last_delivery=task.last_delivery,
+            )
+            self._tasks[task_id] = updated
+            self._save()
+            return updated
+
+    def resume(self, task_id: str) -> ScheduledTask:
+        current = _utc(self._now())
+        stamp = format_instant(current)
+        with self._lock:
+            task = self.get(task_id)
+            if task.status == "active":
+                return task
+            scheduled_at = task.scheduled_dt
+            if scheduled_at <= current:
+                if task.timing.kind in ("after", "at"):
+                    raise ScheduleError("invalid_state", "一次性任务已过期, 请先用 update 换新时间")
+                scheduled_at = _future_occurrence(task.timing, current)
+            updated = self._rebuild(
+                task,
+                title=task.title,
+                prompt=task.prompt,
+                timing=task.timing,
+                scheduled_at=format_instant(scheduled_at),
+                target=task.target,
+                status="active",
+                updated_at=stamp,
+                last_delivery=task.last_delivery,
+            )
+            self._tasks[task_id] = updated
+            self._save()
+            return updated
+
+    def delete(self, task_id: str) -> ScheduledTask:
+        with self._lock:
+            task = self.get(task_id)
+            del self._tasks[task_id]
+            self._save()
+            return task
+
+    def complete_delivery(
+        self,
+        task_id: str,
+        *,
+        occurrence: str,
+        session_path: str | None = None,
+    ) -> ScheduledTask:
+        """投递成功: 记录回执, 推进下次发生时点, new_once 目标转成固定会话."""
+        current = _utc(self._now())
+        stamp = format_instant(current)
+        occurrence_dt = parse_instant(occurrence)
+        with self._lock:
+            task = self.get(task_id)
+            occurred, next_dt = task.timing.next_after_due(occurrence_dt, current)
+            status: TaskStatus = "active" if next_dt is not None else "ended"
+            target = task.target
+            if target.kind == "new_once" and session_path:
+                target = ScheduleTarget(kind="session", session_path=session_path, cwd=target.cwd)
+            receipt: dict[str, JsonValue] = {
+                "scheduled_at": format_instant(occurred),
+                "delivered_at": stamp,
+            }
+            if session_path is not None:
+                receipt["session_path"] = session_path
+            updated = self._rebuild(
+                task,
+                title=task.title,
+                prompt=task.prompt,
+                timing=task.timing,
+                scheduled_at=format_instant(next_dt if next_dt is not None else occurred),
+                target=target,
+                status=status,
+                updated_at=stamp,
+                last_delivery=receipt,
+            )
+            self._tasks[task_id] = updated
+            self._save()
+            return updated
+
+    # ---- 后台循环 ----
+
+    def _delay_until_due(self) -> float:
+        current = _utc(self._now())
+        with self._lock:
+            pending = [
+                task.scheduled_dt
+                for task in self._tasks.values()
+                if task.status == "active" and task.scheduled_dt > current
+            ]
+        if not pending:
+            return self._poll_interval
+        return max(0.0, min((min(pending) - current).total_seconds(), self._poll_interval))
+
+    async def process_due(self, deliver: Deliver) -> bool:
+        """处理一条到期任务; 没有到期任务返回 False."""
+        due = self.due()
+        if not due:
+            return False
+        task = due[0]
+        occurrence = task.scheduled_at
+        try:
+            session_path = await deliver(task)
+        except Exception as error:  # 宿主投递失败: 保留任务, 下一轮重试
+            self.last_error = f"{type(error).__name__}: {error}"
+            return False
+        self.last_error = None
+        self.complete_delivery(task.id, occurrence=occurrence, session_path=session_path)
+        return True
+
+    async def run_forever(self, deliver: Deliver) -> None:
+        """后台循环: 到期就投递; 投递失败时按轮询间隔重试, 不忙等."""
+        while True:
+            worked = await self.process_due(deliver)
+            if worked:
+                continue
+            delay = self._poll_interval if self.last_error is not None else self._delay_until_due()
+            await asyncio.sleep(max(0.01, delay))
+
+
+def _future_occurrence(timing: ScheduleTiming, now: datetime) -> datetime:
+    """暂停恢复: 求一个严格晚于 now 的发生时点."""
+    if timing.kind == "every":
+        assert timing.every_seconds is not None
+        return now + timedelta(seconds=timing.every_seconds)
+    if timing.kind == "cron":
+        assert timing.expression is not None
+        from .model import cron_next
+
+        nxt = cron_next(timing.expression, now)
+        if nxt is None:
+            raise ScheduleError("invalid_timing", "cron 规则没有可表示的未来发生时点")
+        return nxt
+    raise ScheduleError("invalid_state", "一次性任务已过期, 请先用 update 换新时间")
+
+
+__all__ = ("Deliver", "ScheduleService")

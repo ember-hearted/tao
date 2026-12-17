@@ -1,0 +1,313 @@
+"""grep 工具. 行为移植自 pi 的 tools/grep.ts.
+
+pi 的实现调外部 ripgrep; 这里用 Python 的 re 在文件内容上自己搜:
+- 命中行输出 `file:line: 文本`; context 行输出 `file-line- 文本`, 与 pi 从
+  rg 的 JSON 事件渲染出来的形态一致; 相邻命中窗口重叠时合并, 不插 `--` 分隔.
+- context 给命中前后各 N 行; literal 为真按普通字符串匹配; ignoreCase 忽略大小写.
+- 尊重 .gitignore(含嵌套与取反), glob 过滤复用 find 的匹配, 二进制文件跳过.
+- 超过 limit 条命中或 50KB 先到者截断, 超长行截到 500 字符, 末尾给提示.
+
+与 pi 的差异(其余见 ignore.py 与 find.py 文档):
+- 路径按 cwd 相对而不是相对搜索目录; 搜索单个文件时只给文件名(与 pi 一致).
+- 命中行文本里的路径分隔符与行分隔沿用我们的渲染, 不产生 rg 的 `--` 组间分隔线.
+- 二进制判定是"前 8KB 里有 NUL 字节", 比 rg 的启发式简单, 也不给
+  "binary file matches" 之类汇总.
+- 非法正则给 `Invalid pattern: ...`, 不是 rg 的 `regex parse error: ...`.
+- glob 里的 `!` 取反语法不支持; 单文件搜索时 glob 不参与过滤.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Literal, cast
+
+from ai.message import JsonValue
+from ai.tool import (
+    ConstrainedSampling,
+    JsonSchemaObject,
+    ToolCategory,
+    ToolContext,
+    ToolResult,
+    ToolUpdate,
+    make_result,
+)
+
+from .find import compile_search_glob, relative_display_path
+from .ignore import WalkAborted, check_abort, iter_files
+from .paths import resolve_to_cwd
+from .truncate import (
+    DEFAULT_MAX_BYTES,
+    GREP_MAX_LINE_LENGTH,
+    MAX_LINES_UNLIMITED,
+    format_size,
+    truncate_head,
+    truncate_line,
+)
+
+DEFAULT_LIMIT = 100
+_BINARY_SNIFF_BYTES = 8192
+
+
+def _error(message: str) -> ToolResult:
+    return make_result(message, is_error=True)
+
+
+def _int_arg(args: Mapping[str, JsonValue], name: str) -> int | str | None:
+    raw = args.get(name)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return f"{name} 必须是数字"
+    if isinstance(raw, float) and not math.isfinite(raw):
+        return f"{name} 必须是有限数字"
+    return math.floor(raw)
+
+
+def _split_lines(data: bytes) -> list[str]:
+    """按 \\n 切行, 去掉行尾的 \\r, 并丢掉文末换行带来的空行."""
+    text = data.decode("utf-8", "replace")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line.removesuffix("\r") for line in lines]
+
+
+class GrepTool:
+    """在文件内容里搜模式, 给带行号的可读结果."""
+
+    name = "grep"
+    label = "grep"
+    description = (
+        "按模式搜索文件内容, 命中行按 file:line: 文本 返回. 尊重 .gitignore. "
+        f"最多 {DEFAULT_LIMIT} 条命中或 {DEFAULT_MAX_BYTES // 1024}KB, 先到者截断; "
+        f"超长行截到 {GREP_MAX_LINE_LENGTH} 字符."
+    )
+    prompt_snippet: str | None = "搜索文件内容 (遵守 .gitignore)"
+    prompt_guidelines: str | None = None
+    constrained_sampling: ConstrainedSampling | None = None
+    read_only = True
+    execution_mode: Literal["sequential", "parallel"] = "parallel"
+    category: ToolCategory = "read"
+    output_schema: JsonValue = {  # noqa: RUF012
+        "type": "object",
+        "properties": {
+            "pattern": {"type": "string"},
+            "path": {"type": "string"},
+            "matches": {"type": "number"},
+            "truncated": {"type": "boolean"},
+            "duration_ms": {"type": "number"},
+        },
+        "required": [],
+    }
+    parameters = JsonSchemaObject(
+        properties={
+            "pattern": {"type": "string", "description": "搜索模式, 正则或普通字符串"},
+            "path": {"type": "string", "description": "要搜索的目录或文件, 缺省当前目录"},
+            "glob": {
+                "type": "string",
+                "description": "按 glob 只搜匹配的文件, 相对 path; 不含 / 时按名字任意深度匹配",
+            },
+            "ignoreCase": {
+                "type": "boolean",
+                "description": "忽略大小写, 缺省 false",
+            },
+            "literal": {
+                "type": "boolean",
+                "description": "把模式当普通字符串而不是正则, 缺省 false",
+            },
+            "context": {
+                "type": "number",
+                "description": "每条命中前后各显示几行, 缺省 0",
+            },
+            "limit": {
+                "type": "number",
+                "description": f"最多返回多少条命中, 缺省 {DEFAULT_LIMIT}",
+            },
+        },
+        required=("pattern",),
+    )
+
+    def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
+        if not isinstance(args, dict):
+            raise ValueError("grep 参数必须是对象")
+        return cast("dict[str, JsonValue]", args)
+
+    async def execute(
+        self,
+        tool_call_id: str,
+        params: dict[str, JsonValue],
+        context: ToolContext,
+        on_update: ToolUpdate | None = None,
+    ) -> ToolResult:
+        del tool_call_id, on_update
+        raw_pattern = params.get("pattern")
+        if not isinstance(raw_pattern, str) or not raw_pattern:
+            return _error("pattern 必须是非空字符串")
+        raw_path = params.get("path")
+        if raw_path is not None and not isinstance(raw_path, str):
+            return _error("path 必须是字符串")
+        raw_glob = params.get("glob")
+        if raw_glob is not None and not isinstance(raw_glob, str):
+            return _error("glob 必须是字符串")
+        for name in ("ignoreCase", "literal"):
+            flag = params.get(name)
+            if flag is not None and not isinstance(flag, bool):
+                return _error(f"{name} 必须是布尔值")
+        ignore_case = params.get("ignoreCase") is True
+        literal = params.get("literal") is True
+        raw_context = _int_arg(params, "context")
+        if isinstance(raw_context, str):
+            return _error(raw_context)
+        effective_context = max(0, raw_context or 0)
+        raw_limit = _int_arg(params, "limit")
+        if isinstance(raw_limit, str):
+            return _error(raw_limit)
+        effective_limit = max(1, DEFAULT_LIMIT if raw_limit is None else raw_limit)
+        text = raw_path if isinstance(raw_path, str) else ""
+        search_path = resolve_to_cwd(text or ".", context.cwd)
+        signal = context.signal
+        if getattr(signal, "aborted", False):
+            return _error("Operation aborted")
+
+        started = time.monotonic()
+        if not os.path.exists(search_path):
+            return _error(f"Path not found: {search_path}")
+        is_directory = os.path.isdir(search_path)
+        if not is_directory and not os.path.isfile(search_path):
+            return _error(f"Not a file or directory: {search_path}")
+
+        expression = re.escape(raw_pattern) if literal else raw_pattern
+        try:
+            compiled = re.compile(expression, re.IGNORECASE if ignore_case else 0)
+        except re.error as error:
+            return _error(f"Invalid pattern: {error}")
+        glob_text = raw_glob if isinstance(raw_glob, str) else ""
+        if glob_text:
+            try:
+                matcher = compile_search_glob(glob_text, ignore_case=ignore_case)
+            except re.error as error:
+                return _error(f"Invalid pattern: {error}")
+        else:
+            matcher = None
+
+        output_lines: list[str] = []
+        emitted_matches = 0
+        match_limit_reached = False
+        lines_truncated = False
+        # 已经到 limit 但还差一条命中来证明结果被截断时, 只找那一条.
+        proof_only = False
+        try:
+            files = iter_files(search_path, signal=signal) if is_directory else iter((search_path,))
+            for absolute in files:
+                check_abort(signal)
+                if matcher is not None and is_directory:
+                    relative = relative_display_path(absolute, search_path)
+                    if matcher.match(relative) is None:
+                        continue
+                shown = (
+                    relative_display_path(absolute, context.cwd)
+                    if is_directory
+                    else os.path.basename(absolute)
+                )
+                try:
+                    data = Path(absolute).read_bytes()
+                except OSError:
+                    # 读不了的文件静默跳过, 与 rg 一致.
+                    continue
+                if b"\x00" in data[:_BINARY_SNIFF_BYTES]:
+                    continue
+                file_lines = _split_lines(data)
+                if proof_only:
+                    if any(compiled.search(line) is not None for line in file_lines):
+                        match_limit_reached = True
+                        break
+                    continue
+                matches = [
+                    index
+                    for index, line in enumerate(file_lines)
+                    if compiled.search(line) is not None
+                ]
+                included = matches[: effective_limit - emitted_matches]
+                if len(matches) > len(included):
+                    match_limit_reached = True
+                marks: dict[int, bool] = dict.fromkeys(included, True)
+                if effective_context > 0:
+                    for index in included:
+                        low = max(0, index - effective_context)
+                        high = min(len(file_lines) - 1, index + effective_context)
+                        for line_index in range(low, high + 1):
+                            marks.setdefault(line_index, False)
+                for line_index in sorted(marks):
+                    line_text, was_truncated = truncate_line(file_lines[line_index])
+                    lines_truncated = lines_truncated or was_truncated
+                    if marks[line_index]:
+                        output_lines.append(f"{shown}:{line_index + 1}: {line_text}")
+                    else:
+                        output_lines.append(f"{shown}-{line_index + 1}- {line_text}")
+                emitted_matches += len(included)
+                if emitted_matches >= effective_limit:
+                    if match_limit_reached:
+                        break
+                    # 本文件恰好用完 limit: 后面的文件只用来证明是否还有更多命中.
+                    proof_only = True
+        except WalkAborted:
+            return _error("Operation aborted")
+
+        duration_ms = int((time.monotonic() - started) * 1000)
+        structured: JsonValue = {
+            "pattern": raw_pattern,
+            "path": search_path,
+            "matches": emitted_matches,
+            "truncated": False,
+            "duration_ms": duration_ms,
+        }
+        if emitted_matches == 0:
+            return make_result(
+                "No matches found",
+                structured_content=structured,
+                duration_ms=duration_ms,
+            )
+
+        # 命中条数已经由 limit 卡住, 这里只剩字节上限.
+        truncation = truncate_head("\n".join(output_lines), max_lines=MAX_LINES_UNLIMITED)
+        output = truncation.content
+        details: dict[str, JsonValue] = {}
+        notices: list[str] = []
+        if match_limit_reached:
+            notices.append(
+                f"{effective_limit} matches limit reached. "
+                f"Use limit={effective_limit * 2} for more, or refine pattern"
+            )
+            details["matchLimitReached"] = effective_limit
+        if truncation.truncated:
+            notices.append(f"{format_size(DEFAULT_MAX_BYTES)} limit reached")
+            details["truncation"] = truncation.as_details()
+        if lines_truncated:
+            notices.append(
+                f"Some lines truncated to {GREP_MAX_LINE_LENGTH} chars. "
+                "Use read tool to see full lines"
+            )
+            details["linesTruncated"] = True
+        if notices:
+            output += f"\n\n[{'. '.join(notices)}]"
+
+        return make_result(
+            output,
+            details=details or None,
+            structured_content={
+                "pattern": raw_pattern,
+                "path": search_path,
+                "matches": emitted_matches,
+                "truncated": truncation.truncated,
+                "duration_ms": duration_ms,
+            },
+            duration_ms=duration_ms,
+        )
+
+
+__all__ = ("DEFAULT_LIMIT", "GrepTool")

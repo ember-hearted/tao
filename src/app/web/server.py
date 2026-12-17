@@ -1,0 +1,413 @@
+"""Web 外壳的 HTTP 层: 解析请求, 按路径分派, 写 JSON 响应与静态文件.
+
+路由只认识端点与参数, 业务在 WebApp (handlers), SSE 流在 sse 模块, 线协议在
+formats 模块. 本模块不碰 Runtime, 也不直接写 SSE 帧.
+
+run_web 是 serve 子命令的装配入口: 取凭据与流, 建 Runtime 与 WebApp, 起服务并
+阻塞到 Ctrl+C. __main__ 的行为与拆分前一致 (`python -m app.main serve`).
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import contextlib
+import json
+import os
+import sys
+from collections.abc import Mapping
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import TextIO, cast
+from urllib.parse import parse_qs, urlsplit
+
+from ai.message import ImageContent, JsonValue
+from ai.providers.config import ProviderError
+from ai.stream import StreamFn
+from coding.tools.read import MAX_IMAGE_BYTES
+from runtime.runtime import Runtime
+
+from ..agents import resolve_agent_skills, resolve_profile
+from ..credentials import credentials_env
+from ..host import AgentHost
+from ..repl import StreamFactory, _build_runtime, _create_stream_factory, _session_path
+from .handlers import HOST, ServeOptions, SessionSwitch, WebApp, WebRequestError
+from .sse import dispatch
+
+# 一场消息最多四张图, 单张原始字节与 read 工具同一个上限.
+# 请求体上限按四张 5MB 图 base64 后约 28MB 再留余量.
+MAX_IMAGES = 4
+MAX_REQUEST_BYTES = 32 << 20
+_ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+_JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+_STATIC_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+}
+
+
+class WebServer(ThreadingHTTPServer):
+    """绑定一个端口, 每个请求一个线程. SSE 与 POST 因此可以同时在线."""
+
+    daemon_threads = True
+    # Windows 的 SO_REUSEADDR 允许第二个进程绑同一端口, 两个服务静默抢连接;
+    # 那里关掉它, 重复 serve 直接报 WinError 10048, 用户能看见.
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(self, app: WebApp, *, host: str = HOST, port: int = 0) -> None:
+        self.app = app
+        self._closed = False
+        super().__init__((host, port), WebRequestHandler)
+
+    @property
+    def port(self) -> int:
+        return cast(tuple[str, int], self.server_address)[1]
+
+    @property
+    def url(self) -> str:
+        host, port = cast(tuple[str, int], self.server_address)
+        return f"http://{host}:{port}"
+
+    def server_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            super().server_close()
+        finally:
+            self.app.close()
+
+
+def _first(values: Mapping[str, list[str]], key: str) -> str | None:
+    found = values.get(key)
+    return found[0] if found else None
+
+
+def _static_type(path: Path) -> str:
+    return _STATIC_TYPES.get(path.suffix.lower(), "application/octet-stream")
+
+
+class WebRequestHandler(BaseHTTPRequestHandler):
+    """一个 HTTP 请求. 只做参数解析, 业务都交给 WebApp."""
+
+    protocol_version = "HTTP/1.1"
+    server_version = "learn-web/1"
+
+    @property
+    def app(self) -> WebApp:
+        return cast(WebServer, self.server).app
+
+    def log_message(self, format: str, *args: object) -> None:
+        del format, args
+
+    def do_GET(self) -> None:
+        parsed = urlsplit(self.path)
+        try:
+            if parsed.path.startswith("/api/"):
+                # 保留空值: ?path= 要按"给了空路径"报 400, 不能当成没给.
+                self._get_api(parsed.path, parse_qs(parsed.query, keep_blank_values=True))
+            else:
+                self._serve_static(parsed.path)
+        except WebRequestError as error:
+            self._send_json(error.status, {"error": str(error)})
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as error:  # 兜底: 单个请求出错不拖垮服务
+            self._send_json(500, {"error": str(error)})
+
+    def do_POST(self) -> None:
+        parsed = urlsplit(self.path)
+        status = 200
+        result: dict[str, JsonValue]
+        try:
+            payload = self._read_json()
+            result = self._post_api(parsed.path, payload)
+        except WebRequestError as error:
+            status = error.status
+            result = {"error": str(error)}
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as error:  # 兜底: 单个请求出错不拖垮服务
+            status = 500
+            result = {"error": str(error)}
+        self._send_json(status, result)
+
+    # ---- GET ----
+
+    def _get_api(self, path: str, query: dict[str, list[str]]) -> None:
+        if path == "/api/sessions":
+            self._send_json(200, self.app.sessions())
+            return
+        if path == "/api/history":
+            self._send_json(200, self.app.history(_first(query, "path")))
+            return
+        if path == "/api/commands":
+            commands: list[JsonValue] = [entry.to_dict() for entry in self.app.commands()]
+            self._send_json(200, {"commands": commands})
+            return
+        if path == "/api/models":
+            self._send_json(200, self.app.models())
+            return
+        if path == "/api/overview":
+            self._send_json(200, self.app.overview())
+            return
+        if path == "/api/events":
+            self._stream_events(query)
+            return
+        raise WebRequestError(404, f"没有这个接口: {path}")
+
+    def _stream_events(self, query: dict[str, list[str]]) -> None:
+        """选线协议与起点后交给 SSE 接线; 帧写入不在路由层."""
+        try:
+            wire_format = self.app.wire_format(_first(query, "format"))
+        except ValueError as error:
+            raise WebRequestError(400, str(error)) from error
+        dispatch(self, self.app, wire_format, self._since(query))
+
+    def _since(self, query: dict[str, list[str]]) -> int:
+        raw = _first(query, "since")
+        if raw is None:
+            raw = self.headers.get("Last-Event-ID")
+        if raw is None or raw == "":
+            return 0
+        try:
+            value = int(raw)
+        except ValueError as error:
+            raise WebRequestError(400, "since 必须是非负整数") from error
+        if value < 0:
+            raise WebRequestError(400, "since 必须是非负整数")
+        return value
+
+    # ---- POST ----
+
+    def _post_api(self, path: str, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if path == "/api/sessions/open":
+            return self.app.open_session(payload)
+        if path == "/api/sessions/new":
+            return self.app.new_session()
+        if path == "/api/sessions/rename":
+            return self.app.rename_session(payload)
+        if path == "/api/sessions/delete":
+            return self.app.delete_session(payload)
+        if path == "/api/chat":
+            text, images = self._chat_request(payload)
+            # 无图时保持旧调用形状, 路由测试的替身只认 WebApp 的公开面.
+            if images:
+                return self.app.chat(text, images)
+            return self.app.chat(text)
+        if path == "/api/steer":
+            return self.app.steer(self._require_text(payload))
+        if path == "/api/abort":
+            return self.app.abort()
+        if path == "/api/settings":
+            return self.app.update_settings(payload)
+        if path == "/api/models":
+            return self.app.update_models(payload)
+        if path == "/api/tasks/close":
+            return self.app.close_tasks()
+        raise WebRequestError(404, f"没有这个接口: {path}")
+
+    def _require_text(self, payload: dict[str, JsonValue]) -> str:
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise WebRequestError(400, "text 必须是非空字符串")
+        return text
+
+    def _chat_request(self, payload: dict[str, JsonValue]) -> tuple[str, tuple[ImageContent, ...]]:
+        """解析 /api/chat 的文本与可选图片. 只有图没有文字也允许."""
+        images = self._require_images(payload)
+        text = payload.get("text")
+        if not isinstance(text, str):
+            raise WebRequestError(400, "text 必须是字符串")
+        if not text.strip() and not images:
+            raise WebRequestError(400, "text 必须是非空字符串")
+        return text, images
+
+    def _require_images(self, payload: dict[str, JsonValue]) -> tuple[ImageContent, ...]:
+        """校验 images 字段: 数量, MIME, base64 与解码后大小都在边界拦下."""
+        raw = payload.get("images")
+        if raw is None:
+            return ()
+        if not isinstance(raw, list):
+            raise WebRequestError(400, "images 必须是数组")
+        if len(raw) > MAX_IMAGES:
+            raise WebRequestError(400, f"一次最多 {MAX_IMAGES} 张图片")
+        blocks: list[ImageContent] = []
+        for index, item in enumerate(cast("list[JsonValue]", raw)):
+            if not isinstance(item, dict):
+                raise WebRequestError(400, f"images[{index}] 必须是对象")
+            mime = item.get("mime_type")
+            data = item.get("data")
+            if not isinstance(mime, str) or mime not in _ALLOWED_IMAGE_MIMES:
+                raise WebRequestError(400, f"images[{index}] 的 mime_type 不支持: {mime!r}")
+            if not isinstance(data, str) or not data:
+                raise WebRequestError(400, f"images[{index}].data 必须是非空 base64 字符串")
+            try:
+                decoded = base64.b64decode(data, validate=True)
+            except (binascii.Error, ValueError) as error:
+                raise WebRequestError(400, f"images[{index}].data 不是合法 base64") from error
+            if len(decoded) > MAX_IMAGE_BYTES:
+                raise WebRequestError(
+                    400,
+                    f"images[{index}] 超过 {MAX_IMAGE_BYTES // (1024 * 1024)}MB 上限",
+                )
+            blocks.append(ImageContent(data=data, mime_type=mime))
+        return tuple(blocks)
+
+    def _read_json(self) -> dict[str, JsonValue]:
+        raw_length = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_length)
+        except ValueError as error:
+            raise WebRequestError(400, "Content-Length 不是整数") from error
+        if length < 0 or length > MAX_REQUEST_BYTES:
+            raise WebRequestError(413, "请求体太大")
+        raw = self.rfile.read(length)
+        if not raw:
+            return {}
+        try:
+            decoded: object = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise WebRequestError(400, f"请求体不是合法 JSON: {error}") from error
+        if not isinstance(decoded, dict):
+            raise WebRequestError(400, "请求体必须是 JSON 对象")
+        return cast("dict[str, JsonValue]", decoded)
+
+    # ---- 静态文件 ----
+
+    def _serve_static(self, path: str) -> None:
+        relative = path.lstrip("/") or "index.html"
+        root = self.app.static_dir.resolve()
+        candidate = (root / relative).resolve()
+        if not candidate.is_relative_to(root) or not candidate.is_file():
+            raise WebRequestError(404, f"没有这个文件: {path}")
+        content = candidate.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", _static_type(candidate))
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(content)
+
+    # ---- 写响应 ----
+
+    def _send_json(self, status: int, payload: dict[str, JsonValue]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", _JSON_CONTENT_TYPE)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def run_web(
+    options: ServeOptions,
+    *,
+    stream: StreamFn | None = None,
+    env: Mapping[str, str] | None = None,
+    out: TextIO = sys.stdout,
+    err: TextIO = sys.stderr,
+) -> int:
+    """起一个 Web 外壳并阻塞到 Ctrl+C. 返回 0; 参数或凭据问题 2, 端口起不来 1."""
+    factory: StreamFactory | None = None
+    if stream is None:
+        if env is None:
+            try:
+                env = credentials_env()
+            except SystemExit as error:
+                err.write(f"{error}\n")
+                err.flush()
+                return 2
+        factory = _create_stream_factory(env, options.timeout)
+        try:
+            stream = factory(options.provider, options.model)
+        except ProviderError as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return 2
+    settings = options.repl_options()
+    profile = resolve_profile(settings.agent, options.cwd)
+    skills = resolve_agent_skills(profile, settings.skills, cwd=options.cwd)
+    host = AgentHost(
+        profile=profile,
+        provider=settings.provider,
+        model=settings.model,
+        cwd=settings.cwd,
+        system=settings.system,
+        approval=settings.approval,
+        extensions=settings.extensions,
+        skills=skills,
+        thinking=settings.thinking,
+        stream_factory=factory,
+    )
+    # 会话落点只取一次: --continue 取最近文件与新建时间戳都要稳定, 不能前后各算一次.
+    session_path = _session_path(settings)
+    settings = replace(settings, session_path=session_path)
+    runtime = _build_runtime(
+        settings,
+        stream,
+        stream_factory=factory,
+        schedule=host.schedule,
+        im=host.im,
+        profile=profile,
+        resolved_skills=skills,
+    )
+    fallback_stream = stream
+
+    def build_session(target: SessionSwitch) -> Runtime:
+        """按切换请求重建 Runtime; 保留工具开关, 扩展目录与系统提示."""
+        switched = replace(
+            settings,
+            provider=target.provider,
+            model=target.model,
+            thinking=target.thinking,
+            skills=target.skills,
+            session_path=target.path,
+        )
+        new_stream = fallback_stream if factory is None else factory(target.provider, target.model)
+        return _build_runtime(
+            switched,
+            new_stream,
+            stream_factory=factory,
+            schedule=host.schedule,
+            im=host.im,
+            profile=profile,
+        )
+
+    app = WebApp(
+        runtime,
+        provider=options.provider,
+        model=options.model,
+        stream_factory=factory,
+        format_name=options.format_name,
+        cwd=options.cwd,
+        session_path=session_path,
+        session_builder=build_session,
+        services=host if factory is not None and host.can_start else None,
+    )
+    try:
+        server = WebServer(app, host=options.host, port=options.port)
+    except OSError as error:
+        app.close()
+        err.write(f"起不了 Web 服务: {error}\n")
+        err.flush()
+        return 1
+    with server:
+        out.write(f"{server.url}\n")
+        out.flush()
+        with contextlib.suppress(KeyboardInterrupt):
+            server.serve_forever()
+    return 0
+
+
+__all__ = (
+    "MAX_REQUEST_BYTES",
+    "WebRequestHandler",
+    "WebServer",
+    "run_web",
+)

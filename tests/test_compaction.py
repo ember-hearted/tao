@@ -1,0 +1,405 @@
+"""A7 上下文压缩自检.
+
+覆盖: token 估算与阈值、保留预算的切分、本地摘要、会话折叠投影、
+会话里的压缩条目、Agent 自动压缩(内存与会话两条路径)、摘要失败退回本地、
+压缩检查点里的 system_message 与跨层回放.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import unittest
+from collections.abc import AsyncIterator, Callable, Iterator
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import cast
+
+from ai.event import AgentEvent
+from ai.message import (
+    AssistantMessage,
+    ImageContent,
+    Message,
+    SystemMessage,
+    TextContent,
+    ToolCall,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
+from ai.providers.faux import FauxStep, FauxStream
+from ai.stream import StreamChunk, StreamRequest
+from runtime.compaction import (
+    CHARS_PER_TOKEN,
+    ESTIMATED_IMAGE_CHARS,
+    SummaryOutcome,
+    default_summarizer,
+    estimate_tokens,
+    keep_start_index,
+    llm_summarizer,
+    plan_compaction,
+    should_compact,
+)
+from runtime.entry import CompactionEntry
+from runtime.projection import SurfaceEntry
+from runtime.runtime import Runtime as Agent
+from runtime.runtime import _memory_compaction_span
+from runtime.session import SessionStore
+
+
+def fixed_clock(start: int = 1_000) -> Callable[[], int]:
+    counter = itertools.count(start)
+    return lambda: next(counter)
+
+
+def long_assistant(text: str, chars: int = 200) -> AssistantMessage:
+    return AssistantMessage(
+        content=[TextContent(text=text + "x" * chars)],
+        provider="faux",
+        model="faux-1",
+        usage=Usage(input=0, output=0),
+        stop_reason="stop",
+        timestamp=1,
+    )
+
+
+class _Signal:
+    aborted = False
+
+    def add_listener(self, listener: Callable[[], None]) -> None:
+        del listener
+
+
+def _broken_stream(request: StreamRequest) -> Iterator[StreamChunk]:
+    del request
+    raise RuntimeError("摘要器坏了")
+    yield  # pragma: no cover
+
+
+async def collect(events: AsyncIterator[AgentEvent]) -> list[AgentEvent]:
+    return [event async for event in events]
+
+
+class TokenTest(unittest.TestCase):
+    def test_estimate_tokens(self) -> None:
+        messages: list[Message] = [
+            UserMessage(content="a" * 40, timestamp=1),
+            long_assistant("b", chars=40),
+        ]
+        self.assertEqual(estimate_tokens(messages), 20)
+
+    def test_estimate_counts_images(self) -> None:
+        image = UserMessage(content=[ImageContent(data="QUJD", mime_type="image/png")], timestamp=1)
+        self.assertEqual(estimate_tokens([image]), ESTIMATED_IMAGE_CHARS // CHARS_PER_TOKEN)
+        with_text = UserMessage(
+            content=[
+                TextContent(text="a" * 40),
+                ImageContent(data="QUJD", mime_type="image/png"),
+            ],
+            timestamp=2,
+        )
+        self.assertEqual(
+            estimate_tokens([with_text]),
+            (40 + ESTIMATED_IMAGE_CHARS) // CHARS_PER_TOKEN,
+        )
+
+    def test_should_compact(self) -> None:
+        messages: list[Message] = [UserMessage(content="a" * 400, timestamp=1)]
+        self.assertEqual(estimate_tokens(messages), 100)
+        self.assertFalse(should_compact(messages, 1000))
+        self.assertTrue(should_compact(messages, 120))
+        self.assertFalse(should_compact(messages, 130))
+        self.assertTrue(should_compact(messages, 250, threshold=0.4))
+        self.assertFalse(should_compact([], 0))
+
+    def test_keep_start_index(self) -> None:
+        messages: list[Message] = [
+            UserMessage(content="a" * 40, timestamp=1),
+            UserMessage(content="b" * 40, timestamp=2),
+            UserMessage(content="c" * 40, timestamp=3),
+        ]
+        self.assertEqual(keep_start_index(messages, 10), 2)
+        self.assertEqual(keep_start_index(messages, 100), 0)
+
+    def test_default_summarizer(self) -> None:
+        text = default_summarizer(
+            [UserMessage(content="你好", timestamp=1), long_assistant("我来了", chars=0)]
+        )
+        self.assertIn("用户: 你好", text)
+        self.assertIn("助手: 我来了", text)
+
+
+class SessionCompactionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.path = self.root / "s.jsonl"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def store(self) -> SessionStore:
+        return SessionStore(self.path, cwd=str(self.root))
+
+    def test_projection_uses_summary_and_first_kept(self) -> None:
+        store = self.store()
+        entries = [
+            store.append_message(UserMessage(content=f"m{index}", timestamp=index))
+            for index in range(1, 5)
+        ]
+        store.append_compaction(
+            summary="前面聊了 m1 m2",
+            first_kept_entry_id=entries[2].id,
+            tokens_before=120,
+        )
+        messages = store.messages()
+        self.assertEqual(len(messages), 3)
+        self.assertEqual(messages[0].content, "(之前的对话摘要)\n前面聊了 m1 m2")
+        self.assertEqual([messages[1].content, messages[2].content], ["m3", "m4"])
+
+    def test_plan_compaction_boundaries(self) -> None:
+        ids = ["m1", "m2", "m3", "m4"]
+        self.assertIsNone(plan_compaction([], 0, False))
+        self.assertIsNone(plan_compaction(ids, 0, False))
+        self.assertIsNone(plan_compaction(ids, 4, False))
+        self.assertEqual(plan_compaction(ids, 2, False), (2, "m3"))
+        self.assertEqual(plan_compaction(ids, 2, True), (3, "m4"))
+        self.assertIsNone(plan_compaction(ids, 1, True))
+
+    def test_runtime_snapshot_uses_compacted_projection(self) -> None:
+        session = self.store()
+        entries = [
+            session.append_message(UserMessage(content=f"原文{index}", timestamp=index))
+            for index in range(1, 5)
+        ]
+        session.append_compaction(
+            summary="前两条摘要",
+            first_kept_entry_id=entries[2].id,
+            tokens_before=10,
+        )
+        stream = FauxStream([FauxStep(text="答")])
+        agent = Agent(
+            stream=stream,
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            now_ms=fixed_clock(),
+            session=session,
+        )
+        asyncio.run(collect(agent.run("新问题")))
+
+        request = stream.requests[0]
+        contents = [
+            message.content
+            for message in request.messages
+            if isinstance(message, UserMessage) and isinstance(message.content, str)
+        ]
+        joined = "\n".join(contents)
+        self.assertIn("(之前的对话摘要)\n前两条摘要", joined)
+        self.assertIn("原文3", joined)
+        self.assertNotIn("原文1", joined)
+        self.assertNotIn("原文2", joined)
+
+
+class AgentCompactionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def build(
+        self,
+        session: SessionStore | None = None,
+        summarize: Callable[[list[Message]], str | SummaryOutcome] | None = None,
+    ) -> Agent:
+        return Agent(
+            stream=FauxStream(
+                [
+                    FauxStep(text="a" * 200),
+                    FauxStep(text="b" * 200),
+                    FauxStep(text="c" * 200),
+                ]
+            ),
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            now_ms=fixed_clock(),
+            session=session,
+            context_window=120,
+            keep_ratio=0.4,
+            summarize=summarize or (lambda prefix: f"压缩了{len(prefix)}条"),
+        )
+
+    def test_in_memory_compaction(self) -> None:
+        agent = self.build()
+        for index in range(1, 4):
+            asyncio.run(collect(agent.run(f"问题{index}")))
+        head = agent.messages[0]
+        self.assertIsInstance(head, UserMessage)
+        if isinstance(head, UserMessage):
+            self.assertIsInstance(head.content, str)
+            content = cast(str, head.content)
+            self.assertTrue(content.startswith("(之前的对话摘要)"))
+            self.assertIn("压缩了", content)
+
+    def test_session_compaction_has_system_message_checkpoint(self) -> None:
+        session = SessionStore(self.root / "s.jsonl", cwd=str(self.root))
+        agent = self.build(session)
+        for index in range(1, 4):
+            asyncio.run(collect(agent.run(f"问题{index}")))
+        compactions = [entry for entry in session.entries() if isinstance(entry, CompactionEntry)]
+        self.assertTrue(compactions)
+        checkpoint = compactions[-1].system_message
+        self.assertIsNotNone(checkpoint)
+        assert checkpoint is not None
+        self.assertIn("preamble", checkpoint.sections or {})
+        self.assertIsNone(compactions[-1].details)
+
+        reopened = SessionStore(self.root / "s.jsonl", cwd=str(self.root))
+        self.assertIsNotNone(reopened.messages()[0])
+        self.assertIsInstance(reopened.messages()[0], type(checkpoint))
+
+    def test_compaction_failure_details_persisted(self) -> None:
+        session = SessionStore(self.root / "s.jsonl", cwd=str(self.root))
+        summarizer = llm_summarizer(
+            _broken_stream, provider="faux", model="faux-1", signal=_Signal()
+        )
+        agent = self.build(session, summarize=summarizer)
+        for index in range(1, 4):
+            asyncio.run(collect(agent.run(f"问题{index}")))
+
+        compactions = [entry for entry in session.entries() if isinstance(entry, CompactionEntry)]
+        self.assertTrue(compactions)
+        details = cast(dict[str, str], compactions[-1].details)
+        self.assertIn("fallback", details)
+        self.assertEqual(details["fallback"], "RuntimeError: 摘要器坏了")
+        self.assertIn("摘要器坏了", details["fallback"])
+
+        reopened = SessionStore(self.root / "s.jsonl", cwd=str(self.root))
+        replayed = [entry for entry in reopened.entries() if isinstance(entry, CompactionEntry)]
+        self.assertTrue(replayed)
+        replayed_details = cast(dict[str, str], replayed[-1].details)
+        self.assertEqual(replayed_details["fallback"], "RuntimeError: 摘要器坏了")
+
+    def test_compaction_success_has_no_details(self) -> None:
+        session = SessionStore(self.root / "s.jsonl", cwd=str(self.root))
+        agent = self.build(session)
+        for index in range(1, 4):
+            asyncio.run(collect(agent.run(f"问题{index}")))
+
+        compactions = [entry for entry in session.entries() if isinstance(entry, CompactionEntry)]
+        self.assertTrue(compactions)
+        self.assertIsNone(compactions[-1].details)
+
+        reopened = SessionStore(self.root / "s.jsonl", cwd=str(self.root))
+        replayed = [entry for entry in reopened.entries() if isinstance(entry, CompactionEntry)]
+        self.assertTrue(replayed)
+        self.assertIsNone(replayed[-1].details)
+
+    def test_agent_passes_temperature_and_max_tokens(self) -> None:
+        stream = FauxStream([FauxStep(text="ok")])
+        agent = Agent(
+            stream=stream,
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            now_ms=fixed_clock(),
+            temperature=0.5,
+            max_tokens=123,
+        )
+        asyncio.run(collect(agent.run("问")))
+        self.assertEqual(stream.requests[0].temperature, 0.5)
+        self.assertEqual(stream.requests[0].max_tokens, 123)
+
+    def test_llm_summarizer_falls_back(self) -> None:
+        def broken(request: StreamRequest) -> Iterator[StreamChunk]:
+            del request
+            raise RuntimeError("上游挂了")
+            yield  # pragma: no cover
+
+        class Signal:
+            aborted = False
+
+            def add_listener(self, listener: Callable[[], None]) -> None:
+                del listener
+
+        summarize = llm_summarizer(broken, provider="p", model="m", signal=Signal())
+        outcome = summarize([UserMessage(content="原话", timestamp=1)])
+        text = outcome if isinstance(outcome, str) else outcome.text
+        self.assertIn("用户: 原话", text)
+
+
+class MemoryCompactionSpanTest(unittest.TestCase):
+    """内存压缩的 seq 区间: 头部占位、系统消息与工具配对边界."""
+
+    @staticmethod
+    def entry(seq: int, message: Message) -> SurfaceEntry:
+        return SurfaceEntry(start_seq=seq, end_seq=seq, message=message)
+
+    @staticmethod
+    def call(call_id: str) -> AssistantMessage:
+        return AssistantMessage(
+            content=[ToolCall(id=call_id, name="tool", arguments={})],
+            provider="faux",
+            model="faux-1",
+            usage=Usage(),
+            stop_reason="toolUse",
+            timestamp=1,
+        )
+
+    @staticmethod
+    def result(call_id: str) -> ToolResultMessage:
+        return ToolResultMessage(
+            tool_call_id=call_id,
+            tool_name="tool",
+            content=[],
+            is_error=False,
+            timestamp=1,
+        )
+
+    def test_span_covers_full_message_prefix(self) -> None:
+        entries = [
+            self.entry(1, UserMessage(content="u1", timestamp=1)),
+            self.entry(2, UserMessage(content="u2", timestamp=2)),
+            self.entry(3, UserMessage(content="u3", timestamp=3)),
+        ]
+        self.assertEqual(_memory_compaction_span(entries, 2), (1, 2))
+
+    def test_span_absorbs_system_head_on_first_cut(self) -> None:
+        entries = [
+            self.entry(1, SystemMessage(content="", timestamp=0)),
+            self.entry(2, UserMessage(content="u1", timestamp=1)),
+            self.entry(3, UserMessage(content="u2", timestamp=2)),
+        ]
+        self.assertEqual(_memory_compaction_span(entries, 1), (1, 1))
+
+    def test_span_stops_before_split_tool_pair(self) -> None:
+        entries = [
+            self.entry(1, UserMessage(content="u1", timestamp=1)),
+            self.entry(2, self.call("c1")),
+            self.entry(3, self.result("c1")),
+            self.entry(4, UserMessage(content="u2", timestamp=2)),
+        ]
+        self.assertEqual(_memory_compaction_span(entries, 2), (1, 1))
+
+    def test_span_ignores_result_without_call(self) -> None:
+        entries = [
+            self.entry(1, UserMessage(content="u1", timestamp=1)),
+            self.entry(2, self.result("missing")),
+            self.entry(3, UserMessage(content="u2", timestamp=2)),
+        ]
+        self.assertEqual(_memory_compaction_span(entries, 1), (1, 1))
+
+    def test_span_leaves_call_at_first_entry_outside(self) -> None:
+        entries = [
+            self.entry(1, self.call("c1")),
+            self.entry(2, self.result("c1")),
+            self.entry(3, UserMessage(content="u1", timestamp=1)),
+        ]
+        self.assertEqual(_memory_compaction_span(entries, 1), (1, 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

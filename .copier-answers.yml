@@ -1,0 +1,9 @@
+# Changes here will be overwritten by Copier; do not edit manually
+_src_path: F:\source\my-init-main
+bundle_matt_skills: true
+description: 自建 agent harness 实验项目
+package_name: learn
+project_name: learn
+protect_main: true
+stack: python
+use_ci: false

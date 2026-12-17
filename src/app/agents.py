@@ -1,0 +1,117 @@
+"""领域 agent 的发现与通用 agent 的装配入口.
+
+内置领域 agent 只有 coding; 外部领域 agent 可以传文件/目录路径, 或在
+工作区 .agents/agents/<名字>.py 与 ~/.agents/agents/<名字>.py 提供模块.
+装配的通用能力都在 runtime.general.GeneralAgent 里, 本文件只做路径解析与
+选项合并.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+
+from agent.permissions import ApprovalMode
+from ai.stream import StreamFn
+from runtime.general import ConfirmTool, GeneralAgent, StreamFor
+from runtime.im import ImService
+from runtime.profile import AgentProfile, ProfileError, load_profile
+from runtime.schedule import ScheduleService
+from runtime.session import SessionStore
+from runtime.skills import SkillCatalog
+
+from .profiles.coding import build_profile as build_coding_profile
+from .skills import resolve_skills
+
+_BUILTIN_PROFILES: Mapping[str, Callable[[], AgentProfile]] = {
+    "coding": build_coding_profile,
+}
+
+
+def resolve_profile(name: str | None, cwd: str = ".") -> AgentProfile:
+    """按内置名, 文件/目录路径, 或 .agents/agents/<名字>.py 找到领域声明."""
+    requested = "coding" if name is None or not name.strip() else name.strip()
+    builtin = _BUILTIN_PROFILES.get(requested)
+    if builtin is not None:
+        return builtin()
+    candidate = Path(requested)
+    if candidate.exists():
+        return load_profile(candidate)
+    if "/" not in requested and "\\" not in requested and not requested.endswith(".py"):
+        search = (
+            Path(cwd) / ".agents" / "agents" / f"{requested}.py",
+            Path.home() / ".agents" / "agents" / f"{requested}.py",
+        )
+        for path in search:
+            if path.is_file():
+                return load_profile(path)
+    known = ", ".join(sorted(_BUILTIN_PROFILES))
+    raise ProfileError(f"找不到领域 agent {requested!r}; 内置: {known}; 也可以给文件或目录路径")
+
+
+def resolve_agent_skills(
+    profile: AgentProfile,
+    cli_skills: SkillCatalog | Sequence[str | Path] | None,
+    *,
+    cwd: str,
+) -> SkillCatalog:
+    """命令行显式 --skills 优先; 否则用 profile 自带的技能根; 都没有走默认根."""
+    if cli_skills is not None:
+        return resolve_skills(cli_skills, cwd=cwd)
+    return resolve_skills(profile.skills, cwd=cwd)
+
+
+def merge_extension_dirs(cli_extensions: Sequence[str], profile: AgentProfile) -> tuple[str, ...]:
+    """命令行扩展目录在前, profile 自带的在后, 按字符串去重."""
+    merged: list[str] = []
+    for item in (*cli_extensions, *(str(path) for path in profile.extensions)):
+        if item not in merged:
+            merged.append(item)
+    return tuple(merged)
+
+
+def build_general_agent(
+    *,
+    profile: AgentProfile,
+    stream: StreamFn,
+    provider: str,
+    model: str,
+    cwd: str,
+    system: str = "",
+    approval: ApprovalMode = "ask",
+    extensions: Sequence[str] = (),
+    skills: SkillCatalog | Sequence[str | Path] | None = None,
+    thinking: str | None = None,
+    session: SessionStore | None = None,
+    confirm: ConfirmTool | None = None,
+    stream_factory: StreamFor | None = None,
+    schedule: ScheduleService | None = None,
+    im: ImService | None = None,
+) -> GeneralAgent:
+    from agent.permissions import Permissions
+
+    return GeneralAgent(
+        profile=profile,
+        stream=stream,
+        provider=provider,
+        model=model,
+        cwd=cwd,
+        session=session,
+        permissions=Permissions(mode=approval),
+        thinking_level=thinking,
+        system=system,
+        extensions=merge_extension_dirs(extensions, profile),
+        skills=skills,
+        confirm=confirm,
+        stream_factory=stream_factory,
+        schedule=schedule,
+        im=im,
+    )
+
+
+__all__ = (
+    "build_general_agent",
+    "merge_extension_dirs",
+    "resolve_agent_skills",
+    "resolve_profile",
+)

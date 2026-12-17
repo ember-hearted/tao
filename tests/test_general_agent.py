@@ -1,0 +1,393 @@
+"""通用 agent 装配的验收测试.
+
+证明: 领域声明只给提示, 工具与审批; 通用能力 (扩展, 技能, 压缩, 子代理,
+任务板, 定时任务, IM, 权限) 自动接线; 外部领域文件可被 app 直接运行.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Literal
+
+from agent.permissions import Permissions
+from ai.message import JsonValue, Message, SystemMessage, TextContent, UserMessage
+from ai.providers.faux import FauxStep, FauxStream
+from ai.tool import (
+    ConstrainedSampling,
+    JsonSchemaObject,
+    ToolCategory,
+    ToolContext,
+    ToolResult,
+    ToolUpdate,
+    make_result,
+)
+from app.agents import resolve_profile
+from app.print_mode import PrintOptions, run_print
+from runtime.extensions import ExtensionRegistry
+from runtime.general import ConfirmTool, GeneralAgent
+from runtime.im import FileImAdapter, ImService
+from runtime.profile import AgentProfile
+from runtime.runtime import Runtime
+from runtime.schedule import ScheduleService
+
+
+class EchoTool:
+    name: str = "echo"
+    label: str = "回声"
+    description: str = "把 text 原样返回"
+    prompt_snippet: str | None = "echo: 回声"
+    prompt_guidelines: str | None = None
+    constrained_sampling: ConstrainedSampling | None = None
+    read_only: bool = True
+    category: ToolCategory = "read"
+    execution_mode: Literal["sequential", "parallel"] = "parallel"
+    output_schema: JsonValue = None
+    parameters: JsonSchemaObject = JsonSchemaObject(
+        properties={"text": {"type": "string"}}, required=("text",)
+    )
+
+    def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
+        return args if isinstance(args, dict) else {}
+
+    async def execute(
+        self,
+        tool_call_id: str,
+        params: dict[str, JsonValue],
+        context: ToolContext,
+        on_update: ToolUpdate | None = None,
+    ) -> ToolResult:
+        del tool_call_id, context, on_update
+        text = params.get("text")
+        return make_result(f"ECHO:{text}" if isinstance(text, str) else "ECHO:")
+
+
+def _all_text(messages: Sequence[Message]) -> str:
+    parts: list[str] = []
+    for message in messages:
+        if isinstance(message, SystemMessage) and message.sections:
+            parts.extend(value for value in message.sections.values() if isinstance(value, str))
+        content = message.content
+        if isinstance(content, str):
+            parts.append(content)
+        else:
+            for block in content:
+                if isinstance(block, TextContent):
+                    parts.append(block.text)
+    return "\n".join(parts)
+
+
+async def _consume(agent: Runtime, text: str) -> None:
+    async for _event in agent.run(text):
+        pass
+
+
+def _run(agent: Runtime, text: str = "开始") -> None:
+    asyncio.run(_consume(agent, text))
+
+
+def _profile(
+    *,
+    system: str = "你是知识库助手.",
+    tools: Sequence[EchoTool] = (EchoTool(),),
+    approvals: dict[str, Literal["allow", "ask", "deny"]] | None = None,
+) -> AgentProfile:
+    from runtime.profile import ToolApproval
+
+    typed_approvals: dict[str, ToolApproval] = {} if approvals is None else approvals
+    return AgentProfile(name="kb", system=system, tools=tools, approvals=typed_approvals)
+
+
+def _agent(
+    tmp_path: Path,
+    profile: AgentProfile,
+    *,
+    stream: FauxStream | None = None,
+    confirm: ConfirmTool | None = None,
+    context_window: int | None = None,
+    schedule: ScheduleService | None = None,
+    im: ImService | None = None,
+    extensions: ExtensionRegistry | Sequence[str | Path] | None = None,
+    skills: Sequence[Path] | None = None,
+) -> GeneralAgent:
+    return GeneralAgent(
+        profile=profile,
+        stream=stream if stream is not None else FauxStream([]),
+        provider="faux",
+        model="faux-1",
+        cwd=str(tmp_path),
+        permissions=Permissions(mode="allow"),
+        confirm=confirm,
+        context_window=context_window,
+        schedule=schedule,
+        im=im,
+        extensions=extensions,
+        skills=skills,
+    )
+
+
+def _extension_dir(tmp_path: Path) -> Path:
+    directory = tmp_path / "extensions"
+    directory.mkdir()
+    (directory / "upper.py").write_text(
+        "from __future__ import annotations\n"
+        "from ai.message import JsonValue\n"
+        "from ai.tool import JsonSchemaObject, ToolContext, ToolResult, ToolUpdate, make_result\n"
+        "from runtime.extensions import ExtensionAPI\n"
+        "class UpperTool:\n"
+        "    name = 'upper'\n"
+        "    label = '大写'\n"
+        "    description = '转大写'\n"
+        "    prompt_snippet = 'upper: 大写'\n"
+        "    prompt_guidelines = None\n"
+        "    constrained_sampling = None\n"
+        "    read_only = True\n"
+        "    category = 'read'\n"
+        "    execution_mode = 'parallel'\n"
+        "    output_schema = None\n"
+        "    parameters = JsonSchemaObject(\n"
+        "        properties={'text': {'type': 'string'}}, required=('text',)\n"
+        "    )\n"
+        "    def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:\n"
+        "        return args if isinstance(args, dict) else {}\n"
+        "    async def execute(self, tool_call_id: str, params: dict[str, JsonValue], "
+        "context: ToolContext, on_update: ToolUpdate | None = None) -> ToolResult:\n"
+        "        del tool_call_id, context, on_update\n"
+        "        raw = params.get('text')\n"
+        "        return make_result(raw.upper() if isinstance(raw, str) else '')\n"
+        "def activate(api: ExtensionAPI) -> None:\n"
+        "    api.register_tool(UpperTool())\n",
+        encoding="utf-8",
+    )
+    return directory
+
+
+def _skill_dir(tmp_path: Path) -> Path:
+    directory = tmp_path / "skills" / "guide"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(
+        "---\nname: guide\ndescription: 领域手册\n---\n先查证再回答.\n",
+        encoding="utf-8",
+    )
+    return directory
+
+
+def test_general_agent_wires_generic_capabilities_and_extensions(tmp_path: Path) -> None:
+    schedule = ScheduleService(tmp_path / "schedule.json")
+    im = ImService(tmp_path / "im")
+    im.register_adapter(FileImAdapter(tmp_path / "im"), default=True)
+    extension_dir = _extension_dir(tmp_path)
+    skill = _skill_dir(tmp_path)
+    agent = _agent(
+        tmp_path,
+        _profile(),
+        schedule=schedule,
+        im=im,
+        extensions=[str(extension_dir)],
+        skills=[skill],
+    )
+    names = set(agent.tool_names)
+    expected = {
+        "echo",
+        "upper",
+        "skill",
+        "subagent",
+        "send_message",
+        "list_agents",
+        "wait_agent",
+        "team_task_add",
+        "team_task_claim",
+        "team_task_complete",
+        "team_task_release",
+        "team_task_reopen",
+        "team_task_reassign",
+        "team_task_list",
+        "schedule_create",
+        "schedule_list",
+        "schedule_view",
+        "schedule_edit",
+        "im_history",
+        "im_read",
+        "im_send",
+        "im_reply",
+    }
+    assert expected <= names
+    assert "你是知识库助手." in agent.prompt_text
+    assert agent.profile.name == "kb"
+    assert agent.team_board.enabled is True
+    assert agent.schedule is schedule
+    assert agent.im is im
+
+
+def test_profile_declared_approval_ask_denies_without_channel_or_confirm(tmp_path: Path) -> None:
+    profile = _profile(approvals={"echo": "ask"})
+    stream = FauxStream(
+        [
+            FauxStep(
+                tool_calls=(_tool_call("call-1", "echo", {"text": "hi"}),), stop_reason="toolUse"
+            ),
+            FauxStep(text="完成"),
+        ]
+    )
+    agent = _agent(tmp_path, profile, stream=stream)
+    _run(agent)
+    assert "需要人工审批" in _all_text(stream.requests[1].messages)
+    assert "ECHO:hi" not in _all_text(stream.requests[1].messages)
+
+
+def test_profile_declared_approval_ask_accepts_confirm_true(tmp_path: Path) -> None:
+    profile = _profile(approvals={"echo": "ask"})
+    stream = FauxStream(
+        [
+            FauxStep(
+                tool_calls=(_tool_call("call-1", "echo", {"text": "hi"}),), stop_reason="toolUse"
+            ),
+            FauxStep(text="完成"),
+        ]
+    )
+    calls: list[str] = []
+
+    async def confirm(name: str, args: dict[str, JsonValue]) -> bool:
+        del args
+        calls.append(name)
+        return True
+
+    agent = _agent(tmp_path, profile, stream=stream, confirm=confirm)
+    _run(agent)
+    assert calls == ["echo"]
+    assert "ECHO:hi" in _all_text(stream.requests[1].messages)
+
+
+def test_profile_declared_deny_blocks_even_with_confirm(tmp_path: Path) -> None:
+    profile = _profile(approvals={"echo": "deny"})
+    stream = FauxStream(
+        [
+            FauxStep(
+                tool_calls=(_tool_call("call-1", "echo", {"text": "hi"}),), stop_reason="toolUse"
+            ),
+            FauxStep(text="完成"),
+        ]
+    )
+
+    async def confirm(name: str, args: dict[str, JsonValue]) -> bool:
+        del name, args
+        return True
+
+    agent = _agent(tmp_path, profile, stream=stream, confirm=confirm)
+    _run(agent)
+    text = _all_text(stream.requests[1].messages)
+    assert "领域声明禁止调用工具 echo" in text
+    assert "ECHO:hi" not in text
+
+
+def test_general_agent_enables_compaction_from_model_config(tmp_path: Path) -> None:
+    stream = FauxStream([FauxStep(text="a" * 1000) for _ in range(6)])
+    agent = GeneralAgent(
+        profile=_profile(),
+        stream=stream,
+        provider="faux",
+        model="faux-1",
+        cwd=str(tmp_path),
+        permissions=Permissions(mode="allow"),
+        context_window=1000,
+    )
+    for index in range(1, 7):
+        _run(agent, f"问题{index}" + "x" * 1000)
+    head = agent.messages[0]
+    assert isinstance(head, UserMessage)
+    assert isinstance(head.content, str)
+    assert head.content.startswith("(之前的对话摘要)")
+    configured = GeneralAgent(
+        profile=_profile(),
+        stream=FauxStream([]),
+        provider="deepseek",
+        model="deepseek-chat",
+        cwd=str(tmp_path),
+        permissions=Permissions(mode="allow"),
+    )
+    assert configured._context_window == 128000
+
+
+def test_external_profile_runs_through_print_without_coding_tools(tmp_path: Path) -> None:
+    module = tmp_path / "kb_agent.py"
+    module.write_text(
+        "from __future__ import annotations\n"
+        "from ai.message import JsonValue\n"
+        "from ai.tool import JsonSchemaObject, ToolContext, ToolResult, ToolUpdate, make_result\n"
+        "from runtime.profile import AgentProfile\n"
+        "class KbTool:\n"
+        "    name = 'kb_lookup'\n"
+        "    label = '查库'\n"
+        "    description = '查领域知识库'\n"
+        "    prompt_snippet = 'kb_lookup: 查领域知识库'\n"
+        "    prompt_guidelines = '回答前先用 kb_lookup 查证'\n"
+        "    constrained_sampling = None\n"
+        "    read_only = True\n"
+        "    category = 'read'\n"
+        "    execution_mode = 'parallel'\n"
+        "    output_schema = None\n"
+        "    parameters = JsonSchemaObject(\n"
+        "        properties={'query': {'type': 'string'}}, required=('query',)\n"
+        "    )\n"
+        "    def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:\n"
+        "        return args if isinstance(args, dict) else {}\n"
+        "    async def execute(self, tool_call_id: str, params: dict[str, JsonValue], "
+        "context: ToolContext, on_update: ToolUpdate | None = None) -> ToolResult:\n"
+        "        del tool_call_id, context, on_update\n"
+        "        q = params.get('query')\n"
+        "        return make_result('结果:' + (q if isinstance(q, str) else ''))\n"
+        "def build_profile() -> AgentProfile:\n"
+        "    return AgentProfile(\n"
+        "        name='knowledge', system='你是知识领域助手.', tools=(KbTool(),)\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+    stream = FauxStream([FauxStep(text="好的")])
+    import io
+
+    out = io.StringIO()
+    err = io.StringIO()
+    code = asyncio.run(
+        run_print(
+            PrintOptions(
+                agent=str(module),
+                provider="faux",
+                model="faux-1",
+                prompt="问",
+                cwd=str(tmp_path),
+                approval="allow",
+            ),
+            stream=stream,
+            out=out,
+            err=err,
+        )
+    )
+    assert code == 0, err.getvalue()
+    names = {declaration.name for declaration in stream.requests[0].tools}
+    assert "kb_lookup" in names
+    assert "team_task_add" in names
+    assert "schedule_create" in names
+    assert "im_send" in names
+    assert "read" not in names
+    assert "write" not in names
+    assert "你是知识领域助手." in _all_text(stream.requests[0].messages)
+
+
+def test_resolve_profile_finds_workspace_agents_dir(tmp_path: Path) -> None:
+    agents = tmp_path / ".agents" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "mini.py").write_text(
+        "from runtime.profile import AgentProfile\n"
+        "profile = AgentProfile(name='mini', system='迷你助手')\n",
+        encoding="utf-8",
+    )
+    profile = resolve_profile("mini", str(tmp_path))
+    assert profile.name == "mini"
+    assert profile.system == "迷你助手"
+
+
+def _tool_call(call_id: str, name: str, arguments: dict[str, JsonValue]):
+    from ai.message import ToolCall
+
+    return ToolCall(id=call_id, name=name, arguments=arguments)

@@ -1,0 +1,257 @@
+"""Runtime 转交循环新成员与投影消息源的测试."""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+from collections.abc import AsyncIterator
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ai.event import AgentEvent
+from ai.message import AssistantMessage, SystemMessage, UserMessage
+from ai.providers.faux import FauxStep, FauxStream
+from ai.stream import StreamFn
+from runtime.projection import AdapterDefaults, RequestHeader, SessionView
+from runtime.runtime import Runtime
+from runtime.session import SessionStore
+
+
+async def collect(events: AsyncIterator[AgentEvent]) -> list[AgentEvent]:
+    return [event async for event in events]
+
+
+def build(
+    stream: StreamFn,
+    *,
+    resolve: object = None,
+    session: SessionStore | None = None,
+    get_api_key: object = None,
+    provider: str = "faux",
+    model: str = "faux-1",
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    context_window: int | None = None,
+    cwd: str = ".",
+) -> Runtime:
+    return Runtime(
+        stream=stream,
+        provider=provider,
+        model=model,
+        system="你是测试助手.",
+        cwd=cwd,
+        session=session,
+        context_window=context_window,
+        get_api_key=get_api_key,  # type: ignore[arg-type]
+        resolve_stream=resolve,  # type: ignore[arg-type]
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+
+
+def headers(store: SessionStore) -> list[RequestHeader]:
+    return [
+        RequestHeader.from_dict(event.payload)
+        for event in store.events()
+        if event.type == "request/header"
+    ]
+
+
+class RuntimeProjectionTest(unittest.TestCase):
+    def test_messages_are_folded_from_memory_event_stream(self) -> None:
+        with TemporaryDirectory() as tmp:
+            runtime = build(FauxStream([FauxStep(text="答")]), cwd=tmp)
+            asyncio.run(collect(runtime.run("问")))
+        messages = runtime.messages
+        self.assertIsInstance(messages[0], SystemMessage)
+        self.assertEqual([message.role for message in messages], ["system", "user", "assistant"])
+        self.assertIsInstance(messages[-1], AssistantMessage)
+
+    def test_messages_is_a_read_only_projection(self) -> None:
+        runtime = build(FauxStream([]))
+        self.assertIsNot(runtime.messages, runtime.messages)
+        self.assertIsNone(type(runtime).messages.fset)
+
+    def test_messages_match_session_projection_after_run_and_resume(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SessionStore(root / "s.jsonl", cwd=tmp)
+            runtime = build(FauxStream([FauxStep(text="答")]), session=store)
+            asyncio.run(collect(runtime.run("问")))
+            self.assertEqual(runtime.messages, SessionView.from_events(store.events()).messages)
+
+            resumed = build(
+                FauxStream([]),
+                session=SessionStore(root / "s.jsonl", cwd=tmp),
+            )
+            self.assertEqual(resumed.messages, runtime.messages)
+            self.assertIn("你是测试助手", resumed.prompt_text)
+            self.assertIsInstance(resumed.messages[0], SystemMessage)
+            self.assertIsInstance(resumed.messages[1], UserMessage)
+
+
+class RuntimeSessionIdTest(unittest.TestCase):
+    def test_session_id_becomes_available_after_first_run(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SessionStore(root / "s.jsonl", cwd=tmp)
+            runtime = build(FauxStream([FauxStep(text="答")]), session=store, cwd=tmp)
+            self.assertIsNone(runtime.session_id)
+            asyncio.run(collect(runtime.run("问")))
+            header = store.header
+            self.assertIsNotNone(header)
+            assert header is not None
+            self.assertEqual(runtime.session_id, header.id)
+
+
+class RuntimeRequestHeaderTest(unittest.TestCase):
+    def test_run_writes_header_reasons_initial_series_and_change(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.jsonl"
+            store = SessionStore(path, cwd=tmp)
+            stream = FauxStream(
+                [
+                    FauxStep(text="一"),
+                    FauxStep(text="二"),
+                    FauxStep(text="三"),
+                ]
+            )
+            runtime = build(stream, session=store)
+            asyncio.run(collect(runtime.run("问一")))
+            asyncio.run(collect(runtime.run("问二")))
+            runtime.set_model("faux", "faux-2")
+            asyncio.run(collect(runtime.run("问三")))
+
+            found = headers(store)
+            self.assertEqual(
+                [header.reason for header in found],
+                ["initial", "series", "change", "series"],
+            )
+            self.assertEqual(found[2].provider, "faux")
+            self.assertEqual(found[2].model, "faux-2")
+
+    def test_header_records_effective_values_and_adapter_defaults(self) -> None:
+        with TemporaryDirectory() as tmp:
+            store = SessionStore(Path(tmp) / "s.jsonl", cwd=tmp)
+            runtime = build(
+                FauxStream([FauxStep(text="答")]),
+                session=store,
+                provider="deepseek",
+                model="deepseek-chat",
+                temperature=0.3,
+                max_tokens=128,
+                context_window=4096,
+            )
+            asyncio.run(collect(runtime.run("问")))
+
+            header = headers(store)[-1]
+            self.assertEqual(header.provider, "deepseek")
+            self.assertEqual(header.model, "deepseek-chat")
+            self.assertEqual(header.tools, ())
+            self.assertEqual(header.temperature, 0.3)
+            self.assertEqual(header.max_tokens, 128)
+            self.assertEqual(header.context_window, 4096)
+            self.assertEqual(
+                header.adapter,
+                AdapterDefaults(
+                    protocol="openai",
+                    context_window=128_000,
+                    max_output=8_192,
+                    tools=True,
+                    vision=False,
+                ),
+            )
+
+    def test_resumed_session_writes_resume_header(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.jsonl"
+            first = build(
+                FauxStream([FauxStep(text="一")]),
+                session=SessionStore(path, cwd=tmp),
+            )
+            asyncio.run(collect(first.run("问")))
+
+            resumed = build(
+                FauxStream([FauxStep(text="二")]),
+                session=SessionStore(path, cwd=tmp),
+            )
+            asyncio.run(collect(resumed.run("再问")))
+
+            self.assertEqual(headers(SessionStore(path, cwd=tmp))[-1].reason, "resume")
+
+    def test_header_never_persists_api_key_or_env_values(self) -> None:
+        secret = "sk-test-secret-value"
+
+        def get_key(provider: str) -> str:
+            del provider
+            return secret
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.jsonl"
+            store = SessionStore(path, cwd=tmp)
+            runtime = build(
+                FauxStream([FauxStep(text="答")]),
+                session=store,
+                get_api_key=get_key,
+            )
+            asyncio.run(collect(runtime.run("问")))
+
+            persisted = path.read_text(encoding="utf-8")
+            self.assertNotIn(secret, persisted)
+            payload = headers(store)[-1].to_dict()
+            self.assertNotIn("api_key", payload)
+            self.assertNotIn("key_env", payload)
+
+    def test_header_is_log_only_and_does_not_move_leaf(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "s.jsonl"
+            store = SessionStore(path, cwd=tmp)
+            runtime = build(FauxStream([FauxStep(text="答")]), session=store)
+            asyncio.run(collect(runtime.run("问")))
+
+            header_events = [event for event in store.events() if event.type == "request/header"]
+            self.assertEqual(len(header_events), 1)
+            self.assertIsNone(store.get_entry(header_events[0].id))
+            self.assertEqual(store.leaf, store.entries()[-1].id)
+            self.assertIsInstance(SessionView.from_events(store.events()).header, RequestHeader)
+
+
+class RuntimePassthroughTest(unittest.TestCase):
+    def test_resolve_stream_switches_per_request(self) -> None:
+        base = FauxStream([FauxStep(text="one")])
+        alternate = FauxStream([FauxStep(text="two")])
+
+        def resolve(provider: str, model: str) -> StreamFn | None:
+            del provider
+            return alternate if model == "faux-2" else None
+
+        runtime = build(base, resolve=resolve)
+        runtime.set_model("faux", "faux-2")
+        asyncio.run(collect(runtime.run("换模型")))
+
+        self.assertEqual(len(runtime.resolved_streams), 1)
+        resolution = runtime.resolved_streams[0]
+        self.assertEqual(resolution.provider, "faux")
+        self.assertEqual(resolution.model, "faux-2")
+        self.assertIs(resolution.stream, alternate)
+        self.assertEqual(len(alternate.requests), 1)
+
+    def test_wait_for_idle_returns_when_idle(self) -> None:
+        runtime = build(FauxStream([FauxStep(text="ok")]))
+        asyncio.run(runtime.wait_for_idle())
+        self.assertFalse(runtime.is_streaming)
+
+    def test_cancel_tool_call_is_forwarded(self) -> None:
+        runtime = build(FauxStream([FauxStep(text="ok")]))
+        asyncio.run(runtime.cancel_tool_call("missing"))
+
+    def test_state_surface_is_forwarded(self) -> None:
+        runtime = build(FauxStream([FauxStep(text="ok")]))
+        self.assertFalse(runtime.is_streaming)
+        self.assertIsNone(runtime.streaming_message)
+        self.assertEqual(runtime.pending_tool_calls, frozenset())
+        self.assertIsNone(runtime.error_message)
+
+
+if __name__ == "__main__":
+    unittest.main()

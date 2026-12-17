@@ -1,0 +1,337 @@
+"""定时任务服务与工具测试."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from agent.agent import ManualAbort
+from agent.permissions import Permissions
+from ai.message import JsonValue, TextContent, ToolCall
+from ai.providers.faux import FauxStep, FauxStream
+from ai.tool import ToolContext, ToolResult
+from runtime.general import GeneralAgent
+from runtime.profile import AgentProfile
+from runtime.schedule import (
+    ScheduleCreateTool,
+    ScheduledTask,
+    ScheduleEditTool,
+    ScheduleError,
+    ScheduleListTool,
+    ScheduleService,
+    ScheduleViewTool,
+    cron_next,
+)
+from runtime.session import SessionStore
+
+
+class _Clock:
+    def __init__(self, start: datetime) -> None:
+        self.now = start
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now = self.now + timedelta(seconds=seconds)
+
+
+def test_after_one_shot_delivers_once_and_ends(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 1, 1, 0, 0, tzinfo=UTC))
+    service = ScheduleService(tmp_path / "schedule.json", now=clock)
+    task = service.create(
+        title="提醒",
+        prompt="检查部署",
+        timing={"kind": "after", "after_seconds": 60},
+    )
+    assert task.scheduled_at == "2026-01-01T00:01:00.000Z"
+    delivered: list[ScheduledTask] = []
+
+    async def deliver(item: ScheduledTask) -> str:
+        delivered.append(item)
+        return str(tmp_path / "s.jsonl")
+
+    assert asyncio.run(service.process_due(deliver)) is False
+    clock.advance(61)
+    assert asyncio.run(service.process_due(deliver)) is True
+    assert [item.id for item in delivered] == [task.id]
+    done = service.get(task.id)
+    assert done.status == "ended"
+    assert done.last_delivery is not None
+    assert done.last_delivery["session_path"] == str(tmp_path / "s.jsonl")
+    assert asyncio.run(service.process_due(deliver)) is False
+
+    reloaded = ScheduleService(tmp_path / "schedule.json", now=clock)
+    assert reloaded.get(task.id).status == "ended"
+
+
+def test_every_catches_up_to_latest_occurrence(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 1, 1, 0, 0, tzinfo=UTC))
+    service = ScheduleService(tmp_path / "schedule.json", now=clock)
+    task = service.create(
+        title="巡检",
+        prompt="检查",
+        timing={"kind": "every", "every_seconds": 60},
+    )
+    delivered: list[ScheduledTask] = []
+
+    async def deliver(item: ScheduledTask) -> str:
+        delivered.append(item)
+        return "/tmp/巡检.jsonl"
+
+    clock.advance(125)
+    assert asyncio.run(service.process_due(deliver)) is True
+    done = service.get(task.id)
+    assert done.status == "active"
+    assert done.last_delivery is not None
+    assert done.last_delivery["scheduled_at"] == "2026-01-01T00:02:00.000Z"
+    assert done.scheduled_at == "2026-01-01T00:03:00.000Z"
+    assert len(delivered) == 1
+
+
+def test_pause_resume_update_delete_roundtrip(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 1, 1, 0, 0, tzinfo=UTC))
+    service = ScheduleService(tmp_path / "schedule.json", now=clock)
+    task = service.create(
+        title="旧名",
+        prompt="旧指令",
+        timing={"kind": "every", "every_seconds": 60},
+    )
+    paused = service.pause(task.id)
+    assert paused.status == "paused"
+    clock.advance(200)
+    assert service.due() == []
+    resumed = service.resume(task.id)
+    assert resumed.status == "active"
+    assert resumed.scheduled_at == "2026-01-01T00:04:20.000Z"
+    updated = service.update(
+        task.id,
+        title="新名",
+        prompt="新指令",
+        timing={"kind": "after", "after_seconds": 10},
+    )
+    assert updated.title == "新名"
+    assert updated.prompt == "新指令"
+    assert updated.scheduled_at == "2026-01-01T00:03:30.000Z"
+    removed = service.delete(task.id)
+    assert removed.id == task.id
+    with pytest.raises(ScheduleError):
+        service.get(task.id)
+
+
+def test_target_new_once_turns_into_session_after_delivery(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 1, 1, 0, 0, tzinfo=UTC))
+    service = ScheduleService(tmp_path / "schedule.json", now=clock)
+    task = service.create(
+        title="新会话",
+        prompt="开始",
+        timing={"kind": "after", "after_seconds": 1},
+        target={"kind": "new_once"},
+    )
+    clock.advance(2)
+    target_path = str(tmp_path / "new.jsonl")
+
+    async def deliver(_item: ScheduledTask) -> str:
+        return target_path
+
+    asyncio.run(service.process_due(deliver))
+    done = service.get(task.id)
+    assert done.target.kind == "session"
+    assert done.target.session_path == target_path
+
+
+def test_validation_rejects_bad_timing_and_target(tmp_path: Path) -> None:
+    service = ScheduleService(tmp_path / "schedule.json")
+    with pytest.raises(ScheduleError):
+        service.create(title="坏", prompt="x", timing={"kind": "every", "every_seconds": 1})
+    with pytest.raises(ScheduleError):
+        service.create(
+            title="坏",
+            prompt="x",
+            timing={"kind": "at", "at": "2020-01-01T00:00:00Z"},
+        )
+    with pytest.raises(ScheduleError):
+        service.create(
+            title="坏",
+            prompt="x",
+            timing={"kind": "after", "after_seconds": 1},
+            target={"kind": "session"},
+        )
+    with pytest.raises(ScheduleError):
+        service.create(
+            title="坏",
+            prompt="x",
+            timing={"kind": "cron", "expression": "61 * * * *"},
+        )
+    with pytest.raises(ScheduleError):
+        service.create(
+            title="坏",
+            prompt="x",
+            timing={"kind": "after", "after_seconds": 1},
+            target={"kind": "session", "session_id": ""},
+        )
+
+
+def test_target_session_id_roundtrip(tmp_path: Path) -> None:
+    service = ScheduleService(tmp_path / "schedule.json")
+    task = service.create(
+        title="提醒",
+        prompt="五分钟到了",
+        timing={"kind": "after", "after_seconds": 300},
+        target={"kind": "session", "session_id": "sess-1"},
+    )
+    assert task.target.session_id == "sess-1"
+    assert task.target.session_path is None
+    reloaded = ScheduleService(tmp_path / "schedule.json").get(task.id)
+    assert reloaded.target.to_payload() == {"kind": "session", "session_id": "sess-1"}
+
+
+def test_schedule_tools_bind_current_session_id(tmp_path: Path) -> None:
+    service = ScheduleService(tmp_path / "schedule.json")
+    context = ToolContext(cwd=str(tmp_path), signal=ManualAbort(), session_id="sess-current")
+    created = asyncio.run(
+        ScheduleCreateTool(service).execute(
+            "call-1",
+            {
+                "title": "提醒",
+                "prompt": "五分钟到了",
+                "timing": {"kind": "after", "after_seconds": 300},
+                "target": {"kind": "session"},
+            },
+            context,
+        )
+    )
+    assert created.is_error is False
+    task = service.list()[0]
+    assert task.target.session_id == "sess-current"
+    assert task.target.session_path is None
+
+    edited = asyncio.run(
+        ScheduleEditTool(service).execute(
+            "call-2",
+            {
+                "id": task.id,
+                "action": "update",
+                "target": {"kind": "session"},
+            },
+            ToolContext(cwd=str(tmp_path), signal=ManualAbort(), session_id="sess-next"),
+        )
+    )
+    assert edited.is_error is False
+    assert service.get(task.id).target.session_id == "sess-next"
+
+    no_session = asyncio.run(
+        ScheduleCreateTool(service).execute(
+            "call-3",
+            {
+                "title": "坏",
+                "prompt": "x",
+                "timing": {"kind": "after", "after_seconds": 300},
+                "target": {"kind": "session"},
+            },
+            ToolContext(cwd=str(tmp_path), signal=ManualAbort()),
+        )
+    )
+    assert no_session.is_error is True
+
+
+def test_schedule_create_uses_current_session_id_on_first_run(tmp_path: Path) -> None:
+    session_path = tmp_path / ".learn" / "sessions" / "20260101-000000.jsonl"
+    service = ScheduleService(tmp_path / ".learn" / "schedule.json")
+    call = ToolCall(
+        id="call-1",
+        name="schedule_create",
+        arguments={
+            "title": "提醒",
+            "prompt": "五分钟到了",
+            "timing": {"kind": "after", "after_seconds": 300},
+            "target": {"kind": "session"},
+        },
+    )
+    agent = GeneralAgent(
+        profile=AgentProfile(name="kb", system="你是助手."),
+        stream=FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="已设置")]
+        ),
+        provider="faux",
+        model="faux-1",
+        cwd=str(tmp_path),
+        session=SessionStore(session_path, cwd=str(tmp_path)),
+        permissions=Permissions(mode="allow"),
+        schedule=service,
+    )
+
+    async def consume() -> None:
+        async for _event in agent.run("五分钟后提醒我"):
+            pass
+
+    asyncio.run(consume())
+    header = SessionStore(session_path, cwd=str(tmp_path)).header
+    assert header is not None
+    assert agent.session_id == header.id
+    tasks = service.list()
+    assert len(tasks) == 1
+    assert tasks[0].target.kind == "session"
+    assert tasks[0].target.session_id == header.id
+    assert tasks[0].target.session_path is None
+
+
+def test_cron_next_uses_local_weekday_and_time() -> None:
+    local_tz = datetime.now().astimezone().tzinfo
+    assert local_tz is not None
+    base = datetime(2026, 1, 5, 8, 0, tzinfo=local_tz)  # 周一
+    next_time = cron_next("*/15 9-17 * * 1-5", base)
+    assert next_time is not None
+    assert next_time.astimezone(local_tz) == datetime(2026, 1, 5, 9, 0, tzinfo=local_tz)
+
+
+def _context(tmp_path: Path) -> ToolContext:
+    return ToolContext(cwd=str(tmp_path), signal=ManualAbort())
+
+
+def _payload(result: ToolResult) -> dict[str, JsonValue]:
+    block = result.content[0]
+    assert isinstance(block, TextContent)
+    parsed: object = json.loads(block.text)
+    assert isinstance(parsed, dict)
+    return cast(dict[str, JsonValue], parsed)
+
+
+def test_schedule_tools_create_list_view_edit(tmp_path: Path) -> None:
+    service = ScheduleService(tmp_path / "schedule.json")
+    context = _context(tmp_path)
+    created = asyncio.run(
+        ScheduleCreateTool(service).execute(
+            "call-1",
+            {
+                "title": "每周检查",
+                "prompt": "检查部署",
+                "timing": {"kind": "every", "every_seconds": 3600},
+            },
+            context,
+        )
+    )
+    assert created.is_error is False
+    task_payload = cast(dict[str, JsonValue], _payload(created)["task"])
+    task_id = cast(str, task_payload["id"])
+
+    listed = asyncio.run(ScheduleListTool(service).execute("call-2", {}, context))
+    assert task_id in json.dumps(_payload(listed), ensure_ascii=False)
+    viewed = asyncio.run(ScheduleViewTool(service).execute("call-3", {"id": task_id}, context))
+    assert viewed.is_error is False
+    paused = asyncio.run(
+        ScheduleEditTool(service).execute("call-4", {"id": task_id, "action": "pause"}, context)
+    )
+    assert paused.is_error is False
+    assert service.get(task_id).status == "paused"
+    deleted = asyncio.run(
+        ScheduleEditTool(service).execute("call-5", {"id": task_id, "action": "delete"}, context)
+    )
+    assert deleted.is_error is False
+    with pytest.raises(ScheduleError):
+        service.get(task_id)
