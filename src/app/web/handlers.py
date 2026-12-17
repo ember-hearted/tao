@@ -62,6 +62,7 @@ from ..repl import (
 )
 from ..settings import approval_mode, save_defaults
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
+from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
 from .models_config import save as save_models_config
 
@@ -409,6 +410,7 @@ class WebApp:
         approval_locked: bool = False,
         session_backend: SessionBackend | None = None,
         services: BackgroundServices | None = None,
+        interaction: WebInteraction | None = None,
     ) -> None:
         self.runtime = runtime
         self.provider = provider
@@ -432,6 +434,7 @@ class WebApp:
         self._default_approval: ApprovalMode = runtime.approval_mode
         self._approval_locked = approval_locked or session_builder is None
         self._services = services
+        self._interaction = interaction or WebInteraction()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._turn: asyncio.Task[None] | None = None
@@ -476,6 +479,8 @@ class WebApp:
         if loop is None or thread is None:
             self.events.close()
             return
+        if loop.is_running():
+            loop.call_soon_threadsafe(self._interaction.stop)
         if isinstance(self.runtime, GeneralAgent) and loop.is_running():
             with contextlib.suppress(Exception):
                 asyncio.run_coroutine_threadsafe(self.runtime.close(), loop).result(timeout=5.0)
@@ -639,7 +644,11 @@ class WebApp:
                 task.to_payload() for task in self.runtime.team_board.list(include_retired=False)
             )
         workspace = Path(self.cwd).resolve()
+        pending = self._interaction.pending
         return {
+            "pending_interaction": pending.payload()
+            if pending and not pending.answer.done()
+            else None,
             "workspace": {
                 "name": workspace.name or str(workspace),
                 "path": str(workspace),
@@ -1013,7 +1022,9 @@ class WebApp:
 
     # ---- 一轮对话 ----
 
-    def chat(self, text: str, images: Sequence[ImageContent] = ()) -> dict[str, JsonValue]:
+    def chat(
+        self, text: str, images: Sequence[ImageContent] = (), *, interactive: bool = False
+    ) -> dict[str, JsonValue]:
         """处理一条输入: 内置命令, 扩展命令或技能展开后开一轮.
 
         带图时只走普通一轮: 文本块在前, 图片块随后. 已登记为只收文本的模型直接
@@ -1035,7 +1046,7 @@ class WebApp:
                     f"当前模型 {self.provider}/{self.model} 不支持图片输入; "
                     "换一个支持图片输入的模型, 或去掉图片",
                 )
-            self._submit(self._start_turn(_turn_content(message, images)))
+            self._submit(self._start_turn(_turn_content(message, images), interactive))
             return {"ok": True}
         if (
             message in ("/help", "/commands", "/quit")
@@ -1046,7 +1057,9 @@ class WebApp:
         if message == "/cmd" or message.startswith("/cmd "):
             return {"ok": True, "output": self._submit(self._run_command(message))}
         skill_prompt = self._expand_skill(message)
-        self._submit(self._start_turn(skill_prompt if skill_prompt is not None else message))
+        self._submit(
+            self._start_turn(skill_prompt if skill_prompt is not None else message, interactive)
+        )
         return {"ok": True}
 
     async def _run_command(self, text: str) -> str:
@@ -1074,10 +1087,13 @@ class WebApp:
         self._running = True
         self._turn = asyncio.create_task(self._drive(None))
 
-    async def _start_turn(self, prompt: str | list[TextContent | ImageContent] | None) -> None:
+    async def _start_turn(
+        self, prompt: str | list[TextContent | ImageContent] | None, interactive: bool
+    ) -> None:
         if self._running:
             raise WebRequestError(409, "已有运行中的轮次; 用 /api/steer 插话")
         self._running = True
+        self._interaction.enabled = interactive
         self._turn = asyncio.create_task(self._drive(prompt))
 
     async def _drive(self, prompt: str | list[TextContent | ImageContent] | None) -> None:
@@ -1090,6 +1106,7 @@ class WebApp:
         except Exception as error:  # 外壳兜底: 单轮异常不能让 Web 线程静默死掉
             self._publish(WireEvent(type="run_error", data={"message": str(error)}))
         finally:
+            self._interaction.stop()
             self._running = False
             self._turn = None
             message = self.runtime.error_message
@@ -1101,6 +1118,24 @@ class WebApp:
             self.events.publish(event)
 
     # ---- 插话与中止 ----
+
+    def respond(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        self._submit(self._respond(payload))
+        return {"ok": True}
+
+    async def _respond(self, payload: dict[str, JsonValue]) -> None:
+        pending = self._interaction.pending
+        if (
+            pending is None
+            or pending.answer.done()
+            or payload.get("session_id") != self.runtime.session_id
+            or payload.get("request_id") != pending.id
+        ):
+            raise WebRequestError(409, "请求已结束或会话已切换")
+        try:
+            pending.resolve(payload)
+        except ValueError as error:
+            raise WebRequestError(400, str(error)) from error
 
     def steer(self, text: str) -> dict[str, JsonValue]:
         self._submit(self._steer(text.strip()))
@@ -1125,6 +1160,7 @@ class WebApp:
             return
         if not self._running:
             raise WebRequestError(409, "当前没有运行中的轮次")
+        self._interaction.stop()
         await self.runtime.abort()
 
     # ---- 设置 ----

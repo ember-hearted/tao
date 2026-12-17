@@ -1,6 +1,6 @@
 # 部署领域 Agent
 
-把下面的文件放在工作区 .agents/agents/reports.py。用 `tao run --agent reports` 在终端运行，或用 `tao serve --agent reports` 启动本机 Web 服务。插件目录里的 Python 文件通过 `activate(api)` 注册工具、命令、提示段或循环钩子。只加载可信的 Python 代码。
+把下面的文件放在工作区 .agents/agents/reports.py。用 `tao run --agent reports` 在终端运行，或用 `tao serve --agent reports` 启动本机 Web 服务。插件目录里的 Python 文件通过 `activate(api)` 注册工具、命令、提示段或循环钩子，写法见 [扩展开发手册](extensions.md)。只加载可信的 Python 代码。
 
 ~~~python
 from pathlib import Path
@@ -21,7 +21,7 @@ profile = AgentProfile(
 )
 ~~~
 
-`--system` 覆盖业务提示。GeneralAgent 和应用默认 `ask`，未声明的工具需要确认。内置 default 显式允许 read、ls、grep、find 和 skill。REPL 可以确认，print、Web 和后台任务没有确认通道，会拒绝需要确认的调用。按名 deny 始终生效。read-only 禁止写入和执行。不要把未加鉴权的 Web 服务直接暴露到公网。
+`--system` 覆盖业务提示。GeneralAgent 和应用默认 `ask`，未声明的工具需要确认。内置 default 显式允许 read、ls、grep、find 和 skill。REPL 和内置 Web 页面可以逐次确认。外部 API 客户端按[交互协议](internals/ask-user.md)显式启用。print、后台任务和未启用交互的请求会拒绝需确认的调用。按名 deny 始终生效。read-only 禁止写入和执行。不要把未加鉴权的 Web 服务直接暴露到公网。
 
 ## 审批模式
 

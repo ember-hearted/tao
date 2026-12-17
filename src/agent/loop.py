@@ -22,6 +22,7 @@ import contextlib
 import inspect
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from typing import Literal, cast
 
@@ -702,6 +703,21 @@ async def _run_tools(
     batch: _BatchState,
 ) -> AsyncIterator[AgentEvent]:
     """按调用顺序跑一个工具批, 把结果消息填进 batch."""
+    if len(calls) > 1 and any(
+        getattr(tools.get(call.name), "requires_single_call", False) for call in calls
+    ):
+        for call in calls:
+            result = replace(
+                _error_result("本批未执行, 请单独调用需要用户回答的工具, 收到回答后再继续"),
+                details={"code": "TOOL_REQUIRES_SINGLE_CALL"},
+            )
+            yield ToolExecutionStart(tool_call_id=call.id, tool_name=call.name, args=call.arguments)
+            yield ToolExecutionEnd(tool_call_id=call.id, tool_name=call.name, result=result)
+            message = _result_message(config, call, _Finalized(call=call, result=result))
+            yield MessageStart(message=message)
+            yield MessageEnd(message=message)
+            batch.messages.append(message)
+        return
     sequential = config.tool_execution == "sequential" or _has_sequential_tool(tools, calls)
     if sequential:
         async for event in _run_sequential(config, calls, tools, messages, model, batch):
@@ -740,7 +756,13 @@ async def _run_sequential(
             queue: asyncio.Queue[_ToolEvent] = asyncio.Queue()
             task = asyncio.create_task(
                 _execute_tool(
-                    config, call, prepared.tool, messages, model, queue, asyncio.Semaphore(1)
+                    config,
+                    prepared.call,
+                    prepared.tool,
+                    messages,
+                    model,
+                    queue,
+                    asyncio.Semaphore(1),
                 )
             )
             try:
@@ -793,7 +815,7 @@ async def _run_parallel(
             )
             continue
         task = asyncio.create_task(
-            _execute_tool(config, call, prepared.tool, messages, model, queue, semaphore)
+            _execute_tool(config, prepared.call, prepared.tool, messages, model, queue, semaphore)
         )
         tasks.append((index, task))
 
@@ -872,10 +894,19 @@ async def _prepare_tool_call(
     tool = tools.get(call.name)
     if tool is None:
         return _Finalized(call=call, result=_error_result(f"没有名为 {call.name} 的工具"))
+    reviewing = (
+        config.permissions.confirm is not None and config.permissions.policy_for(call.name) == "ask"
+    )
+    snapshot = deepcopy(call.arguments) if reviewing else None
     try:
         denied = await config.permissions.authorize(tool.category, call.name, call.arguments)
     except Exception as error:
         denied = f"工具审批失败: {error}"
+    if config.signal.aborted or call.id in config.cancelled_tool_call_ids:
+        config.cancelled_tool_call_ids.discard(call.id)
+        return _Finalized(
+            call=call, result=ToolResult(content=[], details={"code": "TOOL_ABORTED"})
+        )
     if denied is not None:
         return _Finalized(call=call, result=_error_result(f"权限不足: {denied}"))
     if config.before_tool_call is not None:
@@ -901,6 +932,10 @@ async def _prepare_tool_call(
                     terminate=outcome.terminate,
                 ),
             )
+    if snapshot is not None:
+        if snapshot != call.arguments:
+            return _Finalized(call=call, result=_error_result("审批后参数已改变, 请重新调用"))
+        call = replace(call, arguments=snapshot)
     return _Prepared(call=call, tool=tool)
 
 
@@ -927,7 +962,10 @@ async def _execute_tool(
         # 排队等槽位的时间不算执行耗时. 拿到槽位后才开始计时.
         started = config.now_ms()
         try:
-            if config.tool_runner is not None:
+            if config.signal.aborted or call.id in config.cancelled_tool_call_ids:
+                config.cancelled_tool_call_ids.discard(call.id)
+                result = ToolResult(content=[], details={"code": "TOOL_ABORTED"})
+            elif config.tool_runner is not None:
                 result = await config.tool_runner(tool, call.id, call.arguments, context)
             else:
                 result = await tool.execute(call.id, call.arguments, context, progress)

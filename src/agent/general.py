@@ -35,6 +35,7 @@ from .agents import (
     AgentScope,
     SubagentManager,
 )
+from .ask_user import AskUserTool, Interaction
 from .entry import CustomEntry
 from .extensions import ExtensionRegistry, load_extensions
 from .im import ImHistoryTool, ImReadTool, ImReplyTool, ImSendTool, ImService
@@ -110,6 +111,7 @@ class GeneralAgent(Runtime):
         extensions: ExtensionRegistry | Sequence[str | Path] | None = None,
         skills: SkillCatalog | Sequence[str | Path] | None = None,
         confirm: ConfirmTool | None = None,
+        interaction: Interaction | None = None,
         stream_factory: StreamFor | None = None,
         schedule: ScheduleService | None = None,
         im: ImService | None = None,
@@ -165,6 +167,17 @@ class GeneralAgent(Runtime):
             on_idle_results=self._notify_idle_results,
         )
         self._subagent_manager = manager
+        self._ask_user = AskUserTool(interaction) if interaction is not None else None
+        if interaction is not None:
+            if any(t.name == "ask_user" for t in (*profile.tools, *mcp_tools)) or (
+                registry and "ask_user" in registry.tools()
+            ):
+                raise ValueError("工具名重复: ask_user")
+            effective_permissions = replace(
+                effective_permissions,
+                approvals={"ask_user": "allow", **effective_permissions.approvals},
+                confirm=interaction.confirm,
+            )
         self._dispatch = DispatchTool(manager.dispatch)
         if self._dispatch.name in profile_tools or (
             registry and self._dispatch.name in registry.tools()
@@ -234,7 +247,7 @@ class GeneralAgent(Runtime):
             tools=tools,
             tool_runner=self.jobs.execute,
             get_steering_messages=self._notifications,
-            prepare_request=self._prepare_management,
+            prepare_request=self._prepare_request,
             permissions=effective_permissions,
             session=session,
             cwd=cwd,
@@ -326,31 +339,44 @@ class GeneralAgent(Runtime):
                     if handle.descriptor.parent:
                         handle.end()
 
-    def _prepare_management(
+    def _prepare_request(
         self, request: RequestContext, signal: AbortHandle
     ) -> RequestUpdate | None:
-        if not self.management:
+        lead = self.management
+        ask = self._ask_user
+        interactive = ask is not None and ask.interaction.enabled
+        if not (lead or interactive):
             return None
-        tools: dict[str, Tool] = {self._dispatch.name: self._dispatch}
-        for name in ("list_agents", "team_task_list"):
-            if name in request.tools:
-                tools[name] = request.tools[name]
-        names = [
-            row.name.removeprefix("lead/")
-            for row in self._subagent_manager.list_agents()
-            if row.parent and not row.forked_from
-        ]
-        prompt = _LEAD_PROMPT + "\n现有职责短名: " + (", ".join(names) or "暂无")
-        # 仅修改本次请求快照, 避免退出后残留管理指令或旧工具声明。
-        messages = [m for m in request.messages if not isinstance(m, SystemMessage)]
-        system = SystemMessage(
-            content="\n\n".join(filter(None, (self._complete_text, prompt))),
-            timestamp=self._now_ms(),
-            sections={
+        prompts: list[str] = []
+        tools: dict[str, Tool] | None = None
+        sections = self._sections
+        if lead:
+            tools = {self._dispatch.name: self._dispatch}
+            for name in ("list_agents", "team_task_list"):
+                if name in request.tools:
+                    tools[name] = request.tools[name]
+            names = [
+                row.name.removeprefix("lead/")
+                for row in self._subagent_manager.list_agents()
+                if row.parent and not row.forked_from
+            ]
+            prompts.append(_LEAD_PROMPT + "\n现有职责短名: " + (", ".join(names) or "暂无"))
+        if interactive and ask is not None:
+            if tools is None:
+                tools = dict(request.tools)
+            tools[ask.name] = ask
+        if tools is not None:
+            sections = {
                 **self._sections,
                 "tools": tools_section(list(tools.values())),
                 "rules": rules_section(list(tools.values())),
-            },
+            }
+        # 仅修改本次请求快照, 避免退出后残留模式指令或旧工具声明。
+        messages = [m for m in request.messages if not isinstance(m, SystemMessage)]
+        system = SystemMessage(
+            content="\n\n".join(filter(None, (self._complete_text, *prompts))),
+            timestamp=self._now_ms(),
+            sections=dict(sections),
         )
         return RequestUpdate(messages=[system, *messages], tools=tools)
 

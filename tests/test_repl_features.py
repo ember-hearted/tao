@@ -10,14 +10,11 @@ import asyncio
 import io
 import textwrap
 import unittest
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import cast
 from unittest import mock
 
-from agent import ManualAbort
-from agent.loop import BeforeToolCallContext, BeforeToolCallResult
 from agent.permissions import ApprovalMode
 from agent.projection import RequestHeader
 from agent.session import SessionStore
@@ -30,16 +27,12 @@ from ai.message import (
 from ai.providers.config import ProviderError
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamFn
-from ai.tool import AbortHandle
 from app.main import main
 from app.repl import (
     ReplOptions,
-    _confirm_hook,
-    _ConfirmGate,
     _InputEvent,
     _InputPump,
     _Line,
-    _preview_args,
     repl_prompt,
     run_repl,
 )
@@ -310,6 +303,34 @@ class ReplFeaturesTest(unittest.TestCase):
 
     # ---- confirmation ----
 
+    def test_ask_user_collects_a_choice_without_extra_approval(self) -> None:
+        call = ToolCall(
+            id="q", name="ask_user", arguments={"question": "格式?", "options": ["JSON", "CSV"]}
+        )
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="完成")]
+        )
+        _, _, err, _ = self.execute(self.options(), ["选择", "3", "2"], stream)
+        self.assertIn("格式?", err)
+        self.assertNotIn("[confirm]", err)
+        self.assertNotIn("(steering)", err)
+        result = tool_results(stream.requests[1].messages)[0]
+        self.assertEqual(result.details, {"status": "answered", "answer": "CSV"})
+
+    def test_ask_user_rejects_entire_mixed_batch_before_writing(self) -> None:
+        write = ToolCall(id="w", name="write", arguments={"path": "mixed.txt", "content": "x"})
+        ask = ToolCall(id="q", name="ask_user", arguments={"question": "格式?"})
+        for calls in ((write, ask), (ask, write)):
+            stream = FauxStream(
+                [FauxStep(tool_calls=calls, stop_reason="toolUse"), FauxStep(text="完成")]
+            )
+            self.execute(self.options(approval="allow"), ["开始"], stream)
+            self.assertFalse((self.root / "mixed.txt").exists())
+            results = tool_results(stream.requests[1].messages)
+            self.assertEqual(
+                [r.details for r in results], [{"code": "TOOL_REQUIRES_SINGLE_CALL"}] * 2
+            )
+
     def test_write_is_denied_when_the_answer_is_no(self) -> None:
         target = self.root / "denied.txt"
         call = ToolCall(id="c1", name="write", arguments={"path": str(target), "content": "内容"})
@@ -437,28 +458,33 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertIn("(deny)", err)
 
-    def test_confirm_hook_skips_read_and_unknown_tools(self) -> None:
-        err = io.StringIO()
+    def test_confirmation_shows_full_arguments_and_defaults_to_deny(self) -> None:
+        call = ToolCall(id="w", name="write", arguments={"content": "x" * 500, "path": "tail.txt"})
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="取消")]
+        )
+        _, _, err, _ = self.execute(self.options(), ["写入", ""], stream)
+        self.assertIn("tail.txt", err)
+        self.assertIn("(deny)", err)
+        self.assertFalse((self.root / "tail.txt").exists())
 
-        async def scenario() -> object:
-            gate = _ConfirmGate()
-            hook = _confirm_hook({}, gate, err)
-            context = BeforeToolCallContext(
-                tool_call=ToolCall(id="c1", name="read", arguments={}),
-                args={},
-                messages=[],
+    def test_ask_user_free_text_and_skip_are_not_steering(self) -> None:
+        call = ToolCall(id="q", name="ask_user", arguments={"question": "给谁看?"})
+        for answer in ("同事", "/skip"):
+            stream = FauxStream(
+                [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="完成")]
             )
-            signal: AbortHandle = ManualAbort()
-            return await cast(Awaitable[BeforeToolCallResult | None], hook(context, signal))
-
-        self.assertIsNone(asyncio.run(scenario()))
-        self.assertEqual(err.getvalue(), "")
-
-    def test_preview_args_truncates_long_arguments(self) -> None:
-        preview = _preview_args({"content": "x" * 500})
-        self.assertTrue(preview.endswith("..."))
-        self.assertLessEqual(len(preview), 203)
-        self.assertEqual(_preview_args({"path": "a.txt"}), '{"path": "a.txt"}')
+            _, _, err, _ = self.execute(
+                self.options(approval="read-only"), ["提问", answer], stream
+            )
+            self.assertNotIn("(steering)", err)
+            result = tool_results(stream.requests[1].messages)[0]
+            expected = (
+                {"status": "skipped"}
+                if answer == "/skip"
+                else {"status": "answered", "answer": answer}
+            )
+            self.assertEqual(result.details, expected)
 
     # ---- extension commands ----
 

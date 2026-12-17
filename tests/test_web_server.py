@@ -3098,6 +3098,134 @@ class FakeWebServer:
 
 
 class RunWebTest(ServerTest):
+    def interactive_server(self, *batches: tuple[ToolCall, ...]) -> WebServer:
+        steps = [FauxStep(tool_calls=calls, stop_reason="toolUse") for calls in batches]
+        stream = FauxStream([*steps, FauxStep(text="done")])
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        with mock.patch("app.web.server.WebServer", KeepOpenServer):
+            self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
+        return self.start_app(KeepOpenServer.instances[-1].app)
+
+    def pending(self, server: WebServer, kind: str) -> dict[str, JsonValue]:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            status, overview = self.get_json(server, "/api/overview")
+            self.assertEqual(status, 200)
+            item = overview.get("pending_interaction")
+            if isinstance(item, dict):
+                self.assertEqual(item["kind"], kind)
+                return {**item, "session_id": overview["session_id"]}
+            if not overview["running"]:
+                break
+            time.sleep(0.01)
+        self.fail(f"没有收到 {kind}")
+
+    def test_web_question_cannot_approve_writes(self) -> None:
+        target = self.root / "approval.txt"
+        q = ToolCall(
+            id="q", name="ask_user", arguments={"question": "包含明细?", "options": ["yes", "no"]}
+        )
+        args: dict[str, JsonValue] = {"path": target.name, "content": "approved"}
+        w = ToolCall(id="w", name="write", arguments=args)
+        w2 = ToolCall(id="w2", name="write", arguments={**args, "content": "overwritten"})
+        server = self.interactive_server((q,), (w,), (w2,))
+        for mode in ("read-only", "ask"):
+            self.assertEqual(self.post(server, "/api/settings", {"approval": mode})[0], 200)
+        events = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(events.close)
+        self.assertEqual(
+            self.post(server, "/api/chat", {"text": "报告", "interactive": True})[0], 200
+        )
+        url = "/api/interactions/respond"
+        question = self.pending(server, "question")
+        self.assertEqual(question["options"], ["yes", "no"])
+
+        def reply(item: dict[str, JsonValue], action: str, **extra: str) -> int:
+            return self.post(
+                server,
+                url,
+                {
+                    "session_id": item["session_id"],
+                    "request_id": item["request_id"],
+                    "action": action,
+                    **extra,
+                },
+            )[0]
+
+        self.assertEqual(reply(question, "allow_once"), 400)
+        self.assertEqual(reply(question, "answer", answer="invalid"), 400)
+        self.assertEqual(reply(question, "answer", answer="yes"), 200)
+        approval = self.pending(server, "approval")
+        self.assertEqual(approval["tool"], "write")
+        self.assertEqual(approval["arguments"], args)
+        self.assertFalse(target.exists())
+        self.assertEqual(reply(approval, "answer", answer="yes"), 400)
+        self.assertEqual(reply(approval, "allow_once", session_id="other"), 409)
+        self.assertEqual(
+            self.request(server, "POST", url, b"{}", {"Origin": "https://other.test"})[0], 403
+        )
+        self.assertEqual(reply(approval, "allow_once"), 200)
+        again = self.pending(server, "approval")
+        self.assertEqual(reply(approval, "allow_once"), 409)
+        self.assertEqual(reply(again, "deny"), 200)
+        events.wait("agent_end")
+        self.assertEqual(target.read_text(encoding="utf-8"), "approved")
+        self.assertIsNone(self.get_json(server, "/api/overview")[1]["pending_interaction"])
+        self.assertEqual(server.app.runtime.approval_mode, "ask")
+
+    def test_web_interaction_ends_with_the_turn(self) -> None:
+        call = ToolCall(id="q", name="ask_user", arguments={"question": "给谁看?"})
+        write = ToolCall(id="w", name="write", arguments={"path": "later.txt", "content": "x"})
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=(call,), stop_reason="toolUse"),
+                FauxStep(text="done"),
+                FauxStep(tool_calls=(write,), stop_reason="toolUse"),
+                FauxStep(text="done"),
+            ]
+        )
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        with mock.patch("app.web.server.WebServer", KeepOpenServer):
+            self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
+        server = self.start_app(KeepOpenServer.instances[-1].app)
+        events = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(events.close)
+        self.post(server, "/api/chat", {"text": "提问", "interactive": True})
+        question = self.pending(server, "question")
+        response = {
+            "session_id": question["session_id"],
+            "request_id": question["request_id"],
+            "action": "skip",
+        }
+        self.assertEqual(self.post(server, "/api/interactions/respond", response)[0], 200)
+        last = events.wait("agent_end")["id"]
+        result = next(m for m in stream.requests[1].messages if isinstance(m, ToolResultMessage))
+        self.assertEqual(result.details, {"status": "skipped"})
+        later = EventStream(server, f"/api/events?format=tao/v1&since={last}")
+        self.addCleanup(later.close)
+        self.assertEqual(self.post(server, "/api/chat", {"text": "写入"})[0], 200)
+        later.wait("agent_end")
+        self.assertIn("ask_user", [tool.name for tool in stream.requests[0].tools])
+        self.assertNotIn("ask_user", [tool.name for tool in stream.requests[2].tools])
+        self.assertFalse((self.root / "later.txt").exists())
+
+    def test_web_abort_while_awaiting_approval(self) -> None:
+        call = ToolCall(id="w", name="write", arguments={"path": "late.txt", "content": "x"})
+        server = self.interactive_server((call,))
+        events = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(events.close)
+        self.post(server, "/api/chat", {"text": "写", "interactive": True})
+        approval = self.pending(server, "approval")
+        self.assertEqual(self.post(server, "/api/abort")[0], 200)
+        events.wait("agent_end")
+        late = {
+            "session_id": approval["session_id"],
+            "request_id": approval["request_id"],
+            "action": "allow_once",
+        }
+        self.assertEqual(self.post(server, "/api/interactions/respond", late)[0], 409)
+        self.assertFalse((self.root / "late.txt").exists())
+
     def test_run_web_builds_the_app_and_serves(self) -> None:
         FakeWebServer.instances.clear()
         out = io.StringIO()

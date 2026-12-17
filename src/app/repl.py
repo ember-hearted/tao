@@ -22,9 +22,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, TextIO
 
-from agent.general import ConfirmTool, GeneralAgent
+from agent.ask_user import Interaction, Question
+from agent.general import GeneralAgent
 from agent.im import ImService
-from agent.loop import BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
@@ -42,7 +42,6 @@ from ai.message import JsonValue
 from ai.providers.config import ProviderError
 from ai.providers.registry import create_stream
 from ai.stream import StreamFn
-from ai.tool import AbortHandle, Tool
 
 from .agents import build_general_agent, resolve_agent_skills, resolve_profile
 from .credentials import credentials_env
@@ -54,9 +53,6 @@ _STAMP_FORMAT = "%Y%m%d-%H%M%S"
 _STAMP_NAME = re.compile(r"(\d{8}-\d{6})(?:-[0-9a-f]{32})?(?:-\d+)?\.jsonl")
 _QUIT = frozenset({"/quit", "/exit", "exit"})
 _YES = frozenset({"y", "yes"})
-# 要先问一句的工具类别. read 不问, 写与执行都问.
-_CONFIRM_CATEGORIES = frozenset({"write", "exec"})
-_ARGS_PREVIEW = 200
 # /settings 与命令行 --thinking 共用的档位. 每一档实际发什么参数由供应商映射表决定.
 THINKING_LEVELS = ("off", "low", "medium", "high")
 # 按 (provider, model) 造一条流; /settings model 用它验证目标并取新流.
@@ -108,8 +104,8 @@ _HELP = (
     "  /quit               退出; /exit 与 exit 同效\n"
     "  Ctrl+C              中止当前轮; 连按两次退出\n"
     "空行忽略; 输入一行文字即发送一轮.\n"
-    "运行中再输入一行是插话 (steering); --approval ask (默认) 时写与执行类"
-    "工具执行前会问 [y/N], allow 不问, read-only 只给只读工具.\n"
+    "运行中输入是插话; 提问时输入回答或 /skip 跳过。\n"
+    "需要审批时会问 [y/N], 输入 y 仅允许本次, 回车拒绝。\n"
     "运行中不接受 /settings, 等这一轮结束再改.\n"
 )
 
@@ -221,7 +217,10 @@ class _InputPump:
 class _ConfirmGate:
     """一次待回答的确认. 回答由输入分派循环从同一条输入队列交进来."""
 
-    def __init__(self) -> None:
+    def __init__(self, err: TextIO, cwd: str) -> None:
+        self.cwd = cwd
+        self.enabled = True
+        self.err = err
         self._answer: asyncio.Future[str] | None = None
         self._wakeup: asyncio.Future[None] = asyncio.get_running_loop().create_future()
 
@@ -234,56 +233,56 @@ class _ConfirmGate:
         """有新确认请求时完成; 输入分派循环靠它开始读下一行."""
         return self._wakeup
 
-    def ask(self) -> asyncio.Future[str]:
+    async def ask(self) -> str:
         """登记一次等待. 同一时刻只有一个工具准备阶段在等."""
+        if not self.enabled or self.pending:
+            raise RuntimeError("当前终端无法接收回答")
         answer = asyncio.get_running_loop().create_future()
         self._answer = answer
         if not self._wakeup.done():
             self._wakeup.set_result(None)
-        return answer
+        try:
+            return await answer
+        finally:
+            self._answer = None
+            self._wakeup = asyncio.get_running_loop().create_future()
 
     def answer(self, text: str) -> None:
         if not self.pending:
             return
         assert self._answer is not None
         self._answer.set_result(text)
-        self._wakeup = asyncio.get_running_loop().create_future()
 
     def deny(self) -> None:
         """没人会再回答时按拒绝收尾, 让钩子不悬着."""
-        self.answer("n")
+        self.answer("/skip")
 
+    async def confirm(self, name: str, args: dict[str, JsonValue]) -> bool:
+        self.err.write(f"[confirm] {name} {json.dumps(args, ensure_ascii=False)}\n")
+        self.err.write(f"工作目录: {self.cwd}\n[y/N] ")
+        self.err.flush()
+        allowed = (await self.ask()).strip().lower() in _YES
+        self.err.write("(allow)\n" if allowed else "(deny)\n")
+        self.err.flush()
+        return allowed
 
-def _preview_args(args: dict[str, JsonValue]) -> str:
-    """一行参数预览; 太长截断. 只用于确认提示, 不发模型."""
-    text = json.dumps(args, ensure_ascii=False, sort_keys=True)
-    if len(text) > _ARGS_PREVIEW:
-        return f"{text[:_ARGS_PREVIEW]}..."
-    return text
-
-
-def _confirm_hook(tools: Mapping[str, Tool], gate: _ConfirmGate, err: TextIO) -> BeforeToolCallHook:
-    """写与执行类工具执行前问 [y/N]; 只读工具直接放行."""
-
-    async def confirm(
-        context: BeforeToolCallContext, signal: AbortHandle
-    ) -> BeforeToolCallResult | None:
-        del signal
-        tool = tools.get(context.tool_call.name)
-        if tool is None or tool.category not in _CONFIRM_CATEGORIES:
-            return None
-        err.write(f"[confirm] {tool.name} {_preview_args(context.args)}\n[y/N] ")
-        err.flush()
-        answer = await gate.ask()
-        if answer.strip().lower() in _YES:
-            err.write("(allow)\n")
-            err.flush()
-            return None
-        err.write("(deny)\n")
-        err.flush()
-        return BeforeToolCallResult(block=True, reason=f"用户拒绝对 {tool.name} 的执行")
-
-    return confirm
+    async def ask_user(self, question: Question) -> str | None:
+        self.err.write(f"[提问] {json.dumps(question.text, ensure_ascii=False)}\n")
+        for i, option in enumerate(question.options, 1):
+            self.err.write(f"  {i}. {json.dumps(option, ensure_ascii=False)}\n")
+        prompt = "输入选项序号" if question.options else "输入回答"
+        while True:
+            self.err.write(f"{prompt}, /skip 跳过: ")
+            self.err.flush()
+            answer = await self.ask()
+            if answer == "/skip" or not self.enabled:
+                return None
+            if not question.options and answer:
+                return answer
+            for i, option in enumerate(question.options, 1):
+                if answer == str(i):
+                    return option
+            self.err.write("回答无效, 请重试。\n")
 
 
 def _describe_commands(runtime: Runtime, out: TextIO) -> None:
@@ -483,7 +482,7 @@ async def _supervise(
     runtime: Runtime,
     settings: _Settings,
     pump: _InputPump,
-    gate: _ConfirmGate | None,
+    gate: _ConfirmGate,
     started: asyncio.Future[None],
     *,
     interrupted: bool,
@@ -495,12 +494,10 @@ async def _supervise(
     while True:
         if line_event is not None:
             await asyncio.wait([run_task, line_event], return_when=asyncio.FIRST_COMPLETED)
-        elif gate is not None:
+        else:
             await asyncio.wait(
                 [run_task, started, gate.wakeup], return_when=asyncio.FIRST_COMPLETED
             )
-        else:
-            await asyncio.wait([run_task, started], return_when=asyncio.FIRST_COMPLETED)
         # 一轮已经结束就先收轮: 同时到的行留给下一轮, 不丢也不当插话.
         if run_task.done():
             return _finished(run_task.result(), interrupted=interrupted, err=err)
@@ -511,29 +508,26 @@ async def _supervise(
         pump.ack()
         line_event = None
         if isinstance(event, _Eof):
-            # 输入读到底: 有确认在等就按拒绝收尾并中止, 否则让这一轮自己跑完再退出.
-            if gate is not None and gate.pending:
+            gate.enabled = False
+            if gate.pending:
                 gate.deny()
                 await runtime.abort()
             await run_task
             return _TurnOutcome(interrupted=interrupted, exit=True, reported=False)
         if isinstance(event, _Interrupt):
-            if gate is not None:
-                gate.deny()
+            gate.deny()
             await runtime.abort()
             await run_task
             return _finished(False, interrupted=interrupted, err=err)
         text = event.text.strip()
-        if not text:
-            continue
-        # 有待回答的确认时, 这一行是回答, 不是插话; /quit 仍然优先.
-        if gate is not None and gate.pending and text not in _QUIT:
+        if gate.pending and text not in _QUIT:
             gate.answer(text)
+            continue
+        if not text:
             continue
         action = await _dispatch(text, runtime, settings, out, err)
         if action == "quit":
-            if gate is not None:
-                gate.deny()
+            gate.deny()
             await runtime.abort()
             await run_task
             return _TurnOutcome(interrupted=interrupted, exit=True, reported=False)
@@ -610,8 +604,7 @@ def _build_runtime(
     options: ReplOptions,
     stream: StreamFn,
     *,
-    gate: _ConfirmGate | None = None,
-    err: TextIO = sys.stderr,
+    interaction: Interaction | None = None,
     stream_factory: StreamFactory | None = None,
     schedule: ScheduleService | None = None,
     im: ImService | None = None,
@@ -626,7 +619,6 @@ def _build_runtime(
         if resolved_skills is not None
         else resolve_agent_skills(profile, options.skills, cwd=options.cwd)
     )
-    confirm = None if gate is None else _confirm_callback(gate, err)
     session = SessionStore(_session_path(options), cwd=options.cwd, backend=options.session_backend)
     thinking = options.thinking
     if thinking is None and default_thinking is not None:
@@ -643,29 +635,11 @@ def _build_runtime(
         skills=skills,
         thinking=thinking,
         session=session,
-        confirm=confirm,
+        interaction=interaction,
         stream_factory=stream_factory,
         schedule=schedule,
         im=im,
     )
-
-
-def _confirm_callback(gate: _ConfirmGate, err: TextIO) -> ConfirmTool:
-    """把确认门的回答转成 GeneralAgent 需要的确认回调."""
-
-    async def confirm(name: str, args: dict[str, JsonValue]) -> bool:
-        err.write(f"[confirm] {name} {_preview_args(args)}\n[y/N] ")
-        err.flush()
-        answer = await gate.ask()
-        if answer.strip().lower() in _YES:
-            err.write("(allow)\n")
-            err.flush()
-            return True
-        err.write("(deny)\n")
-        err.flush()
-        return False
-
-    return confirm
 
 
 def _create_stream_factory(env: Mapping[str, str], timeout: float) -> StreamFactory:
@@ -701,7 +675,7 @@ async def run_repl(
             return 2
 
     settings = _Settings(provider=options.provider, model=options.model, factory=factory)
-    gate = _ConfirmGate() if options.approval == "ask" else None
+    gate = _ConfirmGate(err, options.cwd)
     profile = resolve_profile(options.agent, options.cwd)
     skills = resolve_agent_skills(profile, options.skills, cwd=options.cwd)
     host = AgentHost(
@@ -720,8 +694,7 @@ async def run_repl(
     runtime = _build_runtime(
         options,
         stream,
-        gate=gate,
-        err=err,
+        interaction=gate,
         stream_factory=factory,
         schedule=host.schedule,
         im=host.im,

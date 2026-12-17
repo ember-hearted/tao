@@ -34,6 +34,7 @@ from ..credentials import credentials_env
 from ..host import AgentHost
 from ..repl import StreamFactory, _build_runtime, _session_path
 from .handlers import HOST, ServeOptions, SessionSwitch, WebApp, WebRequestError
+from .interactions import WebInteraction
 from .sse import dispatch
 
 # 一场消息最多四张图, 单张原始字节与 read 工具同一个上限.
@@ -200,8 +201,23 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.archive_session(payload, archived=True)
         if path == "/api/sessions/restore":
             return self.app.archive_session(payload, archived=False)
+        if path == "/api/interactions/respond":
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host")
+            if (
+                self.headers.get_content_type() != "application/json"
+                or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
+                or (origin is not None and origin not in (f"http://{host}", f"https://{host}"))
+            ):
+                raise WebRequestError(403, "只能通过同源 JSON 请求回答")
+            return self.app.respond(payload)
         if path == "/api/chat":
             text, images = self._chat_request(payload)
+            interactive = payload.get("interactive", False)
+            if not isinstance(interactive, bool):
+                raise WebRequestError(400, "interactive 必须为布尔值")
+            if interactive:
+                return self.app.chat(text, images, interactive=True)
             # 无图时保持旧调用形状, 路由测试的替身只认 WebApp 的公开面.
             if images:
                 return self.app.chat(text, images)
@@ -370,9 +386,11 @@ def run_web(
     # 会话落点只取一次: --continue 取最近文件与新建时间戳都要稳定, 不能前后各算一次.
     session_path = _session_path(settings)
     settings = replace(settings, session_path=session_path)
+    interaction = WebInteraction()
     runtime = _build_runtime(
         settings,
         stream,
+        interaction=interaction,
         stream_factory=factory,
         schedule=host.schedule,
         im=host.im,
@@ -397,6 +415,7 @@ def run_web(
         return _build_runtime(
             switched,
             new_stream,
+            interaction=interaction,
             stream_factory=factory,
             schedule=host.schedule,
             im=host.im,
@@ -413,6 +432,7 @@ def run_web(
         cwd=options.cwd,
         session_path=session_path,
         session_builder=build_session,
+        interaction=interaction,
         approval_locked=options.approval_locked,
         session_backend=settings.session_backend,
         services=host if factory is not None and host.can_start else None,

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
+from agent.ask_user import Interaction
 from agent.general import ConfirmTool, GeneralAgent, StreamFor
 from agent.im import ImService
 from agent.permissions import ApprovalMode
@@ -86,6 +87,7 @@ def build_general_agent(
     thinking: str | None = None,
     session: SessionStore | None = None,
     confirm: ConfirmTool | None = None,
+    interaction: Interaction | None = None,
     stream_factory: StreamFor | None = None,
     schedule: ScheduleService | None = None,
     im: ImService | None = None,
@@ -105,6 +107,7 @@ def build_general_agent(
         extensions=merge_extension_dirs(extensions, profile),
         skills=skills,
         confirm=confirm,
+        interaction=interaction,
         stream_factory=stream_factory,
         schedule=schedule,
         im=im,
