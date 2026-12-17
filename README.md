@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="src/app/static/tau.svg" width="88" height="88" alt="τ">
+</p>
+
 # tao
 
 通用 agent. 它在本地工作区里读文件、改文件、跑命令、搜索内容, 也可以挂技能、扩展、MCP、子代理、任务板、定时任务和即时消息. 领域差异只通过 `AgentProfile` 声明, 核心运行时不绑定某一个领域.

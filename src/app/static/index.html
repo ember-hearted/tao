@@ -9,11 +9,7 @@
     <meta name="site-kind" content="software" />
     <meta name="description" content="tao 的本地 agent 会话界面：左侧管理会话，右侧对话与工具执行记录。" />
     <title>tao · 本地 agent 会话</title>
-    <link
-      rel="icon"
-      type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d97757'/%3E%3Cpath d='M11 9v14h11' fill='none' stroke='%23fffaf6' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
-    />
+    <link rel="icon" type="image/svg+xml" href="/tau.svg" />
     <script>
       (() => {
         try {
@@ -132,9 +128,6 @@
           <path d="M10 11v4.5M14 11v4.5" />
         </g>
       </symbol>
-      <symbol id="i-mark" viewBox="0 0 16 16">
-        <path d="M5 3v10h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-      </symbol>
       <symbol id="i-overview" viewBox="0 0 24 24">
         <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <path d="M7 7h12M7 12h12M7 17h12" />
@@ -184,8 +177,8 @@
       <aside class="sidebar" id="sidebar" aria-label="会话栏">
         <div class="sidebar__head">
           <a class="brand" href="/" aria-label="tao 首页">
-            <span class="brand__mark" aria-hidden="true">
-              <svg class="icon" viewBox="0 0 16 16"><use href="#i-mark" /></svg>
+            <span class="brand__mark">
+              <img src="/tau.svg" alt="" width="28" height="28" />
             </span>
             <span class="brand__name">tao</span>
             <span class="brand__tag">web</span>

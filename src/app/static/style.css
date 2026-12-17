@@ -1,6 +1,6 @@
-/* tao web — Claude paper and ink agent workspace.
+/* tao web — paper and ink agent workspace.
    Flat surfaces, hairline rules, one coral accent, two themes. No gradients.
-   Static: system fonts only, no images. */
+   The only picture is the geometric τ mark. */
 
 :root {
   color-scheme: dark;
@@ -285,22 +285,18 @@ svg {
 }
 
 .brand__mark {
-  position: relative;
   display: grid;
-  width: 26px;
-  height: 26px;
-  overflow: hidden;
+  width: 28px;
+  height: 28px;
   place-items: center;
-  border-radius: 6px;
-  background: var(--accent);
-  color: #fffaf6;
 }
 
-.brand__mark .icon {
-  position: relative;
-  z-index: 1;
-  width: 16px;
-  height: 16px;
+.brand__mark img {
+  display: block;
+  width: 28px;
+  height: 28px;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
 }
 
 .brand__name {

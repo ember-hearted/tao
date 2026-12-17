@@ -40,6 +40,7 @@ from app.repl import (
     _InputPump,
     _Line,
     _preview_args,
+    repl_prompt,
     run_repl,
 )
 
@@ -236,7 +237,7 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertEqual(second, ["开始", "插话"])
         self.assertIn("(steering) 插话", err)
         self.assertEqual(out, "想一下\n插话收到了\n")
-        self.assertEqual(prompts, ["> ", "> ", "> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 4)
 
     def test_thinking_goes_to_err_with_one_prefix(self) -> None:
         stream = FauxStream([FauxStep(thinking="先想", text="答")])
@@ -258,7 +259,7 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertEqual(len(stream.requests), 1)
         self.assertEqual(out, "想一下\n")
         self.assertIn("已中止", err)
-        self.assertEqual(prompts, ["> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 2)
 
     def test_ctrl_c_during_run_aborts_without_exiting(self) -> None:
         call = ToolCall(id="c1", name="slow", arguments={})
@@ -303,7 +304,7 @@ class ReplFeaturesTest(unittest.TestCase):
             return event.text
 
         self.assertEqual(asyncio.run(scenario()), "预置行")
-        self.assertEqual(prompts, ["> "])
+        self.assertEqual(prompts, [repl_prompt()])
 
     # ---- confirmation ----
 
@@ -392,7 +393,7 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertIn("没有名为 write 的工具", texts)
         self.assertIn("权限不足: 写操作未被授权", texts)
         # 第二轮读取在 EOF 处收尾, 所以 prompt 读到两次.
-        self.assertEqual(prompts, ["> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 2)
 
     def test_read_tool_is_not_confirmed(self) -> None:
         note = self.root / "note.txt"
@@ -409,7 +410,7 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertNotIn("[confirm]", err)
         self.assertIn("[tool] read ok", err)
         self.assertEqual(out, "\n读完了\n")
-        self.assertEqual(prompts, ["> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 2)
 
     def test_eof_at_confirmation_denies_and_exits(self) -> None:
         target = self.root / "eof.txt"

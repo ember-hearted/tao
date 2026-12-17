@@ -56,6 +56,40 @@ _ARGS_PREVIEW = 200
 THINKING_LEVELS = ("off", "low", "medium", "high")
 # 按 (provider, model) 造一条流; /settings model 用它验证目标并取新流.
 type StreamFactory = Callable[[str, str], StreamFn]
+
+
+def _accepts_tau(stream: object) -> bool:
+    """流能写出 τ 才用这个符号. 没有 encoding 的文本流视为可以."""
+    encoding = getattr(stream, "encoding", None)
+    if not isinstance(encoding, str) or not encoding:
+        return True
+    try:
+        "τ".encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        return False
+    return True
+
+
+def repl_prompt(stream: object | None = None) -> str:
+    """交互提示. 终端编码放得下 τ 时是 `τ > `, 否则退回 `> `."""
+    target = sys.stdout if stream is None else stream
+    return "τ > " if _accepts_tau(target) else "> "
+
+
+def repl_banner(stream: object | None = None) -> str:
+    """REPL 启动横幅. 编码放得下 τ 时是 `τ tao`, 否则只写 `tao`."""
+    target = sys.stdout if stream is None else stream
+    return "τ tao\n" if _accepts_tau(target) else "tao\n"
+
+
+def _write_banner(out: TextIO) -> None:
+    """只在交互终端写横幅. 管道、重定向和 print 模式保持干净."""
+    if not getattr(out, "isatty", lambda: False)():
+        return
+    out.write(repl_banner(out))
+    out.flush()
+
+
 _HELP = (
     "命令:\n"
     "  /help               显示这段帮助\n"
@@ -163,7 +197,7 @@ class _InputPump:
     async def _read_one(self) -> None:
         event: _InputEvent
         try:
-            text = await asyncio.to_thread(self._input, "> ")
+            text = await asyncio.to_thread(self._input, repl_prompt())
         except EOFError:
             event = _Eof()
         except KeyboardInterrupt:
@@ -680,6 +714,7 @@ async def run_repl(
         await host.start()
         started_host = True
     try:
+        _write_banner(out)
         while True:
             event = await pump.next_event()
             pump.ack()
@@ -727,4 +762,11 @@ async def run_repl(
     return 0
 
 
-__all__ = ("THINKING_LEVELS", "ReplOptions", "StreamFactory", "run_repl")
+__all__ = (
+    "THINKING_LEVELS",
+    "ReplOptions",
+    "StreamFactory",
+    "repl_banner",
+    "repl_prompt",
+    "run_repl",
+)

@@ -24,7 +24,7 @@ from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamRequest
 from app.main import DEFAULT_MODEL, DEFAULT_PROVIDER, build_parser, main
 from app.print_mode import PrintOptions
-from app.repl import ReplOptions, _new_session_path, run_repl
+from app.repl import ReplOptions, _new_session_path, repl_banner, repl_prompt, run_repl
 
 
 def scripted_input(lines: list[str]) -> tuple[Callable[[str], str], list[str]]:
@@ -120,7 +120,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, "答一\n答二\n")
         self.assertEqual(err, "")
-        self.assertEqual(prompts, ["> ", "> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 3)
         self.assertEqual(len(stream.requests), 2)
         second = stream.requests[1].messages
         self.assertIn("第一问", [m.content for m in second if isinstance(m, UserMessage)])
@@ -134,14 +134,14 @@ class ReplTest(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(out, "")
                 self.assertEqual(err, "")
-                self.assertEqual(prompts, ["> "])
+                self.assertEqual(prompts, [repl_prompt()])
                 self.assertEqual(stream.requests, [])
 
     def test_eof_exits_zero_without_running(self) -> None:
         stream = FauxStream([])
         code, out, err, prompts = self.execute(self.options(), [], stream)
         self.assertEqual(code, 0)
-        self.assertEqual((out, err, prompts), ("", "", ["> "]))
+        self.assertEqual((out, err, prompts), ("", "", [repl_prompt()]))
         self.assertEqual(stream.requests, [])
 
     def test_blank_lines_are_ignored(self) -> None:
@@ -173,7 +173,7 @@ class ReplTest(unittest.TestCase):
         self.assertIn("/quit", out)
         self.assertIn("Ctrl+C", out)
         self.assertEqual(err, "")
-        self.assertEqual(prompts, ["> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 2)
 
     def test_default_session_gets_a_timestamped_file(self) -> None:
         stream = FauxStream([FauxStep(text="记住了")])
@@ -328,7 +328,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, "\n")
         self.assertIn("剧本用完了", err)
-        self.assertEqual(prompts, ["> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 2)
 
     def test_ctrl_c_at_prompt_continues_then_second_exits(self) -> None:
         calls = 0
@@ -356,7 +356,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, "")
         self.assertEqual(stream.calls, 1)
-        self.assertEqual(prompts, ["> ", "> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 3)
         self.assertIn("Ctrl+C", err)
         self.assertTrue(err.endswith("已中止\n"))
 
@@ -408,6 +408,45 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("provider: ollama\nmodel: qwen3\n", out)
         self.assertEqual(err, "")
+
+    def test_interactive_terminal_prints_the_tau_banner(self) -> None:
+        class Tty(io.StringIO):
+            encoding = "utf-8"
+
+            def isatty(self) -> bool:
+                return True
+
+        out = Tty()
+        err = io.StringIO()
+        input_fn, prompts = scripted_input(["/quit"])
+        code = asyncio.run(
+            run_repl(self.options(), stream=FauxStream([]), input_fn=input_fn, out=out, err=err)
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(out.getvalue().startswith(repl_banner(out)))
+        self.assertEqual(out.getvalue().splitlines()[0], "τ tao")
+        self.assertEqual(prompts, [repl_prompt()])
+        self.assertEqual(err.getvalue(), "")
+
+    def test_mark_uses_tau_on_utf8_and_falls_back_otherwise(self) -> None:
+        class Wide:
+            encoding = "utf-8"
+
+        class Narrow:
+            encoding = "cp1252"
+
+        class Unspecified:
+            encoding = None
+
+        class Unknown:
+            encoding = "not-a-codec"
+
+        self.assertEqual(repl_prompt(Wide()), "τ > ")
+        self.assertEqual(repl_banner(Wide()), "τ tao\n")
+        self.assertEqual(repl_prompt(Narrow()), "> ")
+        self.assertEqual(repl_banner(Narrow()), "tao\n")
+        self.assertEqual(repl_prompt(Unspecified()), "τ > ")
+        self.assertEqual(repl_banner(Unknown()), "tao\n")
 
 
 class CliTest(unittest.TestCase):

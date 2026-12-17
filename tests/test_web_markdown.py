@@ -41,6 +41,9 @@ class MarkdownRenderTest(unittest.TestCase):
             "渲染器要先于 app.js 加载",
         )
         self.assertIn("markdown.render", app)
+        self.assertIn('href="/tau.svg"', index)
+        self.assertIn('src="/tau.svg"', index)
+        self.assertTrue((ROOT / "src" / "app" / "static" / "tau.svg").is_file())
 
     def test_assistant_markdown_collapses_source_whitespace(self) -> None:
         """助手正文靠 markdown 结构换行, 容器不能保留原始空白; 需要原样的表面显式保留."""
