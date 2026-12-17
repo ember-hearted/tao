@@ -1,10 +1,30 @@
+.stage {
+  /* 桌面端两侧等宽留白：左侧放导航导轨与展开列表，右侧对称留白。 */
+  --nav-rail: 16px;
+  --nav-list-w: 200px;
+  --nav-gap: 4px;
+  --nav-space: 12px;
+  --nav-reserve: 0px;
+  --panel-reserve: 0px;
+  --pad-left: var(--nav-reserve);
+  --pad-right: max(var(--nav-reserve), var(--panel-reserve));
+  --chat-offset: calc((var(--pad-left) - var(--pad-right)) / 2);
+  position: relative;
+}
+
 @media (min-width: 901px) {
+  .stage {
+    --nav-rail: 32px;
+    --nav-reserve: calc(var(--nav-rail) + var(--nav-gap) + var(--nav-list-w) + var(--nav-space));
+  }
+
   .stage__body {
     scrollbar-gutter: stable both-edges;
+    padding-inline: var(--pad-left) var(--pad-right);
   }
 
   .composer {
-    padding-inline: 0;
+    padding-inline: var(--pad-left) var(--pad-right);
   }
 
   .thread {
@@ -21,8 +41,11 @@
   }
 }
 
-.stage {
-  position: relative;
+@media (min-width: 1280px) {
+  /* 会话概览固定在右侧（面板 420 + 右边距 16 + 间隙 12），展开时右侧让出空间。 */
+  body:has(.activity[open]) .stage {
+    --panel-reserve: 448px;
+  }
 }
 
 .stage__body {
@@ -34,22 +57,40 @@
 }
 
 .message-nav {
-  --rail-width: min(32px, var(--chat-margin, 64px) / 2);
+  --rail-width: var(--nav-rail, 32px);
   position: absolute;
   z-index: 2;
   top: calc(var(--top-h) + var(--chat-height) / 2);
-  right: var(--scroll-gap, 0px);
+  left: var(--scroll-gap, 0px);
   transform: translateY(-50%);
   width: var(--rail-width);
+}
+
+.message-nav::before {
+  position: absolute;
+  inset: 0 0 0 calc(var(--rail-width) + var(--nav-gap));
+  display: none;
+  border-radius: var(--r-md);
+  background: var(--menu-bg);
+  box-shadow: 0 0 0 1px var(--line), var(--shadow-menu);
+  pointer-events: none;
+  content: "";
+}
+
+.message-nav__list {
+  position: relative;
+  z-index: 1;
   max-height: calc(var(--chat-height) * 0.6);
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  border-radius: var(--r-md);
   scrollbar-width: none;
   overscroll-behavior: contain;
-  border-radius: var(--r-md);
 }
 
 .message-nav button {
-  display: flex;
+  display: grid;
+  grid-template-columns: var(--rail-width) minmax(0, 1fr);
   align-items: center;
   width: 100%;
   height: 28px;
@@ -59,14 +100,15 @@
 }
 
 .message-nav button::after {
-  content: "";
-  flex: none;
+  grid-area: 1 / 1;
+  justify-self: end;
   width: min(12px, var(--rail-width) - 4px);
   height: 2px;
-  margin-inline: auto 2px;
+  margin-right: 2px;
   border-radius: var(--r-pill);
   background: var(--faint);
   opacity: 0.65;
+  content: "";
 }
 
 .message-nav button[aria-current]::after {
@@ -78,20 +120,35 @@
 
 .message-nav span {
   display: none;
+  grid-area: 1 / 2;
+  align-self: stretch;
+  min-width: 0;
+  margin-left: var(--nav-gap);
+  padding-inline: 12px;
   overflow: hidden;
+  line-height: 28px;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 
 .message-nav:is(:hover, :has(:focus-visible)) {
-  width: min(300px, 85%);
-  background: var(--menu-bg);
-  box-shadow: 0 0 0 1px var(--line), var(--shadow-menu);
+  width: calc(var(--rail-width) + var(--nav-gap) + var(--nav-list-w));
+}
+
+.message-nav:is(:hover, :has(:focus-visible))::before {
+  display: block;
 }
 
 .message-nav:is(:hover, :has(:focus-visible)) span {
   display: block;
-  margin: 0 12px;
+}
+
+.message-nav button:first-child span {
+  border-top-left-radius: var(--r-md);
+}
+
+.message-nav button:last-child span {
+  border-bottom-left-radius: var(--r-md);
 }
 
 .message-nav button[aria-current] {
@@ -99,18 +156,23 @@
 }
 
 .message-nav button:is(:hover, :focus-visible) {
-  background: var(--row-hover);
   color: var(--ink);
+}
+
+.message-nav button:is(:hover, :focus-visible) span {
+  background: var(--row-hover);
+}
+
+.message-nav button:focus-visible {
+  outline: none;
+}
+
+.message-nav button:focus-visible span {
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 
-@media (max-width: 900px) {
-  .message-nav {
-    --rail-width: 16px;
-  }
-}
-
-.message-nav:not([hidden]) ~ .width-handle[data-side="right"] {
+.message-nav:not([hidden]) ~ .width-handle[data-side="left"] {
   width: min(24px, var(--chat-margin) / 2);
   margin-inline: clamp(0px, var(--chat-margin) / 2 - 24px, 14px);
 }
@@ -130,11 +192,11 @@
 }
 
 .width-handle[data-side="left"] {
-  right: calc(50% + var(--chat-w) / 2);
+  right: calc(50% + var(--chat-w) / 2 - var(--chat-offset, 0px));
 }
 
 .width-handle[data-side="right"] {
-  left: calc(50% + var(--chat-w) / 2);
+  left: calc(50% + var(--chat-w) / 2 + var(--chat-offset, 0px));
 }
 
 .width-handle:hover,

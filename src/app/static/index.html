@@ -117,6 +117,12 @@
           <path d="M8.5 7H17v8.5" />
         </g>
       </symbol>
+      <symbol id="i-arrow-down" viewBox="0 0 24 24">
+        <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 5v14" />
+          <path d="M6.5 13.5 12 19l5.5-5.5" />
+        </g>
+      </symbol>
       <symbol id="i-tau" viewBox="0 0 12 12">
         <path fill="currentColor" d="M3 1h8v2H5v2H1V3h2Z" />
         <path fill="currentColor" d="M5 3h2v8H5Z" />
@@ -357,20 +363,38 @@
           </noscript>
         </div>
 
-        <nav class="message-nav" id="message-nav" aria-label="我的消息" hidden></nav>
-
-        <button class="scroll-bottom hidden" id="scroll-bottom" type="button" aria-label="回到底部">
-          回到底部
-        </button>
+        <nav class="message-nav" id="message-nav" aria-label="我的消息" hidden><div class="message-nav__list"></div></nav>
 
         <footer class="composer">
           <div class="composer__inner">
+            <button class="scroll-bottom hidden" id="scroll-bottom" type="button" aria-label="回到底部" data-tip="回到底部">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow-down" /></svg>
+            </button>
             <div id="slash-menu" class="slash hidden" role="listbox" aria-label="命令与技能"></div>
+            <form class="interaction" id="interaction" hidden aria-labelledby="interaction-title">
+              <div class="interaction__body">
+                <h3 id="interaction-title" aria-live="polite"></h3>
+                <div id="interaction-fields"></div>
+              </div>
+              <div class="interaction__actions">
+                <span id="interaction-status" role="status"></span>
+                <button type="button" id="interaction-dismiss"></button>
+                <button type="submit" id="interaction-submit"></button>
+              </div>
+            </form>
             <div class="mode-rail" role="group" aria-label="快捷模式">
               <button class="mode-switch" id="management-mode" type="button" role="switch" aria-checked="false" disabled
                 data-tip="超管模式：主代理对齐需求、拆分任务，子代理执行并回报">
                 <span class="mode-switch__track" aria-hidden="true"></span>超管模式
               </button>
+              <button class="mode-switch" id="brief-mode" type="button" role="switch" aria-checked="false" disabled
+                data-tip="人话模式：少术语、先结论、短句配小图，只影响主代理回复">
+                <span class="mode-switch__track" aria-hidden="true"></span>人话模式
+              </button>
+              <div class="mode-more-wrap" id="mode-more-wrap" hidden>
+                <button class="mode-more" id="mode-more" type="button" aria-expanded="false" aria-controls="mode-more-menu" data-tip="更多快捷模式">…</button>
+                <div class="mode-more__menu" id="mode-more-menu" hidden></div>
+              </div>
             </div>
             <div class="composer__box">
               <label class="visually-hidden" for="input">消息</label>

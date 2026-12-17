@@ -259,9 +259,12 @@ lightScheme.addEventListener("change", (event) => {
 });
 
 const modeSwitch = byId("management-mode");
+const briefSwitch = byId("brief-mode");
 const childDialog = byId("child-dialog");
 let modeSaving = false;
 let modeAvailable = false;
+let briefSaving = false;
+let briefAvailable = false;
 let modeDrag = null;
 
 function syncMode(data) {
@@ -271,52 +274,296 @@ function syncMode(data) {
   modeSwitch.dataset.tip = modeAvailable
     ? "主代理对齐需求、拆分任务，子代理执行并回报"
     : "当前代理未启用子代理、任务板或派单权限";
+  briefAvailable = data.brief_available === true;
+  briefSwitch.disabled = busy || briefSaving || !briefAvailable;
+  briefSwitch.setAttribute("aria-checked", String(data.brief === true));
+  briefSwitch.dataset.tip = briefAvailable
+    ? "人话模式：少术语、先结论、短句配小图，只影响主代理回复"
+    : "当前代理不支持人话模式";
+  syncQuickActions(data.quick_actions);
 }
 
-async function changeMode(enabled) {
-  if (modeSwitch.disabled || enabled === (modeSwitch.getAttribute("aria-checked") === "true")) return;
+async function changeMode(button, field, enabled) {
+  if (button.disabled || enabled === (button.getAttribute("aria-checked") === "true")) return;
   const seq = historySeq;
-  modeSaving = true;
-  modeSwitch.disabled = true;
+  const isBrief = field === "brief";
+  if (isBrief) briefSaving = true;
+  else modeSaving = true;
+  button.disabled = true;
   try {
-    const data = await postJson("/api/settings", { management: enabled });
+    const data = await postJson("/api/settings", { [field]: enabled });
     if (seq === historySeq) syncMode(data);
   } catch (error) {
     showToast(error.message, true);
   } finally {
-    modeSaving = false;
-    modeSwitch.disabled = busy || !modeAvailable;
-    if (!modeSwitch.disabled && document.activeElement === document.body) {
-      modeSwitch.focus({ preventScroll: true });
+    if (isBrief) briefSaving = false;
+    else modeSaving = false;
+    button.disabled =
+      busy || (isBrief ? briefSaving || !briefAvailable : modeSaving || !modeAvailable);
+    if (!button.disabled && document.activeElement === document.body) {
+      button.focus({ preventScroll: true });
     }
   }
 }
 
-modeSwitch.addEventListener("pointerdown", (event) => {
-  if (!event.isPrimary || event.button !== 0 || modeSwitch.disabled) return;
-  modeSwitch.setPointerCapture(event.pointerId);
-  modeDrag = { x: event.clientX, start: modeSwitch.ariaChecked === "true" ? 12 : 0 };
+function bindSwitchGesture(button, commit) {
+  button.addEventListener("pointerdown", (event) => {
+    if (!event.isPrimary || event.button !== 0 || button.disabled) return;
+    button.setPointerCapture(event.pointerId);
+    modeDrag = { button, x: event.clientX, start: button.ariaChecked === "true" ? 12 : 0 };
+  });
+  button.addEventListener("pointermove", (event) => {
+    if (!modeDrag || modeDrag.button !== button || !event.isPrimary) return;
+    const x = Math.min(12, Math.max(0, modeDrag.start + event.clientX - modeDrag.x));
+    button.style.setProperty("--knob", x + "px");
+  });
+  button.addEventListener("pointercancel", () => {
+    modeDrag = null;
+    button.style.removeProperty("--knob");
+  });
+  button.addEventListener("click", (event) => {
+    const dx =
+      modeDrag && modeDrag.button === button && event.detail ? event.clientX - modeDrag.x : 0;
+    modeDrag = null;
+    button.style.removeProperty("--knob");
+    commit(Math.abs(dx) >= 6 ? dx > 0 : button.ariaChecked !== "true");
+  });
+  button.addEventListener("keydown", (event) => {
+    if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    event.preventDefault();
+    commit(event.key === "ArrowRight");
+  });
+}
+
+function bindModeSwitch(button, field) {
+  bindSwitchGesture(button, (enabled) => changeMode(button, field, enabled));
+}
+
+bindModeSwitch(modeSwitch, "management");
+bindModeSwitch(briefSwitch, "brief");
+
+const modeRail = document.querySelector(".mode-rail");
+const modeMoreWrap = byId("mode-more-wrap");
+const modeMore = byId("mode-more");
+const modeMoreMenu = byId("mode-more-menu");
+const mobileRailQuery = window.matchMedia("(max-width: 640px)");
+let modeMoreOpen = false;
+
+function setModeMoreOpen(open) {
+  modeMoreOpen = open;
+  modeMoreMenu.hidden = !open;
+  modeMore.setAttribute("aria-expanded", String(open));
+  modeMore.dataset.tip = open ? "收起快捷模式" : "更多快捷模式";
+}
+
+function railItems() {
+  return [modeSwitch, briefSwitch, ...[...quickButtons.values()].map((entry) => entry.button)];
+}
+
+function layoutModeRail() {
+  const limit = mobileRailQuery.matches ? 3 : 5;
+  const items = railItems();
+  for (const [index, item] of items.entries()) {
+    if (index < limit) modeRail.insertBefore(item, modeMoreWrap);
+    else modeMoreMenu.append(item);
+  }
+  const overflow = items.length > limit;
+  modeMoreWrap.hidden = !overflow;
+  if (!overflow) setModeMoreOpen(false);
+}
+
+modeMore.addEventListener("click", () => {
+  setModeMoreOpen(!modeMoreOpen);
 });
-modeSwitch.addEventListener("pointermove", (event) => {
-  if (!modeDrag || !event.isPrimary) return;
-  const x = Math.min(12, Math.max(0, modeDrag.start + event.clientX - modeDrag.x));
-  modeSwitch.style.setProperty("--knob", x + "px");
+
+modeMoreMenu.addEventListener("click", (event) => {
+  if (event.target instanceof Element && event.target.closest("button")) setModeMoreOpen(false);
 });
-modeSwitch.addEventListener("pointercancel", () => {
-  modeDrag = null;
-  modeSwitch.style.removeProperty("--knob");
+
+document.addEventListener("pointerdown", (event) => {
+  if (!modeMoreOpen) return;
+  const target = event.target instanceof Node ? event.target : null;
+  if (target && modeMoreWrap.contains(target)) return;
+  setModeMoreOpen(false);
 });
-modeSwitch.addEventListener("click", (event) => {
-  const dx = modeDrag && event.detail ? event.clientX - modeDrag.x : 0;
-  modeDrag = null;
-  modeSwitch.style.removeProperty("--knob");
-  changeMode(Math.abs(dx) >= 6 ? dx > 0 : modeSwitch.ariaChecked !== "true");
-});
-modeSwitch.addEventListener("keydown", (event) => {
-  if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || !modeMoreOpen) return;
   event.preventDefault();
-  changeMode(event.key === "ArrowRight");
+  setModeMoreOpen(false);
+  modeMore.focus({ preventScroll: true });
 });
+
+mobileRailQuery.addEventListener("change", layoutModeRail);
+
+let quickSaving = false;
+let quickSignature = "";
+const quickButtons = new Map();
+
+function normalizeQuickActions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const actions = [];
+  for (const item of raw) {
+    if (!item || typeof item.id !== "string" || typeof item.label !== "string") continue;
+    if (item.kind !== "button" && item.kind !== "switch") continue;
+    actions.push({
+      id: item.id,
+      label: item.label,
+      description: typeof item.description === "string" ? item.description : "",
+      icon: typeof item.icon === "string" ? item.icon : "",
+      kind: item.kind,
+      active: item.active === true,
+    });
+  }
+  return actions;
+}
+
+function quickActionsSignature(actions) {
+  return actions
+    .map((action) =>
+      [action.id, action.kind, action.label, action.description, action.icon].join("\u0000"),
+    )
+    .join("\u0001");
+}
+
+function syncQuickActionDisabled() {
+  const blocked = busy || quickSaving;
+  for (const { button } of quickButtons.values()) {
+    button.disabled = blocked;
+  }
+}
+
+function createQuickButton(action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.id = "quick-action-" + action.id;
+  button.dataset.quickId = action.id;
+  button.dataset.quickKind = action.kind;
+  button.setAttribute("aria-label", action.label);
+  if (action.description) button.dataset.tip = action.description;
+  if (action.kind === "switch") {
+    button.className = "mode-switch";
+    button.setAttribute("role", "switch");
+    button.setAttribute("aria-checked", String(action.active));
+    const track = document.createElement("span");
+    track.className = "mode-switch__track";
+    track.setAttribute("aria-hidden", "true");
+    button.append(track);
+  } else {
+    button.className = "quick-action";
+    button.addEventListener("click", () => {
+      runQuickAction(action.id, null);
+    });
+  }
+  if (action.icon) {
+    const glyph = document.createElement("span");
+    glyph.className = "quick-action__icon";
+    glyph.setAttribute("aria-hidden", "true");
+    glyph.textContent = action.icon;
+    button.append(glyph);
+  }
+  const label = document.createElement("span");
+  label.className = "quick-action__label";
+  label.textContent = action.label;
+  button.append(label);
+  if (action.kind === "switch") {
+    bindSwitchGesture(button, (enabled) => runQuickAction(action.id, enabled));
+  }
+  return button;
+}
+
+function syncQuickActions(raw) {
+  const actions = normalizeQuickActions(raw);
+  const signature = quickActionsSignature(actions);
+  if (signature !== quickSignature) {
+    quickSignature = signature;
+    for (const { button } of quickButtons.values()) button.remove();
+    quickButtons.clear();
+    for (const action of actions) {
+      const button = createQuickButton(action);
+      quickButtons.set(action.id, { button, action });
+    }
+  }
+  for (const action of actions) {
+    const entry = quickButtons.get(action.id);
+    if (!entry) continue;
+    entry.action = action;
+    if (action.kind === "switch") {
+      entry.button.setAttribute("aria-checked", String(action.active));
+    }
+  }
+  syncQuickActionDisabled();
+  layoutModeRail();
+}
+
+layoutModeRail();
+
+async function sendQuickText(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return;
+  if (busy) {
+    appendUser(trimmed);
+    const commandLike =
+      trimmed === "/cmd" ||
+      trimmed.startsWith("/cmd ") ||
+      trimmed === "/help" ||
+      trimmed === "/commands" ||
+      trimmed === "/quit";
+    try {
+      if (commandLike) {
+        const data = await postJson("/api/chat", { text: trimmed });
+        if (data.output) appendCommandOutput(data.output);
+      } else {
+        await postJson("/api/steer", { text: trimmed });
+      }
+    } catch (error) {
+      showToast(error.message, true);
+    }
+    return;
+  }
+  appendUser(trimmed);
+  setBusy(true);
+  try {
+    const data = await postJson("/api/chat", { text: trimmed, interactive: true });
+    if (data.output !== undefined) {
+      if (data.output) appendCommandOutput(data.output);
+      setBusy(false);
+    }
+  } catch (error) {
+    showToast(error.message, true);
+    setBusy(false);
+  }
+}
+
+async function runQuickAction(id, enabled) {
+  if (quickSaving || busy || agentView) return;
+  const seq = historySeq;
+  quickSaving = true;
+  syncQuickActionDisabled();
+  try {
+    const payload = enabled === null || enabled === undefined ? { id } : { id, enabled: !!enabled };
+    const data = await postJson("/api/quick-actions", payload);
+    if (seq !== historySeq) return;
+    const settings = data.settings && typeof data.settings === "object" ? data.settings : null;
+    if (settings) {
+      updateModelChip(settings);
+      syncMode(settings);
+      syncApproval(settings);
+    }
+    if (typeof data.output === "string" && data.output) {
+      appendCommandOutput(data.output);
+    }
+    const sends = Array.isArray(data.send)
+      ? data.send.filter((text) => typeof text === "string" && text.trim())
+      : [];
+    for (const text of sends) await sendQuickText(text);
+  } catch (error) {
+    if (seq === historySeq) showToast(error.message, true);
+  } finally {
+    quickSaving = false;
+    syncQuickActionDisabled();
+  }
+}
 
 const agentChat = byId("agent-chat");
 const backToLead = byId("back-to-lead");
@@ -449,8 +696,11 @@ byId("child-close").addEventListener("click", () => childDialog.close());
 
 function setBusy(value) {
   busy = value;
+  if (!value) renderInteraction(null);
   if (value) closeModelMenu();
   modeSwitch.disabled = value || modeSaving || !modeAvailable;
+  briefSwitch.disabled = value || briefSaving || !briefAvailable;
+  syncQuickActionDisabled();
   approvalPicker.disabled = value || approvalSaving || approvalLocked;
   sendEl.classList.toggle("is-stop", value);
   sendEl.setAttribute("aria-label", value ? "停止本轮" : "发送消息");
@@ -499,12 +749,13 @@ scrollBottom.addEventListener("click", () => {
 
 function setupMessageNav() {
   const nav = byId("message-nav");
+  const list = nav.querySelector(".message-nav__list");
   let messages = [];
   let active = null;
   let jumpedTo = null;
 
   function select(index) {
-    const button = nav.children[index];
+    const button = list.children[index];
     if (!button || active === button) return;
     active?.removeAttribute("aria-current");
     if (active) active.tabIndex = -1;
@@ -512,7 +763,7 @@ function setupMessageNav() {
     active.tabIndex = 0;
     active.setAttribute("aria-current", "location");
     if (!nav.matches(":hover, :has(:focus-visible)")) {
-      nav.scrollTop = active.offsetTop - (nav.clientHeight - active.offsetHeight) / 2;
+      list.scrollTop = active.offsetTop - (list.clientHeight - active.offsetHeight) / 2;
     }
   }
 
@@ -552,7 +803,7 @@ function setupMessageNav() {
     active = null;
     jumpedTo = null;
     nav.hidden = !messages.length;
-    nav.replaceChildren(...messages.map((message, index) => {
+    list.replaceChildren(...messages.map((message, index) => {
       const text = message.querySelector(".msg__body")?.textContent.trim() || "图片消息";
       const summary = text.slice(0, 120).replace(/\s+/g, " ");
       const button = document.createElement("button");
@@ -580,8 +831,8 @@ function setupMessageNav() {
     const target = {
       ArrowUp: event.target.previousElementSibling,
       ArrowDown: event.target.nextElementSibling,
-      Home: nav.firstElementChild,
-      End: nav.lastElementChild,
+      Home: list.firstElementChild,
+      End: list.lastElementChild,
     }[event.key];
     if (target instanceof HTMLButtonElement) {
       event.preventDefault();
@@ -1058,6 +1309,7 @@ function showSession(path) {
   approvalLocked = true;
   approvalPicker.disabled = true;
   modeSwitch.disabled = true;
+  briefSwitch.disabled = true;
   loadSettingsSummary();
   updateHeader(next);
   resetChat();
@@ -1152,7 +1404,8 @@ function showTip(target) {
     hideTip();
     return;
   }
-  const host = target.closest("dialog[open]") || document.body;
+  const dialog = target.closest("dialog[open]");
+  const host = dialog && dialog.matches(":modal") ? dialog : document.body;
   if (tipEl.parentElement !== host) host.append(tipEl);
   tipEl.textContent = text;
   tipEl.hidden = false;
@@ -2136,8 +2389,9 @@ function onEvent(name, handler) {
   });
 }
 
-async function postJson(path, payload) {
+async function postJson(path, payload, signal) {
   const response = await fetch(path, {
+    signal,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -2363,7 +2617,7 @@ function applyEntry(entry) {
 }
 
 async function sendCurrent() {
-  if (agentView || modeSaving || approvalSaving) return;
+  if (agentView || modeSaving || briefSaving || approvalSaving) return;
   const text = inputEl.value.trim();
   const images = attachments.map(({ data, mime_type }) => ({ data, mime_type }));
   if (!text && images.length === 0) return;
@@ -2412,7 +2666,7 @@ async function sendCurrent() {
   setBusy(true);
   try {
     const payload = images.length > 0 ? { text, images } : { text };
-    const data = await postJson("/api/chat", payload);
+    const data = await postJson("/api/chat", { ...payload, interactive: true });
     if (data.output !== undefined) {
       if (data.output) appendCommandOutput(data.output);
       setBusy(false);
@@ -4031,6 +4285,245 @@ function renderSchedule(data) {
   appendGroup("工作区共享", shared);
 }
 
+function taskStatusMeta(task) {
+  const status = activityText(task.status, "pending");
+  const meta = TASK_STATUS[status] || [status || "未知", "none", "pending"];
+  return { status, label: meta[0], tone: meta[1], mark: meta[2] };
+}
+
+function taskStepText(index) {
+  return String(Math.max(1, index)).padStart(2, "0");
+}
+
+function taskCard(
+  task,
+  { index = 1, root = false, extraDeps = [], childCount = 0, showOwner = true } = {},
+) {
+  const info = taskStatusMeta(task);
+  const card = document.createElement("article");
+  card.className = "task-card";
+  card.dataset.status = info.status;
+  if (info.status === "in_progress") card.classList.add("is-active");
+  const mark = stateMark(info.mark);
+  mark.classList.add("task-card__mark");
+  const body = document.createElement("div");
+  body.className = "task-card__body";
+  if (root) {
+    const eyebrow = document.createElement("div");
+    eyebrow.className = "task-card__eyebrow";
+    const role = document.createElement("span");
+    role.className = "task-card__role";
+    role.textContent = "目标";
+    const step = document.createElement("span");
+    step.className = "task-card__step";
+    step.textContent = taskStepText(index);
+    eyebrow.append(role, step);
+    body.append(eyebrow);
+  }
+  const head = document.createElement("div");
+  head.className = "task-card__head";
+  if (!root) {
+    const step = document.createElement("span");
+    step.className = "task-card__step";
+    step.textContent = taskStepText(index);
+    head.append(step);
+  }
+  const title = document.createElement("span");
+  title.className = "task-card__title";
+  const subject = activityText(task.subject, "未命名任务");
+  title.textContent = subject;
+  title.dataset.tip = subject;
+  const tag = document.createElement("span");
+  tag.className = "panel-row__tag task-card__tag";
+  if (info.tone && info.tone !== "none") tag.dataset.tone = info.tone;
+  tag.textContent = info.label;
+  head.append(title, tag);
+  body.append(head);
+  const description = activityText(task.description);
+  if (description) {
+    const p = document.createElement("p");
+    p.className = "task-card__desc";
+    p.textContent = description;
+    p.dataset.tip = description;
+    body.append(p);
+  }
+  const meta = document.createElement("div");
+  meta.className = "task-card__meta";
+  if (showOwner) {
+    const ownerText = activityText(task.owner);
+    const owner = document.createElement("span");
+    owner.className = "task-card__owner";
+    if (!ownerText) owner.classList.add("is-unowned");
+    owner.textContent = ownerText || "未领取";
+    meta.append(owner);
+  }
+  const id = activityText(task.id);
+  if (id) {
+    const idEl = document.createElement("span");
+    idEl.className = "task-card__id";
+    idEl.textContent = "#" + id;
+    meta.append(idEl);
+  }
+  const revision = activityNumber(task.revision);
+  if (revision !== null && revision > 3) {
+    const rev = document.createElement("span");
+    rev.className = "task-card__rev";
+    rev.textContent = "修订 " + revision;
+    rev.dataset.tip = "任务记录修订 " + revision + " 次";
+    meta.append(rev);
+  }
+  const scopes = Array.isArray(task.write_scopes)
+    ? task.write_scopes.filter((scope) => typeof scope === "string" && scope)
+    : [];
+  if (scopes.length) {
+    const scope = document.createElement("span");
+    scope.className = "task-card__scope";
+    const text = "写域 " + scopes.join("、");
+    scope.textContent = text;
+    scope.dataset.tip = text;
+    meta.append(scope);
+  }
+  if (meta.childElementCount) body.append(meta);
+  const chips = [];
+  if (childCount > 1) {
+    const chip = document.createElement("span");
+    chip.className = "task-chip task-chip--fork";
+    chip.textContent = "分叉 · " + childCount + " 路";
+    chips.push(chip);
+  }
+  for (const dep of extraDeps) {
+    const chip = document.createElement("span");
+    chip.className = "task-chip";
+    chip.textContent = "还依赖 #" + dep;
+    chips.push(chip);
+  }
+  if (chips.length) {
+    const wrap = document.createElement("div");
+    wrap.className = "task-card__chips";
+    wrap.append(...chips);
+    body.append(wrap);
+  }
+  card.append(mark, body);
+  return card;
+}
+
+function taskPlanBar({
+  total,
+  completedCount,
+  activeCount,
+  pendingCount,
+  branchLabel,
+  branchCount,
+  running,
+}) {
+  const bar = document.createElement("div");
+  bar.className = "task-tree-bar";
+  const head = document.createElement("div");
+  head.className = "task-tree-bar__head";
+  const heading = document.createElement("div");
+  heading.className = "task-tree-bar__heading";
+  const eyebrow = document.createElement("span");
+  eyebrow.className = "task-tree-bar__eyebrow";
+  eyebrow.textContent = "执行计划";
+  const note = document.createElement("span");
+  note.className = "task-tree-bar__note";
+  note.textContent = `已完成 ${completedCount} / ${total}`;
+  heading.append(eyebrow, note);
+  const closeTree = document.createElement("button");
+  closeTree.type = "button";
+  closeTree.className = "task-tree-bar__close";
+  closeTree.textContent = "完成任务树";
+  closeTree.disabled = running;
+  closeTree.dataset.tip = running
+    ? "等这一轮结束再完成"
+    : completedCount === total
+      ? "整棵树已全部完成，关闭并保留删除记录"
+      : `整棵树一起关闭（还有 ${total - completedCount} 个未完成）`;
+  closeTree.addEventListener("click", () => closeTasks());
+  head.append(heading, closeTree);
+  const meter = document.createElement("div");
+  meter.className = "task-tree-bar__meter";
+  meter.setAttribute("role", "progressbar");
+  meter.setAttribute("aria-label", "任务完成进度");
+  meter.setAttribute("aria-valuemin", "0");
+  meter.setAttribute("aria-valuemax", String(total));
+  meter.setAttribute("aria-valuenow", String(completedCount));
+  const fill = document.createElement("span");
+  fill.className = "task-tree-bar__fill";
+  fill.style.width = (total ? Math.round((completedCount / total) * 100) : 0) + "%";
+  meter.append(fill);
+  const stats = document.createElement("div");
+  stats.className = "task-tree-bar__stats";
+  const stat = (label, count, tone) => {
+    const item = document.createElement("span");
+    item.className = "task-stat";
+    if (tone) item.dataset.tone = tone;
+    const dot = document.createElement("i");
+    dot.setAttribute("aria-hidden", "true");
+    item.append(dot, `${label} ${count}`);
+    return item;
+  };
+  const branches = document.createElement("span");
+  branches.className = "task-tree-bar__branches";
+  branches.textContent = `${branchLabel} ${branchCount}`;
+  stats.append(
+    stat("完成", completedCount, "ok"),
+    stat("进行", activeCount, "live"),
+    stat("待办", pendingCount, "none"),
+    branches,
+  );
+  bar.append(head, meter, stats);
+  return bar;
+}
+
+function taskOwnerLanes(tasks) {
+  const lanes = new Map();
+  for (const task of tasks) {
+    const owner = activityText(task.owner);
+    const key = owner || "\u0000";
+    if (!lanes.has(key)) lanes.set(key, { owner, tasks: [] });
+    lanes.get(key).tasks.push(task);
+  }
+  return [...lanes.values()];
+}
+
+function taskLane(lane) {
+  const tasks = lane.tasks;
+  const total = tasks.length;
+  const done = tasks.filter((task) => taskStatusMeta(task).status === "completed").length;
+  const running = tasks.some((task) => taskStatusMeta(task).status === "in_progress");
+  const section = document.createElement("section");
+  section.className = "task-lane";
+  section.dataset.state = running ? "active" : done === total ? "completed" : "pending";
+  section.dataset.owner = lane.owner || "";
+  const head = document.createElement("header");
+  head.className = "task-lane__head";
+  const fork = document.createElement("span");
+  fork.className = "task-lane__fork";
+  fork.setAttribute("aria-hidden", "true");
+  const name = document.createElement("span");
+  name.className = "task-lane__name";
+  name.textContent = lane.owner || "未领取";
+  name.dataset.tip = lane.owner || "未领取";
+  const meta = document.createElement("span");
+  meta.className = "task-lane__meta";
+  meta.textContent = total + " 步 · 完成 " + done + "/" + total;
+  head.append(fork, name, meta);
+  const steps = document.createElement("ol");
+  steps.className = "task-lane__steps";
+  tasks.forEach((task, index) => {
+    const info = taskStatusMeta(task);
+    const node = document.createElement("li");
+    node.className = "task-node task-node--lane";
+    node.dataset.status = info.status;
+    if (info.status === "in_progress") node.classList.add("task-node--active");
+    node.append(taskCard(task, { index: index + 1, showOwner: false }));
+    steps.append(node);
+  });
+  section.append(head, steps);
+  return section;
+}
+
 function renderTasks(data) {
   const pane = activityPanes.tasks;
   pane.replaceChildren();
@@ -4045,32 +4538,20 @@ function renderTasks(data) {
     return;
   }
   const tasks = data.tasks;
-  const completedCount = tasks.filter((task) => task.status === "completed").length;
-  const bar = document.createElement("div");
-  bar.className = "task-tree-bar";
-  const note = document.createElement("span");
-  note.className = "task-tree-bar__note";
-  note.textContent = `已完成 ${completedCount} / ${tasks.length}`;
-  const closeTree = document.createElement("button");
-  closeTree.type = "button";
-  closeTree.className = "task-tree-bar__close";
-  closeTree.textContent = "完成任务树";
-  closeTree.disabled = data.running;
-  closeTree.dataset.tip = data.running
-    ? "等这一轮结束再完成"
-    : completedCount === tasks.length
-      ? "整棵树已全部完成，关闭并保留删除记录"
-      : `整棵树一起关闭（还有 ${tasks.length - completedCount} 个未完成）`;
-  closeTree.addEventListener("click", () => closeTasks());
-  bar.append(note, closeTree);
-  pane.append(bar);
+  const statusOf = (task) => taskStatusMeta(task).status;
+  const completedCount = tasks.filter((task) => statusOf(task) === "completed").length;
+  const activeCount = tasks.filter((task) => statusOf(task) === "in_progress").length;
+  const pendingCount = tasks.length - completedCount - activeCount;
   const byId = new Map();
-  tasks.forEach((task) => {
+  const order = new Map();
+  tasks.forEach((task, index) => {
+    order.set(task, index + 1);
     const id = activityText(task.id);
-    if (id) byId.set(id, task);
+    if (id && !byId.has(id)) byId.set(id, task);
   });
   const children = new Map();
   const roots = [];
+  let edgeCount = 0;
   tasks.forEach((task) => {
     const id = activityText(task.id);
     const deps = Array.isArray(task.deps)
@@ -4078,51 +4559,81 @@ function renderTasks(data) {
       : [];
     const parentId = deps.find((dep) => dep !== id && byId.has(dep));
     if (parentId) {
+      edgeCount += 1;
       if (!children.has(parentId)) children.set(parentId, []);
       children.get(parentId).push(task);
     } else {
       roots.push(task);
     }
   });
+  const useLanes = edgeCount === 0 && tasks.length > 1;
+  const lanes = useLanes ? taskOwnerLanes(tasks) : [];
+  pane.append(
+    taskPlanBar({
+      total: tasks.length,
+      completedCount,
+      activeCount,
+      pendingCount,
+      branchLabel: useLanes ? "分支" : "目标",
+      branchCount: useLanes ? lanes.length : roots.length,
+      running: data.running,
+    }),
+  );
+  if (useLanes) {
+    const wrap = document.createElement("div");
+    wrap.className = "task-lanes";
+    lanes.forEach((lane) => wrap.append(taskLane(lane)));
+    pane.append(wrap);
+    return;
+  }
+  const activeMemo = new Map();
+  const hasActive = (task) => {
+    if (activeMemo.has(task)) return activeMemo.get(task);
+    let active = statusOf(task) === "in_progress";
+    if (!active) {
+      const id = activityText(task.id);
+      const kids = id ? children.get(id) || [] : [];
+      active = kids.some((kid) => hasActive(kid));
+    }
+    activeMemo.set(task, active);
+    return active;
+  };
   const placed = new Set();
   const buildNode = (task) => {
     const id = activityText(task.id);
     if (id && placed.has(id)) return null;
     if (id) placed.add(id);
+    const info = taskStatusMeta(task);
     const node = document.createElement("li");
-    node.className = "task-node";
-    const status = activityText(task.status, "pending");
-    const meta = TASK_STATUS[status] || [status || "未知", "none", "pending"];
+    node.className = "task-node task-node--tree";
+    node.dataset.status = info.status;
+    if (info.status === "in_progress") node.classList.add("task-node--active");
+    if (info.status === "completed") node.classList.add("task-node--done");
     const deps = Array.isArray(task.deps)
       ? task.deps.filter((dep) => typeof dep === "string" && dep !== id)
       : [];
     const parentId = deps.find((dep) => byId.has(dep));
     const extraDeps = deps.filter((dep) => dep !== parentId);
-    const owner = activityText(task.owner);
-    const bits = ["#" + (id || "?"), owner ? "负责人 " + owner : "未领取"];
-    if (extraDeps.length) bits.push("还依赖 " + extraDeps.join("、"));
-    const description = activityText(task.description);
-    const lines = [];
-    if (description) {
-      lines.push({ className: "panel-row__sub", text: description, title: description });
-    }
-    lines.push({ className: "panel-row__meta", text: bits.join(" · ") });
-    const subject = activityText(task.subject, "未命名任务");
+    const kids = id ? children.get(id) || [] : [];
+    const root = !parentId;
+    if (root) node.classList.add("task-node--root");
+    if (kids.length) node.classList.add("task-node--branch");
+    if (kids.length > 1) node.classList.add("task-node--fork");
     node.append(
-      activityRow({
-        mark: meta[2],
-        title: subject,
-        tag: meta[0],
-        tone: meta[1],
-        lines,
+      taskCard(task, {
+        index: order.get(task) || 1,
+        root,
+        extraDeps,
+        childCount: kids.length,
+        showOwner: true,
       }),
     );
-    const kids = id ? children.get(id) || [] : [];
     if (kids.length) {
       const ul = document.createElement("ul");
-      ul.className = "task-tree";
-      kids.forEach((child) => {
-        const childNode = buildNode(child);
+      ul.className = "task-children";
+      if (kids.some((kid) => hasActive(kid))) ul.classList.add("is-active");
+      kids.forEach((kid) => {
+        const childNode = buildNode(kid);
         if (childNode) ul.append(childNode);
       });
       if (ul.childElementCount) node.append(ul);
@@ -4222,6 +4733,94 @@ function renderActivity() {
   updateActivityTriggers();
 }
 
+const interactionForm = byId("interaction");
+const interactionFields = byId("interaction-fields");
+const interactionDismiss = byId("interaction-dismiss");
+const interactionSubmit = byId("interaction-submit");
+const interactionStatus = byId("interaction-status");
+let pendingInteraction = null;
+
+function renderInteraction(item, sessionId, workspace) {
+  if (item?.request_id === pendingInteraction?.request_id) return;
+  pendingInteraction = item ? { ...item, session_id: sessionId } : null;
+  interactionForm.hidden = !item;
+  interactionFields.replaceChildren();
+  if (!item) return;
+  const approval = item.kind === "approval";
+  byId("interaction-title").textContent = approval ? "权限审批 · " + item.tool : "需要你回答";
+  interactionDismiss.textContent = approval ? "拒绝" : "跳过";
+  interactionSubmit.textContent = approval ? "仅本次允许" : "提交回答";
+  interactionDismiss.disabled = interactionSubmit.disabled = false;
+  interactionStatus.textContent = "";
+  if (approval) {
+    const args = document.createElement("pre");
+    args.textContent = argumentsText(item.arguments);
+    interactionFields.append("工作目录：" + workspace, args);
+  } else {
+    const question = document.createElement("div");
+    question.id = "interaction-question";
+    question.textContent = item.question;
+    interactionFields.append(question);
+    if (item.options.length) {
+      for (const option of item.options) {
+        const label = document.createElement("label");
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = "answer";
+        radio.value = option;
+        label.append(radio, option);
+        interactionFields.append(label);
+      }
+    } else {
+      const answer = document.createElement("textarea");
+      answer.name = "answer";
+      answer.setAttribute("aria-labelledby", question.id);
+      interactionFields.append(answer);
+    }
+  }
+  interactionFields.parentElement.scrollTop = 0;
+}
+
+async function respondToInteraction(dismiss) {
+  const item = pendingInteraction;
+  if (!item || interactionSubmit.disabled) return;
+  const payload = { request_id: item.request_id, session_id: item.session_id };
+  if (item.kind === "approval") {
+    payload.action = dismiss ? "deny" : "allow_once";
+  } else if (dismiss) {
+    payload.action = "skip";
+  } else {
+    const answer = new FormData(interactionForm).get("answer");
+    if (!answer?.trim()) {
+      interactionStatus.textContent = item.options.length ? "请选择一个选项" : "请输入回答";
+      interactionFields.querySelector("input, textarea").focus();
+      return;
+    }
+    payload.action = "answer";
+    payload.answer = answer;
+  }
+  interactionSubmit.disabled = interactionDismiss.disabled = true;
+  interactionStatus.textContent = "提交中…";
+  try {
+    await postJson("/api/interactions/respond", payload, AbortSignal.timeout(15000));
+    if (pendingInteraction === item) renderInteraction(null);
+  } catch (error) {
+    if (pendingInteraction === item) {
+      interactionStatus.textContent = error.message;
+      interactionSubmit.disabled = interactionDismiss.disabled = false;
+    }
+  } finally {
+    scheduleActivityRefresh(0);
+  }
+}
+
+interactionForm.addEventListener("input", () => { interactionStatus.textContent = ""; });
+interactionDismiss.addEventListener("click", () => respondToInteraction(true));
+interactionForm.addEventListener("submit", event => {
+  event.preventDefault();
+  respondToInteraction(false);
+});
+
 async function refreshActivity() {
   if (activityBusy) return;
   activityBusy = true;
@@ -4230,6 +4829,7 @@ async function refreshActivity() {
     const seq = historySeq;
     const raw = await getJson("/api/overview");
     if (seq !== historySeq) return scheduleActivityRefresh(0);
+    renderInteraction(raw.pending_interaction, raw.session_id, raw.workspace?.path);
     activityData = normalizeActivity(raw);
     syncAgentPicker();
     if (agentView && !agentView.timer) {
@@ -4338,6 +4938,7 @@ function connectEvents(since) {
   source = new EventSource("/api/events?since=" + since + "&format=tao%2Fv1");
   source.onopen = () => {
     connected = true;
+    scheduleActivityRefresh(0);
     setConnection(busy ? "busy" : "idle");
   };
   source.onerror = () => {
@@ -4404,7 +5005,7 @@ function bindEvents() {
     closeDrawer(false);
     loadSessions();
   });
-  ["agent_start", "tool_end", "agent_end", "run_error", "session_changed"].forEach(
+  ["agent_start", "tool_start", "tool_end", "agent_end", "run_error", "session_changed"].forEach(
     (name) => {
       onEvent(name, () => scheduleActivityRefresh());
     },
@@ -4682,6 +5283,9 @@ async function start() {
   loadSessions();
   refreshActivity();
   if (activityPinned) openActivity({ focus: false });
+  window.setInterval(() => {
+    if ((busy || pendingInteraction) && !document.hidden) refreshActivity();
+  }, 1500);
   window.setInterval(() => {
     if (connected && !document.hidden && !activityPanel.open) refreshActivity();
   }, 12000);

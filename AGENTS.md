@@ -74,7 +74,7 @@ just docs-sync-check         # staged 有 src/ 改动但文档没改时失败; �
 
 `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run` 需要真实密钥与出网, 不进默认门禁.
 
-最近一次收口: 1027 passed, 覆盖率 93.51% (11803 statements, 766 miss); pyright 0; ruff 通过.
+最近一次收口: 1114 passed, 覆盖率 92.63% (13725 statements, 1012 miss); pyright 0; ruff 通过.
 
 常用入口: `just print`、`just run` (`--continue` 续最近会话)、`just serve` (缺省 `127.0.0.1:8000`). 安装为全局命令 (`uv tool install --python 3.14 --editable ".[server]"`) 后, 从任意目录启动用 `tao serve` 或 `tao run`, 工作区是当前目录, 会话默认落 `~/.tao/sessions`; 未安装时仓库内可用 `tao.cmd`. `--agent` 缺省 `default`. 定时任务与 IM 由 `run`/`serve` 的 `AgentHost` 投递. 本地文件适配器在 `<cwd>/.tao/im`, 任务库在 `<cwd>/.tao/schedule.json`. tao 自己的 `AGENTS.md` 与系统提示的 docs 段只在工作区位于本仓库时出现.
 

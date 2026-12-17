@@ -213,6 +213,8 @@ async function checkModelMenu(cdp, checks) {
         tool_labels: {},
         management: false,
         management_available: true,
+        brief: false,
+        brief_available: true,
       });
       const tick = () => new Promise((resolve) => setTimeout(resolve, 20));
       async function until(test, label) {
@@ -842,13 +844,40 @@ async function checkThinking(cdp, checks) {
       threadScroll.scrollTop = 0;
       threadScroll.dispatchEvent(new Event("scroll"));
       const shown = !scrollBottom.classList.contains("hidden");
+      const button = scrollBottom.getBoundingClientRect();
+      const inner = document.querySelector(".composer__inner").getBoundingClientRect();
+      const radius = getComputedStyle(scrollBottom).borderTopLeftRadius;
+      const placement = {
+        round: Math.abs(button.width - button.height) < 1 &&
+          (radius.includes("%") ? Number.parseFloat(radius) >= 50 : Number.parseFloat(radius) >= button.width / 2 - 0.5),
+        centered: Math.abs(button.left + button.width / 2 - (inner.left + inner.width / 2)) <= 1,
+        above: inner.top - button.bottom >= 0 && inner.top - button.bottom <= 12,
+        arrow: scrollBottom.querySelector("svg use")?.getAttribute("href") === "#i-arrow-down",
+        tip: scrollBottom.dataset.tip,
+        native: scrollBottom.hasAttribute("title"),
+        iconOnly: scrollBottom.textContent.trim() === "" && !!scrollBottom.querySelector("svg use"),
+        gap: Math.round(inner.top - button.bottom),
+        width: button.width,
+      };
       scrollBottom.click();
       const hidden = scrollBottom.classList.contains("hidden");
       chatEl.style.minHeight = "";
-      return { shown, hidden, near: isNearBottom() };
+      return { shown, hidden, near: isNearBottom(), placement };
     })()`,
   );
   pushCheck(checks, "上滑出现回到底部按钮", scrolled.shown === true, JSON.stringify(scrolled));
+  pushCheck(
+    checks,
+    "回到底部按钮在输入区上方居中，圆形下箭头并带提示",
+    scrolled.placement.round &&
+      scrolled.placement.centered &&
+      scrolled.placement.above &&
+      scrolled.placement.arrow &&
+      scrolled.placement.tip === "回到底部" &&
+      scrolled.placement.iconOnly &&
+      !scrolled.placement.native,
+    JSON.stringify(scrolled.placement),
+  );
   pushCheck(checks, "回到底部恢复跟随", scrolled.hidden === true && scrolled.near === true, JSON.stringify(scrolled));
 
   await evaluate(
@@ -1211,10 +1240,200 @@ async function checkApproval(cdp, checks) {
     await waitUntil(cdp, "!approvalSaving", 3000, "切换审批模式");
   };
   await select("read-only");
-  const limited = await run('postJson("/api/settings", {}).then(data => data.approval === "read-only" && !data.management_available && modeSwitch.disabled)');
-  pushCheck(checks, "切只读后后端限制管理派单", limited);
+  const limited = await run('postJson("/api/settings", {}).then(data => data.approval === "read-only" && !data.management_available && modeSwitch.disabled && data.brief_available && !briefSwitch.disabled)');
+  pushCheck(checks, "切只读后后端限制管理派单但人话模式仍可用", limited);
   await select(initial);
-  pushCheck(checks, "恢复审批模式不改默认值", await run('postJson("/api/settings", {}).then(data => data.approval === data.default_approval && modeAvailable)'));
+  pushCheck(checks, "恢复审批模式不改默认值", await run('postJson("/api/settings", {}).then(data => data.approval === data.default_approval && modeAvailable && briefAvailable)'));
+}
+
+async function checkModeRail(cdp, checks) {
+  const run = (expression) => evaluate(cdp, expression);
+  const railState = () => run(`(() => {
+    const rail = document.querySelector(".mode-rail");
+    const wrap = byId("mode-more-wrap");
+    const more = byId("mode-more");
+    const menu = byId("mode-more-menu");
+    const visible = (el) => Boolean(el) && el.getClientRects().length > 0 &&
+      getComputedStyle(el).display !== "none" && getComputedStyle(el).visibility !== "hidden";
+    const rowControls = [...rail.children].filter((node) => node !== wrap);
+    return {
+      display: getComputedStyle(rail).display,
+      track: Boolean(document.querySelector(".mode-rail__track, #mode-rail-track")),
+      row: rowControls.map((node) => node.id),
+      rowVisible: rowControls.every(visible),
+      wrapLast: rail.lastElementChild === wrap,
+      wrapHidden: wrap.hidden,
+      moreVisible: visible(more),
+      expanded: more.getAttribute("aria-expanded"),
+      tip: more.dataset.tip || "",
+      menuHidden: menu.hidden,
+      menuVisible: visible(menu),
+      menu: [...menu.children].map((node) => node.id),
+    };
+  })()`);
+
+  const base = await railState();
+  pushCheck(checks, "默认两个快捷模式开关不显示更多入口",
+    base.display === "flex" && !base.track && base.rowVisible && base.wrapLast &&
+      JSON.stringify(base.row) === JSON.stringify(["management-mode", "brief-mode"]) &&
+      base.wrapHidden && !base.moreVisible && base.menuHidden && base.menu.length === 0,
+    JSON.stringify(base));
+
+  const fakeActions = Array.from({ length: 5 }, (_, index) => ({
+    id: `fake-${index + 1}`,
+    label: `假动作 ${index + 1}`,
+    description: `测试动作 ${index + 1}`,
+    icon: "",
+    kind: "button",
+    active: false,
+  }));
+  await run(`(() => {
+    syncQuickActions(${JSON.stringify(fakeActions)});
+    return true;
+  })()`);
+  const desktop = await railState();
+  pushCheck(checks, "桌面端快捷槽固定显示前 5 个",
+    desktop.row.length === 5 && desktop.rowVisible && desktop.wrapLast &&
+      JSON.stringify(desktop.row) === JSON.stringify([
+        "management-mode",
+        "brief-mode",
+        "quick-action-fake-1",
+        "quick-action-fake-2",
+        "quick-action-fake-3",
+      ]) &&
+      !desktop.wrapHidden && desktop.moreVisible && desktop.expanded === "false" &&
+      desktop.tip === "更多快捷模式",
+    JSON.stringify(desktop));
+  pushCheck(checks, "超出的快捷动作收进隐藏菜单",
+    desktop.menuHidden && !desktop.menuVisible && desktop.menu.length === 2 &&
+      JSON.stringify(desktop.menu) === JSON.stringify([
+        "quick-action-fake-4",
+        "quick-action-fake-5",
+      ]),
+    JSON.stringify(desktop));
+
+  const opened = await run(`(() => {
+    byId("mode-more").click();
+    const more = byId("mode-more");
+    const menu = byId("mode-more-menu");
+    const style = getComputedStyle(menu);
+    const buttons = [...menu.querySelectorAll("button")];
+    const rects = buttons.map((button) => button.getBoundingClientRect());
+    const menuRect = menu.getBoundingClientRect();
+    const innerWidth = menuRect.width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) -
+      parseFloat(style.borderLeftWidth) - parseFloat(style.borderRightWidth);
+    return {
+      hidden: menu.hidden,
+      visible: menu.getClientRects().length > 0 && style.display !== "none",
+      expanded: more.getAttribute("aria-expanded"),
+      tip: more.dataset.tip,
+      direction: style.flexDirection,
+      count: buttons.length,
+      ids: buttons.map((button) => button.id),
+      sameLeft: rects.length > 0 && rects.every((rect) => Math.abs(rect.left - rects[0].left) < 1),
+      increasingTop: rects.every((rect, index) => index === 0 || rect.top > rects[index - 1].top),
+      fullWidth: rects.length > 0 && rects.every((rect) => Math.abs(rect.width - innerWidth) < 2),
+      leftAligned: buttons.every((button, index) => {
+        const label = button.querySelector(".quick-action__label");
+        if (!label) return false;
+        const padding = parseFloat(getComputedStyle(button).paddingLeft);
+        return Math.abs(label.getBoundingClientRect().left - rects[index].left - padding) < 1;
+      }),
+    };
+  })()`);
+  pushCheck(checks, "点击省略号在垂直菜单里展开剩余快捷动作",
+    !opened.hidden && opened.visible && opened.expanded === "true" &&
+      opened.tip === "收起快捷模式" && opened.direction === "column" && opened.count === 2 &&
+      opened.sameLeft && opened.increasingTop && opened.fullWidth && opened.leftAligned &&
+      JSON.stringify(opened.ids) === JSON.stringify([
+        "quick-action-fake-4",
+        "quick-action-fake-5",
+      ]),
+    JSON.stringify(opened));
+
+  await run(`(() => {
+    byId("mode-more").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    return true;
+  })()`);
+  const escaped = await run(`(() => {
+    const menu = byId("mode-more-menu");
+    const more = byId("mode-more");
+    return {
+      hidden: menu.hidden,
+      visible: menu.getClientRects().length > 0,
+      expanded: more.getAttribute("aria-expanded"),
+      tip: more.dataset.tip,
+      focused: document.activeElement === more,
+    };
+  })()`);
+  pushCheck(checks, "按 Esc 收起快捷菜单并回焦省略号按钮",
+    escaped.hidden && !escaped.visible && escaped.expanded === "false" &&
+      escaped.tip === "更多快捷模式" && escaped.focused,
+    JSON.stringify(escaped));
+
+  const outside = await run(`(() => {
+    byId("mode-more").click();
+    const openedMenu = !byId("mode-more-menu").hidden;
+    document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    const menu = byId("mode-more-menu");
+    const more = byId("mode-more");
+    return {
+      openedMenu,
+      hidden: menu.hidden,
+      visible: menu.getClientRects().length > 0,
+      expanded: more.getAttribute("aria-expanded"),
+      tip: more.dataset.tip,
+    };
+  })()`);
+  pushCheck(checks, "点击外部收起快捷菜单",
+    outside.openedMenu && outside.hidden && !outside.visible &&
+      outside.expanded === "false" && outside.tip === "更多快捷模式",
+    JSON.stringify(outside));
+
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 390, height: 900, deviceScaleFactor: 1, mobile: false,
+  });
+  await waitUntil(
+    cdp,
+    `mobileRailQuery.matches && document.querySelectorAll("#mode-more-menu > button").length === 4`,
+    3000,
+    "快捷槽切换到移动端布局",
+  );
+  const mobile = await railState();
+  pushCheck(checks, "移动端快捷槽固定显示前 3 个",
+    mobile.row.length === 3 && mobile.rowVisible && mobile.wrapLast &&
+      JSON.stringify(mobile.row) === JSON.stringify([
+        "management-mode",
+        "brief-mode",
+        "quick-action-fake-1",
+      ]) &&
+      !mobile.wrapHidden && mobile.moreVisible && mobile.expanded === "false" &&
+      mobile.menuHidden && !mobile.menuVisible && mobile.menu.length === 4 &&
+      JSON.stringify(mobile.menu) === JSON.stringify([
+        "quick-action-fake-2",
+        "quick-action-fake-3",
+        "quick-action-fake-4",
+        "quick-action-fake-5",
+      ]),
+    JSON.stringify(mobile));
+
+  await run(`(() => {
+    syncQuickActions([]);
+    if (!byId("mode-more-menu").hidden) byId("mode-more").click();
+    return true;
+  })()`);
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 1400, height: 900, deviceScaleFactor: 1, mobile: false,
+  });
+  await waitUntil(cdp, `!mobileRailQuery.matches`, 3000, "恢复桌面视口");
+  await sleep(80);
+  const cleaned = await railState();
+  pushCheck(checks, "移除多余快捷动作后快捷槽恢复两个开关",
+    cleaned.row.length === 2 && cleaned.rowVisible && cleaned.wrapLast &&
+      JSON.stringify(cleaned.row) === JSON.stringify(["management-mode", "brief-mode"]) &&
+      cleaned.wrapHidden && !cleaned.moreVisible && cleaned.menuHidden &&
+      cleaned.menu.length === 0,
+    JSON.stringify(cleaned));
 }
 
 async function checkSessions(cdp, checks) {
@@ -1240,6 +1459,19 @@ async function checkSessions(cdp, checks) {
   pushCheck(checks, "退出超管模式后不残留子代理入口", await evaluate(cdp,
     'document.getElementById("mode-team") === null',
   ));
+  await waitUntil(cdp, 'briefAvailable && !briefSwitch.disabled', 3000, "人话模式可用");
+  await evaluate(cdp, 'briefSwitch.click()');
+  await waitUntil(cdp, 'briefSwitch.ariaChecked === "true" && !briefSaving', 3000, "启用人话模式");
+  await evaluate(cdp, 'modeSwitch.click()');
+  await waitUntil(cdp, 'modeSwitch.ariaChecked === "true" && briefSwitch.ariaChecked === "true" && !modeSaving', 3000, "人话模式与超管模式同时开启");
+  pushCheck(checks, "人话模式可与超管模式同时开启", await evaluate(cdp,
+    'modeSwitch.ariaChecked === "true" && briefSwitch.ariaChecked === "true" && !inputEl.disabled',
+  ));
+  await evaluate(cdp, 'modeSwitch.click()');
+  await waitUntil(cdp, 'modeSwitch.ariaChecked === "false" && !modeSaving', 3000, "关闭超管模式");
+  await evaluate(cdp, 'briefSwitch.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft" }))');
+  await waitUntil(cdp, 'briefSwitch.ariaChecked === "false" && !briefSaving', 3000, "退出人话模式");
+  pushCheck(checks, "退出人话模式后不再勾选", await evaluate(cdp, 'briefSwitch.ariaChecked === "false"'));
   pushCheck(checks, "顶栏不显示会话标题与文件名", await evaluate(cdp,
     'document.getElementById("session-title") === null && document.getElementById("session-sub") === null',
   ));
@@ -1361,6 +1593,7 @@ async function checkSessions(cdp, checks) {
 async function checkMessageNav(cdp, checks) {
   const run = (expression) => evaluate(cdp, expression);
   const nav = 'byId("message-nav")';
+  const list = nav + '.querySelector(".message-nav__list")';
   const current = nav + '.querySelector("[aria-current]")?.textContent';
   await run(`resetChat(); renderHistory([
     {role: "user", text: '<system-reminder kind="project">context</system-reminder>'},
@@ -1370,15 +1603,70 @@ async function checkMessageNav(cdp, checks) {
     {role: "user", text: "第二问"},
     {role: "assistant", text: "回答段落\\n\\n".repeat(32)},
   ]); appendUser("第三问"); true`);
-  const labels = await run(`[...${nav}.children].map(el => el.textContent)`);
+  const labels = await run(`[...${list}.children].map(el => el.textContent)`);
   pushCheck(checks, "消息导航只列历史与新发的用户消息", labels.join() === "第一问,第二问,第三问", labels.join());
+  const rest = await run(`(() => {
+    const rail = ${nav}.getBoundingClientRect();
+    const stage = mainEl.getBoundingClientRect();
+    const chat = chatEl.getBoundingClientRect();
+    const btn = ${list}.children[1];
+    const dash = getComputedStyle(btn, "::after");
+    return {
+      leftHalf: rail.left < stage.left + stage.width / 2,
+      beforeChat: rail.right <= chat.left,
+      railLeft: rail.left,
+      railWidth: rail.width,
+      dashWidth: parseFloat(dash.width),
+      rail: [rail.left, rail.right],
+      chatLeft: chat.left,
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "消息导航位于会话区左侧，不被右侧概览面板遮挡",
+    rest.leftHalf && rest.beforeChat,
+    JSON.stringify(rest),
+  );
   const pos = await run(`(() => {
-    const r = ${nav}.children[1].getBoundingClientRect();
+    const r = ${list}.children[1].getBoundingClientRect();
     return {x: r.right - 5, y: r.top + r.height / 2};
   })()`);
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...pos });
-  const preview = await run(`${nav}.children[1].firstElementChild.offsetWidth > 0`);
+  const preview = await run(`${list}.children[1].firstElementChild.offsetWidth > 0`);
   pushCheck(checks, "悬停短横线展开消息摘要", preview);
+  const hovered = await run(`(() => {
+    const navEl = ${nav};
+    const btn = ${list}.children[1];
+    const label = btn.firstElementChild.getBoundingClientRect();
+    const box = navEl.getBoundingClientRect();
+    return {
+      labelWidth: label.width,
+      labelLeft: label.left,
+      labelRight: label.right,
+      railLeft: box.left,
+      firstColumn: parseFloat(getComputedStyle(btn).gridTemplateColumns),
+      chatLeft: chatEl.getBoundingClientRect().left,
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "悬停展开的消息列表宽度为 200px",
+    preview && Math.abs(hovered.labelWidth - 200) < 1,
+    JSON.stringify(hovered),
+  );
+  pushCheck(
+    checks,
+    "展开列表不遮挡左侧短横线，也不在列表内重复显示短横线",
+    hovered.labelLeft >= hovered.railLeft + rest.railWidth - 0.5 &&
+      Math.abs(hovered.firstColumn - rest.railWidth) < 0.5,
+    JSON.stringify({ rest, hovered }),
+  );
+  pushCheck(
+    checks,
+    "对话区为消息列表预留空间不被遮挡",
+    hovered.labelRight <= hovered.chatLeft,
+    JSON.stringify(hovered),
+  );
   for (const type of ["mousePressed", "mouseReleased"]) {
     await cdp.send("Input.dispatchMouseEvent", { type, ...pos, button: "left", clickCount: 1 });
   }
@@ -1394,13 +1682,13 @@ async function checkMessageNav(cdp, checks) {
   pushCheck(checks, "滚动时消息导航跟随阅读位置", true);
   await run('resetChat(); for (let i = 1; i <= 40; i++) appendUser("提问" + i)');
   const long = await run(`(() => {
-    const rail = ${nav};
+    const rail = ${list};
     const last = rail.lastElementChild.getBoundingClientRect();
     return rail.scrollHeight > rail.clientHeight && last.bottom <= rail.getBoundingClientRect().bottom + 1;
   })()`);
   pushCheck(checks, "长对话导航限高并跟到最新消息", long);
   await run("resetChat()");
-  pushCheck(checks, "切换到空会话清除消息导航", await run(`${nav}.hidden && !${nav}.childElementCount`));
+  pushCheck(checks, "切换到空会话清除消息导航", await run(`${nav}.hidden && !${list}.childElementCount`));
 }
 
 async function checkLayout(cdp, checks) {
@@ -1413,11 +1701,18 @@ async function checkLayout(cdp, checks) {
     const rect = visible
       ? chat.getBoundingClientRect()
       : { left: input.left + inset, right: input.right - inset, width: input.width - 2 * inset };
+    const scrollStyle = getComputedStyle(threadScroll);
+    const available = threadScroll.clientWidth -
+      parseFloat(scrollStyle.paddingLeft) - parseFloat(scrollStyle.paddingRight);
     return {
       width: rect.width,
-      percent: rect.width / threadScroll.clientWidth * 100,
+      percent: rect.width / available * 100,
       aligned: Math.abs(rect.left - input.left - inset) < 1 && Math.abs(rect.right - input.right + inset) < 1,
       handles: [...document.querySelectorAll(".width-handle")].filter(el => el.offsetWidth > 0).length,
+      reserve: parseFloat(scrollStyle.paddingLeft),
+      symmetric: Math.abs((rect.left - threadScroll.getBoundingClientRect().left) -
+        (threadScroll.getBoundingClientRect().right - rect.right)) < 1,
+      paddingRight: parseFloat(scrollStyle.paddingRight),
     };
   })()`);
   const atPercent = (state, expected) => state.aligned && Math.abs(state.percent - expected) < 0.01;
@@ -1447,6 +1742,12 @@ async function checkLayout(cdp, checks) {
   await run('resetChat()');
   const initial = await measure();
   pushCheck(checks, "空会话也有两侧手柄", initial.handles === 2 && atPercent(initial, 70), JSON.stringify(initial));
+  pushCheck(
+    checks,
+    "桌面端为消息导航预留左侧空间且左右对称",
+    initial.reserve >= 236 && initial.paddingRight === initial.reserve && initial.symmetric && initial.aligned,
+    JSON.stringify(initial),
+  );
   const visibleHandles = () => run(`[...document.querySelectorAll(".width-handle")]
     .filter(el => Number(getComputedStyle(el).opacity) > 0).map(el => el.dataset.side).join(",")`);
   const hover = async (point) => {
@@ -1504,6 +1805,34 @@ async function checkActivity(cdp, checks) {
     `byId("activity-updated").textContent !== "正在读取…"`,
     4000,
     "会话概览加载",
+  );
+  await waitUntil(
+    cdp,
+    `parseFloat(getComputedStyle(threadScroll).paddingRight) >= 440`,
+    2000,
+    "会话概览预留右侧空间",
+  );
+  const reserved = await evaluate(
+    cdp,
+    `(() => {
+      const panel = activityPanel.getBoundingClientRect();
+      const scrollStyle = getComputedStyle(threadScroll);
+      const inset = parseFloat(getComputedStyle(inputEl).paddingLeft);
+      const input = inputEl.getBoundingClientRect();
+      const contentRight = input.right - inset;
+      return {
+        padRight: parseFloat(scrollStyle.paddingRight),
+        contentRight,
+        panelLeft: panel.left,
+        gap: panel.left - contentRight,
+      };
+    })()`,
+  );
+  pushCheck(
+    checks,
+    "会话概览展开时缩小对话区，不遮挡会话内容",
+    reserved.padRight >= 440 && reserved.gap >= 8,
+    JSON.stringify(reserved),
   );
   const opened = await evaluate(
     cdp,
@@ -1940,7 +2269,68 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           disabled: activityPanes.tasks.querySelector(".task-tree-bar__close")?.disabled,
           perTaskClose: activityPanes.tasks.querySelectorAll(".panel-row__close").length,
           rows: activityPanes.tasks.querySelectorAll(".task-node").length,
+          rootRole: activityPanes.tasks.querySelector(".task-node--root .task-card__role")?.textContent,
+          childRows: activityPanes.tasks.querySelectorAll(".task-node--root .task-children > .task-node").length,
+          meterNow: activityPanes.tasks.querySelector(".task-tree-bar__meter")?.getAttribute("aria-valuenow"),
+          meterMax: activityPanes.tasks.querySelector(".task-tree-bar__meter")?.getAttribute("aria-valuemax"),
+          branches: activityPanes.tasks.querySelector(".task-tree-bar__branches")?.textContent,
         };
+        const tipTitle = activityPanes.tasks.querySelector(".task-card__title");
+        tipTitle.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
+        const treeTip = {
+          hidden: byId("tip").hidden,
+          text: byId("tip").textContent,
+          native: activityPanes.tasks.querySelectorAll("[title]").length,
+        };
+        hideTip();
+        const flatTasks = [
+          {
+            id: "goal",
+            subject: "目标(第1步/共4步): 交付核心功能",
+            description: "先完成最关键的切片",
+            status: "completed",
+            owner: "lead/ui",
+            deps: [],
+            write_scopes: ["src/ui"],
+            revision: 3,
+          },
+          {
+            id: "verify",
+            subject: "目标(第2步/共4步): 独立验收",
+            description: "",
+            status: "completed",
+            owner: "lead/verify",
+            deps: [],
+            write_scopes: [],
+            revision: 3,
+          },
+          {
+            id: "rework",
+            subject: "继续第1步: 补齐契约",
+            description: "根据验收补齐缺失部分",
+            status: "in_progress",
+            owner: "lead/ui",
+            deps: [],
+            write_scopes: [],
+            revision: 2,
+          },
+        ];
+        renderTasks({ tasks: flatTasks, running: false });
+        const lanes = {
+          branches: activityPanes.tasks.querySelector(".task-tree-bar__branches")?.textContent,
+          fill: activityPanes.tasks.querySelector(".task-tree-bar__fill")?.style.width,
+          items: [...activityPanes.tasks.querySelectorAll(".task-lane")].map((lane) => ({
+            owner: lane.querySelector(".task-lane__name")?.textContent,
+            state: lane.dataset.state,
+            meta: lane.querySelector(".task-lane__meta")?.textContent,
+            steps: [...lane.querySelectorAll(".task-node")].map((node) => ({
+              step: node.querySelector(".task-card__step")?.textContent,
+              title: node.querySelector(".task-card__title")?.textContent,
+              status: node.querySelector(".panel-row__tag")?.textContent,
+            })),
+          })),
+        };
+        renderTasks(activityData);
         activityPanes.tasks.querySelector(".task-tree-bar__close").click();
         const deadline = Date.now() + 2500;
         while (
@@ -1957,7 +2347,7 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           toast: [...document.querySelectorAll("#toasts .toast")].map((node) => node.textContent),
           rows: activityPanes.tasks.querySelectorAll(".task-node").length,
         };
-        return { closeCalls, groupLabels, scheduleNote, before, after };
+        return { closeCalls, groupLabels, scheduleNote, before, treeTip, lanes, after };
       } finally {
         window.fetch = originalFetch;
         if (activityPanel.open) activityPanel.close();
@@ -1983,6 +2373,38 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
   );
   pushCheck(
     checks,
+    "依赖任务显示为目标根节点、子分支与进度条",
+    result.before.rootRole === "目标" &&
+      result.before.childRows === 1 &&
+      result.before.meterNow === "1" &&
+      result.before.meterMax === "2" &&
+      result.before.branches === "目标 1",
+    JSON.stringify(result.before),
+  );
+  pushCheck(
+    checks,
+    "任务树悬停使用自绘提示且无原生 title",
+    result.treeTip.hidden === false && result.treeTip.text === "任务一" && result.treeTip.native === 0,
+    JSON.stringify(result.treeTip),
+  );
+  pushCheck(
+    checks,
+    "无依赖任务按负责人分成并行演进分支",
+    result.lanes.branches === "分支 2" &&
+      result.lanes.fill === "67%" &&
+      result.lanes.items.length === 2 &&
+      result.lanes.items[0].owner === "lead/ui" &&
+      result.lanes.items[0].state === "active" &&
+      result.lanes.items[0].meta === "2 步 · 完成 1/2" &&
+      result.lanes.items[0].steps.map((item) => item.step).join(",") === "01,02" &&
+      result.lanes.items[0].steps[1].status === "进行中" &&
+      result.lanes.items[1].owner === "lead/verify" &&
+      result.lanes.items[1].state === "completed" &&
+      result.lanes.items[1].steps[0].status === "已完成",
+    JSON.stringify(result.lanes),
+  );
+  pushCheck(
+    checks,
     "完成任务树一次关闭整棵树",
     result.closeCalls.length === 1 &&
       JSON.stringify(result.closeCalls[0]) === "{}" &&
@@ -1992,6 +2414,97 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
       result.after.toast.some((text) => text.includes("任务树已关闭")),
     JSON.stringify({ calls: result.closeCalls, after: result.after }),
   );
+}
+
+async function checkTaskTooltip(cdp, checks) {
+  const run = (expression) => evaluate(cdp, expression);
+  await run(`(() => {
+    const fetchReal = window.fetch;
+    window.__tipFetch = fetchReal;
+    window.__tipOverview = {
+      workspace: { name: "tao", path: "E:/tmp/tao" },
+      profile: "default",
+      running: false,
+      subagents: [],
+      schedule: [],
+      tasks: [
+        {
+          id: "tip-1",
+          subject: "悬停提示测试任务",
+          description: "这是一段用来触发自绘提示的任务说明。",
+          status: "in_progress",
+          owner: "lead/ui",
+          deps: [],
+          write_scopes: ["src/ui"],
+          revision: 2,
+        },
+      ],
+      updated_at: new Date().toISOString(),
+    };
+    window.fetch = (path, options) => {
+      if (path === "/api/overview") return Promise.resolve(Response.json(window.__tipOverview));
+      return fetchReal(path, options);
+    };
+    const showTipTask = () => {
+      activityData = normalizeActivity(window.__tipOverview);
+      activityError = "";
+      activityRendered = "";
+      selectActivityTab("tasks");
+      renderActivity();
+    };
+    showTipTask();
+    activityPanel.show();
+    return true;
+  })()`);
+  await sleep(250);
+  await run(`(() => {
+    activityData = normalizeActivity(window.__tipOverview);
+    activityError = "";
+    activityRendered = "";
+    renderActivity();
+    return true;
+  })()`);
+  const point = await run(`(() => {
+    const target = activityPanes.tasks.querySelector(".task-card__title");
+    const rect = target.getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  })()`);
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
+  await sleep(80);
+  const tip = await run(`(() => {
+    const tip = byId("tip");
+    const rect = tip.getBoundingClientRect();
+    const style = getComputedStyle(tip);
+    return {
+      hidden: tip.hidden,
+      text: tip.textContent,
+      parent: tip.parentElement?.tagName || "",
+      visible: !tip.hidden && style.display !== "none" && style.visibility !== "hidden" &&
+        rect.width > 0 && rect.height > 0,
+      inside: rect.left >= 0 && rect.top >= 0 &&
+        rect.right <= window.innerWidth + 1 && rect.bottom <= window.innerHeight + 1,
+      native: activityPanes.tasks.querySelectorAll("[title]").length,
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "任务树真实悬停立即显示视口内的自绘提示",
+    tip.visible && tip.inside && tip.text === "悬停提示测试任务" &&
+      tip.native === 0 && tip.parent === "BODY",
+    JSON.stringify(tip),
+  );
+  await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 20, y: 20 });
+  await sleep(80);
+  const hidden = await run(`byId("tip").hidden`);
+  pushCheck(checks, "移开鼠标后任务树提示收起", hidden === true, String(hidden));
+  await run(`(() => {
+    window.fetch = window.__tipFetch;
+    delete window.__tipFetch;
+    delete window.__tipOverview;
+    hideTip();
+    if (activityPanel.open) activityPanel.close();
+    return true;
+  })()`);
 }
 
 async function main() {
@@ -2016,6 +2529,7 @@ async function main() {
       width: 1400, height: 900, deviceScaleFactor: 1, mobile: false,
     });
     await checkChrome(cdp, checks);
+    await checkModeRail(cdp, checks);
     await checkModelsConfig(cdp, checks);
     await checkModelMenu(cdp, checks);
     await checkHistory(cdp, checks);
@@ -2025,6 +2539,7 @@ async function main() {
     await checkBashTool(cdp, checks);
     await checkToolNames(cdp, checks);
     await checkTaskTreeAndScheduleScope(cdp, checks);
+    await checkTaskTooltip(cdp, checks);
     if (options.mutate) {
       await checkSessions(cdp, checks);
     } else {

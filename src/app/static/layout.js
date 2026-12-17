@@ -13,6 +13,12 @@
   const desktop = window.matchMedia("(min-width: 901px)");
   const clamp = (value, lo, hi) => Math.min(hi, Math.max(lo, value));
 
+  function availableWidth() {
+    const style = getComputedStyle(scroll);
+    const padding = (Number.parseFloat(style.paddingLeft) || 0) + (Number.parseFloat(style.paddingRight) || 0);
+    return Math.max(scroll.clientWidth - padding, 0);
+  }
+
   function readPref() {
     try {
       const value = localStorage.getItem(KEY);
@@ -24,7 +30,7 @@
       // 旧版保存像素值，仅在桌面布局就绪后换算一次。
       const pixels = Number(value);
       if (!Number.isFinite(pixels) || pixels <= 0) return DEFAULT;
-      const percent = clamp((pixels / scroll.clientWidth) * 100, MIN, MAX);
+      const percent = clamp((pixels / (availableWidth() || scroll.clientWidth)) * 100, MIN, MAX);
       save(percent);
       return percent;
     } catch {
@@ -66,7 +72,7 @@
 
   function apply(requested) {
     percent = clamp(requested, MIN, MAX);
-    const available = scroll.clientWidth;
+    const available = availableWidth();
     const width = available * percent / 100;
     stage.style.setProperty("--chat-w", width + "px");
     stage.style.setProperty("--chat-margin", (available - width) / 2 + "px");
@@ -121,7 +127,7 @@
     const dx = event.clientX - drag.x;
     if (Math.abs(dx) >= 1) drag.moved = true;
     const outward = drag.side === "left" ? -dx : dx;
-    apply(drag.percent + (outward * 200) / scroll.clientWidth);
+    apply(drag.percent + (outward * 200) / Math.max(availableWidth(), 1));
   }
 
   function pointerDown(event, handle) {

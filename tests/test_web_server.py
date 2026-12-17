@@ -368,6 +368,25 @@ def test_web_forbids_native_dropdowns() -> None:
     assert not violations, "下拉框请使用页面内的 picker:\n" + "\n".join(violations)
 
 
+def test_web_forbids_native_title_tooltips() -> None:
+    root = Path(__file__).resolve().parents[1] / "src/app/static"
+    native = re.compile(
+        r"<[a-zA-Z][^>]*\s+title\s*="
+        r"|\.title\s*=(?!=)"
+        r"""|setAttribute\(\s*['"]title['"]""",
+        re.IGNORECASE,
+    )
+    violations: list[str] = []
+    for path in root.rglob("*"):
+        if path.suffix not in {".html", ".js", ".mjs"}:
+            continue
+        source = path.read_text(encoding="utf-8")
+        for match in native.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            violations.append(f"{path.relative_to(root)}:{line}: {match.group()}")
+    assert not violations, "悬停提示请使用 data-tip:\n" + "\n".join(violations)
+
+
 class StaticTest(ServerTest):
     def test_index_is_served(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -486,8 +505,34 @@ class StaticTest(ServerTest):
         self.assertIn(b".activity-tab", body)
         self.assertIn(b".task-tree", body)
         self.assertIn(b".task-tree-bar__close", body)
+        self.assertIn(b".task-card", body)
+        self.assertIn(b".task-lane", body)
         self.assertIn(b".schedule-group", body)
         self.assertNotIn(b".panel-row__close", body)
+
+    def test_mode_rail_uses_fixed_row_with_overflow_menu(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        status, _, body = self.request(server, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'id="mode-more-wrap"', body)
+        self.assertIn(b'id="mode-more-menu"', body)
+        self.assertIn(b'id="management-mode"', body)
+        self.assertIn(b'id="brief-mode"', body)
+        self.assertNotIn(b"mode-rail-track", body)
+        self.assertNotIn(b"mode-rail__track", body)
+        status, _, body = self.request(server, "GET", "/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"layoutModeRail", body)
+        self.assertIn(b"syncQuickActions", body)
+        self.assertIn(b'matchMedia("(max-width: 640px)")', body)
+        self.assertNotIn(b"syncModeRail", body)
+        self.assertNotIn(b"modeRailTrack", body)
+        status, _, body = self.request(server, "GET", "/style.css")
+        self.assertEqual(status, 200)
+        self.assertIn(b".mode-more__menu", body)
+        self.assertNotIn(b".mode-rail__track", body)
+        self.assertNotIn(b"mode-rail-sheen", body)
+        self.assertNotIn(b"mode-rail-bg", body)
 
     def test_transient_tips_use_toasts_not_chat_notices(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
