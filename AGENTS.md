@@ -56,6 +56,7 @@ src/app      应用层; 可导入 ai、agent、workspace
 - 改契约、循环、会话、提示、压缩、外壳、扩展或多代理 → 对应的 `docs/A0.md` 至 `docs/A11.md`
 - 判断某能力是否在范围内 → `docs/internals/out-of-scope.md`
 - 模型配置字段 → `docs/providers.md`
+- 需要本机习惯(开发流等) → `PERSONAL.md`(存在才读)
 
 ## 门禁命令
 
@@ -81,6 +82,7 @@ just docs-sync-check         # staged 有 src/ 改动但文档没改时失败; �
 
 - `docs/README.md`: 文档地图
 - `docs/A0.md` 至 `docs/A11.md`: 分层说明
+- `docs/adr/0000-template.md`: 决策记录模板
 - `docs/plan.md`: 能力索引
 - `docs/internals/out-of-scope.md`: 范围外
 - `docs/providers.md`: 模型配置

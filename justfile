@@ -109,3 +109,8 @@ serve:
 # 续最近一个会话: just serve-continue
 serve-continue:
     uv run python -m app.main serve --port 8000 --continue
+
+# ---- 开发流: 分支模式 (不用 worktree) ----
+# 在主工作区开分支 -> 开发 -> 提 PR; 偏好正本见 PERSONAL.md
+branch name:
+    git switch -c {{ name }}

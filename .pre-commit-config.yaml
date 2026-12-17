@@ -1,16 +1,40 @@
-# 检查分层(全部 local, 不依赖 GitHub):
-#   commit     秒级: ruff lint + format + 文档一致性 + 提交时文档同步 + 分支保护 + 密钥扫描
+# 检查分层:
+#   commit     秒级: 内置轻量检查 + 密钥扫描 + ruff lint + format + 文档一致性 + 提交时文档同步
 #   commit-msg 消息格式: Conventional Commits header + body 标签完整性
 #   pre-push   全量: 类型检查 + 单测; 依赖审计需出网, 放 manual stage
 #
+# 版本升级: pre-commit autoupdate
 # 密钥扫描需要本机安装 gitleaks; 没有时用 SKIP=gitleaks 临时跳过并记录原因.
-
 default_install_hook_types: [pre-commit, pre-push, commit-msg]
 
 repos:
+  # ---- 内置轻量检查 (commit) ----
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=500]
+      - id: mixed-line-ending
+        args: [--fix=lf]
+
+  # ---- 密钥扫描 (commit) ----
   - repo: local
     hooks:
-      # ---- Python: ruff lint + format (commit) ----
+      - id: gitleaks
+        name: gitleaks 密钥扫描
+        entry: gitleaks protect --verbose --redact --staged
+        language: system
+        pass_filenames: false
+
+  # ---- Python: ruff lint + format (commit) ----
+  - repo: local
+    hooks:
       - id: ruff
         name: ruff lint
         entry: uv --directory . run ruff check --fix
@@ -24,8 +48,10 @@ repos:
         types: [python]
         require_serial: true
 
-      # ---- 文档一致性 (commit) ----
-      # 结构、规范集合数量、文档地图与引用; 代码前进而文档没跟上会失败.
+  # ---- 文档一致性 (commit) ----
+  # 结构、规范集合数量、文档地图与引用; 代码前进而文档没跟上会失败.
+  - repo: local
+    hooks:
       - id: docs-check
         name: docs 一致性
         entry: uv --directory . run python scripts/check_docs.py
@@ -33,8 +59,10 @@ repos:
         pass_filenames: false
         always_run: true
 
-      # ---- 代码改动必须同时更新文档 (commit) ----
-      # src/ 改动而没有 staged 文档时失败, 并给出按路径推断的目标文档.
+  # ---- 代码改动必须同时更新文档 (commit) ----
+  # src/ 改动而没有 staged 文档时失败, 并给出按路径推断的目标文档.
+  - repo: local
+    hooks:
       - id: docs-sync
         name: 代码改动同步文档
         entry: uv --directory . run python scripts/check_docs_sync.py
@@ -42,21 +70,18 @@ repos:
         pass_filenames: false
         always_run: true
 
-      # ---- 密钥扫描 (commit) ----
-      - id: gitleaks
-        name: gitleaks 密钥扫描
-        entry: gitleaks protect --verbose --redact --staged
-        language: system
-        pass_filenames: false
-
-      # ---- 提交信息: header + body (commit-msg) ----
+  # ---- 提交信息: header + body (commit-msg) ----
+  - repo: local
+    hooks:
       - id: commit-message
         name: commit message 格式与内容
         entry: uv --directory . run python scripts/git/commit-message-body.py
         language: system
         stages: [commit-msg]
 
-      # ---- 全量检查 (pre-push) ----
+  # ---- 全量检查 (pre-push) ----
+  - repo: local
+    hooks:
       - id: pyright
         name: pyright 类型检查
         entry: uv --directory . run pyright
