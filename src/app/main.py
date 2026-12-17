@@ -62,8 +62,8 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cwd", default=".", help="工作目录")
     parser.add_argument(
         "--agent",
-        default="coding",
-        help="领域 agent: 内置名 coding, 或外部声明文件/目录路径",
+        default="default",
+        help="领域 agent: 内置名 default, 或外部声明文件/目录路径",
     )
     parser.add_argument("--system", default="", help="附加的系统提示")
     parser.add_argument("--timeout", type=float, default=60.0, help="请求超时秒数")
@@ -82,7 +82,7 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     """构造 `app print`, `app run` 与 `app serve` 的命令行解析器."""
-    parser = argparse.ArgumentParser(prog="app", description="learn 应用层")
+    parser = argparse.ArgumentParser(prog="app", description="tao 应用层")
     commands = parser.add_subparsers(dest="command", required=True)
     printer = commands.add_parser("print", help="一次性打印模式")
     printer.add_argument("prompt", nargs="?", default=None, help="要发送的 prompt; 缺省读 stdin")

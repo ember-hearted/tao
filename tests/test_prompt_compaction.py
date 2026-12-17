@@ -6,10 +6,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from agent.runtime import Runtime
+from agent.session import SessionStore
 from ai.message import UserMessage
 from ai.providers.faux import FauxStream
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
 
 
 class PromptCompactionTest(unittest.TestCase):

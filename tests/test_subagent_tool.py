@@ -4,7 +4,7 @@
 wait_for_idle; 失败与中止也通知且不挂住父; 深度与活跃上限拒绝; 两子消息
 与 scoped context 互不污染; fork 的前缀等于父会话当前分支.
 
-跑法(在 learn 目录下):
+跑法(在仓库根目录):
 
     uv run pytest tests/test_subagent_tool.py -q --no-cov
 """
@@ -19,7 +19,19 @@ from tempfile import TemporaryDirectory
 from typing import Literal, cast
 
 from agent.agent import ManualAbort
+from agent.agents import (
+    AgentDescriptor,
+    AgentHandle,
+    AgentPreset,
+    AgentRegistry,
+    AgentRegistryError,
+    AgentScope,
+    SubagentManager,
+)
+from agent.multiagent import SubagentTool
 from agent.permissions import Permissions
+from agent.runtime import Runtime
+from agent.session import SessionStore
 from ai.event import AgentEvent
 from ai.message import (
     JsonValue,
@@ -41,18 +53,6 @@ from ai.tool import (
     ToolResult,
     ToolUpdate,
 )
-from runtime.agents import (
-    AgentDescriptor,
-    AgentHandle,
-    AgentPreset,
-    AgentRegistry,
-    AgentRegistryError,
-    AgentScope,
-    SubagentManager,
-)
-from runtime.multiagent import SubagentTool
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
 
 
 class ProbeTool:

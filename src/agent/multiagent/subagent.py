@@ -21,7 +21,7 @@ from ai.tool import (
     make_result,
 )
 
-# 派生方式. 与 runtime.agents 的 SpawnMode 形状相同, 靠结构对上, 不直接导入.
+# 派生方式. 与 agent.agents 的 SpawnMode 形状相同, 靠结构对上, 不直接导入.
 type SpawnMode = Literal["spawn", "fork"]
 
 _SPAWN_MODES: tuple[SpawnMode, ...] = ("spawn", "fork")

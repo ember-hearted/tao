@@ -12,6 +12,7 @@ import asyncio
 from collections.abc import AsyncIterator
 
 from agent.loop import ToolExecutionMode
+from agent.runtime import Runtime as Agent
 from ai.event import (
     AgentEvent,
     MessageEnd,
@@ -31,7 +32,6 @@ from ai.tool import (
     ToolResult,
     ToolUpdate,
 )
-from runtime.runtime import Runtime as Agent
 
 
 class EchoTool:

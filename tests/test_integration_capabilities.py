@@ -12,13 +12,13 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from agent.extensions import load_extensions
+from agent.runtime import Runtime as Agent
+from agent.skills import SkillCatalog, load_skills
 from ai.event import AgentEvent, ToolExecutionEnd
 from ai.message import TextContent, ToolCall, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.tool import Tool, ToolResult
-from runtime.extensions import load_extensions
-from runtime.runtime import Runtime as Agent
-from runtime.skills import SkillCatalog, load_skills
 
 SKILL_MD = """---
 name: deploy
@@ -153,7 +153,7 @@ class CapabilityIntegrationTest(unittest.TestCase):
         agent = self.build(stream)
         self.assertEqual(len(agent._tools), 2, "扩展工具与 skill 工具都应挂上")
 
-        from runtime.skills.tool import SkillTool
+        from agent.skills.tool import SkillTool
 
         with self.assertRaises(ValueError):
             Agent(

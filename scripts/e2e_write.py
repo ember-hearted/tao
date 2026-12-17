@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from agent.permissions import Permissions
+from agent.runtime import Runtime as Agent
 from ai.event import (
     AgentEvent,
     MessageEnd,
@@ -23,18 +24,17 @@ from ai.message import TextContent
 from ai.providers.registry import create_stream
 from app.credentials import credentials_env
 from app.main import resolve_model_selection
-from coding.tools.bash import BashTool
-from coding.tools.edit import EditTool
-from coding.tools.read import ReadTool
-from coding.tools.registry import ToolRegistry
-from coding.tools.write import WriteTool
-from runtime.runtime import Runtime as Agent
+from workspace.tools.bash import BashTool
+from workspace.tools.edit import EditTool
+from workspace.tools.read import ReadTool
+from workspace.tools.registry import ToolRegistry
+from workspace.tools.write import WriteTool
 
 PROVIDER, MODEL = resolve_model_selection(None, None)
 PROMPT = (
     "在工作目录里按顺序完成三件事, 每步都必须真的调用工具, 不要凭记忆: "
     "1) 用 write 创建 note.txt, 内容两行: hello 和 world; "
-    "2) 用 edit 把 world 改成 learn; "
+    "2) 用 edit 把 world 改成 tao; "
     "3) 用 bash 执行 cat note.txt 确认结果. "
     "最后用一句话报告文件现在的内容."
 )

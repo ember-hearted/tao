@@ -17,10 +17,10 @@ from unittest import mock
 
 from ai.message import JsonValue
 from ai.tool import ToolContext, ToolResult
-from coding.tools import file_lock
-from coding.tools.edit import EditTool
-from coding.tools.read import ReadTool
-from coding.tools.write import WriteTool
+from workspace.tools import file_lock
+from workspace.tools.edit import EditTool
+from workspace.tools.read import ReadTool
+from workspace.tools.write import WriteTool
 
 
 class Abort:

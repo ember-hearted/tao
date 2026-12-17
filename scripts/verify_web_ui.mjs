@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /*
- * learn Web 外壳的端到端行为校验. 用 Edge/Chrome 的 headless 模式跑真实页面,
+ * tao Web 外壳的端到端行为校验. 用 Edge/Chrome 的 headless 模式跑真实页面,
  * 不引依赖: 原生 WebSocket 连 CDP, 在页面上下文里调用前端函数与点击 DOM.
  *
  * 校验三件事:
@@ -102,7 +102,7 @@ async function checkHistory(cdp, checks) {
 
   await evaluate(
     cdp,
-    `localStorage.setItem("learn.thinking", JSON.stringify({ [(viewPath || "memory") + "#0"]: true }))`,
+    `localStorage.setItem("tao.thinking", JSON.stringify({ [(viewPath || "memory") + "#0"]: true }))`,
   );
   const reloaded = cdp.once("Page.loadEventFired");
   await cdp.send("Page.reload");
@@ -244,7 +244,7 @@ async function checkThinking(cdp, checks) {
         thinkingBlocks: turns[0].querySelectorAll(".thinking").length,
         meta: thinking.querySelector(".thinking__meta").textContent,
         open: thinking.dataset.open,
-        stored: localStorage.getItem("learn.thinking"),
+        stored: localStorage.getItem("tao.thinking"),
         current,
       };
     })()`,
@@ -507,7 +507,7 @@ async function checkLayout(cdp, checks) {
     })()`,
   );
   pushCheck(checks, "键盘右方向加宽", grown > state.width, `${state.width} -> ${grown}`);
-  const saved = await evaluate(cdp, `Number(localStorage.getItem("learn.chat.width"))`);
+  const saved = await evaluate(cdp, `Number(localStorage.getItem("tao.chat.width"))`);
   pushCheck(checks, "宽度写进本地存储", saved === grown, `${saved} vs ${grown}`);
   const loaded = cdp.once("Page.loadEventFired");
   await cdp.send("Page.reload");
@@ -830,8 +830,8 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
       const closeCalls = [];
       const now = Date.now();
       const fakeOverview = {
-        workspace: { name: "learn", path: "F:/space/learn" },
-        profile: "coding",
+        workspace: { name: "tao", path: "F:/space/tao" },
+        profile: "default",
         session_id: "sess-current",
         running: false,
         subagents: [],
@@ -979,7 +979,7 @@ async function main() {
   const cdp = page.cdp;
   try {
     const title = await evaluate(cdp, `document.title`);
-    pushCheck(checks, "页面由 learn 外壳提供", String(title).includes("learn"), String(title));
+    pushCheck(checks, "页面由 tao 外壳提供", String(title).includes("tao"), String(title));
 
     await checkRenderer(cdp, checks);
     await checkHistory(cdp, checks);

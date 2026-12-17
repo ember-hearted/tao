@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from scripts.check_docs_sync import check, evaluate, notices, skip_reason, suggested_docs
 
-CODE = ["src/app/main.py", "src/runtime/runtime.py"]
-SKIP_ENV = "LEARN_DOCS_SKIP"
+CODE = ["src/app/main.py", "src/agent/runtime.py"]
+SKIP_ENV = "TAO_DOCS_SKIP"
 
 
 def test_no_staged_files_passes() -> None:
@@ -64,6 +64,6 @@ def test_long_skip_reason_exempts() -> None:
 
 
 def test_suggested_docs_follow_the_phase_map() -> None:
-    assert suggested_docs(["src/coding/tools/read.py"]) == ["docs/A3.md", "docs/plan.md"]
+    assert suggested_docs(["src/workspace/tools/read.py"]) == ["docs/A3.md", "docs/plan.md"]
     assert suggested_docs(CODE) == ["docs/A4.md", "docs/A8.md", "docs/plan.md"]
     assert suggested_docs(["src/newpkg/x.py"]) == ["docs/README.md", "docs/plan.md"]

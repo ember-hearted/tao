@@ -4,18 +4,18 @@ import inspect
 
 import agent
 import ai
-import coding
-import runtime
+import app
+import workspace
+from agent.general import GeneralAgent
 from agent.loop import run_loop, run_loop_sync
+from agent.runtime import Runtime
+from agent.runtime import Runtime as Agent
 from ai.providers.faux import FauxStream
-from runtime.general import GeneralAgent
-from runtime.runtime import Runtime
-from runtime.runtime import Runtime as Agent
 
 
 def test_import() -> None:
-    names = {ai.__name__, agent.__name__, runtime.__name__, coding.__name__}
-    assert names == {"ai", "agent", "runtime", "coding"}
+    names = {ai.__name__, agent.__name__, workspace.__name__, app.__name__}
+    assert names == {"ai", "agent", "workspace", "app"}
 
 
 def test_general_agent_is_the_product_shell() -> None:

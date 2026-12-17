@@ -13,13 +13,7 @@ import unittest
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
-from agent.permissions import Permissions
-from ai.event import AgentEvent, ToolExecutionEnd
-from ai.message import JsonValue, TextContent, ToolCall
-from ai.providers.faux import FauxStep, FauxStream
-from ai.tool import JsonSchemaObject, Tool, ToolContext, ToolResult
-from coding.tools.registry import ToolRegistry
-from runtime.mcp import (
+from agent.mcp import (
     LATEST_PROTOCOL_VERSION,
     ClientInfo,
     McpClient,
@@ -28,10 +22,16 @@ from runtime.mcp import (
     McpToolGroup,
     ToolSpec,
 )
-from runtime.runtime import Runtime as Agent
+from agent.permissions import Permissions
+from agent.runtime import Runtime as Agent
+from ai.event import AgentEvent, ToolExecutionEnd
+from ai.message import JsonValue, TextContent, ToolCall
+from ai.providers.faux import FauxStep, FauxStream
+from ai.tool import JsonSchemaObject, Tool, ToolContext, ToolResult
+from workspace.tools.registry import ToolRegistry
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "fake_mcp_server.py"
-CLIENT_INFO = ClientInfo(name="learn-test", version="0.1.0")
+CLIENT_INFO = ClientInfo(name="tao-test", version="0.1.0")
 
 
 class Abort:

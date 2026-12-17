@@ -4,7 +4,7 @@
 1. docs 下每个 AX.md 都出现在 docs/README.md 的索引里。
 2. 每个 AX.md 都有目的、不变量、验证、复用、依赖五个小节。
 3. A0 声明的 MESSAGE_ROLES、EVENT_TYPES、ENTRY_KINDS 数量与代码一致。
-4. docs/README.md 声明的 runtime EVENT_TYPES 类数与会话事件类型一致。
+4. docs/README.md 声明的会话 EVENT_TYPES 类数与 agent.entry 一致。
 5. docs/README.md 引用的 docs 下 .md 文件都存在。
 6. 当前门禁数字只在根 AGENTS.md 出现, 其他说明文档不重复写。
 
@@ -21,10 +21,10 @@ import re
 import sys
 from pathlib import Path
 
+from agent.entry import ENTRY_KINDS
+from agent.entry import EVENT_TYPES as RUNTIME_EVENT_TYPES
 from ai.event import EVENT_TYPES
 from ai.message import MESSAGE_ROLES
-from runtime.entry import ENTRY_KINDS
-from runtime.entry import EVENT_TYPES as RUNTIME_EVENT_TYPES
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -111,7 +111,7 @@ def _collection_errors(root: Path) -> list[str]:
 
 
 def _readme_event_count_errors(root: Path) -> list[str]:
-    """docs/README 声明的会话事件类数必须和 runtime 的事件类型一致。"""
+    """docs/README 声明的会话事件类数必须和 agent.entry.EVENT_TYPES 一致。"""
     readme_path = root / "docs" / "README.md"
     if not readme_path.is_file():
         return []

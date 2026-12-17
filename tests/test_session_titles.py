@@ -7,12 +7,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
+from agent.runtime import Runtime
+from agent.session import SessionStore
+from agent.titles import normalize_title, session_title, title_from_entries
 from ai.message import ImageContent, JsonValue, SystemMessage, UserMessage
 from ai.providers.faux import FauxStream
 from app.web.handlers import WebApp
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
-from runtime.titles import normalize_title, session_title, title_from_entries
 
 
 class SessionTitleTest(unittest.TestCase):
@@ -102,7 +102,7 @@ class SessionListTitleTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.sessions_dir = self.root / ".learn" / "sessions"
+        self.sessions_dir = self.root / ".tao" / "sessions"
         self.sessions_dir.mkdir(parents=True)
 
     def tearDown(self) -> None:

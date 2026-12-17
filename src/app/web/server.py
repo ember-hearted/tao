@@ -22,11 +22,11 @@ from pathlib import Path
 from typing import TextIO, cast
 from urllib.parse import parse_qs, urlsplit
 
+from agent.runtime import Runtime
 from ai.message import ImageContent, JsonValue
 from ai.providers.config import ProviderError
 from ai.stream import StreamFn
-from coding.tools.read import MAX_IMAGE_BYTES
-from runtime.runtime import Runtime
+from workspace.tools.read import MAX_IMAGE_BYTES
 
 from ..agents import resolve_agent_skills, resolve_profile
 from ..credentials import credentials_env
@@ -95,7 +95,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
     """一个 HTTP 请求. 只做参数解析, 业务都交给 WebApp."""
 
     protocol_version = "HTTP/1.1"
-    server_version = "learn-web/1"
+    server_version = "tao-web/1"
 
     @property
     def app(self) -> WebApp:

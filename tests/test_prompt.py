@@ -16,13 +16,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
-from ai.event import AgentEvent
-from ai.message import Message, SystemMessage, UserMessage
-from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import tool_declarations
-from ai.tool import JsonSchemaObject, ToolDeclaration
-from coding.tools.read import ReadTool
-from runtime.prompt import (
+from agent.prompt import (
     DEFAULT_DOCS,
     DEFAULT_PREAMBLE,
     PROJECT_CONTEXT_LIMIT,
@@ -35,8 +29,14 @@ from runtime.prompt import (
     rules_section,
     tools_section,
 )
-from runtime.runtime import Runtime as Agent
-from runtime.session import SessionStore
+from agent.runtime import Runtime as Agent
+from agent.session import SessionStore
+from ai.event import AgentEvent
+from ai.message import Message, SystemMessage, UserMessage
+from ai.providers.faux import FauxStep, FauxStream
+from ai.stream import tool_declarations
+from ai.tool import JsonSchemaObject, ToolDeclaration
+from workspace.tools.read import ReadTool
 
 
 def fixed_clock(start: int = 1_000) -> Callable[[], int]:
@@ -111,16 +111,16 @@ class PromptBuildTest(unittest.TestCase):
     def test_default_preamble_speaks_for_a_generic_agent(self) -> None:
         sections = build_default_sections(cwd=str(self.root), tools=())
         self.assertEqual(sections["preamble"], DEFAULT_PREAMBLE)
-        self.assertIn("learn 运行时", sections["preamble"])
+        self.assertIn("tao 运行时", sections["preamble"])
         self.assertNotIn("本地仓库", sections["preamble"])
 
-    def test_default_docs_are_only_for_the_learn_repo(self) -> None:
+    def test_default_docs_are_only_for_the_tao_repo(self) -> None:
         outside = build_default_sections(cwd=str(self.root), tools=())
         self.assertEqual(outside["docs"], "")
         repo = Path(__file__).resolve().parents[1]
         inside = build_default_sections(cwd=str(repo), tools=())
         self.assertEqual(inside["docs"], DEFAULT_DOCS)
-        for path in ("docs/README.md", "docs/A0.md", "docs/A10.md", "docs/internals/"):
+        for path in ("docs/README.md", "docs/A0.md", "docs/A11.md", "docs/internals/"):
             self.assertIn(path, inside["docs"])
         self.assertIn("仓库根", inside["docs"])
 

@@ -19,10 +19,10 @@ from tempfile import TemporaryDirectory
 from agent.permissions import Permissions
 from ai.message import JsonValue, TextContent
 from ai.tool import ToolContext, ToolResult
-from coding.tools.bash import BashTool, _session_env
-from coding.tools.edit import EditTool
-from coding.tools.registry import ToolRegistry
-from coding.tools.write import WriteTool
+from workspace.tools.bash import BashTool, _session_env
+from workspace.tools.edit import EditTool
+from workspace.tools.registry import ToolRegistry
+from workspace.tools.write import WriteTool
 
 HAS_BASH = shutil.which("bash") is not None
 
@@ -396,9 +396,9 @@ class BashTest(unittest.TestCase):
                 "call-1",
                 {
                     "command": (
-                        'echo "$LEARN_SESSION_ID|$LEARN_SESSION_PROVIDER|'
-                        '$LEARN_SESSION_MODEL"; '
-                        'test -n "$LEARN_WORKSPACE" && echo workspace-set'
+                        'echo "$TAO_SESSION_ID|$TAO_SESSION_PROVIDER|'
+                        '$TAO_SESSION_MODEL"; '
+                        'test -n "$TAO_WORKSPACE" && echo workspace-set'
                     )
                 },
                 context,
@@ -410,9 +410,9 @@ class BashTest(unittest.TestCase):
 
     def test_session_env_absent_when_context_has_no_fields(self) -> None:
         env = _session_env(ToolContext(cwd=str(self.root), signal=Abort()))
-        self.assertNotIn("LEARN_SESSION_ID", env)
-        self.assertNotIn("LEARN_SESSION_PROVIDER", env)
-        self.assertNotIn("LEARN_SESSION_MODEL", env)
+        self.assertNotIn("TAO_SESSION_ID", env)
+        self.assertNotIn("TAO_SESSION_PROVIDER", env)
+        self.assertNotIn("TAO_SESSION_MODEL", env)
 
     def test_timeout(self) -> None:
         with self.assertRaises(RuntimeError) as caught:
@@ -445,7 +445,7 @@ class BashTest(unittest.TestCase):
         self.assertEqual(tool.prepare_arguments(args), args)
 
     def test_environment_passthrough(self) -> None:
-        name = "LEARN_B3_PASSTHROUGH"
+        name = "TAO_B3_PASSTHROUGH"
         previous = os.environ.get(name)
         os.environ[name] = "kept"
         try:

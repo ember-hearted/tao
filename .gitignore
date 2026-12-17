@@ -16,7 +16,7 @@ Thumbs.db
 .claude/settings.local.json
 
 # ---- 本地会话与运行产物 ----
-.learn/
+.tao/
 gui-sock-*
 .taste-skill/
 

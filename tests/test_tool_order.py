@@ -14,17 +14,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
+from agent.entry import MessageEntry
+from agent.runtime import Runtime
+from agent.session import SessionStore
 from ai.event import AgentEvent
 from ai.message import Message, SystemMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.tool import Tool
-from coding.tools.bash import BashTool
-from coding.tools.edit import EditTool
-from coding.tools.read import ReadTool
-from coding.tools.write import WriteTool
-from runtime.entry import MessageEntry
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
+from workspace.tools.bash import BashTool
+from workspace.tools.edit import EditTool
+from workspace.tools.read import ReadTool
+from workspace.tools.write import WriteTool
 
 
 def fixed_clock(start: int = 1_000) -> Callable[[], int]:

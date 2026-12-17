@@ -18,13 +18,13 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from agent.permissions import ApprovalMode
+from agent.session import SessionStore
 from ai.message import AssistantMessage, TextContent, ToolCall, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamRequest
 from app.main import DEFAULT_MODEL, DEFAULT_PROVIDER, build_parser, main
 from app.print_mode import PrintOptions
-from app.repl import ReplOptions, _new_session_path, run_repl
-from runtime.session import SessionStore
+from app.repl import ReplOptions, _new_session_path, repl_banner, repl_prompt, run_repl
 
 
 def scripted_input(lines: list[str]) -> tuple[Callable[[str], str], list[str]]:
@@ -95,7 +95,7 @@ class ReplTest(unittest.TestCase):
 
     def session_files(self) -> list[Path]:
         """临时目录里落下的会话文件, 按文件名排序."""
-        return sorted((self.root / ".learn" / "sessions").glob("*.jsonl"))
+        return sorted((self.root / ".tao" / "sessions").glob("*.jsonl"))
 
     def execute(
         self,
@@ -120,7 +120,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, "答一\n答二\n")
         self.assertEqual(err, "")
-        self.assertEqual(prompts, ["> ", "> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 3)
         self.assertEqual(len(stream.requests), 2)
         second = stream.requests[1].messages
         self.assertIn("第一问", [m.content for m in second if isinstance(m, UserMessage)])
@@ -134,14 +134,14 @@ class ReplTest(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(out, "")
                 self.assertEqual(err, "")
-                self.assertEqual(prompts, ["> "])
+                self.assertEqual(prompts, [repl_prompt()])
                 self.assertEqual(stream.requests, [])
 
     def test_eof_exits_zero_without_running(self) -> None:
         stream = FauxStream([])
         code, out, err, prompts = self.execute(self.options(), [], stream)
         self.assertEqual(code, 0)
-        self.assertEqual((out, err, prompts), ("", "", ["> "]))
+        self.assertEqual((out, err, prompts), ("", "", [repl_prompt()]))
         self.assertEqual(stream.requests, [])
 
     def test_blank_lines_are_ignored(self) -> None:
@@ -173,7 +173,7 @@ class ReplTest(unittest.TestCase):
         self.assertIn("/quit", out)
         self.assertIn("Ctrl+C", out)
         self.assertEqual(err, "")
-        self.assertEqual(prompts, ["> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 2)
 
     def test_default_session_gets_a_timestamped_file(self) -> None:
         stream = FauxStream([FauxStep(text="记住了")])
@@ -200,7 +200,7 @@ class ReplTest(unittest.TestCase):
         )
 
     def test_continue_resumes_the_latest_session_file(self) -> None:
-        directory = self.root / ".learn" / "sessions"
+        directory = self.root / ".tao" / "sessions"
         older = directory / "20200101-000000.jsonl"
         newer = directory / "20200102-000000.jsonl"
         for path, question in ((older, "旧问"), (newer, "新问")):
@@ -226,7 +226,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(old_texts, ["旧问"])
 
     def test_continue_accepts_the_old_live_jsonl(self) -> None:
-        live = self.root / ".learn" / "sessions" / "live.jsonl"
+        live = self.root / ".tao" / "sessions" / "live.jsonl"
         self.execute(
             self.options(session_path=str(live)),
             ["旧问", "/quit"],
@@ -250,7 +250,7 @@ class ReplTest(unittest.TestCase):
         self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}(?:-\d+)?\.jsonl$")
 
     def test_continue_with_an_empty_sessions_dir_creates_a_file(self) -> None:
-        (self.root / ".learn" / "sessions").mkdir(parents=True)
+        (self.root / ".tao" / "sessions").mkdir(parents=True)
         stream = FauxStream([FauxStep(text="新会话")])
         code, out, _, _ = self.execute(
             self.options(continue_latest=True), ["你好", "/quit"], stream
@@ -261,7 +261,7 @@ class ReplTest(unittest.TestCase):
         self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}(?:-\d+)?\.jsonl$")
 
     def test_explicit_session_path_wins_over_continue(self) -> None:
-        directory = self.root / ".learn" / "sessions"
+        directory = self.root / ".tao" / "sessions"
         directory.mkdir(parents=True)
         existing = directory / "20200101-000000.jsonl"
         existing.touch()
@@ -301,7 +301,7 @@ class ReplTest(unittest.TestCase):
         )
         self.assertEqual(first[0], 0)
         self.assertEqual(second[0], 0)
-        sessions = sorted((self.root / ".learn" / "sessions").glob("*.jsonl"))
+        sessions = sorted((self.root / ".tao" / "sessions").glob("*.jsonl"))
         self.assertEqual(len(sessions), 2)
         self.assertNotEqual(sessions[0], sessions[1])
         self.assertNotIn("live.jsonl", [path.name for path in sessions])
@@ -328,7 +328,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, "\n")
         self.assertIn("剧本用完了", err)
-        self.assertEqual(prompts, ["> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 2)
 
     def test_ctrl_c_at_prompt_continues_then_second_exits(self) -> None:
         calls = 0
@@ -356,7 +356,7 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(out, "")
         self.assertEqual(stream.calls, 1)
-        self.assertEqual(prompts, ["> ", "> ", "> "])
+        self.assertEqual(prompts, [repl_prompt()] * 3)
         self.assertIn("Ctrl+C", err)
         self.assertTrue(err.endswith("已中止\n"))
 
@@ -408,6 +408,45 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("provider: ollama\nmodel: qwen3\n", out)
         self.assertEqual(err, "")
+
+    def test_interactive_terminal_prints_the_tau_banner(self) -> None:
+        class Tty(io.StringIO):
+            encoding = "utf-8"
+
+            def isatty(self) -> bool:
+                return True
+
+        out = Tty()
+        err = io.StringIO()
+        input_fn, prompts = scripted_input(["/quit"])
+        code = asyncio.run(
+            run_repl(self.options(), stream=FauxStream([]), input_fn=input_fn, out=out, err=err)
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(out.getvalue().startswith(repl_banner(out)))
+        self.assertEqual(out.getvalue().splitlines()[0], "τ tao")
+        self.assertEqual(prompts, [repl_prompt()])
+        self.assertEqual(err.getvalue(), "")
+
+    def test_mark_uses_tau_on_utf8_and_falls_back_otherwise(self) -> None:
+        class Wide:
+            encoding = "utf-8"
+
+        class Narrow:
+            encoding = "cp1252"
+
+        class Unspecified:
+            encoding = None
+
+        class Unknown:
+            encoding = "not-a-codec"
+
+        self.assertEqual(repl_prompt(Wide()), "τ > ")
+        self.assertEqual(repl_banner(Wide()), "τ tao\n")
+        self.assertEqual(repl_prompt(Narrow()), "> ")
+        self.assertEqual(repl_banner(Narrow()), "tao\n")
+        self.assertEqual(repl_prompt(Unspecified()), "τ > ")
+        self.assertEqual(repl_banner(Unknown()), "tao\n")
 
 
 class CliTest(unittest.TestCase):

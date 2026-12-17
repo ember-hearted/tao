@@ -18,9 +18,9 @@ from unittest import mock
 
 from ai.message import JsonValue, TextContent
 from ai.tool import AbortHandle, Tool, ToolContext, ToolResult
-from coding.tools.find import FindTool, compile_search_glob, relative_display_path
-from coding.tools.grep import GrepTool
-from coding.tools.ignore import (
+from workspace.tools.find import FindTool, compile_search_glob, relative_display_path
+from workspace.tools.grep import GrepTool
+from workspace.tools.ignore import (
     _glob_expression,
     compile_glob,
     is_ignored,
@@ -28,8 +28,8 @@ from coding.tools.ignore import (
     load_ignore_layer,
     parse_gitignore,
 )
-from coding.tools.ls import LsTool
-from coding.tools.truncate import GREP_MAX_LINE_LENGTH, truncate_line
+from workspace.tools.ls import LsTool
+from workspace.tools.truncate import GREP_MAX_LINE_LENGTH, truncate_line
 
 
 class Abort:
@@ -177,12 +177,12 @@ class IgnoreRulesTest(TreeTest):
 
     def test_unreadable_directory_yields_nothing(self) -> None:
         self.write("a.txt", "x")
-        with mock.patch("coding.tools.ignore.os.listdir", side_effect=OSError("denied")):
+        with mock.patch("workspace.tools.ignore.os.listdir", side_effect=OSError("denied")):
             self.assertEqual(list(iter_files(str(self.root))), [])
 
     def test_entries_that_are_not_files_are_skipped(self) -> None:
         self.write("a.txt", "x")
-        with mock.patch("coding.tools.ignore.os.path.isfile", return_value=False):
+        with mock.patch("workspace.tools.ignore.os.path.isfile", return_value=False):
             self.assertEqual(list(iter_files(str(self.root))), [])
 
     def test_comments_blanks_and_empty_rules_are_dropped(self) -> None:
@@ -302,7 +302,7 @@ class LsToolTest(TreeTest):
         self.assertEqual(result_text(result), "path 必须是字符串")
 
     def test_unreadable_directory(self) -> None:
-        with mock.patch("coding.tools.ls.os.listdir", side_effect=PermissionError("denied")):
+        with mock.patch("workspace.tools.ls.os.listdir", side_effect=PermissionError("denied")):
             result = run_tool(LsTool(), str(self.root))
         self.assertTrue(result.is_error)
         self.assertEqual(result_text(result), "Cannot read directory: denied")
@@ -310,8 +310,8 @@ class LsToolTest(TreeTest):
     def test_directory_stat_failure_reports_missing_path(self) -> None:
         # exists 之后、stat 之前目录被删掉的竞态: 仍按路径不存在报.
         with (
-            mock.patch("coding.tools.ls.path_exists", return_value=True),
-            mock.patch("coding.tools.ls.os.stat", side_effect=OSError("boom")),
+            mock.patch("workspace.tools.ls.path_exists", return_value=True),
+            mock.patch("workspace.tools.ls.os.stat", side_effect=OSError("boom")),
         ):
             result = run_tool(LsTool(), str(self.root))
         self.assertTrue(result.is_error)
@@ -327,7 +327,7 @@ class LsToolTest(TreeTest):
                 raise OSError("stat failed")
             return real_stat(str(path))
 
-        with mock.patch("coding.tools.ls.os.stat", side_effect=fake_stat):
+        with mock.patch("workspace.tools.ls.os.stat", side_effect=fake_stat):
             result = run_tool(LsTool(), str(self.root))
         self.assertEqual(result_text(result), "a.txt")
 
@@ -538,7 +538,7 @@ class FindToolTest(TreeTest):
         )
 
     def test_cross_drive_relative_path_falls_back_to_absolute(self) -> None:
-        with mock.patch("coding.tools.find.os.path.relpath", side_effect=ValueError("盘符不同")):
+        with mock.patch("workspace.tools.find.os.path.relpath", side_effect=ValueError("盘符不同")):
             self.assertEqual(relative_display_path("D:/x/a.txt", "C:/y"), "D:/x/a.txt")
 
     def test_contract_fields(self) -> None:
@@ -705,15 +705,17 @@ class GrepToolTest(TreeTest):
 
     def test_unreadable_file_is_skipped(self) -> None:
         self.write("a.txt", "hit\n")
-        with mock.patch("coding.tools.grep.Path.read_bytes", side_effect=PermissionError("denied")):
+        with mock.patch(
+            "workspace.tools.grep.Path.read_bytes", side_effect=PermissionError("denied")
+        ):
             result = run_tool(GrepTool(), str(self.root), pattern="hit")
         self.assertEqual(result_text(result), "No matches found")
 
     def test_path_neither_file_nor_directory(self) -> None:
         with (
-            mock.patch("coding.tools.grep.os.path.exists", return_value=True),
-            mock.patch("coding.tools.grep.os.path.isdir", return_value=False),
-            mock.patch("coding.tools.grep.os.path.isfile", return_value=False),
+            mock.patch("workspace.tools.grep.os.path.exists", return_value=True),
+            mock.patch("workspace.tools.grep.os.path.isdir", return_value=False),
+            mock.patch("workspace.tools.grep.os.path.isfile", return_value=False),
         ):
             result = run_tool(GrepTool(), str(self.root), pattern="x", path="device")
         self.assertTrue(result.is_error)

@@ -16,7 +16,7 @@ from .registry import ExtensionDraft, ExtensionRegistry
 from .types import ActivateFunction, ExtensionError
 
 # 模块名前缀, 避免和真实包撞名.
-MODULE_PREFIX = "learn_extension_"
+MODULE_PREFIX = "tao_extension_"
 _counter = itertools.count(1)
 
 

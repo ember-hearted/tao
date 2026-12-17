@@ -15,7 +15,21 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Literal
 
+from agent.agents import (
+    AgentDescriptor,
+    AgentHandle,
+    AgentPreset,
+    AgentRegistry,
+    AgentRegistryError,
+    AgentScope,
+    SpawnMode,
+    descriptor_event,
+    descriptors_from_events,
+)
+from agent.entry import Event
 from agent.permissions import Permissions
+from agent.runtime import Runtime
+from agent.session import SessionStore
 from ai.event import AgentEvent
 from ai.message import JsonValue, Message, TextContent, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
@@ -29,20 +43,6 @@ from ai.tool import (
     ToolResult,
     ToolUpdate,
 )
-from runtime.agents import (
-    AgentDescriptor,
-    AgentHandle,
-    AgentPreset,
-    AgentRegistry,
-    AgentRegistryError,
-    AgentScope,
-    SpawnMode,
-    descriptor_event,
-    descriptors_from_events,
-)
-from runtime.entry import Event
-from runtime.runtime import Runtime
-from runtime.session import SessionStore
 
 
 class ProbeTool:

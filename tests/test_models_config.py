@@ -409,7 +409,7 @@ def test_missing_env_file_errors_but_default_file_is_optional(
     monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
     assert "tai-test" in load_providers()
 
-    user_dir = tmp_path / ".learn"
+    user_dir = tmp_path / ".tao"
     user_dir.mkdir()
     _write_models(
         user_dir / "models.json",

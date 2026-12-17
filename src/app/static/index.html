@@ -7,17 +7,13 @@
     <meta name="theme-color" content="#1f1e1d" />
     <meta name="page-type" content="software" />
     <meta name="site-kind" content="software" />
-    <meta name="description" content="learn 的本地 agent 会话界面：左侧管理会话，右侧对话与工具执行记录。" />
-    <title>learn · 本地 agent 会话</title>
-    <link
-      rel="icon"
-      type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d97757'/%3E%3Cpath d='M11 9v14h11' fill='none' stroke='%23fffaf6' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
-    />
+    <meta name="description" content="tao 的本地 agent 会话界面：左侧管理会话，右侧对话与工具执行记录。" />
+    <title>tao · 本地 agent 会话</title>
+    <link rel="icon" type="image/svg+xml" href="/tau.svg" />
     <script>
       (() => {
         try {
-          const stored = localStorage.getItem("learn.theme");
+          const stored = localStorage.getItem("tao.theme");
           const light = window.matchMedia("(prefers-color-scheme: light)").matches;
           const theme = stored === "light" || stored === "dark" ? stored : light ? "light" : "dark";
           document.documentElement.dataset.theme = theme;
@@ -132,9 +128,6 @@
           <path d="M10 11v4.5M14 11v4.5" />
         </g>
       </symbol>
-      <symbol id="i-mark" viewBox="0 0 16 16">
-        <path d="M5 3v10h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
-      </symbol>
       <symbol id="i-overview" viewBox="0 0 24 24">
         <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <path d="M7 7h12M7 12h12M7 17h12" />
@@ -183,11 +176,11 @@
     <div class="shell" id="shell">
       <aside class="sidebar" id="sidebar" aria-label="会话栏">
         <div class="sidebar__head">
-          <a class="brand" href="/" aria-label="learn 首页">
-            <span class="brand__mark" aria-hidden="true">
-              <svg class="icon" viewBox="0 0 16 16"><use href="#i-mark" /></svg>
+          <a class="brand" href="/" aria-label="tao 首页">
+            <span class="brand__mark">
+              <img src="/tau.svg" alt="" width="28" height="28" />
             </span>
-            <span class="brand__name">learn</span>
+            <span class="brand__name">tao</span>
             <span class="brand__tag">web</span>
           </a>
           <button
@@ -313,7 +306,7 @@
             <div class="welcome__inner">
               <p class="welcome__eyebrow">
                 <span class="dot" aria-hidden="true"></span>
-                learn agent · 本地工作区
+                tao agent · 本地工作区
               </p>
               <h2 class="welcome__title" id="welcome-title">今天想做什么？</h2>
               <p class="welcome__lead">它会读你的仓库、改文件、跑命令。每一步都留在这条对话里，会话保存在本机。</p>
@@ -356,7 +349,7 @@
                 </button>
               </div>
               <p class="welcome__hint">
-                会话保存在本机 <code>.learn/sessions</code>。输入 <code>/</code> 打开命令与技能。
+                会话保存在本机 <code>.tao/sessions</code>。输入 <code>/</code> 打开命令与技能。
               </p>
             </div>
           </section>

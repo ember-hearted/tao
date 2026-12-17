@@ -22,6 +22,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from agent import ManualAbort
 from agent.loop import LoopConfig, PendingMessages, TurnContext, TurnDecision, run_loop_sync
 from ai.message import (
     AssistantMessage,
@@ -55,7 +56,6 @@ from ai.providers.openai import (
 from ai.providers.registry import create_stream, list_providers
 from ai.stream import StreamChunk, StreamDone, StreamRequest, TextDelta, ThinkingDelta
 from ai.tool import AbortHandle, JsonSchemaObject, ToolDeclaration
-from runtime import ManualAbort
 
 
 class FakeOpenAI(BaseHTTPRequestHandler):

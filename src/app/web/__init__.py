@@ -6,7 +6,7 @@ main 只从这里取 serve 子命令需要的入口与选项.
 
 from .formats import (
     DEFAULT_FORMAT,
-    LearnTranslator,
+    TaoTranslator,
     WireFormat,
     create_format,
     format_names,
@@ -32,9 +32,9 @@ __all__ = (
     "MAX_IMAGES",
     "MAX_REQUEST_BYTES",
     "CommandEntry",
-    "LearnTranslator",
     "ServeOptions",
     "SessionSwitch",
+    "TaoTranslator",
     "WebApp",
     "WebRequestError",
     "WebRequestHandler",

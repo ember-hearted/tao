@@ -15,17 +15,17 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ai.message import JsonValue, TextContent
-from ai.tool import ToolContext, ToolResult
-from coding.tools.registry import ToolRegistry
-from runtime.prompt import (
+from agent.prompt import (
     SECTION_ORDER,
     build_default_sections,
     forced_skills_section,
     skills_section,
 )
-from runtime.skills import SkillCatalog, default_skill_roots, load_skills
-from runtime.skills.tool import SkillTool
+from agent.skills import SkillCatalog, default_skill_roots, load_skills
+from agent.skills.tool import SkillTool
+from ai.message import JsonValue, TextContent
+from ai.tool import ToolContext, ToolResult
+from workspace.tools.registry import ToolRegistry
 
 
 class Abort:
@@ -137,10 +137,10 @@ class SkillDiscoveryTest(unittest.TestCase):
         self.assertEqual(roots[0], Path.home() / ".agents" / "skills")
         self.assertEqual(roots[1], work.resolve() / ".agents" / "skills")
 
-    def test_default_roots_no_longer_use_learn(self) -> None:
+    def test_default_roots_skip_the_data_directory(self) -> None:
         work = self.root / "work"
         roots = default_skill_roots(work)
-        self.assertFalse(any(root.as_posix().endswith(".learn/skills") for root in roots))
+        self.assertFalse(any(root.as_posix().endswith(".tao/skills") for root in roots))
 
     def test_later_root_overrides_earlier_and_records_collision(self) -> None:
         user = self.root / "user"

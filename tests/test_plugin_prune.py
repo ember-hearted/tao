@@ -6,8 +6,8 @@ import unittest
 from collections.abc import Callable
 
 from agent.loop import TransformContextHook
+from agent.plugins import prune_tool_results
 from ai.message import Message, TextContent, ToolResultMessage
-from runtime.plugins import prune_tool_results
 
 
 class NoAbort:

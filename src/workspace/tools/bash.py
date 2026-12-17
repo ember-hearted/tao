@@ -1,7 +1,7 @@
 """bash 工具. 行为移植自 pi 的 tools/bash.ts 的本地执行部分.
 
 移植: bash -lc 执行, stdout+stderr 合并, 每 100ms 的进度回调, 尾部截断,
-超时与中止时杀进程树, 退出码语义, LEARN_* 会话环境变量注入.
+超时与中止时杀进程树, 退出码语义, TAO_* 会话环境变量注入.
 没有移植: 后台进程追踪.
 """
 
@@ -40,10 +40,10 @@ _UPDATE_INTERVAL_SECONDS = 0.1
 _READ_CHUNK = 64 * 1024
 
 _SESSION_ENV_NAMES = (
-    "LEARN_SESSION_ID",
-    "LEARN_SESSION_PROVIDER",
-    "LEARN_SESSION_MODEL",
-    "LEARN_WORKSPACE",
+    "TAO_SESSION_ID",
+    "TAO_SESSION_PROVIDER",
+    "TAO_SESSION_MODEL",
+    "TAO_WORKSPACE",
 )
 
 _NO_BASH = (
@@ -96,7 +96,7 @@ def _save_full(text: str) -> str | None:
     try:
         with tempfile.NamedTemporaryFile(
             mode="w",
-            prefix="learn-bash-",
+            prefix="tao-bash-",
             suffix=".log",
             delete=False,
             encoding="utf-8",
@@ -145,12 +145,12 @@ def _session_env(context: ToolContext) -> dict[str, str]:
     for name in _SESSION_ENV_NAMES:
         env.pop(name, None)
     if context.session_id is not None:
-        env["LEARN_SESSION_ID"] = context.session_id
+        env["TAO_SESSION_ID"] = context.session_id
     if context.provider is not None:
-        env["LEARN_SESSION_PROVIDER"] = context.provider
+        env["TAO_SESSION_PROVIDER"] = context.provider
     if context.model is not None:
-        env["LEARN_SESSION_MODEL"] = context.model
-    env["LEARN_WORKSPACE"] = context.cwd
+        env["TAO_SESSION_MODEL"] = context.model
+    env["TAO_WORKSPACE"] = context.cwd
     return env
 
 
@@ -179,7 +179,7 @@ class BashTool:
     )
     prompt_snippet: str | None = "执行 bash 命令 (ls、grep、find 等)"
     prompt_guidelines: str | None = (
-        "一次只跑一条命令, 输出是 stdout 与 stderr 的合并.\n会话信息在 LEARN_* 环境变量里."
+        "一次只跑一条命令, 输出是 stdout 与 stderr 的合并.\n会话信息在 TAO_* 环境变量里."
     )
     constrained_sampling: ConstrainedSampling | None = None
     read_only = False

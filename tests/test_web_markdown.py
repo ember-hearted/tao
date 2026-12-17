@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -19,8 +20,10 @@ NODE = shutil.which("node")
 @unittest.skipIf(NODE is None, "本机没有 node, 跳过前端渲染测试")
 class MarkdownRenderTest(unittest.TestCase):
     def test_markdown_suite_passes(self) -> None:
+        scripts = sorted(ROOT.joinpath("tests", "js").glob("*.js"))
+        self.assertTrue(scripts, "tests/js 下应有前端测试")
         result = subprocess.run(
-            [str(NODE), "--test", "tests/js/"],
+            [str(NODE), "--test", *(os.fspath(path) for path in scripts)],
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -38,6 +41,9 @@ class MarkdownRenderTest(unittest.TestCase):
             "渲染器要先于 app.js 加载",
         )
         self.assertIn("markdown.render", app)
+        self.assertIn('href="/tau.svg"', index)
+        self.assertIn('src="/tau.svg"', index)
+        self.assertTrue((ROOT / "src" / "app" / "static" / "tau.svg").is_file())
 
     def test_assistant_markdown_collapses_source_whitespace(self) -> None:
         """助手正文靠 markdown 结构换行, 容器不能保留原始空白; 需要原样的表面显式保留."""

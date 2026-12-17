@@ -1,6 +1,6 @@
 """线协议: 把循环事件翻成前端协议的事件, 并按名字登记翻译器与帧格式.
 
-本模块只放具体协议. learn/v1 把十种循环事件映射成固定的线事件名; 未来的 AG-UI
+本模块只放具体协议. tao/v1 把十种循环事件映射成固定的线事件名; 未来的 AG-UI
 适配只需在这里新增一个 WireFormat 并登记, 循环与 HTTP 层不改.
 
 id 由 ai.sse 的 EventBuffer 在发布时分配, 翻译器不决定顺序.
@@ -29,7 +29,7 @@ from ai.sse import EventTranslator, SseFormatter, SseJsonFormatter, WireEvent
 from ai.tool import ToolResult
 
 # 默认线协议名. 服务端不传 ?format= 时用它.
-DEFAULT_FORMAT = "learn/v1"
+DEFAULT_FORMAT = "tao/v1"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -55,8 +55,8 @@ def _message_start(message: Message) -> WireEvent:
     return WireEvent(type="message_start", data=data)
 
 
-class LearnTranslator:
-    """learn/v1 的翻译器. 事件名固定为十种循环事件的语义名.
+class TaoTranslator:
+    """tao/v1 的翻译器. 事件名固定为十种循环事件的语义名.
 
     message_update 同时带 delta 与 thinking 两个键, 每次只有一个是非空文本,
     前端因此不用猜这次增量属于哪一类. 工具事件用 tool_start/tool_update/
@@ -124,13 +124,11 @@ class LearnTranslator:
                 return WireEvent(type="agent_end", data={"message_count": len(event.messages)})
 
 
-def _learn_format() -> WireFormat:
-    return WireFormat(
-        name=DEFAULT_FORMAT, translator=LearnTranslator(), formatter=SseJsonFormatter()
-    )
+def _tao_format() -> WireFormat:
+    return WireFormat(name=DEFAULT_FORMAT, translator=TaoTranslator(), formatter=SseJsonFormatter())
 
 
-_FORMATS: dict[str, Callable[[], WireFormat]] = {DEFAULT_FORMAT: _learn_format}
+_FORMATS: dict[str, Callable[[], WireFormat]] = {DEFAULT_FORMAT: _tao_format}
 
 
 def register_format(name: str, factory: Callable[[], WireFormat]) -> None:
@@ -154,7 +152,7 @@ def create_format(name: str) -> WireFormat:
 
 __all__ = (
     "DEFAULT_FORMAT",
-    "LearnTranslator",
+    "TaoTranslator",
     "WireFormat",
     "create_format",
     "format_names",

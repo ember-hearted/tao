@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import unittest
 
-from coding.tools.read import ReadTool
-from coding.tools.registry import ToolRegistry
-from coding.tools.write import WriteTool
+from workspace.tools.read import ReadTool
+from workspace.tools.registry import ToolRegistry
+from workspace.tools.write import WriteTool
 
 
 class ToolRegistryTest(unittest.TestCase):

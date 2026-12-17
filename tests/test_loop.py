@@ -1,6 +1,6 @@
 """b5 循环与代理自检.
 
-跑法 (在 learn 目录下): `uv run pytest tests/test_loop.py -q -o addopts=""`.
+跑法 (在仓库根目录): `uv run pytest tests/test_loop.py -q -o addopts=""`.
 
 覆盖点:
 1. 单轮文本与事件顺序.
@@ -28,7 +28,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from dataclasses import replace
 from typing import ClassVar, cast
 
+from agent import ManualAbort
 from agent.agent import Agent as SlimAgent
+from agent.entry import Event, MessageEntry
 from agent.loop import (
     AfterToolCallContext,
     AfterToolCallResult,
@@ -49,6 +51,8 @@ from agent.loop import (
     run_loop,
     run_loop_sync,
 )
+from agent.runtime import Runtime as Agent
+from agent.session import SessionStore
 from ai.event import (
     EVENT_TYPES,
     AgentEnd,
@@ -84,10 +88,6 @@ from ai.tool import (
     ToolResult,
     ToolUpdate,
 )
-from runtime import ManualAbort
-from runtime.entry import Event, MessageEntry
-from runtime.runtime import Runtime as Agent
-from runtime.session import SessionStore
 
 
 def fixed_clock(start: int = 1_000, step: int = 1) -> Callable[[], int]:

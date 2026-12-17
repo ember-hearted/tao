@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import asyncio
 
+from agent.runtime import Runtime as Agent
 from ai.event import AgentEvent, MessageEnd, MessageStart, MessageUpdate
 from ai.providers.registry import create_stream
 from app.credentials import credentials_env
 from app.main import resolve_model_selection
-from runtime.runtime import Runtime as Agent
 
 PROVIDER, MODEL = resolve_model_selection(None, None)
 PROMPT = "用一句话说明你是哪个模型."

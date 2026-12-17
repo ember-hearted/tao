@@ -4,7 +4,7 @@
 的 /quit 先中止当前轮再退出. 写与执行类工具执行前问一次 [y/N], 默认拒绝, 回答
 与插话共用同一条输入队列. 扩展命令用 /commands 列出, /cmd <名字> [参数] 执行.
 /settings 显示当前 provider/model/thinking, 并可在空闲时换档位或换模型; 运行中
-不接受改设置. 缺省每次新建 cwd/.learn/sessions/YYYYMMDD-HHMMSS.jsonl;
+不接受改设置. 缺省每次新建 cwd/.tao/sessions/YYYYMMDD-HHMMSS.jsonl;
 --continue 续最近一个会话文件, --session 用显式路径, --new 也是新建.
 EOF 退出.
 """
@@ -22,28 +22,28 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, TextIO
 
+from agent.general import ConfirmTool
+from agent.im import ImService
 from agent.loop import BeforeToolCallContext, BeforeToolCallHook, BeforeToolCallResult
 from agent.permissions import ApprovalMode
+from agent.profile import AgentProfile
+from agent.runtime import Runtime
+from agent.schedule import ScheduleService
+from agent.session import SessionStore
+from agent.skills import SkillCatalog
 from ai.event import AgentEvent, MessageUpdate
 from ai.message import JsonValue
 from ai.providers.config import ProviderError
 from ai.providers.registry import create_stream
 from ai.stream import StreamFn
 from ai.tool import AbortHandle, Tool
-from runtime.general import ConfirmTool
-from runtime.im import ImService
-from runtime.profile import AgentProfile
-from runtime.runtime import Runtime
-from runtime.schedule import ScheduleService
-from runtime.session import SessionStore
-from runtime.skills import SkillCatalog
 
 from .agents import build_general_agent, resolve_agent_skills, resolve_profile
 from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _ThinkingLine, _write_event
 
-SESSIONS_DIR = Path(".learn") / "sessions"
+SESSIONS_DIR = Path(".tao") / "sessions"
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
 # 会话文件名里的时间戳; 同秒重名加 -1, -2 后缀. 旧 live.jsonl 不匹配.
 _STAMP_NAME = re.compile(r"(\d{8}-\d{6})(?:-\d+)?\.jsonl")
@@ -56,6 +56,40 @@ _ARGS_PREVIEW = 200
 THINKING_LEVELS = ("off", "low", "medium", "high")
 # 按 (provider, model) 造一条流; /settings model 用它验证目标并取新流.
 type StreamFactory = Callable[[str, str], StreamFn]
+
+
+def _accepts_tau(stream: object) -> bool:
+    """流能写出 τ 才用这个符号. 没有 encoding 的文本流视为可以."""
+    encoding = getattr(stream, "encoding", None)
+    if not isinstance(encoding, str) or not encoding:
+        return True
+    try:
+        "τ".encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        return False
+    return True
+
+
+def repl_prompt(stream: object | None = None) -> str:
+    """交互提示. 终端编码放得下 τ 时是 `τ > `, 否则退回 `> `."""
+    target = sys.stdout if stream is None else stream
+    return "τ > " if _accepts_tau(target) else "> "
+
+
+def repl_banner(stream: object | None = None) -> str:
+    """REPL 启动横幅. 编码放得下 τ 时是 `τ tao`, 否则只写 `tao`."""
+    target = sys.stdout if stream is None else stream
+    return "τ tao\n" if _accepts_tau(target) else "tao\n"
+
+
+def _write_banner(out: TextIO) -> None:
+    """只在交互终端写横幅. 管道、重定向和 print 模式保持干净."""
+    if not getattr(out, "isatty", lambda: False)():
+        return
+    out.write(repl_banner(out))
+    out.flush()
+
+
 _HELP = (
     "命令:\n"
     "  /help               显示这段帮助\n"
@@ -112,11 +146,11 @@ class ReplOptions:
 
     provider: str
     model: str
-    # 领域 agent: 内置名 (coding) 或外部声明路径.
-    agent: str = "coding"
+    # 领域 agent: 内置名 (default) 或外部声明路径.
+    agent: str = "default"
     # 显式会话路径, 优先级最高; None 表示按下面两个开关挑.
     session_path: str | None = None
-    # 续 .learn/sessions 下最近一个会话文件; 与显式路径, new_session 互斥.
+    # 续 .tao/sessions 下最近一个会话文件; 与显式路径, new_session 互斥.
     continue_latest: bool = False
     # 显式新建时间戳文件; 缺省也新建, 所以它只影响可读性, 不改变结果.
     new_session: bool = False
@@ -163,7 +197,7 @@ class _InputPump:
     async def _read_one(self) -> None:
         event: _InputEvent
         try:
-            text = await asyncio.to_thread(self._input, "> ")
+            text = await asyncio.to_thread(self._input, repl_prompt())
         except EOFError:
             event = _Eof()
         except KeyboardInterrupt:
@@ -680,6 +714,7 @@ async def run_repl(
         await host.start()
         started_host = True
     try:
+        _write_banner(out)
         while True:
             event = await pump.next_event()
             pump.ack()
@@ -727,4 +762,11 @@ async def run_repl(
     return 0
 
 
-__all__ = ("THINKING_LEVELS", "ReplOptions", "StreamFactory", "run_repl")
+__all__ = (
+    "THINKING_LEVELS",
+    "ReplOptions",
+    "StreamFactory",
+    "repl_banner",
+    "repl_prompt",
+    "run_repl",
+)

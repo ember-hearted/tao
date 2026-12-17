@@ -23,7 +23,7 @@ test: test-py
 
 # ---- 前端行为测试 (node --test, 无依赖) ----
 web-test:
-    node --test tests/js/
+    node --test tests/js/*.js
 
 # ---- 前端端到端校验: 对临时 serve 实例跑; 会新建/改名/删除一个临时会话 ----
 web-verify url:
@@ -38,7 +38,7 @@ docs-check:
 
 # ---- 提交时文档同步 ----
 # staged 有 src/ 改动但 docs/、README.md、AGENTS.md 都没改时失败, 并给出建议文档.
-# 确不需要改文档: LEARN_DOCS_SKIP="原因(至少 5 个字符)" git commit ...
+# 确不需要改文档: TAO_DOCS_SKIP="原因(至少 5 个字符)" git commit ...
 # 不进 check: 它依赖 staged 状态, 只用于手动预览与 commit 钩子.
 docs-sync-check:
     uv --directory . run python scripts/check_docs_sync.py
@@ -89,7 +89,7 @@ print-session path prompt:
     uv run python -m app.main print --session "{{path}}" "{{prompt}}"
 
 # ---- 应用层: 行式 REPL ----
-# 同一进程连续对话; 缺省每次新建 .learn/sessions/YYYYMMDD-HHMMSS.jsonl, /quit 或 EOF 退出.
+# 同一进程连续对话; 缺省每次新建 .tao/sessions/YYYYMMDD-HHMMSS.jsonl, /quit 或 EOF 退出.
 run:
     uv run python -m app.main run
 

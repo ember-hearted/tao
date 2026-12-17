@@ -1,5 +1,5 @@
 /*
- * learn web front-end. No build step, no dependencies.
+ * tao web front-end. No build step, no dependencies.
  *
  * 左侧会话栏列出本机会话文件，右侧渲染一条 SSE 流：文本增量进助手消息，
  * thinking 进可折叠的思考块，工具事件变成紧凑的状态行。会话列表、搜索、
@@ -9,9 +9,9 @@
 "use strict";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const STORE_KEY = "learn.sidebar";
-const THEME_KEY = "learn.theme";
-const ACTIVITY_TAB_KEY = "learn.activity.tab";
+const STORE_KEY = "tao.sidebar";
+const THEME_KEY = "tao.theme";
+const ACTIVITY_TAB_KEY = "tao.activity.tab";
 
 const byId = (id) => document.getElementById(id);
 const markdown = window.LearnMarkdown;
@@ -857,7 +857,7 @@ function appendUser(text, images = []) {
 
 // 一轮对话一个容器: 一个头像, 一块单行思考预览, 正文与工具都挂在 turn__body 里.
 // 思考默认收成一行, 展开与收起完全由用户控制, 展开状态按会话与轮次记忆.
-const THINKING_KEY = "learn.thinking";
+const THINKING_KEY = "tao.thinking";
 
 function thinkingStore() {
   try {
@@ -925,7 +925,7 @@ function createTurn(streaming = true, index = null) {
   avatar.setAttribute("aria-hidden", "true");
   const name = document.createElement("span");
   name.className = "msg__name";
-  name.textContent = "learn";
+  name.textContent = "tao";
   const tag = document.createElement("span");
   tag.className = "msg__tag";
   tag.textContent = "agent";

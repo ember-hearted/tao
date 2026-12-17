@@ -21,19 +21,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
-from ai.event import AgentEvent
-from ai.message import Message, SystemMessage
-from ai.providers.config import ModelInfo
-from ai.providers.faux import FauxStep, FauxStream
-from ai.providers.openai import _payload
-from ai.stream import StreamRequest
-from coding.tools.read import ReadTool
-from runtime.extensions import (
+from agent.extensions import (
     ExtensionDraft,
     ExtensionRegistry,
     RegisteredSection,
 )
-from runtime.prompt import (
+from agent.prompt import (
     DEFAULT_SECTION_ORDERS,
     SECTION_ORDER,
     PromptSection,
@@ -42,8 +35,15 @@ from runtime.prompt import (
     default_section_registry,
     render_system_messages,
 )
-from runtime.runtime import Runtime as Agent
-from runtime.session import SessionStore
+from agent.runtime import Runtime as Agent
+from agent.session import SessionStore
+from ai.event import AgentEvent
+from ai.message import Message, SystemMessage
+from ai.providers.config import ModelInfo
+from ai.providers.faux import FauxStep, FauxStream
+from ai.providers.openai import _payload
+from ai.stream import StreamRequest
+from workspace.tools.read import ReadTool
 
 
 def fixed_clock(start: int = 1_000) -> Callable[[], int]:

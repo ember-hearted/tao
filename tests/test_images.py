@@ -1,6 +1,6 @@
 """图片缩放纯函数自检.
 
-跑法 (在 learn 目录下): `uv run pytest tests/test_images.py -q -o addopts=""`.
+跑法 (在仓库根目录): `uv run pytest tests/test_images.py -q -o addopts=""`.
 
 覆盖: 尺寸框与 base64 字节预算, alpha 保 PNG, 其余转 JPEG, 幂等, 缺省值,
 坏 base64 与坏图片原样返回.

@@ -17,7 +17,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar
 
+from agent.general import GeneralAgent
 from agent.permissions import ApprovalMode
+from agent.runtime import Runtime
+from agent.schedule import ScheduleTarget
+from agent.session import SessionStore
+from agent.skills import SkillCatalog
+from agent.titles import session_title
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -32,12 +38,6 @@ from ai.message import (
 )
 from ai.providers.config import ProviderError, find_model, find_provider
 from ai.sse import DEFAULT_BUFFER_SIZE, EventBuffer, WireEvent
-from runtime.general import GeneralAgent
-from runtime.runtime import Runtime
-from runtime.schedule import ScheduleTarget
-from runtime.session import SessionStore
-from runtime.skills import SkillCatalog
-from runtime.titles import session_title
 
 from ..repl import (
     _STAMP_FORMAT,
@@ -97,8 +97,8 @@ class ServeOptions:
 
     provider: str
     model: str
-    # 领域 agent: 内置名 (coding) 或外部声明路径.
-    agent: str = "coding"
+    # 领域 agent: 内置名 (default) 或外部声明路径.
+    agent: str = "default"
     host: str = HOST
     port: int = DEFAULT_PORT
     session_path: str | None = None
@@ -417,7 +417,7 @@ class WebApp:
                 loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
             loop.close()
 
-        self._thread = threading.Thread(target=serve, name="learn-web", daemon=True)
+        self._thread = threading.Thread(target=serve, name="tao-web", daemon=True)
         self._thread.start()
         ready.wait()
 

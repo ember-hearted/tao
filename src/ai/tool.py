@@ -160,7 +160,7 @@ class ToolContext:
     signal: AbortHandle
     # 中途进度。产生一行就调一次,会变成 tool_execution_update 事件。
     on_update: ToolUpdate | None = None
-    # 会话身份。有值时工具会注入给子进程,例如 bash 的 LEARN_SESSION_*。
+    # 会话身份。有值时工具会注入给子进程,例如 bash 的 TAO_SESSION_*。
     session_id: str | None = None
     provider: str | None = None
     model: str | None = None
