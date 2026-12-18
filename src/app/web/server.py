@@ -16,6 +16,7 @@ import json
 import os
 import sys
 from collections.abc import Iterator, Mapping
+from copy import copy
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,6 +37,7 @@ from ..repl import StreamFactory, _build_runtime, _session_path
 from .handlers import HOST, ServeOptions, SessionSwitch, WebApp, WebRequestError
 from .interactions import WebInteraction
 from .sse import dispatch
+from .workspaces import Workspaces
 
 # 一场消息最多四张图, 单张原始字节与 read 工具同一个上限.
 # 请求体上限按四张 5MB 图 base64 后约 28MB 再留余量.
@@ -62,6 +64,9 @@ class WebServer(ThreadingHTTPServer):
 
     def __init__(self, app: WebApp, *, host: str = HOST, port: int = 0) -> None:
         self.app = app
+        self.workspaces = Workspaces(app)
+        if host in ("127.0.0.1", "localhost"):
+            self.workspaces.build = getattr(app, "workspace_builder", None)
         self._closed = False
         super().__init__((host, port), WebRequestHandler)
 
@@ -81,7 +86,7 @@ class WebServer(ThreadingHTTPServer):
         try:
             super().server_close()
         finally:
-            self.app.close()
+            self.workspaces.close()
 
 
 def _first(values: Mapping[str, list[str]], key: str) -> str | None:
@@ -100,8 +105,16 @@ class WebRequestHandler(BaseHTTPRequestHandler):
     server_version = "tao-web/1"
 
     @property
+    def workspaces(self) -> Workspaces:
+        return cast(WebServer, self.server).workspaces
+
+    @property
     def app(self) -> WebApp:
-        return cast(WebServer, self.server).app
+        query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+        keys = query.get("workspace", ["main"])
+        if len(keys) != 1:
+            raise WebRequestError(400, "每次请求只能指定一个工作区")
+        return self.workspaces.get(keys[0])
 
     def log_message(self, format: str, *args: object) -> None:
         del format, args
@@ -141,6 +154,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
     # ---- GET ----
 
     def _get_api(self, path: str, query: dict[str, list[str]]) -> None:
+        if path == "/api/workspaces":
+            self._send_json(200, self.workspaces.listing())
+            return
         if path == "/api/sessions":
             if _first(query, "archived") in ("1", "true"):
                 self._send_json(200, self.app.sessions(archived=True))
@@ -201,7 +217,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.archive_session(payload, archived=True)
         if path == "/api/sessions/restore":
             return self.app.archive_session(payload, archived=False)
-        if path == "/api/interactions/respond":
+        if path in ("/api/interactions/respond", "/api/workspaces"):
             origin = self.headers.get("Origin")
             host = self.headers.get("Host")
             if (
@@ -209,7 +225,14 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
                 or (origin is not None and origin not in (f"http://{host}", f"https://{host}"))
             ):
-                raise WebRequestError(403, "只能通过同源 JSON 请求回答")
+                raise WebRequestError(403, "只能通过同源 JSON 请求操作")
+            if path == "/api/workspaces":
+                if host not in (
+                    f"127.0.0.1:{cast(WebServer, self.server).port}",
+                    f"localhost:{cast(WebServer, self.server).port}",
+                ):
+                    raise WebRequestError(403, "只能从本机添加工作区")
+                return self.workspaces.open(payload.get("path"))
             return self.app.respond(payload)
         if path == "/api/chat":
             text, images = self._chat_request(payload)
@@ -311,7 +334,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
     def _serve_static(self, path: str) -> None:
         relative = path.lstrip("/") or "index.html"
-        root = self.app.static_dir.resolve()
+        root = cast(WebServer, self.server).app.static_dir.resolve()
         candidate = (root / relative).resolve()
         if not candidate.is_relative_to(root) or not candidate.is_file():
             raise WebRequestError(404, f"没有这个文件: {path}")
@@ -369,6 +392,44 @@ def run_web(
             err.write(f"{error}\n")
             err.flush()
             return 2
+    app = _build_web_app(options, stream, factory, err)
+
+    def build_workspace(path: Path, directory: Path) -> WebApp:
+        backend = copy(options.session_backend)
+        backend.directory = directory
+        child = replace(
+            options,
+            cwd=str(path),
+            agent=options.workspace_profile(str(path))
+            if options.workspace_profile
+            else options.agent,
+            session_backend=backend,
+            session_path=None,
+            new_session=False,
+            continue_latest=True,
+            relay=None,
+        )
+        return _build_web_app(child, stream, factory, err)
+
+    app.workspace_builder = build_workspace
+    try:
+        server = WebServer(app, host=options.host, port=options.port)
+    except OSError as error:
+        app.close()
+        err.write(f"起不了 Web 服务: {error}\n")
+        err.flush()
+        return 1
+    with server:
+        out.write(f"{server.url}\n")
+        out.flush()
+        with contextlib.suppress(KeyboardInterrupt):
+            server.serve_forever()
+    return 0
+
+
+def _build_web_app(
+    options: ServeOptions, stream: StreamFn, factory: StreamFactory | None, err: TextIO
+) -> WebApp:
     settings = options.repl_options()
     profile = resolve_profile(settings.agent, options.cwd)
     skills = resolve_agent_skills(profile, settings.skills, cwd=options.cwd)
@@ -425,7 +486,7 @@ def run_web(
             profile=profile,
         )
 
-    app = WebApp(
+    return WebApp(
         runtime,
         provider=options.provider,
         model=options.model,
@@ -440,19 +501,6 @@ def run_web(
         session_backend=settings.session_backend,
         services=host if factory is not None and host.can_start else None,
     )
-    try:
-        server = WebServer(app, host=options.host, port=options.port)
-    except OSError as error:
-        app.close()
-        err.write(f"起不了 Web 服务: {error}\n")
-        err.flush()
-        return 1
-    with server:
-        out.write(f"{server.url}\n")
-        out.flush()
-        with contextlib.suppress(KeyboardInterrupt):
-            server.serve_forever()
-    return 0
 
 
 __all__ = (

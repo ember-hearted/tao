@@ -1269,7 +1269,7 @@ function applySessions(data) {
 
 async function loadSessions() {
   try {
-    const response = await fetch("/api/sessions");
+    const response = await fetch(apiUrl("/api/sessions"));
     if (!response.ok) return;
     applySessions(await response.json());
     if (!initialised) {
@@ -1313,6 +1313,8 @@ function showSession(path) {
   loadSettingsSummary();
   updateHeader(next);
   resetChat();
+  renderStats(null);
+  renderPlanDock(null);
   if (!next) return;
   loadHistory(next, historySeq);
 }
@@ -1684,12 +1686,14 @@ function refreshProcess(turn) {
   const stopped = turn.stopped || last?.box.dataset.status === "stopped";
   const failed = turn.failed || last?.box.dataset.status === "error";
   const preview = turn.preview || (running ? "思考中…" : "思考完成");
-  turn.thinking.hidden = !turn.preview && !(compactProcess && last);
+  turn.thinking.hidden = !turn.preview && !(compactProcess && turn.groups.length);
   turn.reasoning.hidden = !turn.preview;
   let line = preview;
   if (compactProcess && active) line = active.name.textContent + " · 执行中";
   else if (!running && (stopped || failed)) {
     line = (last?.name.textContent || "本轮") + (stopped ? " · 已停止" : " · 失败");
+  } else if (!turn.preview && !last && turn.groups.length) {
+    line = "阶段回复";
   } else if (!turn.preview && last) {
     line = running ? "整理结果…" : last.name.textContent + " · " + last.state.textContent;
   }
@@ -2099,6 +2103,14 @@ function buildTool(data) {
   return { box, head, name, summary, state, time, mark, inText, outText, outLabel };
 }
 
+function foldStage(turn) {
+  if (!turn.text) return;
+  finishStream(turn);
+  const group = ensureToolGroup(turn);
+  group.body.append(turn.text);
+  turn.text = null;
+}
+
 function ensureToolGroup(turn) {
   if (turn.group && turn.group.box === turn.body.lastElementChild) return turn.group;
   const box = document.createElement("details");
@@ -2108,6 +2120,7 @@ function ensureToolGroup(turn) {
   head.className = "tool-group__head";
   const count = document.createElement("span");
   count.className = "tool-group__count";
+  count.textContent = "阶段回复";
   head.append(icon("chevron"), count);
   const body = document.createElement("div");
   body.className = "tool-group__body";
@@ -2134,6 +2147,7 @@ function addToolCount(group, name) {
 }
 
 function appendToolTo(turn, data, { track = true } = {}) {
+  foldStage(turn);
   const group = ensureToolGroup(turn);
   const entry = buildTool(data);
   turn.entries.push(entry);
@@ -2277,18 +2291,16 @@ function renderHistory(messages, thread = chatEl, running = false) {
       if (!turn && (text || thinking || calls.length > 0)) beginTurn();
       if (!turn) return;
       markTime(turn, row);
+      foldStage(turn);
       if (row.stopped) turn.stopped = true;
       if (thinking) {
         turn.thinkingBreak = !!turn.preview;
         appendThinking(turn, thinking);
       }
       if (text) {
-        const made = document.createElement("div");
-        made.className = "text";
+        const made = newTextBlock(turn);
         made.innerHTML = markdown.render(text);
-        turn.body.appendChild(made);
         setupFolds(made);
-        turn.group = null;
       }
       if (calls.length > 0) {
         calls.forEach((call) => {
@@ -2355,7 +2367,7 @@ async function loadHistory(path, seq) {
   const target = typeof path === "string" ? path : "";
   try {
     const url = target ? "/api/history?path=" + encodeURIComponent(target) : "/api/history";
-    const response = await fetch(url);
+    const response = await fetch(apiUrl(url));
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
     if (seq !== historySeq) return 0;
@@ -2389,8 +2401,146 @@ function onEvent(name, handler) {
   });
 }
 
+/* 每个页面固定绑定一个工作区，切换不会修改其他标签页的请求目标。 */
+const workspaceId = new URLSearchParams(location.search).get("workspace") ?? "main";
+const workspaceDialog = byId("workspace-dialog");
+const workspaceAdd = byId("workspace-add");
+
+function apiUrl(path) {
+  if (workspaceId === "main") return path;
+  return path + (path.includes("?") ? "&" : "?") + "workspace=" + encodeURIComponent(workspaceId);
+}
+
+function workspaceLink(id) {
+  const url = new URL(location.href);
+  if (id === "main") url.searchParams.delete("workspace");
+  else url.searchParams.set("workspace", id);
+  return url.href;
+}
+
+function workspaceError(message) {
+  byId("workspace-error").textContent = message;
+  byId("workspace-error").hidden = !message;
+}
+
+async function openWorkspace(path) {
+  workspaceError("");
+  try {
+    const result = await postJson("/api/workspaces", { path });
+    if (result.id === workspaceId && initialised) workspaceDialog.close();
+    else if (result.id === workspaceId) location.reload();
+    else location.assign(workspaceLink(result.id));
+  } catch (error) {
+    workspaceError(error.message);
+  }
+}
+
+workspaceAdd.addEventListener("submit", (event) => {
+  event.preventDefault();
+  openWorkspace(byId("workspace-path").value);
+});
+
+async function showWorkspaces() {
+  workspaceError("");
+  const list = byId("workspace-list");
+  list.replaceChildren();
+  if (!workspaceDialog.open) workspaceDialog.showModal();
+  try {
+    const data = await getJson("/api/workspaces");
+    workspaceAdd.hidden = !data.can_add;
+    for (const item of data.workspaces) {
+      const row = document.createElement("div");
+      const link = document.createElement(item.open ? "a" : "button");
+      if (item.open) link.href = workspaceLink(item.id);
+      else link.onclick = () => openWorkspace(item.path);
+      const name = document.createElement("strong");
+      name.textContent = item.name;
+      const path = document.createElement("small");
+      path.textContent = item.path;
+      if (item.id === workspaceId && item.open) {
+        link.setAttribute("aria-current", "page");
+        link.onclick = (event) => {
+          event.preventDefault();
+          workspaceDialog.close();
+        };
+        name.append(" · 当前");
+      }
+      if (item.running) name.append(" · 运行中");
+      if (!item.open) name.append(" · 重新打开");
+      link.append(name, path);
+      row.append(link);
+      if (item.open) {
+        const tab = document.createElement("a");
+        tab.href = link.href;
+        tab.target = "_blank";
+        tab.rel = "noopener";
+        tab.textContent = "新标签页 ↗";
+        tab.setAttribute("aria-label", "在新标签页打开 " + item.name);
+        row.append(tab);
+      }
+      list.append(row);
+    }
+  } catch (error) {
+    workspaceError(error.message);
+  }
+}
+byId("workspace-switch").onclick = showWorkspaces;
+
+let detailedStats = true;
+try {
+  detailedStats = localStorage.getItem("tao.statsView") !== "compact";
+} catch { /* 浏览器禁用了本地存储。 */ }
+
+let sessionStats = null;
+function renderStats(stats) {
+  sessionStats = stats;
+  const bar = byId("session-stats");
+  bar.hidden = true;
+  if (!stats?.steps) return;
+  const speed = stats.tokens_per_second == null ? "" : stats.tokens_per_second.toFixed(1) + " tok/s";
+  const prompt = stats.input + stats.cache_read + stats.cache_write;
+  const percent = prompt ? (stats.cache_read / prompt * 100).toFixed(1) + "%" : "";
+  const hit = percent && "缓存命中 " + percent;
+  const total = stats.total ? stats.total.toLocaleString() + " tokens" : "";
+  const counts = stats.turns + " 轮 " + stats.steps + " 步";
+  function pill(id, label, title, rows) {
+    const button = byId(id);
+    button.hidden = !label;
+    if (!label) return;
+    bar.hidden = false;
+    button.textContent = label;
+    button.dataset.tip = title + " · " + label;
+    button.onclick = () => {
+      byId("stats-title").textContent = title;
+      const list = byId("stats-details");
+      list.replaceChildren();
+      for (const [key, value] of rows) {
+        if (value == null || value === "") continue;
+        const term = document.createElement("dt");
+        term.textContent = key;
+        const reading = document.createElement("dd");
+        reading.textContent = value.toLocaleString();
+        list.append(term, reading);
+      }
+      byId("stats-dialog").showModal();
+    };
+  }
+  const seconds = (ms) => ms == null ? "" : (ms / 1000).toFixed(2) + " 秒";
+  const label = (left, right) => [detailedStats && left, right].filter(Boolean).join(" · ");
+  pill("performance", label(counts, speed), "会话性能", [
+    ["用户轮次", stats.turns], ["模型调用", stats.steps],
+    ["模型总耗时", seconds(stats.llm_ms || null)], ["工具累计耗时", seconds(stats.tool_ms || null)],
+    ["平均首个输出耗时", seconds(stats.first_token_ms)], ["生成速度", speed],
+  ]);
+  pill("usage", label(total, hit), "Token 用量", [
+    ["总用量", stats.total], ["输入（未缓存）", stats.input],
+    ["缓存读取", stats.cache_read], ["缓存写入", stats.cache_write || null],
+    ["输出", stats.output], ["缓存命中率", percent],
+  ]);
+}
+
 async function postJson(path, payload, signal) {
-  const response = await fetch(path, {
+  const response = await fetch(apiUrl(path), {
     signal,
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2409,7 +2559,7 @@ async function postJson(path, payload, signal) {
 }
 
 async function getJson(path, options) {
-  const response = await fetch(path, options);
+  const response = await fetch(apiUrl(path), options);
   let data = {};
   try {
     data = await response.json();
@@ -2507,7 +2657,7 @@ async function addImages(files) {
 
 async function loadCommands() {
   if (!commandsPromise) {
-    commandsPromise = fetch("/api/commands")
+    commandsPromise = fetch(apiUrl("/api/commands"))
       .then((response) => response.json())
       .then((data) => (Array.isArray(data.commands) ? data.commands : []))
       .catch(() => []);
@@ -2609,7 +2759,8 @@ function hideMenu() {
 }
 
 function applyEntry(entry) {
-  inputEl.value = entry.kind === "extension" ? typedName(entry) + " " : typedName(entry);
+  const command = typedName(entry);
+  inputEl.value = entry.kind === "extension" || command === "/plan" ? command + " " : command;
   autoGrow();
   hideMenu();
   inputEl.focus();
@@ -2621,6 +2772,11 @@ async function sendCurrent() {
   const text = inputEl.value.trim();
   const images = attachments.map(({ data, mime_type }) => ({ data, mime_type }));
   if (!text && images.length === 0) return;
+  if (/^\/plan(?:\s|$)/.test(text) && (busy || images.length || text === "/plan")) {
+    showToast(busy ? "等本轮结束后再规划" : images.length ? "规划命令只支持文字" : "请在 /plan 后写下目标", true);
+    inputEl.focus();
+    return;
+  }
   hideMenu();
   if (images.length === 0 && (text === "/settings" || text.startsWith("/settings "))) {
     inputEl.value = "";
@@ -3168,6 +3324,7 @@ approvalPicker.addEventListener("change", async () => {
 const fillProviders = createPicker(providerEl);
 const fillModels = createPicker(modelEl);
 const fillThinking = createPicker(thinkingEl);
+const fillStatsView = createPicker(byId("stats-view"));
 const fillProcessView = createPicker(byId("process-view"));
 const fillFormats = createPicker(byId("sse-format"));
 
@@ -3219,6 +3376,10 @@ async function openSettings(tab = "general") {
     const model = typeof data.model === "string" ? data.model : "";
     renderSettingsSelections(provider, model);
     fillFormats(data.formats.map((value) => ({ value, label: value })), data.format);
+    fillStatsView([
+      { value: "compact", label: "简洁" },
+      { value: "detailed", label: "详细" },
+    ], detailedStats ? "detailed" : "compact");
     fillProcessView(PROCESS_VIEW_OPTIONS, compactProcess ? "compact" : "standard");
     fillDefaultApproval(approvalOptions, data.default_approval);
     defaultApproval.disabled = data.approval_locked;
@@ -3425,6 +3586,11 @@ async function saveSettings() {
     const data = await postJson("/api/settings", payload);
     updateModelChip(data);
     setProcessView(byId("process-view").value);
+    detailedStats = byId("stats-view").value === "detailed";
+    try {
+      localStorage.setItem("tao.statsView", byId("stats-view").value);
+    } catch { /* 仅本次生效。 */ }
+    renderStats(sessionStats);
     settingsPanel.close();
     if (payload.default_approval) {
       showToast("默认审批模式已保存，新建或打开会话后生效");
@@ -3940,6 +4106,8 @@ const SCHEDULE_STATUS = {
 };
 
 const TASK_STATUS = {
+  blocked: ["阻塞", "error", "paused"],
+  queued: ["排队中", "none", "pending"],
   pending: ["待开始", "none", "pending"],
   in_progress: ["进行中", "live", "in_progress"],
   completed: ["已完成", "ok", "completed"],
@@ -4083,6 +4251,7 @@ function normalizeActivity(raw) {
     source.workspace && typeof source.workspace === "object" ? source.workspace : {};
   const rows = (value) =>
     Array.isArray(value) ? value.filter((row) => row && typeof row === "object") : [];
+  const tasks = rows(source.tasks);
   return {
     workspace: {
       name: activityText(workspace.name, "工作区"),
@@ -4093,7 +4262,10 @@ function normalizeActivity(raw) {
     running: source.running === true,
     subagents: rows(source.subagents),
     schedule: rows(source.schedule),
-    tasks: rows(source.tasks),
+    tasks,
+    plan: buildTaskPlan(tasks),
+    can_plan: source.can_plan === true,
+    task_history: rows(source.task_history),
     updated_at: activityText(source.updated_at, ""),
   };
 }
@@ -4297,7 +4469,7 @@ function taskStepText(index) {
 
 function taskCard(
   task,
-  { index = 1, root = false, extraDeps = [], childCount = 0, showOwner = true } = {},
+  { index = 1, root = false, showOwner = true } = {},
 ) {
   const info = taskStatusMeta(task);
   const card = document.createElement("article");
@@ -4349,8 +4521,15 @@ function taskCard(
   }
   const meta = document.createElement("div");
   meta.className = "task-card__meta";
-  if (showOwner) {
-    const ownerText = activityText(task.owner);
+  const priority = document.createElement("span");
+  priority.className = "task-priority";
+  priority.dataset.priority = String(task.priority);
+  priority.textContent = "P" + task.priority;
+  priority.dataset.tip = "优先级，P0 最高";
+  meta.append(priority);
+  if (task.weight !== 1) meta.append("权重 " + task.weight);
+  if (showOwner && (!task.children.length || task.owner)) {
+    const ownerText = activityText(task.owner || task.queued_for);
     const owner = document.createElement("span");
     owner.className = "task-card__owner";
     if (!ownerText) owner.classList.add("is-unowned");
@@ -4384,38 +4563,64 @@ function taskCard(
     meta.append(scope);
   }
   if (meta.childElementCount) body.append(meta);
-  const chips = [];
-  if (childCount > 1) {
-    const chip = document.createElement("span");
-    chip.className = "task-chip task-chip--fork";
-    chip.textContent = "分叉 · " + childCount + " 路";
-    chips.push(chip);
+  for (const [label, text] of [
+    ["验收", task.acceptance], ["阻塞", task.blocked_reason], ["结果", task.result],
+  ]) {
+    if (!text) continue;
+    const line = document.createElement("p");
+    line.className = "task-note";
+    if (label === "阻塞") line.classList.add("is-blocked");
+    line.textContent = label + " · " + text;
+    body.append(line);
   }
-  for (const dep of extraDeps) {
-    const chip = document.createElement("span");
-    chip.className = "task-chip";
-    chip.textContent = "还依赖 #" + dep;
-    chips.push(chip);
-  }
-  if (chips.length) {
-    const wrap = document.createElement("div");
-    wrap.className = "task-card__chips";
-    wrap.append(...chips);
-    body.append(wrap);
+  if (task.dependencies.length) {
+    const chips = document.createElement("div");
+    chips.className = "task-card__chips";
+    for (const dep of task.dependencies) {
+      const chip = document.createElement("span");
+      chip.className = "task-chip";
+      const waiting = task.status === "blocked" && !dep.done;
+      if (waiting) chip.classList.add("is-blocked");
+      chip.textContent = (waiting ? "等待 " : "依赖 ") + "#" + dep.id;
+      chip.dataset.tip = dep.subject || "关联任务已关闭";
+      chips.append(chip);
+    }
+    body.append(chips);
   }
   card.append(mark, body);
   return card;
 }
 
-function taskPlanBar({
-  total,
-  completedCount,
-  activeCount,
-  pendingCount,
-  branchLabel,
-  branchCount,
-  running,
-}) {
+function planAction(label, prefix) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "plan-action";
+  button.textContent = label;
+  button.dataset.tip = "填入输入框，确认后发送";
+  button.addEventListener("click", () => {
+    if (agentView) switchAgent("lead");
+    closeActivity();
+    if (mobileQuery.matches && activityPanel.open) activityPanel.close();
+    const draft = inputEl.value.replace(/^\/plan\s+/, "");
+    inputEl.value = prefix + draft;
+    inputEl.dispatchEvent(new Event("input"));
+    inputEl.focus();
+    inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+  });
+  return button;
+}
+
+function taskPercent(fraction) {
+  return fraction < 1 ? Math.min(99, Math.round(fraction * 100)) : 100;
+}
+
+function taskPlanBar(plan, data, lanes) {
+  const { steps, next, progress, roots } = plan;
+  const count = status => steps.filter(step => step.status === status).length;
+  const done = count("completed");
+  const active = count("in_progress");
+  const blocked = count("blocked");
+  const queued = count("queued");
   const bar = document.createElement("div");
   bar.className = "task-tree-bar";
   const head = document.createElement("div");
@@ -4424,62 +4629,93 @@ function taskPlanBar({
   heading.className = "task-tree-bar__heading";
   const eyebrow = document.createElement("span");
   eyebrow.className = "task-tree-bar__eyebrow";
-  eyebrow.textContent = "执行计划";
+  eyebrow.textContent = "执行计划 · " + (lanes.length ? "分支 " + lanes.length : "目标 " + roots.length);
   const note = document.createElement("span");
   note.className = "task-tree-bar__note";
-  note.textContent = `已完成 ${completedCount} / ${total}`;
+  note.textContent = taskPercent(progress) + "% · 已完成 " + done + " / " + steps.length + " 步";
+  note.dataset.tip = "各层按权重分配进度，只统计最末级步骤";
   heading.append(eyebrow, note);
   const closeTree = document.createElement("button");
   closeTree.type = "button";
   closeTree.className = "task-tree-bar__close";
-  closeTree.textContent = "完成任务树";
-  closeTree.disabled = running;
-  closeTree.dataset.tip = running
-    ? "等这一轮结束再完成"
-    : completedCount === total
-      ? "整棵树已全部完成，关闭并保留删除记录"
-      : `整棵树一起关闭（还有 ${total - completedCount} 个未完成）`;
+  closeTree.textContent = "关闭计划";
+  closeTree.disabled = data.running || data.subagents?.some(agent => agent.status === "running");
+  closeTree.dataset.tip = closeTree.disabled
+    ? "等执行结束后关闭计划"
+    : "关闭全部任务并保留时间线";
   closeTree.addEventListener("click", () => closeTasks());
-  head.append(heading, closeTree);
+  head.append(heading);
+  if (data.can_plan) head.append(closeTree);
   const meter = document.createElement("div");
   meter.className = "task-tree-bar__meter";
   meter.setAttribute("role", "progressbar");
   meter.setAttribute("aria-label", "任务完成进度");
   meter.setAttribute("aria-valuemin", "0");
-  meter.setAttribute("aria-valuemax", String(total));
-  meter.setAttribute("aria-valuenow", String(completedCount));
+  meter.setAttribute("aria-valuemax", "100");
+  meter.setAttribute("aria-valuenow", String(taskPercent(progress)));
   const fill = document.createElement("span");
   fill.className = "task-tree-bar__fill";
-  fill.style.width = (total ? Math.round((completedCount / total) * 100) : 0) + "%";
+  fill.style.width = taskPercent(progress) + "%";
   meter.append(fill);
   const stats = document.createElement("div");
   stats.className = "task-tree-bar__stats";
   const stat = (label, count, tone) => {
+    if (!count) return;
     const item = document.createElement("span");
     item.className = "task-stat";
-    if (tone) item.dataset.tone = tone;
+    item.dataset.tone = tone;
     const dot = document.createElement("i");
     dot.setAttribute("aria-hidden", "true");
-    item.append(dot, `${label} ${count}`);
-    return item;
+    item.append(dot, label + " " + count);
+    stats.append(item);
   };
-  const branches = document.createElement("span");
-  branches.className = "task-tree-bar__branches";
-  branches.textContent = `${branchLabel} ${branchCount}`;
-  stats.append(
-    stat("完成", completedCount, "ok"),
-    stat("进行", activeCount, "live"),
-    stat("待办", pendingCount, "none"),
-    branches,
-  );
+  stat("完成", done, "ok");
+  stat("进行", active, "live");
+  stat("排队", queued, "none");
+  stat("可执行", count("pending"), "none");
+  stat("阻塞", blocked, "error");
   bar.append(head, meter, stats);
+  if (next) {
+    const focus = document.createElement("p");
+    focus.className = "plan-next";
+    focus.textContent = "下一步 · P" + next.priority + " " + next.subject;
+    bar.append(focus);
+  }
+  if (data.can_plan && !closeTree.disabled) {
+    const actions = document.createElement("div");
+    actions.className = "plan-actions";
+    if (next) {
+      actions.append(planAction("按计划执行", "请按已确认的计划执行，遵守依赖和优先级，逐步记录结果。\n"));
+    }
+    actions.append(planAction("调整计划", "/plan 请按以下反馈调整当前计划，等我确认后再执行。\n"));
+    bar.append(actions);
+  }
   return bar;
+}
+
+const planDock = byId("plan-dock");
+planDock.addEventListener("click", () => {
+  selectActivityTab("tasks");
+  openActivity();
+  activityTabButton("tasks").focus({ preventScroll: true });
+});
+
+function renderPlanDock(plan) {
+  planDock.hidden = !plan?.roots.length;
+  if (planDock.hidden) return;
+  const goal = plan.roots.length === 1 ? plan.roots[0].subject : plan.roots.length + " 个目标";
+  const label = plan.next && (plan.roots.length > 1 || plan.next !== plan.roots[0])
+    ? goal + " · 下一步 " + plan.next.subject
+    : goal;
+  byId("plan-goal").textContent = label;
+  byId("plan-progress").textContent = "计划 " + taskPercent(plan.progress) + "%";
+  planDock.dataset.tip = "查看任务树和时间线 · " + label;
 }
 
 function taskOwnerLanes(tasks) {
   const lanes = new Map();
   for (const task of tasks) {
-    const owner = activityText(task.owner);
+    const owner = activityText(task.owner || task.queued_for);
     const key = owner || "\u0000";
     if (!lanes.has(key)) lanes.set(key, { owner, tasks: [] });
     lanes.get(key).tasks.push(task);
@@ -4524,134 +4760,107 @@ function taskLane(lane) {
   return section;
 }
 
+const TASK_OPS = {
+  add: "创建", plan: "规划", claim: "领取", complete: "完成", release: "释放",
+  reopen: "重开", reassign: "改派", delete: "关闭", block: "阻塞", unblock: "解除阻塞", update: "调整",
+};
+
+function taskHistory(history, expanded) {
+  const details = document.createElement("details");
+  details.className = "task-history";
+  details.open = expanded;
+  const summary = document.createElement("summary");
+  summary.textContent = "时间线 · 最近 " + history.length + " 条变更";
+  const list = document.createElement("ol");
+  for (const change of history) {
+    const row = document.createElement("li");
+    const meta = document.createElement("small");
+    meta.textContent = [
+      activityDateTime(change.at), change.owner, "#" + change.id, "修订 " + change.revision,
+    ].filter(Boolean).join(" · ");
+    const title = document.createElement("span");
+    title.textContent = (TASK_OPS[change.op] || "更新") + " · " + change.subject;
+    row.append(meta, title);
+    const note = change.blocked_reason || change.result;
+    if (note) {
+      const text = document.createElement("p");
+      text.textContent = note;
+      row.append(text);
+    }
+    list.append(row);
+  }
+  details.append(summary, list);
+  return details;
+}
+
 function renderTasks(data) {
   const pane = activityPanes.tasks;
+  const sameSession = pane.dataset.session === data.session_id;
+  const historyOpen = sameSession && !!pane.querySelector(".task-history[open]");
+  const collapsed = new Set(sameSession
+    ? [...pane.querySelectorAll(".task-children[hidden]")].map(list => list.dataset.parent)
+    : []);
+  pane.dataset.session = data.session_id || "";
   pane.replaceChildren();
-  if (!data.tasks.length) {
-    pane.append(
-      activityEmpty(
-        "tree",
-        "还没有任务",
-        "团队任务板里的任务会按依赖关系显示在这里；让 agent 建任务后就能看到。",
-      ),
+  const plan = data.plan || buildTaskPlan(data.tasks);
+  const { roots, steps } = plan;
+  const lanes = roots.length > 1 && roots.length === steps.length && !roots.some(t => t.deps?.length)
+    ? taskOwnerLanes(roots)
+    : [];
+  if (roots.length) pane.append(taskPlanBar(plan, data, lanes));
+  if (data.task_history?.length) pane.append(taskHistory(data.task_history, historyOpen));
+  if (!roots.length) {
+    const empty = activityEmpty(
+      "tree", "还没有任务",
+      data.can_plan
+        ? "写下目标，让助手先拆解步骤、依赖和验收标准。确认后再执行。"
+        : "当前会话仅可查看计划。",
     );
+    if (data.can_plan) empty.append(planAction("制定计划", "/plan 请为以下目标制定计划，等我确认后再执行。\n"));
+    pane.append(empty);
     return;
   }
-  const tasks = data.tasks;
-  const statusOf = (task) => taskStatusMeta(task).status;
-  const completedCount = tasks.filter((task) => statusOf(task) === "completed").length;
-  const activeCount = tasks.filter((task) => statusOf(task) === "in_progress").length;
-  const pendingCount = tasks.length - completedCount - activeCount;
-  const byId = new Map();
-  const order = new Map();
-  tasks.forEach((task, index) => {
-    order.set(task, index + 1);
-    const id = activityText(task.id);
-    if (id && !byId.has(id)) byId.set(id, task);
-  });
-  const children = new Map();
-  const roots = [];
-  let edgeCount = 0;
-  tasks.forEach((task) => {
-    const id = activityText(task.id);
-    const deps = Array.isArray(task.deps)
-      ? task.deps.filter((dep) => typeof dep === "string")
-      : [];
-    const parentId = deps.find((dep) => dep !== id && byId.has(dep));
-    if (parentId) {
-      edgeCount += 1;
-      if (!children.has(parentId)) children.set(parentId, []);
-      children.get(parentId).push(task);
-    } else {
-      roots.push(task);
-    }
-  });
-  const useLanes = edgeCount === 0 && tasks.length > 1;
-  const lanes = useLanes ? taskOwnerLanes(tasks) : [];
-  pane.append(
-    taskPlanBar({
-      total: tasks.length,
-      completedCount,
-      activeCount,
-      pendingCount,
-      branchLabel: useLanes ? "分支" : "目标",
-      branchCount: useLanes ? lanes.length : roots.length,
-      running: data.running,
-    }),
-  );
-  if (useLanes) {
+  if (lanes.length) {
     const wrap = document.createElement("div");
     wrap.className = "task-lanes";
-    lanes.forEach((lane) => wrap.append(taskLane(lane)));
+    lanes.forEach(lane => wrap.append(taskLane(lane)));
     pane.append(wrap);
     return;
   }
-  const activeMemo = new Map();
-  const hasActive = (task) => {
-    if (activeMemo.has(task)) return activeMemo.get(task);
-    let active = statusOf(task) === "in_progress";
-    if (!active) {
-      const id = activityText(task.id);
-      const kids = id ? children.get(id) || [] : [];
-      active = kids.some((kid) => hasActive(kid));
-    }
-    activeMemo.set(task, active);
-    return active;
-  };
-  const placed = new Set();
-  const buildNode = (task) => {
-    const id = activityText(task.id);
-    if (id && placed.has(id)) return null;
-    if (id) placed.add(id);
-    const info = taskStatusMeta(task);
+  const buildNode = (task, root) => {
     const node = document.createElement("li");
     node.className = "task-node task-node--tree";
-    node.dataset.status = info.status;
-    if (info.status === "in_progress") node.classList.add("task-node--active");
-    if (info.status === "completed") node.classList.add("task-node--done");
-    const deps = Array.isArray(task.deps)
-      ? task.deps.filter((dep) => typeof dep === "string" && dep !== id)
-      : [];
-    const parentId = deps.find((dep) => byId.has(dep));
-    const extraDeps = deps.filter((dep) => dep !== parentId);
-    const kids = id ? children.get(id) || [] : [];
-    const root = !parentId;
+    node.dataset.status = task.status;
+    if (task.status === "in_progress") node.classList.add("task-node--active");
     if (root) node.classList.add("task-node--root");
-    if (kids.length) node.classList.add("task-node--branch");
-    if (kids.length > 1) node.classList.add("task-node--fork");
-    node.append(
-      taskCard(task, {
-        index: order.get(task) || 1,
-        root,
-        extraDeps,
-        childCount: kids.length,
-        showOwner: true,
-      }),
-    );
-    if (kids.length) {
-      const ul = document.createElement("ul");
-      ul.className = "task-children";
-      if (kids.some((kid) => hasActive(kid))) ul.classList.add("is-active");
-      kids.forEach((kid) => {
-        const childNode = buildNode(kid);
-        if (childNode) ul.append(childNode);
+    const card = taskCard(task, { index: task.index, root });
+    node.append(card);
+    if (task.children.length) {
+      node.classList.add("task-node--branch");
+      const list = document.createElement("ul");
+      list.className = "task-children";
+      list.dataset.parent = task.id;
+      list.hidden = collapsed.has(task.id);
+      task.children.forEach(child => list.append(buildNode(child, false)));
+      if (task.status === "in_progress") list.classList.add("is-active");
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "task-toggle";
+      toggle.append(icon("chevron"), task.children.length + " 项 · " + taskPercent(task.progress) + "%");
+      toggle.setAttribute("aria-label", task.subject + " 的子任务，已完成 " + taskPercent(task.progress) + "%");
+      toggle.setAttribute("aria-expanded", String(!list.hidden));
+      toggle.addEventListener("click", () => {
+        list.hidden = !list.hidden;
+        toggle.setAttribute("aria-expanded", String(!list.hidden));
       });
-      if (ul.childElementCount) node.append(ul);
+      card.querySelector(".task-card__meta").prepend(toggle);
+      node.append(list);
     }
     return node;
   };
   const tree = document.createElement("ul");
   tree.className = "task-tree";
-  roots.forEach((task) => {
-    const node = buildNode(task);
-    if (node) tree.append(node);
-  });
-  tasks.forEach((task) => {
-    const id = activityText(task.id);
-    if (id && placed.has(id)) return;
-    const node = buildNode(task);
-    if (node) tree.append(node);
-  });
+  roots.forEach(task => tree.append(buildNode(task, true)));
   pane.append(tree);
 }
 
@@ -4688,6 +4897,9 @@ function renderActivity() {
         data.subagents,
         data.schedule,
         data.tasks,
+        data.task_history,
+        data.session_id,
+        data.can_plan,
       ])
     : activityError
       ? "error:" + activityError
@@ -4829,8 +5041,15 @@ async function refreshActivity() {
     const seq = historySeq;
     const raw = await getJson("/api/overview");
     if (seq !== historySeq) return scheduleActivityRefresh(0);
+    renderStats(raw.stats);
+    const workspaceName = raw.workspace?.name || "工作区";
+    byId("workspace-name").textContent = workspaceName;
+    byId("workspace-switch").setAttribute("aria-label", "切换或添加工作区，当前 " + workspaceName);
+    document.head.querySelector("title").textContent = workspaceName + " · tao";
+    byId("workspace-switch").dataset.tip = "切换或添加工作区 · " + (raw.workspace?.path || "");
     renderInteraction(raw.pending_interaction, raw.session_id, raw.workspace?.path);
     activityData = normalizeActivity(raw);
+    renderPlanDock(activityData.plan);
     syncAgentPicker();
     if (agentView && !agentView.timer) {
       const status = activityData.subagents.find(item => item.name === agentView.name)?.status;
@@ -4857,6 +5076,7 @@ async function closeTasks() {
     const data = await postJson("/api/tasks/close", {});
     const closed = Array.isArray(data.closed) ? data.closed.length : 0;
     activityData = normalizeActivity(data);
+    renderPlanDock(activityData.plan);
     activityError = "";
     renderActivity();
     if (closed > 0) {
@@ -4935,7 +5155,7 @@ function closeActivity(force = false) {
 /* ---------- 接线 ---------- */
 
 function connectEvents(since) {
-  source = new EventSource("/api/events?since=" + since + "&format=tao%2Fv1");
+  source = new EventSource(apiUrl("/api/events?since=" + since + "&format=tao%2Fv1"));
   source.onopen = () => {
     connected = true;
     scheduleActivityRefresh(0);
@@ -4959,7 +5179,7 @@ function bindEvents() {
   onEvent("message_start", (data) => {
     if (data.role === "assistant") {
       ensureTurn();
-      current.text = null; // 下一条助手消息的正文单独成块
+      foldStage(current);
       current.thinkingBreak = current.thinkingContent.length > 0;
       refreshProcess(current);
     }
@@ -4968,7 +5188,7 @@ function bindEvents() {
   onEvent("message_end", (data) => {
     if (data.role === "assistant" && current) {
       finishStream(current);
-      current.text = null;
+      if (data.message?.stop_reason === "toolUse") foldStage(current);
       if (data.message?.stop_reason === "aborted") current.stopped = true;
       if (data.message?.stop_reason === "error") current.failed = true;
       refreshProcess(current);
@@ -5275,6 +5495,14 @@ async function start() {
   activityTab = readActivityTab();
   selectActivityTab(activityTab);
   syncActivityPin();
+  if (workspaceId !== "main") {
+    const data = await getJson("/api/workspaces");
+    if (!data.workspaces.some(item => item.id === workspaceId && item.open)) {
+      await showWorkspaces();
+      workspaceError("工作区未启动，请重新打开或切换目录。");
+      return;
+    }
+  }
   const seq = ++historySeq;
   loadSettingsSummary();
   const cutoff = await loadHistory("", seq);

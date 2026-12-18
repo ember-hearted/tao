@@ -30,6 +30,7 @@ from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
 from agent.session import JsonlBackend, SessionStore, session_id_from_path
+from agent.team import TeamBoard
 from ai.event import AgentEvent, AgentStart
 from ai.message import (
     AssistantMessage,
@@ -2302,6 +2303,48 @@ class SessionTestCase(ServerTest):
         return self.serve(KeepOpenServer.instances[0].app)
 
 
+class PlanWebTest(SessionTestCase):
+    def test_read_only_session_can_inspect_but_not_edit_plan(self) -> None:
+        board = TeamBoard(session=SessionStore(self.initial, cwd=str(self.root)), enabled=True)
+        board.plan([{"id": "a", "subject": "待执行"}])
+        server = self.start_with_sessions()
+        self.assertEqual(self.post_json(server, "/api/settings", {"approval": "read-only"})[0], 200)
+        self.assertFalse(self.get_json(server, "/api/overview")[1]["can_plan"])
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "/plan 修改"})[0], 403)
+        self.assertEqual(self.post_json(server, "/api/tasks/close", {})[0], 403)
+        self.assertTrue(self.get_json(server, "/api/overview")[1]["tasks"])
+
+    def test_plan_is_visible_before_execution(self) -> None:
+        plan = ToolCall(
+            id="save",
+            name="team_plan",
+            arguments={
+                "tasks": [
+                    {"id": "feature", "subject": "导出", "acceptance": "CSV 可打开", "priority": 0},
+                ]
+            },
+        )
+        stream = FauxStream(
+            [FauxStep(tool_calls=(plan,), stop_reason="toolUse"), FauxStep(text="请确认")]
+        )
+        server = self.start_with_sessions(stream=stream)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "/plan"})[0], 400)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "/plan 导出 CSV"})[0], 200)
+        events.wait("agent_end")
+        status, payload = self.get_json(server, "/api/overview")
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["can_plan"])
+        tasks = cast(list[dict[str, JsonValue]], payload["tasks"])
+        self.assertEqual([t["status"] for t in tasks], ["pending"])
+        self.assertEqual(tasks[0]["acceptance"], "CSV 可打开")
+        history = cast(list[dict[str, JsonValue]], payload["task_history"])
+        self.assertEqual([t["op"] for t in history], ["plan"])
+        self.assertTrue(history[0]["at"])
+        self.assertNotIn("bash", {t.name for t in stream.requests[0].tools})
+
+
 class SessionsTest(SessionTestCase):
     """会话列表, 切换与新建."""
 
@@ -2909,6 +2952,57 @@ class SessionActionsTest(SessionTestCase):
 class HistoryTest(SessionTestCase):
     """GET /api/history: 从磁盘投影消息, 默认当前文件, ?path= 换文件."""
 
+    def test_overview_replays_usage_and_only_measured_timings(self) -> None:
+        store = SessionStore(str(self.initial), cwd=str(self.root))
+        store.append_message(UserMessage(content="<system-reminder>context", timestamp=0))
+        store.append_message(UserMessage(content="test", timestamp=1))
+        for duration, first, output in [(None, None, 80), (1500, 500, 10), (3000, 1000, 50)]:
+            store.append_message(
+                AssistantMessage(
+                    content=[TextContent(text="ok")],
+                    provider="faux",
+                    model="faux-1",
+                    usage=Usage(input=20, cache_read=70, cache_write=10, output=output),
+                    first_token_ms=first,
+                    duration_ms=duration,
+                    stop_reason="stop",
+                    timestamp=2,
+                )
+            )
+        store.append_message(
+            ToolResultMessage(
+                tool_call_id="read",
+                tool_name="read",
+                content=[],
+                is_error=False,
+                duration_ms=200,
+                timestamp=3,
+            )
+        )
+        server = self.start_with_sessions()
+        stats = self.get_json(server, "/api/overview")[1]["stats"]
+        self.assertEqual(
+            stats,
+            {
+                "turns": 1,
+                "steps": 3,
+                "llm_ms": 4500,
+                "tool_ms": 200,
+                "first_token_ms": 750,
+                "tokens_per_second": 20,
+                "input": 60,
+                "cache_read": 210,
+                "cache_write": 30,
+                "output": 140,
+                "total": 440,
+            },
+        )
+        self.assertEqual(self.post(server, "/api/sessions/new", {})[0], 200)
+        stats = self.get_json(server, "/api/overview")[1]["stats"]
+        assert isinstance(stats, dict)
+        self.assertEqual(stats["steps"], 0)
+        self.assertIsNone(stats["tokens_per_second"])
+
     def test_history_projects_mixed_messages_in_order(self) -> None:
         store = SessionStore(str(self.initial), cwd=str(self.root))
         store.append_message(SystemMessage(content="提示", timestamp=0))
@@ -3160,10 +3254,10 @@ class RunWebTest(ServerTest):
             self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
         return self.start_app(KeepOpenServer.instances[-1].app)
 
-    def pending(self, server: WebServer, kind: str) -> dict[str, JsonValue]:
+    def pending(self, server: WebServer, kind: str, suffix: str = "") -> dict[str, JsonValue]:
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
-            status, overview = self.get_json(server, "/api/overview")
+            status, overview = self.get_json(server, "/api/overview" + suffix)
             self.assertEqual(status, 200)
             item = overview.get("pending_interaction")
             if isinstance(item, dict):
@@ -3173,6 +3267,91 @@ class RunWebTest(ServerTest):
                 break
             time.sleep(0.01)
         self.fail(f"没有收到 {kind}")
+
+    def test_two_workspaces_run_and_approve_independently(self) -> None:
+        other = self.root / "second project"
+        other.mkdir()
+        call = ToolCall(id="w", name="write", arguments={"path": "result.txt", "content": "ok"})
+        server = self.interactive_server((call,), (call,))
+        status, data = self.post_json(server, "/api/workspaces", {"path": str(other)})
+        self.assertEqual(status, 200, data)
+        key = data["id"]
+        query = f"?workspace={key}"
+        self.assertEqual(
+            self.post_json(server, "/api/workspaces", {"path": str(other) + "/."})[1], data
+        )
+        main = EventStream(server)
+        second = EventStream(server, f"/api/events?format=tao/v1&workspace={key}")
+        self.addCleanup(main.close)
+        self.addCleanup(second.close)
+        for suffix, text in (("", "first"), (query, "second")):
+            self.assertEqual(
+                self.post(server, "/api/chat" + suffix, {"text": text, "interactive": True})[0],
+                200,
+            )
+            self.pending(server, "approval", suffix)
+        rows = self.get_json(server, "/api/workspaces")[1]["workspaces"]
+        assert isinstance(rows, list)
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(isinstance(row, dict) and row["running"] for row in rows))
+        item = self.pending(server, "approval", query)
+        reply = {k: item[k] for k in ("session_id", "request_id")}
+        reply["action"] = "allow_once"
+        url = "/api/interactions/respond"
+        self.assertEqual(self.post(server, url, reply)[0], 409)
+        self.assertEqual(self.post(server, "/api/abort", {})[0], 200)
+        main.wait("agent_end")
+        self.assertEqual(self.pending(server, "approval", query), item)
+        self.assertEqual(self.post(server, url + query, reply)[0], 200)
+        second.wait("agent_end")
+        self.assertEqual(text_deltas(second.snapshot()), "done")
+        self.assertEqual(text_deltas(main.snapshot()), "")
+        self.assertFalse((self.root / "result.txt").exists())
+        self.assertEqual((other / "result.txt").read_text(), "ok")
+        first_path = str(self.get_json(server, "/api/sessions")[1]["current"])
+        other_path = str(self.get_json(server, "/api/sessions" + query)[1]["current"])
+        self.assertNotEqual(first_path, other_path)
+        for suffix, path in (("", other_path), (query, first_path)):
+            self.assertNotIn(path, str(self.get_json(server, "/api/sessions" + suffix)[1]))
+            self.assertEqual(
+                self.post(server, "/api/sessions/open" + suffix, {"path": path})[0], 400
+            )
+            self.assertEqual(
+                self.get_json(
+                    server, "/api/history?path=" + quote(path) + suffix.replace("?", "&")
+                )[0],
+                400,
+            )
+
+    def test_workspace_validation_and_reopen(self) -> None:
+        server = self.interactive_server()
+        for path in ("", ".", str(self.root / "missing")):
+            self.assertEqual(self.post(server, "/api/workspaces", {"path": path})[0], 400)
+        self.assertEqual(
+            self.request(server, "POST", "/api/workspaces", b"{}", {"Origin": "https://other"})[0],
+            403,
+        )
+        self.assertEqual(self.get_json(server, "/api/history?workspace=unknown")[0], 404)
+        self.assertEqual(self.post(server, "/api/chat?workspace=", {"text": "x"})[0], 404)
+        self.assertEqual(self.get_json(server, "/api/history?workspace=a&workspace=b")[0], 400)
+        other = self.root / "other"
+        other.mkdir()
+        payload = {"path": str(other)}
+        key = self.post_json(server, "/api/workspaces", payload)[1]["id"]
+        query = f"?workspace={key}"
+        events = EventStream(server, f"/api/events?format=tao/v1&workspace={key}")
+        self.addCleanup(events.close)
+        self.post(server, "/api/chat" + query, {"text": "persist"})
+        events.wait("agent_end")
+        self.stop(server)
+        events.wait_closed()
+        restarted = self.interactive_server()
+        rows = self.get_json(restarted, "/api/workspaces")[1]["workspaces"]
+        assert isinstance(rows, list) and isinstance(rows[1], dict)
+        self.assertEqual(rows[1]["id"], key)
+        self.assertFalse(rows[1]["open"])
+        self.assertEqual(self.post_json(restarted, "/api/workspaces", payload)[1]["id"], key)
+        self.assertIn("persist", str(self.get_json(restarted, "/api/history" + query)[1]))
 
     def test_web_question_cannot_approve_writes(self) -> None:
         target = self.root / "approval.txt"
@@ -3647,6 +3826,23 @@ class CliTest(unittest.TestCase):
             code = main(["serve", "--provider", "faux", "--model", "faux-1"])
         self.assertEqual(code, 0)
         self.assertEqual((captured[0].host, captured[0].port), ("127.0.0.1", 8000))
+
+    def test_workspace_mcp_servers_use_their_own_directory(self) -> None:
+        def serve(options: ServeOptions) -> int:
+            assert options.workspace_profile is not None
+            options.workspace_profile("other")
+            return 0
+
+        config = {"mcpServers": {"demo": {"command": "demo"}}}
+        with (
+            mock.patch("app.main.run_web", serve),
+            mock.patch("app.main.load_settings", return_value=config),
+            mock.patch("app.main.McpServers") as servers,
+        ):
+            self.assertEqual(main(["serve", "--cwd", "first"]), 0)
+            self.assertEqual(
+                [call.kwargs["cwd"] for call in servers.call_args_list], ["first", "other"]
+            )
 
     def test_serve_rejects_conflicting_session_flags(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

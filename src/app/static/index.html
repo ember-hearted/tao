@@ -240,6 +240,11 @@
         </div>
 
         <div class="sidebar__actions">
+          <button id="workspace-switch" type="button" aria-haspopup="dialog" aria-controls="workspace-dialog">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-folder" /></svg>
+            <span id="workspace-name">工作区</span>
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>
+          </button>
           <button class="new-chat" id="session-new" type="button">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-plus" /></svg>
             <span>新对话</span>
@@ -371,6 +376,12 @@
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow-down" /></svg>
             </button>
             <div id="slash-menu" class="slash hidden" role="listbox" aria-label="命令与技能"></div>
+            <button type="button" class="plan-dock" id="plan-dock" aria-controls="activity-pane-tasks" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-tree" /></svg>
+              <strong id="plan-progress"></strong>
+              <span id="plan-goal"></span>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>
+            </button>
             <form class="interaction" id="interaction" hidden aria-labelledby="interaction-title">
               <div class="interaction__body">
                 <h3 id="interaction-title" aria-live="polite"></h3>
@@ -439,6 +450,10 @@
               </div>
             </div>
           </div>
+          <div id="session-stats" hidden>
+            <button id="performance" type="button" aria-haspopup="dialog" hidden></button>
+            <button id="usage" type="button" aria-haspopup="dialog" hidden></button>
+          </div>
         </footer>
         <footer id="agent-readonly" hidden>
           <span id="agent-progress" role="status"></span>
@@ -447,6 +462,27 @@
       </main>
     </div>
 
+    <dialog class="settings" id="workspace-dialog" aria-labelledby="workspace-title">
+      <form method="dialog" class="settings__head">
+        <h2 id="workspace-title">工作区</h2>
+        <button class="icon-btn" aria-label="关闭工作区列表"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg></button>
+      </form>
+      <nav id="workspace-list" aria-label="切换工作区"></nav>
+      <form id="workspace-add" class="field">
+        <label for="workspace-path">添加工作区</label>
+        <input id="workspace-path" required autocomplete="off" placeholder="服务器上的目录绝对路径" />
+        <p class="field__note">只打开信任的目录。切换后原任务会继续运行，也可以在新标签页并行操作。</p>
+        <button class="btn btn--primary">添加并打开</button>
+      </form>
+      <p class="settings__error" id="workspace-error" role="alert" hidden></p>
+    </dialog>
+    <dialog class="settings" id="stats-dialog" aria-labelledby="stats-title">
+      <form method="dialog" class="settings__head">
+        <h2 id="stats-title"></h2>
+        <button class="icon-btn" aria-label="关闭统计"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg></button>
+      </form>
+      <dl id="stats-details"></dl>
+    </dialog>
     <div class="toasts" id="toasts"></div>
     <div class="tip" id="tip" role="tooltip" hidden></div>
 
@@ -528,6 +564,11 @@
               <label for="process-view">思考与工具调用</label>
               <button id="process-view" role="combobox" type="button" class="picker" aria-expanded="false"></button>
               <p class="field__note">简洁合并为一行，标准分组展示工具。</p>
+            </div>
+            <div class="field">
+              <label for="stats-view">性能与用量</label>
+              <button id="stats-view" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+              <p class="field__note">在输入框下方显示本会话的生成速度与缓存命中率，详细模式还显示轮次、步数和总用量。</p>
             </div>
             <div class="field">
               <label for="default-approval">默认审批模式</label>
@@ -693,6 +734,7 @@
     </dialog>
 
     <script src="/markdown.js" defer></script>
+    <script src="/task-plan.js" defer></script>
     <script src="/app.js" defer></script>
     <script src="/layout.js" defer></script>
   </body>

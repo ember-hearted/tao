@@ -194,6 +194,8 @@ class AssistantMessage:
     stop_reason: StopReason
     timestamp: int
     error_message: str | None = None
+    duration_ms: int | None = None
+    first_token_ms: int | None = None
     role: Literal["assistant"] = "assistant"
 
     def to_dict(self) -> dict[str, JsonValue]:
@@ -206,6 +208,8 @@ class AssistantMessage:
             "stop_reason": self.stop_reason,
             "timestamp": self.timestamp,
             "error_message": self.error_message,
+            **({"duration_ms": self.duration_ms} if self.duration_ms is not None else {}),
+            **({"first_token_ms": self.first_token_ms} if self.first_token_ms is not None else {}),
         }
 
     @classmethod
@@ -218,6 +222,8 @@ class AssistantMessage:
             stop_reason=_stop_reason_from_dict(data, lineno),
             timestamp=_expect_int(data, "timestamp", lineno),
             error_message=_optional_str(data, "error_message", lineno),
+            duration_ms=_optional_int(data, "duration_ms", lineno),
+            first_token_ms=_optional_int(data, "first_token_ms", lineno),
         )
 
 

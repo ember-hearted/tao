@@ -1,6 +1,6 @@
 """Web 会话业务面: Runtime 驱动, 命令与会话接口, 历史投影, 一轮对话.
 
-WebApp 是进程内唯一状态: 一个 Runtime, 一个后台事件循环线程与一个事件缓冲.
+每个工作区独立持有一个 WebApp: 一个 Runtime, 一个后台事件循环线程与一个事件缓冲.
 HTTP 线程只调它的公开方法, 不直接碰 Runtime; SSE 连接从它的事件缓冲按 id 读.
 ServeOptions 是 serve 子命令的输入; WebApp 的构造选项仍是关键字参数.
 """
@@ -67,6 +67,7 @@ from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
 from .models_config import save as save_models_config
+from .stats import session_stats
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -77,6 +78,7 @@ type CommandKind = Literal["builtin", "extension", "skill"]
 
 HELP_TEXT = (
     "命令:\n"
+    "  /plan <目标>         只规划或调整任务树, 本轮不执行\n"
     "  /help               显示这段帮助\n"
     "  /settings           打开设置面板; 改 provider/model/thinking\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
@@ -114,6 +116,7 @@ class ServeOptions:
     model: str
     # 领域 agent: 内置名 (default) 或外部声明路径.
     agent: str | AgentProfile = "default"
+    workspace_profile: Callable[[str], AgentProfile] | None = None
     host: str = HOST
     port: int = DEFAULT_PORT
     session_path: str | None = None
@@ -414,6 +417,7 @@ class WebApp:
         services: BackgroundServices | None = None,
         interaction: WebInteraction | None = None,
     ) -> None:
+        self.workspace_builder: Callable[[Path, Path], WebApp] | None = None
         self.runtime = runtime
         self.provider = provider
         self.model = model
@@ -446,6 +450,10 @@ class WebApp:
         self._start_loop()
         if services is not None and self._loop is not None:
             asyncio.run_coroutine_threadsafe(services.start(), self._loop).result(timeout=5.0)
+
+    @property
+    def running(self) -> bool:
+        return self._running
 
     # ---- 生命周期 ----
 
@@ -614,6 +622,7 @@ class WebApp:
         subagents: list[JsonValue] = []
         scheduled: list[JsonValue] = []
         tasks: list[JsonValue] = []
+        history: list[JsonValue] = []
         profile = ""
         session_id = self.runtime.session_id
         session_file = self._session_file()
@@ -642,12 +651,16 @@ class WebApp:
                         task.target, session_id, session_file
                     )
                     scheduled.append(payload)
+            board = self.runtime.team_board
             tasks.extend(
-                task.to_payload() for task in self.runtime.team_board.list(include_retired=False)
+                {**task.to_payload(), "queued_for": board.queued.get(task.id)}
+                for task in board.list()
             )
+            history.extend(board.history())
         workspace = Path(self.cwd).resolve()
         pending = self._interaction.pending
         return {
+            "stats": session_stats(self.runtime.branch_messages()),
             "pending_interaction": pending.payload()
             if pending and not pending.answer.done()
             else None,
@@ -662,6 +675,8 @@ class WebApp:
             "subagents": subagents,
             "schedule": scheduled,
             "tasks": tasks,
+            "task_history": history,
+            "can_plan": isinstance(self.runtime, GeneralAgent) and self.runtime.can_plan,
             "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
 
@@ -691,11 +706,12 @@ class WebApp:
             raise WebRequestError(409, "运行中不能关闭任务树; 等这一轮结束再试")
         if not isinstance(self.runtime, GeneralAgent):
             raise WebRequestError(400, "当前会话没有任务板")
+        if not self.runtime.can_plan:
+            raise WebRequestError(403, "当前会话未启用计划编辑")
         board = self.runtime.team_board
-        closed: list[JsonValue] = []
-        for task in board.list():
-            board.delete(task_id=task.id, expected_revision=task.revision)
-            closed.append(task.id)
+        if self.runtime.subagent_manager.running or board.queued:
+            raise WebRequestError(409, "请等待子代理完成后再关闭任务树")
+        closed: list[JsonValue] = list(board.close_all())
         result = self._overview_payload()
         result["closed"] = closed
         return result
@@ -918,7 +934,9 @@ class WebApp:
         directory = self._sessions_dir
         if resolved.is_relative_to(directory / "children"):
             raise WebRequestError(400, "子代理会话请从会话概览只读查看")
-        if not resolved.is_relative_to(directory):
+        if resolved.is_relative_to(directory / "workspaces") or not resolved.is_relative_to(
+            directory
+        ):
             raise WebRequestError(400, f"path 必须在 {directory} 之内")
         if resolved.suffix.lower() != _SESSION_SUFFIX:
             raise WebRequestError(400, f"只能打开 {_SESSION_SUFFIX} 会话文件")
@@ -965,6 +983,12 @@ class WebApp:
     def commands(self) -> list[CommandEntry]:
         """内置命令, 扩展命令与技能. 工具名不在这里出现."""
         entries = list(BUILTIN_COMMANDS)
+        if isinstance(self.runtime, GeneralAgent) and self.runtime.can_plan:
+            entries.append(
+                CommandEntry(
+                    name="/plan", description="只规划或调整任务树, 本轮不执行", kind="builtin"
+                )
+            )
         registry = self.runtime.extensions
         if registry is not None:
             for name, command in sorted(registry.commands().items()):
@@ -1033,6 +1057,11 @@ class WebApp:
         回 400, 不在适配器里静默换成一句占位文本.
         """
         message = text.strip()
+        if message.split(maxsplit=1)[:1] == ["/plan"]:
+            if images or message == "/plan":
+                raise WebRequestError(400, "用法: /plan <目标或调整要求>, 不带图片")
+            if not isinstance(self.runtime, GeneralAgent) or not self.runtime.can_plan:
+                raise WebRequestError(403, "当前会话未启用计划编辑")
         if images:
             if message in (
                 "/help",
@@ -1144,6 +1173,8 @@ class WebApp:
         return {"ok": True}
 
     async def _steer(self, text: str) -> None:
+        if text.split(maxsplit=1)[:1] == ["/plan"]:
+            raise WebRequestError(409, "请等当前轮次结束再规划")
         if not self._running:
             raise WebRequestError(409, "当前没有运行中的轮次")
         await self.runtime.steer(text)

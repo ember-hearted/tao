@@ -299,22 +299,29 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 if args.events is not None:
                     stack.callback(args.events.close)
-            if "tools" in config:
-                args.agent = configure_tools(resolve_profile(args.agent, args.cwd), config["tools"])
-            if not args.no_mcp and config.get("mcpServers") and args.approval != "read-only":
-                profile = resolve_profile(args.agent, args.cwd)
-                if profile.mcp:
+            requested = args.agent
+            use_mcp = not args.no_mcp and config.get("mcpServers") and args.approval != "read-only"
+
+            def profile_for(cwd: str) -> AgentProfile:
+                profile = resolve_profile(requested, cwd)
+                if "tools" in config:
+                    profile = configure_tools(profile, config["tools"])
+                if use_mcp and profile.mcp:
                     servers = stack.enter_context(
-                        McpServers(mcp_servers(config["mcpServers"]), cwd=args.cwd)
+                        McpServers(mcp_servers(config["mcpServers"]), cwd=cwd)
                     )
-                    args.agent = replace(profile, tools=(*profile.tools, *servers.tools.values()))
+                    profile = replace(profile, tools=(*profile.tools, *servers.tools.values()))
+                return profile
+
+            if "tools" in config or use_mcp:
+                args.agent = profile_for(args.cwd)
         except (ValueError, OSError, ImportError, McpError, ExceptionGroup) as error:
             sys.stderr.write(f"配置或连接失败: {error}\n")
             return 2
         if args.command == "run":
             return asyncio.run(run_repl(_repl_options(args)))
         if args.command == "serve":
-            return run_web(_serve_options(args))
+            return run_web(replace(_serve_options(args), workspace_profile=profile_for))
         return asyncio.run(run_print(_print_options(args)))
 
 
