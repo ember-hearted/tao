@@ -1095,8 +1095,18 @@ async function checkProcess(cdp, checks) {
     const compact = sameWidth(header) && sameWidth(step) && header.innerText.includes("最后一句。") &&
       header.innerText.includes("工具 1 次") && step.innerText.includes("320 毫秒");
     const divider = getComputedStyle(header.closest(".thinking")).borderBottomWidth === "1px";
+    const noDividers = () => [...chatEl.querySelectorAll(
+      ".thinking__steps, .process-group, .tool-group__head, .tool, .tool__body, .tool__out"
+    )].every(node => {
+      const style = getComputedStyle(node);
+      return style.borderTopWidth === "0px" && style.borderBottomWidth === "0px";
+    });
+    step.querySelector(".tool__head").click();
+    const details = step.querySelector(".tool__body");
+    const compactDetails = details.offsetHeight > 0 && noDividers();
     setProcessView("standard");
     const standard = sameWidth(header) && sameWidth(chatEl.querySelector(".tool-group")) && !!step.closest(".turn__body");
+    const cleanSteps = compactDetails && details.offsetHeight > 0 && noDividers();
     const standardAnswer = !chatEl.innerText.includes("检查第一份") && chatEl.innerText.includes("实际回答");
     setProcessView("compact");
     const stage = chatEl.innerText.indexOf("检查第一份");
@@ -1127,12 +1137,15 @@ async function checkProcess(cdp, checks) {
     finishTurn();
     const status = [...chatEl.querySelectorAll(".tool__state")].map(el => el.textContent).join();
     const stopped = !chatEl.querySelector(".state-mark__spinner") && status === "已停止,失败";
+    const cleanTools = noDividers();
     resetChat();
-    return {history, compact, standard, collapsed, running, parallel, stopped, divider, folded, stages};
+    return {history, compact, standard, collapsed, running, parallel, stopped, divider, folded, stages,
+      cleanSteps: cleanSteps && cleanTools};
   })()`);
   pushCheck(checks, "内部子代理回传不渲染为命令输出或打断回复", result.history);
   pushCheck(checks, "简洁过程栏与步骤同正文宽，回放耗时和最后一句", result.compact);
   pushCheck(checks, "思考区与正文之间有分隔线", result.divider);
+  pushCheck(checks, "简洁与标准模式下过程步骤及工具详情无内部横线", result.cleanSteps);
   pushCheck(checks, "标准模式原位恢复工具卡片，宽度随正文", result.standard);
   pushCheck(checks, "历史阶段回复随工具按序展开，简洁与标准分组折叠后仅剩最终回复", result.folded);
   pushCheck(checks, "无思考和工具时仍可展开先前的阶段回复", result.stages);
