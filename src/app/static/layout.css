@@ -42,9 +42,9 @@
 }
 
 @media (min-width: 1280px) {
-  /* 会话概览固定在右侧（面板 420 + 右边距 16 + 间隙 12），展开时右侧让出空间。 */
+  /* 会话概览固定在右侧，展开时右侧让出空间。 */
   body:has(.activity[open]) .stage {
-    --panel-reserve: 448px;
+    --panel-reserve: calc(var(--activity-width) + var(--activity-right) + 12px);
   }
 }
 

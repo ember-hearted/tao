@@ -5,7 +5,10 @@ from collections.abc import Iterable
 from ai.message import AssistantMessage, JsonValue, Message, ToolResultMessage, UserMessage
 
 
-def session_stats(messages: Iterable[Message]) -> dict[str, JsonValue]:
+def session_stats(
+    messages: Iterable[Message], context_window: int | None = None
+) -> dict[str, JsonValue]:
+    context_tokens = None
     turns = steps = 0
     llm_ms = tool_ms = first_ms = first_count = decode_ms = decode_tokens = 0
     uncached = cached = written = output = total = 0
@@ -20,6 +23,11 @@ def session_stats(messages: Iterable[Message]) -> dict[str, JsonValue]:
         elif isinstance(message, AssistantMessage):
             steps += 1
             usage = message.usage
+            context_tokens = (
+                usage.input + usage.cache_read + usage.cache_write
+                or max(0, usage.total_tokens - usage.output)
+                or None
+            )
             uncached += usage.input
             cached += usage.cache_read
             written += usage.cache_write
@@ -37,6 +45,8 @@ def session_stats(messages: Iterable[Message]) -> dict[str, JsonValue]:
                     decode_ms += duration - first
                     decode_tokens += usage.output
     return {
+        "context_tokens": context_tokens,
+        "context_window": context_window,
         "turns": turns,
         "steps": steps,
         "llm_ms": llm_ms,

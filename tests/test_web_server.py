@@ -3053,6 +3053,8 @@ class HistoryTest(SessionTestCase):
                 "cache_write": 30,
                 "output": 140,
                 "total": 440,
+                "context_tokens": 100,
+                "context_window": None,
             },
         )
         self.assertEqual(self.post(server, "/api/sessions/new", {})[0], 200)

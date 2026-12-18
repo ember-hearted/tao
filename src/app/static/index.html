@@ -323,9 +323,6 @@
             <button type="button" id="back-to-lead" hidden aria-label="返回主会话" data-tip="返回主会话 (Esc)">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>主会话
             </button>
-            <button class="picker agent-picker" id="agent-picker" type="button" role="combobox" aria-expanded="false" aria-label="切换代理会话" hidden>
-              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-users" /></svg>
-            </button>
           </div>
           <div class="stage__head-right">
             <button
@@ -464,6 +461,7 @@
           </div>
         </footer>
         <footer id="agent-readonly" hidden>
+          <span id="agent-name"></span>
           <span id="agent-progress" role="status"></span>
           <span>只读 · 返回主会话后可发送消息</span>
         </footer>
@@ -485,7 +483,6 @@
             <span>选择文件夹</span>
           </button>
         </div>
-        <p class="field__note">只打开信任的目录。可以手动填写绝对路径，或点「选择文件夹」打开系统文件管理器。切换后原任务会继续运行，也可以在新标签页并行操作。</p>
         <button class="btn btn--primary" type="submit">添加并打开</button>
       </form>
       <p class="settings__error" id="workspace-error" role="alert" hidden></p>
@@ -575,7 +572,7 @@
             <div class="field">
               <label for="stats-view">性能与用量</label>
               <button id="stats-view" role="combobox" type="button" class="picker" aria-expanded="false"></button>
-              <p class="field__note">在输入框下方显示本会话的生成速度与缓存命中率，详细模式还显示轮次、步数和总用量。</p>
+              <p class="field__note">在输入框下方显示本会话的生成速度、上下文用量与缓存命中率，详细模式还显示轮次、步数和总用量。</p>
             </div>
             <div class="field">
               <label for="default-approval">默认审批模式</label>
