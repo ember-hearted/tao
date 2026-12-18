@@ -1598,18 +1598,13 @@ svg {
   white-space: pre-wrap;
 }
 
-.thinking__steps:not(:empty) {
-  border-top: 1px solid var(--line);
+.thinking__steps {
+  display: grid;
+  row-gap: 10px;
 }
 
 .process-group {
   min-width: 0;
-}
-
-.thinking__steps > .process-group + .process-group {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
 }
 
 .process-anchor:empty,
@@ -1624,11 +1619,12 @@ svg {
 }
 
 .msg--agent .thinking__steps .tool-group__body > .text {
-  padding-inline: 0;
+  padding: 4px 0 4px 24px;
 }
 
 .thinking__steps .tool__head {
   padding-inline: 0 2px;
+  border-radius: var(--r-sm);
 }
 
 .turn__body:not(:has(> :not([hidden]))) {
@@ -1742,17 +1738,7 @@ svg {
 .tool-group__body {
   display: flex;
   flex-direction: column;
-  gap: 0;
-  padding: 0;
-}
-
-.tool-group__body .tool + .tool,
-.thinking__steps .tool-group__body + .tool-group__body {
-  border-top: 1px solid var(--line);
-}
-
-.tool-group[open] .tool-group__head {
-  border-bottom: 1px solid var(--line);
+  gap: 2px;
 }
 
 .tool[data-status="error"] {
@@ -1852,7 +1838,14 @@ svg {
 .tool__body {
   grid-column: 1 / -1;
   display: none;
-  border-top: 1px solid var(--line);
+  margin: 2px 12px 6px;
+  padding: 10px 0;
+  border-radius: var(--r-sm);
+  background: var(--code-bg);
+}
+
+.thinking__steps .tool__body {
+  margin-inline: 24px 0;
 }
 
 .tool[data-open="true"] .tool__body {
@@ -1860,17 +1853,21 @@ svg {
 }
 
 .tool__label {
-  margin: 8px 12px 2px;
+  margin: 0 12px 3px;
   color: var(--faint);
   font: 9.5px/1.5 var(--font-mono);
   letter-spacing: 0.08em;
+}
+
+.tool__in:not([hidden]) + .tool__label {
+  margin-top: 10px;
 }
 
 .tool__in,
 .tool__out {
   max-height: 280px;
   margin: 0;
-  padding: 6px 12px 9px;
+  padding: 0 12px;
   background: none;
   color: var(--muted);
   font: 11px/1.6 var(--font-mono);
@@ -1881,11 +1878,6 @@ svg {
 
 .tool[data-tool="bash"] .tool__in {
   color: var(--ink);
-}
-
-.tool__out {
-  border-top: 1px solid var(--line);
-  background: var(--code-bg);
 }
 
 /* ---------- transient tips ---------- */
