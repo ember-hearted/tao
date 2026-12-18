@@ -868,7 +868,15 @@ async function checkThinking(cdp, checks) {
       return {
         html: turn.querySelector(".text").innerHTML,
         open: thinking.dataset.open,
-        thinkingText: thinking.querySelector(".thinking__body").textContent,
+        thinkingText: [...thinking.querySelectorAll(".thinking__body")].map((node) => node.textContent),
+        thinkingOrder: (() => {
+          const rows = [...thinking.querySelectorAll(".thinking__reasoning")];
+          const tool = thinking.querySelector(".tool");
+          if (rows.length < 2 || !tool) return false;
+          const after = Node.DOCUMENT_POSITION_FOLLOWING;
+          return Boolean(rows[0].compareDocumentPosition(tool) & after)
+            && Boolean(tool.compareDocumentPosition(rows[1]) & after);
+        })(),
         meta: thinking.querySelector(".thinking__meta").textContent,
         current: current !== null,
       };
@@ -883,11 +891,11 @@ async function checkThinking(cdp, checks) {
   pushCheck(checks, "展开后消息结束也不收起", formatted.open === "true", formatted.open);
   pushCheck(
     checks,
-    "同一轮多段思考分段合并",
-    formatted.thinkingText.includes("先想一下") &&
-      formatted.thinkingText.includes("第二轮") &&
-      formatted.thinkingText.includes("\n\n"),
-    formatted.thinkingText,
+    "同一轮多段思考按输出顺序分开，工具夹在两段之间",
+    formatted.thinkingText[0] === "先想一下" &&
+      formatted.thinkingText[1] === "第二轮" &&
+      formatted.thinkingOrder === true,
+    JSON.stringify(formatted.thinkingText),
   );
   pushCheck(checks, "轮未结束时流指针保留", formatted.current === true, String(formatted.current));
 

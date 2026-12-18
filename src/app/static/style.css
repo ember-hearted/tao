@@ -1602,6 +1602,21 @@ svg {
   border-top: 1px solid var(--line);
 }
 
+.process-group {
+  min-width: 0;
+}
+
+.thinking__steps > .process-group + .process-group {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.process-anchor:empty,
+.thinking__steps > .process-group:not(:has(.thinking__reasoning, .process-anchor:not(:empty))) {
+  display: none;
+}
+
 .msg--agent .tool-group__body > .text {
   padding: 8px 12px;
   color: var(--muted);

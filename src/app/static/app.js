@@ -2,7 +2,7 @@
  * tao web front-end. No build step, no dependencies.
  *
  * 左侧会话栏列出本机会话文件，右侧渲染一条 SSE 流：文本增量进助手消息，
- * thinking 进可折叠的思考块，工具事件变成紧凑的状态行。会话列表、搜索、
+ * thinking 按输出顺序进入过程组，工具事件变成紧凑的状态行。会话列表、搜索、
  * 桌面折叠与移动抽屉都在这一层；设置走原生 dialog。斜杠菜单只来自
  * /api/commands，工具不会出现。
  */
@@ -1586,7 +1586,8 @@ function appendMessageImages(box, images) {
   }
 }
 
-// 同一套步骤节点在简洁模式放进过程栏，标准模式按原位置穿插在正文中。
+// 过程组按输出顺序排在 .thinking__steps 里。简洁模式把工具正文留在组内，
+// 外层过程栏默认收起，最终回复留在栏外。标准模式把工具卡片放回正文原位。
 const processTurns = new WeakMap();
 let compactProcess = true;
 try {
@@ -1597,13 +1598,9 @@ try {
 
 function positionTools(turn) {
   for (const group of turn.groups) {
-    if (compactProcess) {
-      turn.steps.append(group.body);
-      group.box.hidden = true;
-    } else {
-      group.box.append(group.body);
-      group.box.hidden = false;
-    }
+    if (compactProcess) group.anchor.append(group.body);
+    else group.box.append(group.body);
+    group.box.hidden = compactProcess;
   }
   refreshProcess(turn);
 }
@@ -1669,7 +1666,6 @@ function refreshProcess(turn) {
   const failed = turn.failed || last?.box.dataset.status === "error";
   const preview = turn.preview || (running ? "思考中…" : "思考完成");
   turn.thinking.hidden = !turn.preview && !(compactProcess && turn.groups.length);
-  turn.reasoning.hidden = !turn.preview;
   let line = preview;
   if (compactProcess && active) line = active.name.textContent + " · 执行中";
   else if (!running && (stopped || failed)) {
@@ -1692,11 +1688,51 @@ function refreshProcess(turn) {
   turn.thinkingMeta.textContent = parts.filter(Boolean).join(" · ");
 }
 
+function ensureStepGroup(turn) {
+  if (turn.stepGroup && turn.stepGroup.isConnected) return turn.stepGroup;
+  const group = document.createElement("div");
+  group.className = "process-group";
+  turn.steps.append(group);
+  turn.stepGroup = group;
+  return group;
+}
+
+function createReasoningSegment(turn) {
+  const details = document.createElement("details");
+  details.className = "thinking__reasoning";
+  details.open = false;
+  const summary = document.createElement("summary");
+  summary.append(icon("chevron"), "思考过程");
+  const pre = document.createElement("pre");
+  pre.className = "thinking__body";
+  const content = document.createTextNode("");
+  pre.append(content);
+  details.append(summary, pre);
+  const step = ensureStepGroup(turn);
+  // 这一步已经有工具或阶段说明时，新的思考另起一组，避免再并回前面的步骤。
+  if (step.childElementCount > 0) {
+    turn.stepGroup = null;
+    ensureStepGroup(turn).append(details);
+  } else {
+    step.append(details);
+  }
+  return { details, content };
+}
+
 function appendThinking(turn, value) {
-  const chunk = turn.thinkingBreak ? "\n\n" + value : value;
-  turn.thinkingBreak = false;
-  turn.thinkingContent.appendData(chunk);
-  turn.tail = (turn.tail + chunk).slice(-240);
+  if (!value) return;
+  // 思考到来之前的正文已经不是最终回复，先按当时的位置收进当前过程组。
+  if (turn.text) {
+    foldStage(turn);
+    turn.reasoningSegment = null;
+  }
+  let segment = turn.reasoningSegment;
+  if (!segment) {
+    segment = createReasoningSegment(turn);
+    turn.reasoningSegment = segment;
+  }
+  segment.content.appendData(value);
+  turn.tail = segment.content.data.slice(-240);
   turn.preview = latestThinkingLine(turn.tail) || turn.preview;
   refreshProcess(turn);
 }
@@ -1750,20 +1786,9 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   const wrap = document.createElement("div");
   wrap.className = "thinking__wrap";
   wrap.hidden = thinking.dataset.open !== "true";
-  const reasoning = document.createElement("details");
-  reasoning.className = "thinking__reasoning";
-  reasoning.open = false;
-  reasoning.hidden = true;
-  const title = document.createElement("summary");
-  title.append(icon("chevron"), "思考过程");
-  const thinkingText = document.createElement("pre");
-  thinkingText.className = "thinking__body";
-  const thinkingContent = document.createTextNode("");
-  thinkingText.append(thinkingContent);
-  reasoning.append(title, thinkingText);
   const steps = document.createElement("div");
   steps.className = "thinking__steps";
-  wrap.append(reasoning, steps);
+  wrap.append(steps);
   thinking.append(thinkingHead, wrap);
 
   const body = document.createElement("div");
@@ -1774,7 +1799,6 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     thinking,
     thinkingLine: line,
     thinkingMeta: meta,
-    thinkingContent,
     tail: "",
     body,
     group: null,
@@ -1784,12 +1808,12 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     index: key,
     steps,
     mark,
-    reasoning,
     preview: "",
     entries: [],
     startedAt: streaming ? Date.now() : null,
     duration: null,
-    thinkingBreak: false,
+    reasoningSegment: null,
+    stepGroup: null,
   };
 
   thinkingHead.addEventListener("click", () => {
@@ -2094,7 +2118,9 @@ function foldStage(turn) {
 }
 
 function ensureToolGroup(turn) {
-  if (turn.group && turn.group.box === turn.body.lastElementChild) return turn.group;
+  const step = ensureStepGroup(turn);
+  const current = turn.group;
+  if (current && current.step === step && current.anchor === step.lastElementChild) return current;
   const box = document.createElement("details");
   box.className = "tool-group";
   box.open = true;
@@ -2107,12 +2133,18 @@ function ensureToolGroup(turn) {
   const body = document.createElement("div");
   body.className = "tool-group__body";
   box.append(head, body);
+  const anchor = document.createElement("div");
+  anchor.className = "process-anchor";
+  step.append(anchor);
   turn.body.appendChild(box);
   if (compactProcess) {
-    turn.steps.append(body);
+    anchor.append(body);
     box.hidden = true;
+  } else {
+    box.append(body);
   }
-  turn.group = { box, body, count, counts: new Map(), total: 0 };
+  turn.reasoningSegment = null;
+  turn.group = { box, body, count, counts: new Map(), total: 0, anchor, step };
   turn.groups.push(turn.group);
   return turn.group;
 }
@@ -2274,11 +2306,9 @@ function renderHistory(messages, thread = chatEl, running = false) {
       if (!turn) return;
       markTime(turn, row);
       foldStage(turn);
+      turn.reasoningSegment = null;
       if (row.stopped) turn.stopped = true;
-      if (thinking) {
-        turn.thinkingBreak = !!turn.preview;
-        appendThinking(turn, thinking);
-      }
+      if (thinking) appendThinking(turn, thinking);
       if (text) {
         const made = newTextBlock(turn);
         made.innerHTML = markdown.render(text);
@@ -2325,7 +2355,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
       made.mark.replaceWith(mark);
       made.mark = mark;
       made.startedAt = made.firstAt ?? Date.now();
-      made.thinkingBreak = !!made.preview;
+      made.reasoningSegment = null;
       if (thread === chatEl) current = made;
     } else {
       made.thinking.dataset.state = "done";
@@ -5294,7 +5324,7 @@ function bindEvents() {
     if (data.role === "assistant") {
       ensureTurn();
       foldStage(current);
-      current.thinkingBreak = current.thinkingContent.length > 0;
+      current.reasoningSegment = null;
       refreshProcess(current);
     }
   });

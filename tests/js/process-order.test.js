@@ -1,0 +1,251 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+
+const ROOT = path.join(__dirname, "..", "..", "src", "app", "static");
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+};
+
+function startServer() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    if (url.pathname.startsWith("/api/")) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    const relative = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
+    const file = path.normalize(path.join(ROOT, relative));
+    if (!file.startsWith(ROOT)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    fs.readFile(file, (error, data) => {
+      if (error) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": TYPES[path.extname(file)] || "application/octet-stream" });
+      res.end(data);
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+function listen(server) {
+  const address = server.address();
+  return `http://127.0.0.1:${address.port}/`;
+}
+
+// 页面里读一轮的过程组。顺序是 DOM 顺序：思考、工具、阶段说明。
+const READ_TURN = `(() => {
+  const turn = document.querySelector("#chat .turn");
+  const thinking = turn.querySelector(".thinking");
+  const wrap = thinking.querySelector(".thinking__wrap");
+  const groups = [...thinking.querySelectorAll(".process-group")].map((group) => {
+    const items = [];
+    for (const node of group.querySelectorAll(".thinking__reasoning, .tool, .text")) {
+      if (node.classList.contains("thinking__reasoning")) {
+        items.push("cot:" + node.querySelector(".thinking__body").textContent);
+      } else if (node.classList.contains("tool")) {
+        items.push("tool:" + node.dataset.tool);
+      } else if (!node.closest(".tool")) {
+        items.push("text:" + node.textContent.replace(/\\s+/g, " ").trim());
+      }
+    }
+    return items;
+  }).filter((items) => items.length);
+  const answer = [...turn.querySelectorAll(".turn__body > .text")]
+    .map((node) => node.textContent.replace(/\\s+/g, " ").trim())
+    .filter(Boolean);
+  return {
+    open: thinking.dataset.open,
+    aria: thinking.querySelector(".thinking__head").getAttribute("aria-expanded"),
+    wrapHidden: wrap.hidden,
+    reasoningOpen: [...thinking.querySelectorAll(".thinking__reasoning")].map((node) => node.open),
+    groups,
+    answer,
+    answerInsideFold: [...thinking.querySelectorAll(".text")].some((node) => node.textContent.includes("最终回答")),
+    groupsInsideFold: groups.length > 0 && thinking.querySelectorAll(".process-group").length >= groups.length,
+    singleFold: turn.querySelectorAll(".thinking").length,
+  };
+})()`;
+
+function sendStream() {
+  return `(() => {
+    resetChat();
+    setProcessView("compact");
+    const send = (name, data) =>
+      source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
+    send("agent_start", {});
+    send("message_start", { role: "assistant" });
+    send("message_update", { thinking: "思考一" });
+    send("message_end", { role: "assistant", message: { stop_reason: "toolUse" } });
+    send("tool_start", { id: "read-1", name: "read", args: { path: "a.txt" } });
+    send("tool_end", { id: "read-1", name: "read", status: "ok", text: "FILE", duration_ms: 12 });
+    send("message_start", { role: "assistant" });
+    send("message_update", { delta: "阶段说明" });
+    send("message_end", { role: "assistant", message: { stop_reason: "endTurn" } });
+    send("message_start", { role: "assistant" });
+    send("message_update", { thinking: "思考二" });
+    send("message_end", { role: "assistant", message: { stop_reason: "toolUse" } });
+    send("tool_start", { id: "grep-1", name: "grep", args: { pattern: "p" } });
+    send("tool_end", { id: "grep-1", name: "grep", status: "ok", text: "hit", duration_ms: 20 });
+    send("message_start", { role: "assistant" });
+    send("message_update", { delta: "最终回答" });
+    send("message_end", { role: "assistant", message: { stop_reason: "endTurn" } });
+    send("agent_end", {});
+    return true;
+  })()`;
+}
+
+function sendHistory() {
+  return `(() => {
+    resetChat();
+    setProcessView("compact");
+    renderHistory([
+      { role: "user", text: "问题" },
+      {
+        role: "assistant",
+        thinking: "思考一",
+        tool_calls: [{ id: "read-1", name: "read", arguments: { path: "a.txt" } }],
+      },
+      { role: "tool", tool_call_id: "read-1", name: "read", text: "FILE", duration_ms: 12 },
+      { role: "assistant", text: "阶段说明" },
+      {
+        role: "assistant",
+        thinking: "思考二",
+        tool_calls: [{ id: "grep-1", name: "grep", arguments: { pattern: "p" } }],
+      },
+      { role: "tool", tool_call_id: "grep-1", name: "grep", text: "hit", duration_ms: 20 },
+      { role: "assistant", text: "最终回答" },
+    ]);
+    return true;
+  })()`;
+}
+
+function assertOrder(snapshot, label) {
+  assert.deepEqual(
+    snapshot.groups,
+    [
+      ["cot:思考一", "tool:read", "text:阶段说明"],
+      ["cot:思考二", "tool:grep"],
+    ],
+    label,
+  );
+  assert.deepEqual(snapshot.answer, ["最终回答"], label);
+  assert.equal(snapshot.answerInsideFold, false, label);
+  assert.equal(snapshot.open, "false", label);
+  assert.equal(snapshot.aria, "false", label);
+  assert.equal(snapshot.wrapHidden, true, label);
+  assert.deepEqual(snapshot.reasoningOpen, [false, false], label);
+  assert.equal(snapshot.singleFold, 1, label);
+  assert.equal(snapshot.groupsInsideFold, true, label);
+}
+
+test("compact process keeps output order for streaming and history", { timeout: 60000 }, async () => {
+  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      edgePath: browser,
+      readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
+      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
+    await evaluate(page.cdp, sendStream());
+    assertOrder(await evaluate(page.cdp, READ_TURN), "streaming");
+
+    await evaluate(page.cdp, sendHistory());
+    const history = await evaluate(page.cdp, READ_TURN);
+    assertOrder(history, "history");
+
+    const standard = await evaluate(
+      page.cdp,
+      `(() => {
+        setProcessView("standard");
+        const turn = document.querySelector("#chat .turn");
+        const thinking = turn.querySelector(".thinking");
+        const tools = [...turn.querySelectorAll(".tool")];
+        return {
+          toolsInBody: tools.length === 2 && tools.every((node) => turn.querySelector(".turn__body").contains(node)),
+          toolsOutsideFold: tools.every((node) => !thinking.contains(node)),
+          reasoningInFold: [...thinking.querySelectorAll(".thinking__body")].map((node) => node.textContent),
+          answer: [...turn.querySelectorAll(".turn__body > .text")].map((node) => node.textContent.trim()),
+        };
+      })()`,
+    );
+    assert.equal(standard.toolsInBody, true);
+    assert.equal(standard.toolsOutsideFold, true);
+    assert.deepEqual(standard.reasoningInFold, ["思考一", "思考二"]);
+    assert.deepEqual(standard.answer, ["最终回答"]);
+
+    await evaluate(page.cdp, `setProcessView("compact")`);
+    assertOrder(await evaluate(page.cdp, READ_TURN), "compact again");
+
+    const sameMessage = await evaluate(
+      page.cdp,
+      `(() => {
+        resetChat();
+        setProcessView("compact");
+        renderHistory([
+          { role: "user", text: "问" },
+          {
+            role: "assistant",
+            thinking: "先检查",
+            text: "检查第一份",
+            tool_calls: [{ id: "t", name: "read", arguments: { path: "a.txt" } }],
+          },
+          { role: "tool", tool_call_id: "t", name: "read", text: "文件", duration_ms: 320 },
+          { role: "assistant", text: "实际回答" },
+        ]);
+        return ${READ_TURN};
+      })()`,
+    );
+    assert.deepEqual(sameMessage.groups, [["cot:先检查", "text:检查第一份", "tool:read"]]);
+    assert.deepEqual(sameMessage.answer, ["实际回答"]);
+    assert.equal(sameMessage.open, "false");
+    assert.equal(sameMessage.answerInsideFold, false);
+
+    const stages = await evaluate(
+      page.cdp,
+      `(() => {
+        resetChat();
+        renderHistory([
+          { role: "assistant", text: "第一阶段" },
+          { role: "assistant", text: "第二阶段" },
+          { role: "assistant", text: "最终回答" },
+        ]);
+        const turn = document.querySelector("#chat .turn");
+        const thinking = turn.querySelector(".thinking");
+        return {
+          open: thinking.dataset.open,
+          wrapHidden: thinking.querySelector(".thinking__wrap").hidden,
+          folded: [...thinking.querySelectorAll(".text")].map((node) => node.textContent.trim()),
+          answer: [...turn.querySelectorAll(".turn__body > .text")].map((node) => node.textContent.trim()),
+        };
+      })()`,
+    );
+    assert.deepEqual(stages.folded, ["第一阶段", "第二阶段"]);
+    assert.deepEqual(stages.answer, ["最终回答"]);
+    assert.equal(stages.open, "false");
+    assert.equal(stages.wrapHidden, true);
+  } finally {
+    if (page) await page.dispose();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
