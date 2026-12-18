@@ -114,7 +114,7 @@ pytest 覆盖率门槛是 80%, 写在 `pyproject.toml` 的 `--cov-fail-under=80`
 
 `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run` 需要真实密钥与出网. 不进默认门禁.
 
-当前门禁: 1126 passed, 7 skipped, 覆盖率 92.35% (14064 statements, 1076 miss). pyright 无错误. ruff 通过.
+当前门禁: 1164 passed, 5 skipped, 覆盖率 92.68% (14255 statements, 1043 miss). pyright 无错误. ruff 通过.
 
 门禁数字只写在本文件. `scripts/check_docs.py` 拒绝 `README.md`、`docs/README.md`、`docs/plan.md`、`docs/providers.md` 里的 `\d+ passed` 和 `覆盖率 \d+%`.
 

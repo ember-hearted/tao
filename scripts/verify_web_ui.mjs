@@ -63,12 +63,45 @@ async function checkStats(cdp, checks) {
     renderStats(sample);
     const bar = byId("session-stats");
     const detail = bar.innerText;
-    byId("performance").click();
-    const time = byId("stats-details").innerText;
-    byId("stats-dialog").close();
-    byId("usage").click();
+    const performance = byId("performance");
+    const usageButton = byId("usage");
+    const pop = byId("stats-popover");
+    performance.click();
+    const openBox = pop.getBoundingClientRect();
+    const triggerBox = performance.getBoundingClientRect();
+    const popStyle = getComputedStyle(pop);
+    const opened = {
+      hidden: pop.hidden,
+      tag: pop.tagName,
+      role: pop.getAttribute("role"),
+      expanded: performance.getAttribute("aria-expanded"),
+      usageExpanded: usageButton.getAttribute("aria-expanded"),
+      haspopup: performance.getAttribute("aria-haspopup"),
+      above: openBox.height > 0 && openBox.bottom <= triggerBox.top + 1,
+      position: popStyle.position,
+      z: popStyle.zIndex,
+      radius: popStyle.borderTopLeftRadius,
+      dialog: document.getElementById("stats-dialog"),
+      backdrop: document.querySelector(".stats-backdrop, #stats-backdrop"),
+      tip: performance.hasAttribute("data-tip"),
+      native: document.body.querySelectorAll("[title]").length,
+      text: byId("stats-details").innerText,
+    };
+    performance.click();
+    const toggled = pop.hidden === true && performance.getAttribute("aria-expanded") === "false"
+      && performance.hasAttribute("data-tip");
+    usageButton.click();
     const usage = byId("stats-details").innerText;
-    byId("stats-dialog").close();
+    document.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Escape", bubbles: true, cancelable: true,
+    }));
+    const escaped = pop.hidden === true && usageButton.getAttribute("aria-expanded") === "false"
+      && document.activeElement === usageButton;
+    usageButton.click();
+    document.body.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true, cancelable: true,
+    }));
+    const outside = pop.hidden === true && usageButton.getAttribute("aria-expanded") === "false";
     detailedStats = false;
     renderStats(sample);
     const compact = bar.innerText;
@@ -76,7 +109,7 @@ async function checkStats(cdp, checks) {
     const hidden = bar.hidden;
     detailedStats = preference;
     renderStats(original);
-    return {detail, time, usage, compact, hidden};
+    return {detail, time: opened.text, usage, compact, hidden, opened, toggled, escaped, outside};
   })()`);
   pushCheck(checks, "输入框下方显示轮次、速度、用量和缓存命中率",
     ["2 轮 4 步", "32.0 tok/s", "140 tokens", "70.0%"].every(s => result.detail.includes(s)), result.detail);
@@ -86,6 +119,49 @@ async function checkStats(cdp, checks) {
   pushCheck(checks, "简洁模式只保留速度与命中率，空会话隐藏统计",
     result.hidden && result.compact.includes("32.0 tok/s") && result.compact.includes("70.0%") &&
     !result.compact.includes("步") && !result.compact.includes("tokens"), result.compact);
+  const opened = result.opened;
+  pushCheck(checks, "性能与用量在触发器上方展开浮层，没有遮罩",
+    opened.hidden === false && opened.tag === "DIV" && opened.role === "dialog" &&
+    opened.expanded === "true" && opened.usageExpanded === "false" && opened.haspopup === "dialog" &&
+    opened.above === true && opened.position === "absolute" && opened.z === "100" &&
+    opened.radius === "12px" && opened.dialog === null && opened.backdrop === null &&
+    opened.tip === false && opened.native === 0 && result.toggled === true &&
+    result.escaped === true && result.outside === true,
+    JSON.stringify({ opened, toggled: result.toggled, escaped: result.escaped, outside: result.outside }));
+}
+
+async function checkNoNativeTitles(cdp, checks) {
+  // 以前只查回到底部按钮和任务树, 工作区与用量上的 title 会漏过去.
+  const result = await evaluate(cdp, `(() => {
+    const original = sessionStats;
+    const preference = detailedStats;
+    detailedStats = true;
+    renderStats({turns: 1, steps: 1, tokens_per_second: 1, input: 1, cache_read: 0,
+      cache_write: 0, output: 1, total: 2});
+    byId("usage").click();
+    byId("workspace-switch").click();
+    const native = document.body.querySelectorAll("[title]").length;
+    const workspace = byId("workspace-dialog").querySelectorAll("[title]").length;
+    const stats = byId("stats-popover").querySelectorAll("[title]").length;
+    byId("workspace-dialog").close();
+    if (!byId("stats-popover").hidden) byId("usage").click();
+    detailedStats = preference;
+    renderStats(original);
+    return {
+      native,
+      workspace,
+      stats,
+      dialogOpen: byId("workspace-dialog").open,
+      popHidden: byId("stats-popover").hidden,
+    };
+  })()`);
+  pushCheck(
+    checks,
+    "整个页面没有原生 title，包括工作区切换和用量浮层",
+    result.native === 0 && result.workspace === 0 && result.stats === 0 &&
+      result.dialogOpen === false && result.popHidden === true,
+    JSON.stringify(result),
+  );
 }
 
 async function checkChrome(cdp, checks) {
@@ -2680,6 +2756,7 @@ async function main() {
     });
     await checkChrome(cdp, checks);
     await checkStats(cdp, checks);
+    await checkNoNativeTitles(cdp, checks);
     await checkModeRail(cdp, checks);
     await checkModelsConfig(cdp, checks);
     await checkModelMenu(cdp, checks);

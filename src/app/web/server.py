@@ -217,7 +217,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.archive_session(payload, archived=True)
         if path == "/api/sessions/restore":
             return self.app.archive_session(payload, archived=False)
-        if path in ("/api/interactions/respond", "/api/workspaces"):
+        if path in ("/api/interactions/respond", "/api/workspaces", "/api/workspaces/pick"):
             origin = self.headers.get("Origin")
             host = self.headers.get("Host")
             if (
@@ -226,12 +226,14 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 or (origin is not None and origin not in (f"http://{host}", f"https://{host}"))
             ):
                 raise WebRequestError(403, "只能通过同源 JSON 请求操作")
-            if path == "/api/workspaces":
+            if path in ("/api/workspaces", "/api/workspaces/pick"):
                 if host not in (
                     f"127.0.0.1:{cast(WebServer, self.server).port}",
                     f"localhost:{cast(WebServer, self.server).port}",
                 ):
                     raise WebRequestError(403, "只能从本机添加工作区")
+                if path == "/api/workspaces/pick":
+                    return self.workspaces.pick()
                 return self.workspaces.open(payload.get("path"))
             return self.app.respond(payload)
         if path == "/api/chat":

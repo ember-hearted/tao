@@ -451,8 +451,16 @@
             </div>
           </div>
           <div id="session-stats" hidden>
-            <button id="performance" type="button" aria-haspopup="dialog" hidden></button>
-            <button id="usage" type="button" aria-haspopup="dialog" hidden></button>
+            <div class="stats-anchor">
+              <button id="performance" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="stats-popover" hidden></button>
+              <div id="stats-popover" class="stats-popover" role="dialog" aria-labelledby="stats-title" hidden>
+                <p id="stats-title" class="stats-popover__title"></p>
+                <dl id="stats-details"></dl>
+              </div>
+            </div>
+            <div class="stats-anchor">
+              <button id="usage" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="stats-popover" hidden></button>
+            </div>
           </div>
         </footer>
         <footer id="agent-readonly" hidden>
@@ -470,18 +478,17 @@
       <nav id="workspace-list" aria-label="切换工作区"></nav>
       <form id="workspace-add" class="field">
         <label for="workspace-path">添加工作区</label>
-        <input id="workspace-path" required autocomplete="off" placeholder="服务器上的目录绝对路径" />
-        <p class="field__note">只打开信任的目录。切换后原任务会继续运行，也可以在新标签页并行操作。</p>
-        <button class="btn btn--primary">添加并打开</button>
+        <div class="workspace-add__row">
+          <input id="workspace-path" required autocomplete="off" placeholder="服务器上的目录绝对路径" />
+          <button id="workspace-pick" class="btn" type="button" data-tip="打开系统文件夹选择框">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-folder" /></svg>
+            <span>选择文件夹</span>
+          </button>
+        </div>
+        <p class="field__note">只打开信任的目录。可以手动填写绝对路径，或点「选择文件夹」打开系统文件管理器。切换后原任务会继续运行，也可以在新标签页并行操作。</p>
+        <button class="btn btn--primary" type="submit">添加并打开</button>
       </form>
       <p class="settings__error" id="workspace-error" role="alert" hidden></p>
-    </dialog>
-    <dialog class="settings" id="stats-dialog" aria-labelledby="stats-title">
-      <form method="dialog" class="settings__head">
-        <h2 id="stats-title"></h2>
-        <button class="icon-btn" aria-label="关闭统计"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg></button>
-      </form>
-      <dl id="stats-details"></dl>
     </dialog>
     <div class="toasts" id="toasts"></div>
     <div class="tip" id="tip" role="tooltip" hidden></div>
@@ -735,6 +742,7 @@
 
     <script src="/markdown.js" defer></script>
     <script src="/task-plan.js" defer></script>
+    <script src="/stats-popover.js" defer></script>
     <script src="/app.js" defer></script>
     <script src="/layout.js" defer></script>
   </body>

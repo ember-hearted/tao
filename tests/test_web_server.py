@@ -69,6 +69,7 @@ from app.web import (
     WebServer,
     run_web,
 )
+from app.web.folder_dialog import FolderDialogError, FolderPick
 
 SKILL_SOURCE = """---
 name: demo
@@ -369,22 +370,61 @@ def test_web_forbids_native_dropdowns() -> None:
     assert not violations, "下拉框请使用页面内的 picker:\n" + "\n".join(violations)
 
 
+_DOCUMENT_TITLE = re.compile(r"<title\s*>[\s\S]*?</title\s*>", re.IGNORECASE)
+_NATIVE_TITLE = re.compile(
+    r"<[a-zA-Z][^>]*\s+title\s*="
+    r"|\.title\s*=(?!=)"
+    r"""|setAttribute\(\s*[`'"]title[`'"]""",
+    re.IGNORECASE,
+)
+
+
+def _mask_document_title(source: str) -> str:
+    """只放行不带属性的文档标题 <title>, 其余字符改成空格以保住行号."""
+
+    def blank(match: re.Match[str]) -> str:
+        return re.sub(r"[^\n]", " ", match.group(0))
+
+    return _DOCUMENT_TITLE.sub(blank, source)
+
+
+def native_title_hits(source: str) -> list[tuple[int, str]]:
+    masked = _mask_document_title(source)
+    return [
+        (masked.count("\n", 0, match.start()) + 1, match.group())
+        for match in _NATIVE_TITLE.finditer(masked)
+    ]
+
+
+def test_native_title_detector_allows_document_title_only() -> None:
+    """探测器要抓住 title=、setAttribute("title") 和 .title =, 且不误伤文档标题."""
+    assert native_title_hits('<button title="选择文件夹"></button>')
+    assert native_title_hits("el.title = '提示'")
+    assert native_title_hits('el.title="提示"')
+    assert native_title_hits('node.setAttribute("title", "提示")')
+    assert native_title_hits("node.setAttribute('title', '提示')")
+    assert native_title_hits("node.setAttribute(`title`, `提示`)")
+    assert not native_title_hits("<title>tao · 本地 agent 会话</title>")
+    assert not native_title_hits("const title = '会话性能'")
+    assert not native_title_hits("row.title === 'a'")
+    assert not native_title_hits('button.dataset.tip = "回到底部"')
+    assert not native_title_hits('document.head.querySelector("title").textContent = "tao"')
+
+
 def test_web_forbids_native_title_tooltips() -> None:
+    """静态源码里的原生 title 会漏过只检查个别节点的浏览器脚本.
+
+    verify_web_ui 曾经只看回到底部按钮和任务树, 工作区按钮上的 title
+    因此不会失败. 这里扫描整个 static 目录, just check 会跑到.
+    """
     root = Path(__file__).resolve().parents[1] / "src/app/static"
-    native = re.compile(
-        r"<[a-zA-Z][^>]*\s+title\s*="
-        r"|\.title\s*=(?!=)"
-        r"""|setAttribute\(\s*['"]title['"]""",
-        re.IGNORECASE,
-    )
     violations: list[str] = []
-    for path in root.rglob("*"):
-        if path.suffix not in {".html", ".js", ".mjs"}:
+    for path in sorted(root.rglob("*")):
+        if path.suffix.lower() not in {".html", ".js", ".mjs"}:
             continue
         source = path.read_text(encoding="utf-8")
-        for match in native.finditer(source):
-            line = source.count("\n", 0, match.start()) + 1
-            violations.append(f"{path.relative_to(root)}:{line}: {match.group()}")
+        for line, snippet in native_title_hits(source):
+            violations.append(f"{path.relative_to(root)}:{line}: {snippet}")
     assert not violations, "悬停提示请使用 data-tip:\n" + "\n".join(violations)
 
 
@@ -397,6 +437,24 @@ class StaticTest(ServerTest):
         self.assertIn("text/html", headers["Content-Type"])
         self.assertIn(b'id="chat"', body)
         self.assertIn(b"/app.js", body)
+
+    def test_index_uses_folder_picker_and_stats_popover(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        status, _, body = self.request(server, "GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'id="workspace-pick"', body)
+        self.assertIn("选择文件夹".encode(), body)
+        self.assertIn(b'id="stats-popover"', body)
+        self.assertIn(b'aria-haspopup="dialog"', body)
+        self.assertIn(b'aria-expanded="false"', body)
+        self.assertNotIn(b'id="stats-dialog"', body)
+        self.assertNotIn(b"webkitdirectory", body)
+        script = self.request(server, "GET", "/app.js")[2]
+        self.assertIn(b"/api/workspaces/pick", script)
+        self.assertIn(b"webkitRelativePath", script)
+        self.assertNotIn(b"stats-dialog", script)
+        popover = self.request(server, "GET", "/stats-popover.js")[2]
+        self.assertIn(b"createStatsPopover", popover)
 
     def test_index_has_the_session_bar(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -3776,6 +3834,75 @@ class RunWebTest(ServerTest):
             )
         self.assertEqual(code, 1)
         self.assertIn("端口被占用", err.getvalue())
+
+
+class WorkspacePickTest(ServerTest):
+    def allow_add(self, server: WebServer) -> None:
+        def build(path: Path, directory: Path) -> WebApp:
+            del path, directory
+            raise AssertionError("选择文件夹不应直接创建工作区")
+
+        server.workspaces.build = build
+
+    def test_pick_returns_selected_directory(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        self.allow_add(server)
+        folder = self.root / "other"
+        folder.mkdir()
+        with mock.patch(
+            "app.web.workspaces.pick_folder",
+            return_value=FolderPick(cancelled=False, path=str(folder)),
+        ):
+            status, data = self.post_json(server, "/api/workspaces/pick", {})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data, {"cancelled": False, "path": str(folder)})
+        rows = self.get_json(server, "/api/workspaces")[1]["workspaces"]
+        assert isinstance(rows, list)
+        self.assertEqual(len(rows), 1)
+
+    def test_pick_cancel_is_not_an_error(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        self.allow_add(server)
+        with mock.patch(
+            "app.web.workspaces.pick_folder",
+            return_value=FolderPick(cancelled=True, path=None),
+        ):
+            status, data = self.post_json(server, "/api/workspaces/pick", {})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data, {"cancelled": True, "path": None})
+
+    def test_pick_unavailable_returns_the_dialog_error(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        self.allow_add(server)
+        message = "当前环境没有图形界面, 无法打开文件夹选择框"
+        with mock.patch(
+            "app.web.workspaces.pick_folder",
+            side_effect=FolderDialogError(message),
+        ):
+            status, data = self.post_json(server, "/api/workspaces/pick", {})
+        self.assertEqual(status, 503)
+        self.assertEqual(data["error"], message)
+
+    def test_pick_refuses_when_workspaces_are_disabled(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        with mock.patch("app.web.workspaces.pick_folder") as picked:
+            status, data = self.post_json(server, "/api/workspaces/pick", {})
+        self.assertEqual(status, 409)
+        self.assertIn("未启用多工作区", str(data["error"]))
+        picked.assert_not_called()
+        self.assertEqual(self.request(server, "GET", "/api/workspaces/pick")[0], 404)
+
+    def test_pick_requires_same_origin_localhost(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        self.allow_add(server)
+        status, _, _ = self.request(
+            server,
+            "POST",
+            "/api/workspaces/pick",
+            b"{}",
+            {"Origin": "https://other.example"},
+        )
+        self.assertEqual(status, 403)
 
 
 class CliTest(unittest.TestCase):

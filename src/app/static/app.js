@@ -2440,6 +2440,32 @@ workspaceAdd.addEventListener("submit", (event) => {
   openWorkspace(byId("workspace-path").value);
 });
 
+// 浏览器 <input webkitdirectory> 只给出 webkitRelativePath, 没有 tao 要的绝对路径.
+// 选择文件夹走本机 POST /api/workspaces/pick, 由操作系统打开文件夹对话框.
+const workspacePick = byId("workspace-pick");
+
+async function pickWorkspaceFolder() {
+  workspaceError("");
+  workspacePick.disabled = true;
+  workspacePick.setAttribute("aria-busy", "true");
+  try {
+    const result = await postJson("/api/workspaces/pick", {});
+    if (result.cancelled || !result.path) return;
+    const path = String(result.path);
+    byId("workspace-path").value = path;
+    await openWorkspace(path);
+  } catch (error) {
+    workspaceError(error.message);
+  } finally {
+    workspacePick.disabled = false;
+    workspacePick.removeAttribute("aria-busy");
+  }
+}
+
+workspacePick.addEventListener("click", () => {
+  pickWorkspaceFolder();
+});
+
 async function showWorkspaces() {
   workspaceError("");
   const list = byId("workspace-list");
@@ -2492,38 +2518,113 @@ try {
 } catch { /* 浏览器禁用了本地存储。 */ }
 
 let sessionStats = null;
+const statsState = createStatsPopover();
+const statsView = {
+  performance: { heading: "", tip: "", rows: [] },
+  usage: { heading: "", tip: "", rows: [] },
+};
+
+function fillStatsPopover(id) {
+  const view = statsView[id];
+  byId("stats-title").textContent = view.heading;
+  const list = byId("stats-details");
+  list.replaceChildren();
+  for (const [key, value] of view.rows) {
+    if (value == null || value === "") continue;
+    const term = document.createElement("dt");
+    term.textContent = key;
+    const reading = document.createElement("dd");
+    reading.textContent = value.toLocaleString();
+    list.append(term, reading);
+  }
+}
+
+function placeStatsPopover() {
+  const pop = byId("stats-popover");
+  const anchor = pop.parentElement;
+  if (!anchor) return;
+  const margin = 8;
+  pop.style.right = "0px";
+  pop.style.left = "auto";
+  const rect = pop.getBoundingClientRect();
+  if (rect.left < margin) {
+    const anchorLeft = anchor.getBoundingClientRect().left;
+    pop.style.right = "auto";
+    pop.style.left = Math.round(margin - anchorLeft) + "px";
+  }
+  const next = pop.getBoundingClientRect();
+  if (next.right > window.innerWidth - margin) {
+    const anchorRight = anchor.getBoundingClientRect().right;
+    pop.style.left = "auto";
+    pop.style.right = Math.round(anchorRight - (window.innerWidth - margin)) + "px";
+  }
+}
+
+function syncStatsPopover() {
+  const openId = statsState.openId;
+  const pop = byId("stats-popover");
+  for (const id of ["performance", "usage"]) {
+    const button = byId(id);
+    const open = openId === id;
+    button.setAttribute("aria-expanded", open ? "true" : "false");
+    if (open) button.removeAttribute("data-tip");
+    else if (statsView[id].tip) button.dataset.tip = statsView[id].tip;
+    else button.removeAttribute("data-tip");
+  }
+  if (!openId) {
+    pop.hidden = true;
+    hideTip();
+    return;
+  }
+  const anchor = byId(openId).parentElement;
+  if (pop.parentElement !== anchor) anchor.append(pop);
+  pop.hidden = false;
+  hideTip();
+  placeStatsPopover();
+}
+
+function onStatsClick(id) {
+  const next = statsState.toggle(id);
+  if (next) fillStatsPopover(next);
+  syncStatsPopover();
+}
+
 function renderStats(stats) {
   sessionStats = stats;
   const bar = byId("session-stats");
-  bar.hidden = true;
-  if (!stats?.steps) return;
+  if (!stats?.steps) {
+    bar.hidden = true;
+    if (statsState.openId) {
+      statsState.close();
+      syncStatsPopover();
+    }
+    return;
+  }
   const speed = stats.tokens_per_second == null ? "" : stats.tokens_per_second.toFixed(1) + " tok/s";
   const prompt = stats.input + stats.cache_read + stats.cache_write;
   const percent = prompt ? (stats.cache_read / prompt * 100).toFixed(1) + "%" : "";
   const hit = percent && "缓存命中 " + percent;
   const total = stats.total ? stats.total.toLocaleString() + " tokens" : "";
   const counts = stats.turns + " 轮 " + stats.steps + " 步";
+  let shown = false;
   function pill(id, label, title, rows) {
     const button = byId(id);
+    const view = statsView[id];
     button.hidden = !label;
-    if (!label) return;
-    bar.hidden = false;
-    button.textContent = label;
-    button.dataset.tip = title + " · " + label;
-    button.onclick = () => {
-      byId("stats-title").textContent = title;
-      const list = byId("stats-details");
-      list.replaceChildren();
-      for (const [key, value] of rows) {
-        if (value == null || value === "") continue;
-        const term = document.createElement("dt");
-        term.textContent = key;
-        const reading = document.createElement("dd");
-        reading.textContent = value.toLocaleString();
-        list.append(term, reading);
+    button.parentElement.hidden = !label;
+    view.heading = title;
+    view.rows = rows;
+    view.tip = label ? title + " · " + label : "";
+    if (!label) {
+      if (statsState.isOpen(id)) {
+        statsState.close();
+        syncStatsPopover();
       }
-      byId("stats-dialog").showModal();
-    };
+      return;
+    }
+    shown = true;
+    button.textContent = label;
+    if (!statsState.isOpen(id)) button.dataset.tip = view.tip;
   }
   const seconds = (ms) => ms == null ? "" : (ms / 1000).toFixed(2) + " 秒";
   const label = (left, right) => [detailedStats && left, right].filter(Boolean).join(" · ");
@@ -2537,7 +2638,41 @@ function renderStats(stats) {
     ["缓存读取", stats.cache_read], ["缓存写入", stats.cache_write || null],
     ["输出", stats.output], ["缓存命中率", percent],
   ]);
+  bar.hidden = !shown;
+  if (statsState.openId) {
+    fillStatsPopover(statsState.openId);
+    syncStatsPopover();
+  }
 }
+
+for (const id of ["performance", "usage"]) {
+  byId(id).addEventListener("click", () => onStatsClick(id));
+}
+
+document.addEventListener("pointerdown", (event) => {
+  if (!statsState.openId) return;
+  const target = event.target instanceof Node ? event.target : null;
+  if (!target) {
+    statsState.close();
+    syncStatsPopover();
+    return;
+  }
+  const still = statsState.pointerDown({
+    inPopover: byId("stats-popover").contains(target),
+    onTrigger: target instanceof Element && Boolean(target.closest("#performance, #usage")),
+  });
+  if (!still) syncStatsPopover();
+}, true);
+
+document.addEventListener("keydown", (event) => {
+  const closed = statsState.escape(event.key);
+  if (!closed) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  syncStatsPopover();
+  const trigger = byId(closed);
+  if (trigger) trigger.focus({ preventScroll: true });
+}, true);
 
 async function postJson(path, payload, signal) {
   const response = await fetch(apiUrl(path), {
@@ -5482,7 +5617,10 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-window.addEventListener("resize", () => closeModelMenu());
+window.addEventListener("resize", () => {
+  closeModelMenu();
+  if (statsState.openId) placeStatsPopover();
+});
 
 window.addEventListener("beforeunload", () => {
   if (source) source.close();
