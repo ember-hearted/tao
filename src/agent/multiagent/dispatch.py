@@ -16,7 +16,7 @@ from ai.tool import (
     make_result,
 )
 
-from .subagent import _required_text
+from .subagent import _optional_text, _required_text
 
 
 class Receipt(Protocol):
@@ -50,13 +50,20 @@ class DispatchTool:
                 "description": "稳定的职责短名, 例如 audit, 不用随机后缀",
                 "pattern": "^[a-z][a-z0-9-]*$",
             },
-            "task": {"type": "string", "description": "目标、上下文、边界、验收标准和需返回的证据"},
+            "task": {
+                "type": "string",
+                "description": "临时任务目标、上下文和验收标准, 与 task_id 二选一",
+            },
+            "task_id": {
+                "type": "string",
+                "description": "计划中可执行的叶节点 id, 沿用其描述和验收标准",
+            },
         },
-        required=("name", "task"),
+        required=("name",),
         additional_properties=False,
     )
 
-    def __init__(self, dispatch: Callable[[str, str], Receipt]) -> None:
+    def __init__(self, dispatch: Callable[[str, str, str | None], Receipt]) -> None:
         self._dispatch = dispatch
 
     def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
@@ -71,7 +78,11 @@ class DispatchTool:
         context: ToolContext,
         on_update: ToolUpdate | None = None,
     ) -> ToolResult:
-        receipt = self._dispatch(_required_text(params, "name"), _required_text(params, "task"))
+        task_id = _optional_text(params, "task_id")
+        text = _optional_text(params, "task")
+        if bool(text) == bool(task_id):
+            return make_result("task 和 task_id 只能提供一项", is_error=True)
+        receipt = self._dispatch(_required_text(params, "name"), text or "", task_id)
         state = f"排队第 {receipt.position} 项" if receipt.position else "已派发"
         return make_result(
             f"{receipt.task_id} → {receipt.name} ({state})",

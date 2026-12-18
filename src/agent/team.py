@@ -13,7 +13,8 @@
 - 板子最多 max_tasks 条非墓碑任务.
 
 持久化: 每次变更在 root 会话追加一条 log-only `team/task` 事件, 载荷是任务
-全量快照加 op. 事件占 seq, 不进条目树, 不移动叶子. 冷重载时按事件顺序重放,
+全量快照加 op, 计划变更用 op=plan 的 tasks 数组原子记录一批快照.
+事件占 seq, 不进条目树, 不移动叶子. 冷重载时按事件顺序重放,
 同一 id 以后写为准; 依赖缺失或成环的日志拒绝恢复. 事件名字在 entry.py 的
 EVENT_TYPES 里登记.
 
@@ -22,8 +23,10 @@ EVENT_TYPES 里登记.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
+from graphlib import CycleError, TopologicalSorter
 from typing import Literal, Self, cast
 
 from ai.message import JsonValue
@@ -87,6 +90,27 @@ class TeamTask:
     deps: tuple[str, ...]
     write_scopes: tuple[str, ...]
     revision: int
+    parent_id: str | None = None
+    weight: int = 1
+    priority: int = 2
+    acceptance: str = ""
+    blocked_reason: str | None = None
+    result: str | None = None
+
+    @property
+    def instructions(self) -> str:
+        detail = self.subject
+        if self.description:
+            detail = (
+                self.description
+                if self.description.startswith(self.subject)
+                else f"{self.subject}\n{self.description}"
+            )
+        if self.write_scopes:
+            detail += f"\n写入范围: {', '.join(self.write_scopes)}"
+        if self.acceptance:
+            detail += f"\n验收标准: {self.acceptance}"
+        return detail
 
     def to_payload(self) -> dict[str, JsonValue]:
         """转成事件载荷字段. 不含 op, 那由事件单独补."""
@@ -99,12 +123,28 @@ class TeamTask:
             "deps": cast(JsonValue, list(self.deps)),
             "write_scopes": cast(JsonValue, list(self.write_scopes)),
             "revision": self.revision,
+            "parent_id": self.parent_id,
+            "weight": self.weight,
+            "priority": self.priority,
+            "acceptance": self.acceptance,
+            "blocked_reason": self.blocked_reason,
+            "result": self.result,
         }
 
     @classmethod
     def from_payload(cls, data: dict[str, JsonValue]) -> Self:
         """从事件载荷解出任务快照. 载荷只信任这一处入口, 形状不对就报错."""
+        weight = _payload_int(data, "weight") if "weight" in data else 1
+        priority = _payload_int(data, "priority") if "priority" in data else 2
+        if not 1 <= weight <= 1000000 or not 0 <= priority <= 3:
+            raise ValueError("weight 需要 1 至 1000000 的整数, priority 需要 0 至 3 的整数")
         return cls(
+            weight=weight,
+            priority=priority,
+            parent_id=_payload_optional_str(data, "parent_id"),
+            acceptance=_payload_str(data, "acceptance") if "acceptance" in data else "",
+            blocked_reason=_payload_optional_str(data, "blocked_reason"),
+            result=_payload_optional_str(data, "result"),
             id=_payload_str(data, "id"),
             subject=_payload_str(data, "subject"),
             description=_payload_str(data, "description"),
@@ -122,6 +162,100 @@ class TeamClaim:
 
     task: TeamTask
     overlaps: tuple[str, ...] = ()
+
+
+def _project(tasks: dict[str, TeamTask]) -> tuple[dict[str, TeamTask], set[str]]:
+    """父节点等待子项, 叶节点等待显式依赖。两类边合在一起也不能成环。"""
+    children: dict[str, list[str]] = {}
+    graph = TopologicalSorter[str]()
+    for task in tasks.values():
+        if task.status == "retired":
+            continue
+        graph.add(task.id, *task.deps)
+        if task.parent_id is not None:
+            parent = tasks.get(task.parent_id)
+            if parent is None or parent.status == "retired":
+                raise TeamBoardError("BAD_PAYLOAD", f"无效的父任务: {task.parent_id}")
+            children.setdefault(parent.id, []).append(task.id)
+            graph.add(parent.id, task.id)
+    view = tasks.copy()
+    try:
+        for ident in graph.static_order():
+            if ident not in children:
+                continue
+            group = tasks[ident]
+            if group.status != "pending" or group.deps or group.blocked_reason:
+                raise TeamBoardError("WRONG_STATUS", f"{ident} 是分组, 不能执行、阻塞或指定依赖")
+            states = {view[key].status for key in children[ident]}
+            if states == {"completed"}:
+                view[ident] = replace(group, status="completed")
+            elif states != {"pending"}:
+                view[ident] = replace(group, status="in_progress")
+    except CycleError as error:
+        raise TeamBoardError("DEP_CYCLE", f"任务层级或依赖成环: {error.args[1]}") from error
+    return view, set(children)
+
+
+_PLAN_FIELDS = {
+    "id",
+    "subject",
+    "description",
+    "acceptance",
+    "parent_id",
+    "weight",
+    "priority",
+    "blocked_reason",
+    "deps",
+    "write_scopes",
+    "expected_revision",
+    "remove",
+}
+
+
+def _edit(row: dict[str, JsonValue], old: TeamTask | None) -> TeamTask:
+    if unknown := row.keys() - _PLAN_FIELDS:
+        raise ValueError(f"未知计划字段: {sorted(unknown)}")
+    ident = _required_text(_payload_str(row, "id"), "id")
+    if old is None:
+        if "expected_revision" in row:
+            raise TeamBoardError("NOT_FOUND", f"没有这个任务: {ident}")
+        old = TeamTask(
+            id=ident,
+            subject="",
+            description="",
+            status="pending",
+            owner=None,
+            deps=(),
+            write_scopes=(),
+            revision=0,
+        )
+    else:
+        if "expected_revision" not in row:
+            raise TeamBoardError("DUPLICATE_ID", f"{ident} 已存在, 修改时请传 expected_revision")
+        if _payload_int(row, "expected_revision") != old.revision:
+            raise TeamBoardError("STALE_REVISION", f"{ident} 当前版本是 {old.revision}")
+        if old.status != "pending":
+            raise TeamBoardError("WRONG_STATUS", f"{ident} 只能调整尚未执行的任务")
+    if "remove" in row:
+        if not isinstance(row["remove"], bool):
+            raise ValueError("remove 需要布尔值")
+        if row["remove"]:
+            if not old.revision or row.keys() - {"id", "expected_revision", "remove"}:
+                raise ValueError("移除已有计划项只需 id、expected_revision 和 remove")
+            return replace(old, status="retired", revision=old.revision + 1)
+    task = TeamTask.from_payload({**old.to_payload(), **row})
+    return replace(
+        task,
+        id=ident,
+        subject=_required_text(task.subject, "subject"),
+        parent_id=_required_text(task.parent_id, "parent_id")
+        if task.parent_id is not None
+        else None,
+        blocked_reason=(task.blocked_reason or "").strip() or None,
+        deps=_unique(task.deps, "deps"),
+        write_scopes=_unique(task.write_scopes, "write_scopes"),
+        revision=old.revision + 1,
+    )
 
 
 class TeamBoard:
@@ -144,6 +278,10 @@ class TeamBoard:
         self._enabled = enabled
         self._max_tasks = max_tasks
         self._tasks: dict[str, TeamTask] = {}
+        self._view: dict[str, TeamTask] = {}
+        self._groups: set[str] = set()
+        self._history: deque[dict[str, JsonValue]] = deque(maxlen=100)
+        self.queued: dict[str, str] = {}
         if session is not None:
             self._replay(session.events())
 
@@ -177,7 +315,7 @@ class TeamBoard:
 
     def get(self, task_id: str) -> TeamTask | None:
         """按 id 取任务快照, 含墓碑; 没有则为 None."""
-        return self._tasks.get(task_id)
+        return self._view.get(task_id)
 
     def list(
         self,
@@ -188,7 +326,7 @@ class TeamBoard:
     ) -> list[TeamTask]:
         """按登记顺序返回任务快照. 默认不列墓碑, 可按状态与 owner 过滤."""
         result: list[TeamTask] = []
-        for task in self._tasks.values():
+        for task in self._view.values():
             if not include_retired and task.status == "retired":
                 continue
             if status is not None and task.status != status:
@@ -197,6 +335,115 @@ class TeamBoard:
                 continue
             result.append(task)
         return result
+
+    def plan(self, rows: Sequence[dict[str, JsonValue]]) -> list[TeamTask]:
+        """一次修改一批计划项, 先验证整张图再追加一条事件。"""
+        self._require_enabled()
+        if not rows:
+            raise ValueError("计划不能为空")
+        changes: dict[str, TeamTask] = {}
+        for row in rows:
+            ident = _payload_str(row, "id").strip()
+            if ident in changes:
+                raise TeamBoardError("DUPLICATE_ID", f"重复计划项: {ident}")
+            if ident in self.queued:
+                raise TeamBoardError("WRONG_STATUS", f"{ident} 正在排队")
+            changes[ident] = _edit(row, self._tasks.get(ident))
+        proposed = {**self._tasks, **changes}
+        if sum(t.status != "retired" for t in proposed.values()) > self.max_tasks:
+            raise TeamBoardError("BOARD_FULL", "任务板已满")
+        for task in proposed.values():
+            if task.status == "retired":
+                continue
+            for dep in task.deps:
+                if dep not in proposed or (
+                    proposed[dep].status == "retired" and (task.id in changes or dep in changes)
+                ):
+                    raise TeamBoardError("NOT_FOUND", f"{task.id} 依赖无效: {dep}")
+        self._save(changes, proposed)
+        return [self._view[key] for key in changes]
+
+    def close_all(self) -> list[str]:
+        self._require_enabled()
+        if self.queued:
+            raise TeamBoardError("WRONG_STATUS", "尚有排队任务")
+        changes = {
+            t.id: replace(t, status="retired", owner=None, revision=t.revision + 1)
+            for t in self._tasks.values()
+            if t.status != "retired"
+        }
+        if changes:
+            self._save(changes, {**self._tasks, **changes})
+        return list(changes)
+
+    def _save(
+        self,
+        changes: dict[str, TeamTask],
+        proposed: dict[str, TeamTask],
+        event: Event | None = None,
+    ) -> None:
+        """整批校验, 先写事件再改内存。排队和执行中的任务必须保持可执行。"""
+        view, groups = _project(proposed)
+        for task in proposed.values():
+            if task.status != "in_progress" and task.id not in self.queued:
+                continue
+            if task.id in groups or any(view[d].status != "completed" for d in task.deps):
+                raise TeamBoardError("WRONG_STATUS", f"{task.id} 已派发, 不能改变执行条件")
+        if event is None:
+            event = Event(
+                type="team/task",
+                seq=None,
+                at="",
+                id="",
+                parent_id=None,
+                payload={"op": "plan", "tasks": [t.to_payload() for t in changes.values()]},
+            )
+        if self._session is not None:
+            event = self._session.append_event(event)
+        for task in changes.values():
+            self._remember(task, event)
+        self._tasks, self._view, self._groups = proposed, view, groups
+
+    def history(self) -> list[dict[str, JsonValue]]:
+        return list(reversed(self._history))
+
+    def _remember(self, task: TeamTask, event: Event) -> None:
+        op = event.payload.get("op")
+        if op == "plan":
+            old = self._tasks.get(task.id)
+            if task.status == "retired":
+                op = "delete"
+            elif old is None:
+                op = "plan"
+            elif old.blocked_reason != task.blocked_reason:
+                op = "block" if task.blocked_reason else "unblock"
+            else:
+                op = "update"
+        self._history.append(
+            {
+                "id": task.id,
+                "subject": task.subject,
+                "at": event.at,
+                "op": op,
+                "status": task.status,
+                "owner": task.owner,
+                "revision": task.revision,
+                "blocked_reason": task.blocked_reason,
+                "result": task.result,
+            }
+        )
+
+    def ready(self, task_id: str) -> TeamTask:
+        task = self._require_task(task_id)
+        if task.status != "pending" or task_id in self._groups or task_id in self.queued:
+            raise TeamBoardError("WRONG_STATUS", f"{task_id} 不是可领取的待办叶节点")
+        if task.blocked_reason:
+            raise TeamBoardError("WRONG_STATUS", f"{task_id} 已阻塞: {task.blocked_reason}")
+        if unfinished := self._unfinished_deps(task):
+            raise TeamBoardError(
+                "DEP_NOT_COMPLETED", f"{task.id} 的依赖还没完成: {', '.join(unfinished)}"
+            )
+        return task
 
     def add(
         self,
@@ -221,7 +468,6 @@ class TeamBoard:
                 raise TeamBoardError("DEP_CYCLE", f"任务 {ident!r} 依赖了自己")
             if dep not in self._tasks:
                 raise TeamBoardError("NOT_FOUND", f"依赖的任务不存在: {dep!r}")
-        self._reject_cycle(ident, dep_ids)
         task = TeamTask(
             id=ident,
             subject=clean_subject,
@@ -240,16 +486,7 @@ class TeamBoard:
         self._require_enabled()
         task = self._require_task(task_id)
         self._require_revision(task, expected_revision)
-        if task.status != "pending":
-            raise TeamBoardError(
-                "WRONG_STATUS", f"任务 {task.id} 是 {task.status}, 只有 pending 能领取"
-            )
-        unfinished = self._unfinished_deps(task)
-        if unfinished:
-            raise TeamBoardError(
-                "DEP_NOT_COMPLETED",
-                f"任务 {task.id} 的依赖还没完成: {', '.join(unfinished)}",
-            )
+        self.ready(task_id)
         claimed = replace(
             task,
             status="in_progress",
@@ -259,7 +496,9 @@ class TeamBoard:
         self._commit(claimed, "claim")
         return TeamClaim(task=claimed, overlaps=self._scope_overlaps(claimed))
 
-    def complete(self, *, task_id: str, owner: str, expected_revision: int) -> TeamTask:
+    def complete(
+        self, *, task_id: str, owner: str, expected_revision: int, result: str | None = None
+    ) -> TeamTask:
         """完成一条自己领的任务. 只有 owner 能完成."""
         self._require_enabled()
         task = self._require_task(task_id)
@@ -273,7 +512,7 @@ class TeamBoard:
             raise TeamBoardError(
                 "OWNER_ONLY", f"任务 {task.id} 的 owner 是 {task.owner!r}, 只有 owner 能完成"
             )
-        done = replace(task, status="completed", revision=task.revision + 1)
+        done = replace(task, status="completed", result=result, revision=task.revision + 1)
         self._commit(done, "complete")
         return done
 
@@ -304,7 +543,9 @@ class TeamBoard:
             raise TeamBoardError(
                 "WRONG_STATUS", f"任务 {task.id} 是 {task.status}, 只有 completed 能重开"
             )
-        opened = replace(task, status="pending", owner=None, revision=task.revision + 1)
+        opened = replace(
+            task, status="pending", result=None, owner=None, revision=task.revision + 1
+        )
         self._commit(opened, "reopen")
         return opened
 
@@ -327,12 +568,7 @@ class TeamBoard:
                 "WRONG_STATUS", f"任务 {task.id} 是 {task.status}, 只有待办或进行中能重派"
             )
         if task.status == "pending":
-            unfinished = self._unfinished_deps(task)
-            if unfinished:
-                raise TeamBoardError(
-                    "DEP_NOT_COMPLETED",
-                    f"任务 {task.id} 的依赖还没完成: {', '.join(unfinished)}",
-                )
+            self.ready(task_id)
         assigned = replace(
             task,
             status="in_progress",
@@ -359,22 +595,23 @@ class TeamBoard:
     # ---- 内部 ----
 
     def _replay(self, events: Sequence[Event]) -> None:
-        tasks = tasks_from_events(events)
-        self._tasks = {task.id: task for task in tasks}
-        for task in tasks:
+        for event, task in _snapshots(events):
+            self._remember(task, event)
+            self._tasks[task.id] = task
+        self._view, self._groups = _project(self._tasks)
+        for task in self._tasks.values():
             for dep in task.deps:
                 if dep not in self._tasks:
                     raise TeamBoardError(
                         "BAD_PAYLOAD",
                         f"任务 {task.id} 的依赖 {dep!r} 在日志里不存在",
                     )
-            self._reject_cycle(task.id, task.deps)
 
     def _commit(self, task: TeamTask, op: TeamEventOp) -> None:
         """先写事件再改内存. 写盘失败时板子保持原样."""
-        if self._session is not None:
-            self._session.append_event(task_event(task, op))
-        self._tasks[task.id] = task
+        if task.id in self.queued:
+            raise TeamBoardError("WRONG_STATUS", f"{task.id} 正在排队")
+        self._save({task.id: task}, {**self._tasks, task.id: task}, task_event(task, op))
 
     def _require_enabled(self) -> None:
         if not self._enabled:
@@ -399,25 +636,10 @@ class TeamBoard:
         """依赖里还没完成的 id. 不存在的依赖也算没完成, 领取时一并报出来."""
         unfinished: list[str] = []
         for dep in task.deps:
-            known = self._tasks.get(dep)
+            known = self._view.get(dep)
             if known is None or known.status != "completed":
                 unfinished.append(dep)
         return unfinished
-
-    def _reject_cycle(self, start: str, deps: Sequence[str]) -> None:
-        """从 start 的依赖往下走, 回到 start 就说明成环."""
-        seen: set[str] = set()
-        stack = list(deps)
-        while stack:
-            current = stack.pop()
-            if current == start:
-                raise TeamBoardError("DEP_CYCLE", f"依赖成环: {start!r}")
-            if current in seen:
-                continue
-            seen.add(current)
-            known = self._tasks.get(current)
-            if known is not None:
-                stack.extend(known.deps)
 
     def _scope_overlaps(self, task: TeamTask) -> tuple[str, ...]:
         """和别的进行中任务比写域, 只警告, 不拒绝."""
@@ -446,19 +668,29 @@ def task_event(task: TeamTask, op: TeamEventOp) -> Event:
 
 def tasks_from_events(events: Sequence[Event]) -> list[TeamTask]:
     """按事件顺序重放全部 team/task 快照, 同一 id 以后写为准."""
-    latest: dict[str, TeamTask] = {}
+    return TeamBoard.recover(events).list(include_retired=True)
+
+
+def _snapshots(events: Sequence[Event]) -> Iterator[tuple[Event, TeamTask]]:
     for event in events:
         if event.type != "team/task":
             continue
         try:
-            task = TeamTask.from_payload(event.payload)
+            if event.payload.get("op") == "plan":
+                rows = event.payload.get("tasks")
+                if not isinstance(rows, list) or not rows:
+                    raise ValueError("缺少计划项")
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise ValueError("计划项必须是对象")
+                    yield event, TeamTask.from_payload(row)
+            else:
+                yield event, TeamTask.from_payload(event.payload)
         except ValueError as error:
             raise TeamBoardError(
                 "BAD_PAYLOAD",
                 f"team/task seq {event.seq} 任务解码失败: {error}",
             ) from error
-        latest[task.id] = task
-    return list(latest.values())
 
 
 def _scopes_overlap(left: Sequence[str], right: Sequence[str]) -> bool:

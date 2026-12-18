@@ -166,6 +166,96 @@ class TeamTestCase(unittest.TestCase):
         return [event for event in self.session.events() if event.type == "team/task"]
 
 
+class PlanTest(TeamTestCase):
+    def test_plan_edit_execute_restore_and_close(self) -> None:
+        board = self.board
+        board.plan(
+            [
+                {"id": "check", "subject": "发布验收", "deps": ["build"]},
+                {
+                    "id": "code",
+                    "parent_id": "build",
+                    "subject": "功能",
+                    "acceptance": "用例通过",
+                    "weight": 3,
+                    "priority": 0,
+                },
+                {"id": "build", "subject": "发布准备"},
+                {
+                    "id": "doc",
+                    "parent_id": "build",
+                    "subject": "文档",
+                    "blocked_reason": "等待审核",
+                },
+            ]
+        )
+        self.assertEqual([e.payload["op"] for e in self.team_events()], ["plan"])
+        self.assert_reason("WRONG_STATUS", lambda: board.ready("build"))
+        self.assert_reason("WRONG_STATUS", lambda: board.ready("doc"))
+        self.assert_reason("DEP_NOT_COMPLETED", lambda: board.ready("check"))
+        board.claim(task_id="code", owner=SCOUT, expected_revision=1)
+        self.assertEqual([t.id for t in board.list(status="in_progress")], ["code", "build"])
+        self.assert_reason(
+            "WRONG_STATUS",
+            lambda: board.plan([{"id": "code", "expected_revision": 2, "subject": "移动"}]),
+        )
+        board.complete(task_id="code", owner=SCOUT, expected_revision=2, result="pytest 通过")
+        board.plan([{"id": "doc", "expected_revision": 1, "blocked_reason": None}])
+        self.assertEqual(board.history()[0]["op"], "unblock")
+        board.claim(task_id="doc", owner=SCOUT, expected_revision=2)
+        board.complete(task_id="doc", owner=SCOUT, expected_revision=3)
+        self.assertEqual(board.ready("check").deps, ("build",))
+        board.claim(task_id="check", owner=WORKER, expected_revision=1)
+        self.assert_reason(
+            "WRONG_STATUS",
+            lambda: board.plan([{"id": "other", "subject": "变更", "parent_id": "build"}]),
+        )
+        board.complete(task_id="check", owner=WORKER, expected_revision=2)
+        recovered = TeamBoard(session=SessionStore(self.path, cwd=self.tmp), enabled=True)
+        self.assertEqual(recovered.list(status="completed"), board.list())
+        self.assertEqual(tasks_from_events(self.team_events()), board.list())
+        self.assertEqual(recovered.history(), board.history())
+        self.assertEqual(recovered.list()[1].result, "pytest 通过")
+        self.assertEqual(recovered.close_all(), ["check", "code", "build", "doc"])
+        self.assertEqual(TeamBoard(session=SessionStore(self.path, cwd=self.tmp)).list(), [])
+
+    def test_invalid_batch_never_writes_partial_plan(self) -> None:
+        board = self.board
+        board.plan([{"id": "a", "subject": "原始目标"}])
+        cases: list[dict[str, JsonValue]] = [
+            {"weight": True},
+            {"priority": 4},
+            {"parent_id": "missing"},
+            {"status": "completed"},
+            {"parent_id": "a", "deps": ["a"]},
+            {"deps": ["missing"]},
+            {"deps": ["b"]},
+        ]
+        for invalid in cases:
+            with self.subTest(invalid=invalid), self.assertRaises((ValueError, TeamBoardError)):
+                board.plan(
+                    [
+                        {"id": "a", "expected_revision": 1, "subject": "更新"},
+                        {"id": "b", "subject": "后续", **invalid},
+                    ]
+                )
+        self.assert_reason(
+            "STALE_REVISION",
+            lambda: board.plan([{"id": "a", "expected_revision": 2, "remove": True}]),
+        )
+        self.assertEqual(len(self.team_events()), 1)
+        self.assertEqual(board.ready("a").subject, "原始目标")
+        board.plan([{"id": "a", "expected_revision": 1, "remove": True}])
+        self.assertEqual(board.list(), [])
+
+    def test_legacy_event_keeps_default_plan_fields(self) -> None:
+        old = self.add("旧任务")
+        event = task_event(old, "add")
+        for key in ("parent_id", "weight", "priority", "acceptance", "blocked_reason", "result"):
+            del event.payload[key]
+        self.assertEqual(TeamBoard.recover([event]).list(), [old])
+
+
 class AddTest(TeamTestCase):
     def test_add_defaults_and_counts(self) -> None:
         task = self.add("写文档")

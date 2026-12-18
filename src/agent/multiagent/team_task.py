@@ -1,4 +1,4 @@
-"""team 任务板工具. 七个工具: add, claim, complete, release, reopen, reassign, list.
+"""team 任务板工具. 工具: plan, add, claim, complete, release, reopen, reassign, list.
 
 执行面只认一个结构协议, 真实任务板由调用方注入; 本模块只按形状调用,
 不导入任务板实现.
@@ -46,11 +46,7 @@ class TeamTaskShape(Protocol):
     @property
     def owner(self) -> str | None: ...
 
-    @property
-    def deps(self) -> tuple[str, ...]: ...
-
-    @property
-    def write_scopes(self) -> tuple[str, ...]: ...
+    def to_payload(self) -> dict[str, JsonValue]: ...
 
     @property
     def revision(self) -> int: ...
@@ -69,6 +65,11 @@ class TeamClaimShape(Protocol):
 class TeamBoardPort(Protocol):
     """任务板工具需要的板子形状. 实现由调用方注入."""
 
+    def plan(self, rows: Sequence[dict[str, JsonValue]]) -> Sequence[TeamTaskShape]: ...
+
+    @property
+    def queued(self) -> dict[str, str]: ...
+
     def add(
         self,
         *,
@@ -81,7 +82,9 @@ class TeamBoardPort(Protocol):
 
     def claim(self, *, task_id: str, owner: str, expected_revision: int) -> TeamClaimShape: ...
 
-    def complete(self, *, task_id: str, owner: str, expected_revision: int) -> TeamTaskShape: ...
+    def complete(
+        self, *, task_id: str, owner: str, expected_revision: int, result: str | None = None
+    ) -> TeamTaskShape: ...
 
     def release(self, *, task_id: str, owner: str, expected_revision: int) -> TeamTaskShape: ...
 
@@ -127,6 +130,86 @@ class _TeamTool:
         if not isinstance(args, dict):
             raise ValueError(f"{self.name} 参数必须是对象")
         return cast("dict[str, JsonValue]", args)
+
+
+class TeamPlanTool(_TeamTool):
+    name = "team_plan"
+    label = "编排计划"
+    description = (
+        "批量建立或调整会话计划, 不执行。每项用稳定 id, 新项必填 subject。"
+        "用 parent_id 拆分目标, deps 仅用于叶节点执行顺序。分组状态由子项汇总。"
+        "修改待办只传 id、expected_revision 和变更字段, 其余保留。整批校验通过后一起保存。"
+    )
+    prompt_guidelines: str | None = (
+        "For multi-step work use team_plan before execution. Give each leaf an acceptance check. "
+        "Use team_task_list to resume the plan. Claim and complete existing leaves with their "
+        "current revision, and record evidence in result. Never claim a group."
+    )
+    read_only = False
+    category: ToolCategory = "write"
+    parameters = JsonSchemaObject(
+        properties={
+            "tasks": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "required": ["id"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "id": {"type": "string"},
+                        "subject": {"type": "string", "description": "目标或可交付成果"},
+                        "description": {"type": "string", "description": "执行说明与边界"},
+                        "acceptance": {"type": "string", "description": "可验证的验收标准"},
+                        "parent_id": {
+                            "type": ["string", "null"],
+                            "description": "上级目标 id, null 为根",
+                        },
+                        "deps": {"type": "array", "items": {"type": "string"}},
+                        "weight": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 1000000,
+                            "description": "同级权重, 默认 1",
+                        },
+                        "priority": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 3,
+                            "description": "0 最高, 默认 2",
+                        },
+                        "blocked_reason": {
+                            "type": ["string", "null"],
+                            "description": "待办阻塞原因, null 解除",
+                        },
+                        "write_scopes": {"type": "array", "items": {"type": "string"}},
+                        "expected_revision": {"type": "integer", "minimum": 1},
+                        "remove": {"type": "boolean", "description": "移除待办, 保留历史"},
+                    },
+                },
+            }
+        },
+        required=("tasks",),
+    )
+
+    async def execute(
+        self,
+        tool_call_id: str,
+        params: dict[str, JsonValue],
+        context: ToolContext,
+        on_update: ToolUpdate | None = None,
+    ) -> ToolResult:
+        raw = params.get("tasks")
+        if not isinstance(raw, list) or not all(isinstance(row, dict) for row in raw):
+            return make_result("tasks 需要对象数组", is_error=True)
+        try:
+            tasks = self.board.plan(cast("list[dict[str, JsonValue]]", raw))
+        except Exception as error:
+            return _failure(error)
+        return make_result(
+            "已保存计划, 未执行。\n" + "\n".join(_describe(task) for task in tasks),
+            structured_content={"tasks": [task.to_payload() for task in tasks]},
+        )
 
 
 class TeamTaskAddTool(_TeamTool):
@@ -232,7 +315,7 @@ class TeamTaskClaimTool(_TeamTool):
         text = f"claimed {_describe(claim.task)}"
         if claim.overlaps:
             text += f"\nwarning: write_scopes 与 {', '.join(claim.overlaps)} 重叠"
-        structured = _task_json(claim.task)
+        structured = claim.task.to_payload()
         structured["overlaps"] = cast("JsonValue", list(claim.overlaps))
         return make_result(text, structured_content=structured)
 
@@ -255,6 +338,7 @@ class TeamTaskCompleteTool(_TeamTool):
         properties={
             "task_id": {"type": "string", "description": "已完成的任务 id"},
             "owner": {"type": "string", "description": "完成者 agent 名, 必须是任务 owner"},
+            "result": {"type": "string", "description": "验收结果与证据"},
             "expected_revision": {"type": "integer", "description": "任务当前 revision"},
         },
         required=("task_id", "owner", "expected_revision"),
@@ -270,6 +354,7 @@ class TeamTaskCompleteTool(_TeamTool):
         del tool_call_id, context, on_update
         try:
             task = self.board.complete(
+                result=_optional_text(params, "result"),
                 task_id=_required_text(params, "task_id"),
                 owner=_required_text(params, "owner"),
                 expected_revision=_required_revision(params),
@@ -451,11 +536,18 @@ class TeamTaskListTool(_TeamTool):
             )
         except Exception as error:
             return _failure(error)
-        lines = [f"- {_describe(task)} subject={task.subject}" for task in tasks]
+        lines = [
+            f"- {_describe(task)}"
+            + (f" queued_for={self.board.queued[task.id]}" if task.id in self.board.queued else "")
+            for task in tasks
+        ]
         text = "\n".join(lines) if lines else "(没有任务)"
         structured: dict[str, JsonValue] = {
             "count": len(tasks),
-            "tasks": cast("JsonValue", [_task_json(task) for task in tasks]),
+            "tasks": [
+                {**task.to_payload(), "queued_for": self.board.queued.get(task.id)}
+                for task in tasks
+            ],
         }
         return make_result(text, structured_content=structured)
 
@@ -465,24 +557,30 @@ def _failure(error: Exception) -> ToolResult:
 
 
 def _task_result(verb: str, task: TeamTaskShape) -> ToolResult:
-    return make_result(f"{verb} {_describe(task)}", structured_content=_task_json(task))
+    return make_result(f"{verb} {_describe(task)}", structured_content=task.to_payload())
 
 
 def _describe(task: TeamTaskShape) -> str:
     owner = task.owner if task.owner is not None else "-"
-    return f"{task.id} status={task.status} owner={owner} revision={task.revision}"
-
-
-def _task_json(task: TeamTaskShape) -> dict[str, JsonValue]:
-    return {
-        "id": task.id,
-        "subject": task.subject,
-        "status": task.status,
-        "owner": task.owner,
-        "deps": cast("JsonValue", list(task.deps)),
-        "write_scopes": cast("JsonValue", list(task.write_scopes)),
-        "revision": task.revision,
-    }
+    fields = task.to_payload()
+    text = f"{task.id} status={task.status} owner={owner} revision={task.revision}"
+    for key in (
+        "subject",
+        "parent_id",
+        "deps",
+        "weight",
+        "priority",
+        "description",
+        "acceptance",
+        "blocked_reason",
+        "result",
+        "write_scopes",
+    ):
+        if (key == "weight" and fields[key] == 1) or (key == "priority" and fields[key] == 2):
+            continue
+        if fields[key] or key == "priority":
+            text += f" {key}={fields[key]}"
+    return text
 
 
 def _required_text(params: dict[str, JsonValue], key: str) -> str:

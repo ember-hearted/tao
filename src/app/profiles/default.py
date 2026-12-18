@@ -26,6 +26,7 @@ def build_profile() -> AgentProfile:
             "job_output": "allow",
             "dispatch_task": "allow",
             "list_agents": "allow",
+            "team_plan": "allow",
             "team_task_list": "allow",
         },
         tools=(

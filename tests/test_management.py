@@ -12,6 +12,7 @@ from agent.agents import AgentRegistryError
 from agent.general import GeneralAgent
 from agent.permissions import Permissions
 from agent.session import SessionStore
+from agent.team import TeamBoardError
 from ai.message import Message, SystemMessage, ToolCall, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamFn, StreamRequest
@@ -109,6 +110,7 @@ def test_dispatch_returns_immediately_and_results_wake_idle_manager(tmp_path: Pa
             "dispatch_task",
             "list_agents",
             "team_task_list",
+            "team_plan",
         }
         assert any(
             isinstance(m, SystemMessage) and "超管模式" in str(m.content) for m in first.messages
@@ -225,6 +227,86 @@ def test_busy_limit_and_abort(tmp_path: Path) -> None:
         assert not manager.running
         assert not agent.team_board.list(status="in_progress")
         assert all(row.queued == 0 for row in manager.list_agents())
+        await agent.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_plan_round_is_restricted_then_dispatch_reuses_leaf(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        child = FauxStream([FauxStep(text="用例通过")])
+        dispatch = ToolCall(
+            id="early", name="dispatch_task", arguments={"name": "ui", "task_id": "step"}
+        )
+        plan = ToolCall(
+            id="plan",
+            name="team_plan",
+            arguments={
+                "tasks": [
+                    {"id": "goal", "subject": "登录"},
+                    {
+                        "id": "step",
+                        "subject": "表单",
+                        "parent_id": "goal",
+                        "acceptance": "回车提交",
+                    },
+                ]
+            },
+        )
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=(plan, dispatch), stop_reason="toolUse"),
+                FauxStep(text="待确认"),
+                FauxStep(tool_calls=(replace(dispatch, id="go"),), stop_reason="toolUse"),
+                FauxStep(text="已派发"),
+            ]
+        )
+        agent = lead(tmp_path, stream, child)
+        agent.set_management(True)
+        async for _ in agent.run("/plan 添加登录"):
+            pass
+        assert len(stream.requests) == 2
+        for request in stream.requests:
+            names = {tool.name for tool in request.tools}
+            assert {"team_plan", "team_task_list", "read"} <= names
+            assert not names.intersection(
+                {"dispatch_task", "write", "bash", "edit", "subagent", "team_task_claim"}
+            )
+        assert not child.requests
+        assert [t.status for t in agent.team_board.list()] == ["pending", "pending"]
+        async for _ in agent.run("按计划执行"):
+            pass
+        await agent.wait_for_idle()
+        assert users(child.requests[0].messages) == ["表单\n验收标准: 回车提交"]
+        assert not agent.team_board.queued
+        await agent.close()
+        resumed = lead(tmp_path, FauxStream([]), child)
+        assert [t.id for t in resumed.team_board.list(status="completed")] == ["goal", "step"]
+        assert resumed.team_board.list()[1].result == "用例通过"
+        await resumed.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_planned_dispatch_reserves_before_child_starts(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        agent = lead(tmp_path, FauxStream([]), FauxStream([FauxStep(text="ok")]))
+        agent.set_management(True)
+        board = agent.team_board
+        board.plan(
+            [{"id": "a", "subject": "第一步"}, {"id": "b", "subject": "第二步", "deps": ["a"]}]
+        )
+        manager = agent.subagent_manager
+        assert manager.dispatch("worker", task_id="a").task_id == "a"
+        assert board.queued == {"a": "lead/worker"}
+        with pytest.raises(TeamBoardError):
+            manager.dispatch("other", task_id="a")
+        with pytest.raises(TeamBoardError):
+            manager.dispatch("other", task_id="b")
+        with pytest.raises(TeamBoardError):
+            board.plan([{"id": "a", "expected_revision": 1, "remove": True}])
+        await agent.wait_for_idle()
+        assert board.ready("b").subject == "第二步"
         await agent.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
