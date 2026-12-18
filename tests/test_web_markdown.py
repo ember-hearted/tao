@@ -40,6 +40,14 @@ class MarkdownRenderTest(unittest.TestCase):
             index.index("/app.js"),
             "渲染器要先于 app.js 加载",
         )
+        self.assertIn("/slash-menu.js", index)
+        self.assertLess(
+            index.index("/slash-menu.js"),
+            index.index("/app.js"),
+            "斜杠菜单要先于 app.js 加载",
+        )
+        self.assertIn("slashMatches", app)
+        self.assertIn("slashInsert", app)
         self.assertIn("markdown.render", app)
         self.assertIn('href="/tau.svg"', index)
         self.assertIn('src="/tau.svg"', index)

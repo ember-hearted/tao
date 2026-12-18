@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import inspect
 import io
+import re
 import threading
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
@@ -83,7 +84,9 @@ HELP_TEXT = (
     "  /settings           打开设置面板; 改 provider/model/thinking\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
-    "  /skill:<名字>       展开技能正文并作为一轮发送\n"
+    "  /<技能名> [要求]    展开技能正文, 要求留在这一轮\n"
+    "  /skill:<技能名> [要求]\n"
+    "                      同上; 未知技能名会报错\n"
     "运行中再发一条是插话 (steering); 设置只在一轮结束后可改.\n"
 )
 
@@ -389,6 +392,53 @@ def _model_image_input(provider: str, model: str) -> bool | None:
 
 # 带图请求只接受普通消息; 斜杠命令与技能展开不带图.
 _COMMAND_PREFIXES = ("/cmd ", "/skill:", "skill:")
+# 这些斜杠名留给内置命令. plan 与 cmd 即使当前菜单没列出也占着.
+_RESERVED_SLASH_NAMES = frozenset({"help", "settings", "commands", "quit", "plan", "cmd"})
+# 与技能目录的名字语法一致: 小写字母, 数字, 单连字符分段.
+_SKILL_TOKEN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def _split_name_request(text: str) -> tuple[str, str]:
+    """名字是第一段, 其余是这一轮的请求. 空串得到空名字."""
+    pieces = text.split(maxsplit=1)
+    if not pieces:
+        return "", ""
+    if len(pieces) == 1:
+        return pieces[0], ""
+    return pieces[0], pieces[1].strip()
+
+
+def _explicit_skill(text: str) -> tuple[str, str] | None:
+    """拆 /skill:<名字> 与 skill:<名字>. 不是这种写法时返回 None.
+
+    冒号后没有名字时抛 400. 名字后的文字是请求, 不进技能名.
+    """
+    if text.startswith("/skill:"):
+        rest = text[len("/skill:") :].strip()
+    elif text.startswith("skill:"):
+        rest = text[len("skill:") :].strip()
+    else:
+        return None
+    if not rest:
+        raise WebRequestError(400, "用法: /skill:<名字>")
+    return _split_name_request(rest)
+
+
+def _slash_skill_token(text: str) -> tuple[str, str] | None:
+    """行首 /<名字>, 名字符合技能名语法. /skill: 交给显式形式."""
+    if not text.startswith("/") or text.startswith("/skill:"):
+        return None
+    name, request = _split_name_request(text[1:])
+    if _SKILL_TOKEN.fullmatch(name) is None:
+        return None
+    return name, request
+
+
+def _skill_turn(body: str, request: str) -> str:
+    """技能正文在前. 有请求时隔一行接上, 没有请求时只留正文."""
+    if request and body:
+        return f"{body}\n\n{request}"
+    return request or body
 
 
 class WebApp:
@@ -981,7 +1031,11 @@ class WebApp:
     # ---- 命令与技能 ----
 
     def commands(self) -> list[CommandEntry]:
-        """内置命令, 扩展命令与技能. 工具名不在这里出现."""
+        """内置命令, 扩展命令与技能. 工具名不在这里出现.
+
+        技能按 `/<技能名>` 列出, 菜单用这个名字做前缀匹配.
+        与内置命令或扩展命令同名时改为 `/skill:<技能名>`.
+        """
         entries = list(BUILTIN_COMMANDS)
         if isinstance(self.runtime, GeneralAgent) and self.runtime.can_plan:
             entries.append(
@@ -995,15 +1049,14 @@ class WebApp:
                 entries.append(
                     CommandEntry(name=name, description=command.description, kind="extension")
                 )
+        reserved = {f"/{name}" for name in self._command_names()}
         catalog = self.runtime.skills
         if catalog is not None:
             for skill in catalog.skills:
+                bare = f"/{skill.name}"
+                shown = f"/skill:{skill.name}" if bare in reserved else bare
                 entries.append(
-                    CommandEntry(
-                        name=f"/skill:{skill.name}",
-                        description=skill.description,
-                        kind="skill",
-                    )
+                    CommandEntry(name=shown, description=skill.description, kind="skill")
                 )
         return entries
 
@@ -1028,23 +1081,78 @@ class WebApp:
             return "关闭页面即可结束会话"
         return self._settings_output()
 
-    def _expand_skill(self, text: str) -> str | None:
-        """展开 /skill:<名字> 与 skill:<名字>. 不是技能调用时返回 None."""
-        if text.startswith("/skill:"):
-            name = text[len("/skill:") :].strip()
-        elif text.startswith("skill:"):
-            name = text[len("skill:") :].strip()
-        else:
+    def _command_names(self) -> set[str]:
+        """内置斜杠名加上扩展命令名. 技能不占用这些名字."""
+        names = set(_RESERVED_SLASH_NAMES)
+        registry = self.runtime.extensions
+        if registry is not None:
+            names.update(registry.commands())
+        return names
+
+    def _extension_alias(self, message: str) -> str | None:
+        """技能与扩展命令同名时, /<名字> 仍执行扩展命令."""
+        token = _slash_skill_token(message)
+        if token is None:
             return None
-        if not name:
-            raise WebRequestError(400, "用法: /skill:<名字>")
+        name, request = token
+        registry = self.runtime.extensions
+        catalog = self.runtime.skills
+        if (
+            registry is None
+            or catalog is None
+            or name not in registry.commands()
+            or name not in catalog.by_name
+        ):
+            return None
+        if request:
+            return f"/cmd {name} {request}"
+        return f"/cmd {name}"
+
+    def _rejects_images(self, message: str) -> bool:
+        """斜杠命令和已识别的技能调用不带图. 未知的 /<名字> 仍是普通消息."""
+        if message in (
+            "/help",
+            "/commands",
+            "/quit",
+            "/settings",
+            "/cmd",
+        ) or message.startswith(("/settings ", *_COMMAND_PREFIXES)):
+            return True
+        if self._extension_alias(message) is not None:
+            return True
+        token = _slash_skill_token(message)
+        if token is None or token[0] in self._command_names():
+            return False
+        catalog = self.runtime.skills
+        return catalog is not None and token[0] in catalog.by_name
+
+    def _load_skill(self, name: str, request: str, *, required: bool) -> str | None:
+        """按目录里的名字取正文. required 时未知名字抛 404, 否则返回 None."""
         catalog = self.runtime.skills
         skill = None if catalog is None else catalog.by_name.get(name)
         if skill is None:
+            if not required:
+                return None
             available = "" if catalog is None else ", ".join(sorted(catalog.by_name))
             hint = f"; 可用 {available}" if available else ""
             raise WebRequestError(404, f"未知技能: {name}{hint}")
-        return skill.body
+        return _skill_turn(skill.body, request)
+
+    def _expand_skill(self, text: str) -> str | None:
+        """展开显式技能写法和不与命令重名的 /<技能名>.
+
+        名字后的文字留作这一轮的请求. 不是技能调用时返回 None.
+        显式形式找不到技能时抛 404; 单独的 /未知名字 按普通消息发送.
+        """
+        explicit = _explicit_skill(text)
+        if explicit is not None:
+            name, request = explicit
+            return self._load_skill(name, request, required=True)
+        token = _slash_skill_token(text)
+        if token is None or token[0] in self._command_names():
+            return None
+        name, request = token
+        return self._load_skill(name, request, required=False)
 
     # ---- 一轮对话 ----
 
@@ -1063,13 +1171,7 @@ class WebApp:
             if not isinstance(self.runtime, GeneralAgent) or not self.runtime.can_plan:
                 raise WebRequestError(403, "当前会话未启用计划编辑")
         if images:
-            if message in (
-                "/help",
-                "/commands",
-                "/quit",
-                "/settings",
-                "/cmd",
-            ) or message.startswith(("/settings ", *_COMMAND_PREFIXES)):
+            if self._rejects_images(message):
                 raise WebRequestError(400, "图片只能随普通消息发送, 斜杠命令不带图")
             if _model_image_input(self.provider, self.model) is False:
                 raise WebRequestError(
@@ -1087,6 +1189,9 @@ class WebApp:
             return {"ok": True, "output": self._builtin_output(message)}
         if message == "/cmd" or message.startswith("/cmd "):
             return {"ok": True, "output": self._submit(self._run_command(message))}
+        alias = self._extension_alias(message)
+        if alias is not None:
+            return {"ok": True, "output": self._submit(self._run_command(alias))}
         skill_prompt = self._expand_skill(message)
         self._submit(
             self._start_turn(skill_prompt if skill_prompt is not None else message, interactive)

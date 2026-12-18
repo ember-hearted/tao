@@ -247,7 +247,7 @@ class DefaultDiscoveryTest(SkillsDefaultsCase):
         if catalog is None:
             self.fail("serve 的 Runtime 应加载默认技能目录")
         self.assertIn("demo", catalog.by_name)
-        self.assertIn("/skill:demo", [entry.name for entry in app.commands()])
+        self.assertIn("/demo", [entry.name for entry in app.commands()])
 
     def test_data_dir_skills_are_not_a_default_root(self) -> None:
         self.data_dir_skills()
@@ -263,7 +263,7 @@ class DefaultDiscoveryTest(SkillsDefaultsCase):
         if catalog is None:
             self.fail("serve 的 Runtime 应加载默认技能目录")
         self.assertNotIn("demo", catalog.by_name)
-        self.assertNotIn("/skill:demo", [entry.name for entry in app.commands()])
+        self.assertNotIn("/demo", [entry.name for entry in app.commands()])
 
 
 class ExplicitRootsTest(SkillsDefaultsCase):
@@ -369,7 +369,7 @@ class EmptyRootsTest(SkillsDefaultsCase):
 
 
 class ServeCommandsTest(SkillsDefaultsCase):
-    """/api/commands 把默认技能列成 /skill:<名字>, 工具名不进这个表."""
+    """/api/commands 把默认技能列成 /<名字>, 工具名不进这个表."""
 
     def test_api_commands_lists_the_default_skill_but_no_tools(self) -> None:
         self.project_skills()
@@ -378,7 +378,7 @@ class ServeCommandsTest(SkillsDefaultsCase):
         entries = self.command_entries(server)
         names = [cast(str, entry["name"]) for entry in entries]
         kinds = {cast(str, entry["kind"]) for entry in entries}
-        self.assertIn("/skill:demo", names)
+        self.assertIn("/demo", names)
         self.assertIn("skill", kinds)
         for tool_name in ("read", "write", "edit", "bash", "skill"):
             self.assertNotIn(tool_name, names)

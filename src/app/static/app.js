@@ -2801,8 +2801,7 @@ async function loadCommands() {
 }
 
 function typedName(entry) {
-  if (entry.kind === "extension") return "/cmd " + entry.name;
-  return entry.name;
+  return slashTypedName(entry);
 }
 
 function kindLabel(kind) {
@@ -2856,7 +2855,7 @@ async function updateMenu() {
   const token = value.trimStart();
   const entries = await loadCommands();
   if (inputEl.value.trimStart() !== token) return;
-  const matches = entries.filter((entry) => typedName(entry).startsWith(token));
+  const matches = slashMatches(entries, token);
   if (matches.length === 0) {
     hideMenu();
     return;
@@ -2894,8 +2893,7 @@ function hideMenu() {
 }
 
 function applyEntry(entry) {
-  const command = typedName(entry);
-  inputEl.value = entry.kind === "extension" || command === "/plan" ? command + " " : command;
+  inputEl.value = slashInsert(entry);
   autoGrow();
   hideMenu();
   inputEl.focus();
