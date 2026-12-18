@@ -82,4 +82,3 @@ just docs-sync-check
 - `docs/adr/0000-template.md`: 决策记录模板
 - `docs/plan.md`: 能力索引
 - 分层单篇与手册: 见上表
-\n
