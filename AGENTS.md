@@ -74,7 +74,7 @@ just docs-sync-check
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
 - `scripts/check_docs.py` 拒绝 `README.md`、`docs/README.md`、`docs/plan.md`、`docs/providers.md` 里的 `\d+ passed` 和 `覆盖率 \d+%`
 
-当前门禁: 1126 passed, 7 skipped, 覆盖率 92.35% (14064 statements, 1076 miss). pyright 无错误. ruff 通过.
+当前门禁: 1164 passed, 5 skipped, 覆盖率 92.68% (14255 statements, 1043 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 
@@ -82,4 +82,3 @@ just docs-sync-check
 - `docs/adr/0000-template.md`: 决策记录模板
 - `docs/plan.md`: 能力索引
 - 分层单篇与手册: 见上表
-\n

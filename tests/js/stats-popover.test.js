@@ -1,0 +1,67 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { createStatsPopover } = require("../../src/app/static/stats-popover.js");
+
+const root = path.join(__dirname, "..", "..", "src", "app", "static");
+const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+const app = fs.readFileSync(path.join(root, "app.js"), "utf8");
+const css = fs.readFileSync(path.join(root, "style.css"), "utf8");
+
+test("clicking the trigger toggles and switches the open panel", () => {
+  const pop = createStatsPopover();
+  assert.equal(pop.toggle("performance"), "performance");
+  assert.equal(pop.isOpen("performance"), true);
+  assert.equal(pop.toggle("performance"), null);
+  assert.equal(pop.openId, null);
+  pop.toggle("usage");
+  assert.equal(pop.toggle("performance"), "performance");
+  assert.equal(pop.isOpen("usage"), false);
+});
+
+test("pointerdown outside closes, inside the panel or on a trigger does not", () => {
+  const pop = createStatsPopover();
+  pop.toggle("usage");
+  assert.equal(pop.pointerDown({ inPopover: true, onTrigger: false }), "usage");
+  assert.equal(pop.pointerDown({ inPopover: false, onTrigger: true }), "usage");
+  assert.equal(pop.pointerDown({ inPopover: false, onTrigger: false }), null);
+  assert.equal(pop.openId, null);
+  assert.equal(pop.pointerDown({ inPopover: false, onTrigger: false }), null);
+});
+
+test("escape closes and other keys do not", () => {
+  const pop = createStatsPopover();
+  pop.toggle("usage");
+  assert.equal(pop.escape("Enter"), null);
+  assert.equal(pop.openId, "usage");
+  assert.equal(pop.escape("Escape"), "usage");
+  assert.equal(pop.openId, null);
+  assert.equal(pop.escape("Escape"), null);
+});
+
+test("the popover state has no modal backdrop", () => {
+  const pop = createStatsPopover();
+  pop.toggle("usage");
+  assert.equal("modal" in pop, false);
+  assert.equal("backdrop" in pop, false);
+});
+
+test("the page anchors the usage panel above the trigger and does not open a dialog", () => {
+  assert.match(html, /<div id="stats-popover"/);
+  assert.match(html, /aria-haspopup="dialog"/);
+  assert.match(html, /aria-expanded="false"/);
+  assert.doesNotMatch(html, /id="stats-dialog"/);
+  assert.doesNotMatch(html, /stats-backdrop/);
+  assert.match(app, /statsState\.toggle\(/);
+  assert.match(app, /statsState\.pointerDown\(/);
+  assert.match(app, /statsState\.escape\(/);
+  assert.doesNotMatch(app, /stats-dialog/);
+  assert.match(css, /bottom:\s*calc\(100% \+ 8px\)/);
+  assert.match(css, /z-index:\s*100/);
+  assert.match(css, /border-radius:\s*12px/);
+  assert.doesNotMatch(css, /stats-popover::backdrop/);
+  assert.doesNotMatch(css, /stats-backdrop/);
+});

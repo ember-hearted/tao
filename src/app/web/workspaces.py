@@ -10,6 +10,7 @@ from pathlib import Path
 
 from ai.message import JsonValue
 
+from .folder_dialog import FolderDialogError, pick_folder
 from .handlers import WebApp, WebRequestError
 
 
@@ -96,6 +97,19 @@ class Workspaces:
                 except Exception as error:
                     raise WebRequestError(400, f"无法打开工作区: {error}") from error
         return {"id": key}
+
+    def pick(self) -> dict[str, JsonValue]:
+        """打开本机文件夹选择框. 用户取消时返回空路径, 不算失败."""
+        with self._creation:
+            if self._closed or self.build is None:
+                raise WebRequestError(409, "此服务未启用多工作区")
+        try:
+            chosen = pick_folder()
+        except FolderDialogError as error:
+            raise WebRequestError(503, str(error)) from error
+        if chosen.cancelled or not chosen.path:
+            return {"cancelled": True, "path": None}
+        return {"cancelled": False, "path": chosen.path}
 
     def close(self) -> None:
         with self._creation:
