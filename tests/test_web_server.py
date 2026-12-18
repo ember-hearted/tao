@@ -1023,7 +1023,7 @@ class ChatTest(ServerTest):
         events.wait("agent_end")
         first = stream.requests[0].messages[-1]
         self.assertIsInstance(first, UserMessage)
-        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.")
+        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.\n\n/skill:demo")
 
     def test_unknown_skill_is_a_404(self) -> None:
         server = self.start(self.runtime(FauxStream([]), skills=(self.write_skill(),)))
@@ -1042,7 +1042,7 @@ class ChatTest(ServerTest):
         events.wait("agent_end")
         first = stream.requests[0].messages[-1]
         self.assertIsInstance(first, UserMessage)
-        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.")
+        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.\n\nskill:demo")
 
     def test_empty_skill_name_is_a_400(self) -> None:
         server = self.start(self.runtime(FauxStream([]), skills=(self.write_skill(),)))
@@ -1066,7 +1066,7 @@ class ChatTest(ServerTest):
         events.wait("agent_end")
         first = stream.requests[0].messages[-1]
         self.assertIsInstance(first, UserMessage)
-        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.")
+        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.\n\n/demo")
 
     def test_skill_forms_keep_the_trailing_request(self) -> None:
         root = self.write_skill()
@@ -1077,10 +1077,10 @@ class ChatTest(ServerTest):
             encoding="utf-8",
         )
         expected = {
-            "/demo 请做这个": "# 步骤\n先做这个.\n\n请做这个",
-            "/skill:demo 请做这个": "# 步骤\n先做这个.\n\n请做这个",
-            "skill:demo 再看一眼": "# 步骤\n先做这个.\n\n再看一眼",
-            "/demo-two 用连字符": "连字符正文\n\n用连字符",
+            "/demo 请做这个": "# 步骤\n先做这个.\n\n/demo 请做这个",
+            "/skill:demo 请做这个": "# 步骤\n先做这个.\n\n/skill:demo 请做这个",
+            "skill:demo 再看一眼": "# 步骤\n先做这个.\n\nskill:demo 再看一眼",
+            "/demo-two 用连字符": "连字符正文\n\n/demo-two 用连字符",
         }
         for text, body in expected.items():
             stream = FauxStream([FauxStep(text="好")])
@@ -1094,6 +1094,55 @@ class ChatTest(ServerTest):
             self.assertIsInstance(first, UserMessage, text)
             self.assertEqual(cast(UserMessage, first).content, body, text)
 
+    def test_skill_gesture_is_recognized_anywhere(self) -> None:
+        root = self.write_skill()
+        hyphen = root / "demo-two" / "SKILL.md"
+        hyphen.parent.mkdir()
+        hyphen.write_text(
+            "---\nname: demo-two\ndescription: 连字符\n---\n连字符正文\n",
+            encoding="utf-8",
+        )
+        help_skill = root / "help" / "SKILL.md"
+        help_skill.parent.mkdir()
+        help_skill.write_text(
+            "---\nname: help\ndescription: 不是帮助\n---\n帮助技能\n",
+            encoding="utf-8",
+        )
+        demo = "# 步骤\n先做这个."
+        cases = {
+            "请用 /demo 处理这个": f"{demo}\n\n请用 /demo 处理这个",
+            "处理完再调用 /demo": f"{demo}\n\n处理完再调用 /demo",
+            "请看 /skill:demo 这里": f"{demo}\n\n请看 /skill:demo 这里",
+            "用 /demo 读 /usr/bin 不要管 5/8": f"{demo}\n\n用 /demo 读 /usr/bin 不要管 5/8",
+            "句子里的 /help 仍是文字": "句子里的 /help 仍是文字",
+        }
+        for text, body in cases.items():
+            stream = FauxStream([FauxStep(text="好")])
+            server = self.start(self.runtime(stream, skills=(root,)))
+            events = EventStream(server)
+            self.addCleanup(events.close)
+            status, _ = self.post_json(server, "/api/chat", {"text": text})
+            self.assertEqual(status, 200, text)
+            events.wait("agent_end")
+            first = stream.requests[0].messages[-1]
+            self.assertIsInstance(first, UserMessage, text)
+            self.assertEqual(cast(UserMessage, first).content, body, text)
+
+        both = "先 /demo-two 再 /demo 然后再 /demo"
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream, skills=(root,)))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(server, "/api/chat", {"text": both})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        first = stream.requests[0].messages[-1]
+        self.assertIsInstance(first, UserMessage)
+        self.assertEqual(
+            cast(UserMessage, first).content,
+            f"连字符正文\n\n{demo}\n\n{both}",
+        )
+
     def test_unknown_explicit_skill_reports_only_the_name(self) -> None:
         server = self.start(self.runtime(FauxStream([]), skills=(self.write_skill(),)))
         status, payload = self.post_json(server, "/api/chat", {"text": "/skill:nope 请做"})
@@ -1104,10 +1153,15 @@ class ChatTest(ServerTest):
         status, payload = self.post_json(server, "/api/chat", {"text": "skill:nope"})
         self.assertEqual(status, 404)
         self.assertIn("未知技能: nope", cast(str, payload["error"]))
+        status, payload = self.post_json(server, "/api/chat", {"text": "请看 /skill:nope 这里"})
+        self.assertEqual(status, 404)
+        error = cast(str, payload["error"])
+        self.assertIn("未知技能: nope", error)
+        self.assertNotIn("这里", error)
 
     def test_unknown_slash_name_stays_ordinary_text(self) -> None:
         root = self.write_skill()
-        for text in ("/missing", "/demo.", "/"):
+        for text in ("/missing", "/demo.", "/", "看 /usr/bin 与 5/8", "提到 skill:demo 即可"):
             stream = FauxStream([FauxStep(text="好")])
             server = self.start(self.runtime(stream, skills=(root,)))
             events = EventStream(server)
@@ -1144,17 +1198,16 @@ class ChatTest(ServerTest):
         events.wait("agent_end")
         first = stream.requests[0].messages[-1]
         self.assertIsInstance(first, UserMessage)
-        self.assertEqual(cast(UserMessage, first).content, "帮助技能\n\n请用")
+        self.assertEqual(cast(UserMessage, first).content, "帮助技能\n\n/skill:help 请用")
 
     def test_skill_named_like_an_extension_runs_the_command(self) -> None:
         root = self.write_skill()
         ping = root / "ping" / "SKILL.md"
         ping.parent.mkdir()
         ping.write_text("---\nname: ping\ndescription: 技能\n---\n技能正文\n", encoding="utf-8")
+        extension = self.write_extension()
         stream = FauxStream([FauxStep(text="好")])
-        server = self.start(
-            self.runtime(stream, extensions=(self.write_extension(),), skills=(root,))
-        )
+        server = self.start(self.runtime(stream, extensions=(extension,), skills=(root,)))
         names = [entry.name for entry in server.app.commands()]
         self.assertIn("ping", names)
         self.assertIn("/skill:ping", names)
@@ -1185,7 +1238,17 @@ class ChatTest(ServerTest):
         events.wait("agent_end")
         first = stream.requests[0].messages[-1]
         self.assertIsInstance(first, UserMessage)
-        self.assertEqual(cast(UserMessage, first).content, "技能正文\n\n请用")
+        self.assertEqual(cast(UserMessage, first).content, "技能正文\n\n/skill:ping 请用")
+        prose = FauxStream([FauxStep(text="好")])
+        prose_server = self.start(self.runtime(prose, extensions=(extension,), skills=(root,)))
+        prose_events = EventStream(prose_server)
+        self.addCleanup(prose_events.close)
+        status, _ = self.post_json(prose_server, "/api/chat", {"text": "请调用 /ping"})
+        self.assertEqual(status, 200)
+        prose_events.wait("agent_end")
+        prose_message = prose.requests[0].messages[-1]
+        self.assertIsInstance(prose_message, UserMessage)
+        self.assertEqual(cast(UserMessage, prose_message).content, "请调用 /ping")
 
     def test_extension_name_without_a_skill_stays_text(self) -> None:
         stream = FauxStream([FauxStep(text="好")])
@@ -1462,7 +1525,7 @@ class ChatImagesTest(ServerTest):
 
     def test_skill_slash_with_images_is_a_400(self) -> None:
         server = self.start(self.runtime(FauxStream([]), skills=(self.write_skill(),)))
-        for command in ("/demo", "/demo 请看", "/skill:demo 请看"):
+        for command in ("/demo", "/demo 请看", "/skill:demo 请看", "请用 /demo 看图"):
             status, payload = self.post_json(
                 server, "/api/chat", {"text": command, "images": [self.image()]}
             )

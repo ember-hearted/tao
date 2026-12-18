@@ -396,6 +396,19 @@ _COMMAND_PREFIXES = ("/cmd ", "/skill:", "skill:")
 _RESERVED_SLASH_NAMES = frozenset({"help", "settings", "commands", "quit", "plan", "cmd"})
 # 与技能目录的名字语法一致: 小写字母, 数字, 单连字符分段.
 _SKILL_TOKEN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+# dsh 的手势: 空白分隔的 /name, 第二个 / 或贴着的字符都不算.
+_SKILL_GESTURE = re.compile(r"(?:^|\s)/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)")
+_EXPLICIT_GESTURE = re.compile(r"(?:^|\s)/skill:([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)")
+_EXPLICIT_EMPTY = re.compile(r"(?:^|\s)/skill:(?=\s|$)")
+
+
+@dataclass(frozen=True, slots=True)
+class _SkillHit:
+    """一处技能手势. explicit 为真时未知名字要报错."""
+
+    start: int
+    name: str
+    explicit: bool
 
 
 def _split_name_request(text: str) -> tuple[str, str]:
@@ -408,24 +421,34 @@ def _split_name_request(text: str) -> tuple[str, str]:
     return pieces[0], pieces[1].strip()
 
 
-def _explicit_skill(text: str) -> tuple[str, str] | None:
-    """拆 /skill:<名字> 与 skill:<名字>. 不是这种写法时返回 None.
+def _skill_hits(text: str) -> list[_SkillHit]:
+    """按出现位置收集技能手势. 行首 skill: 仍是显式写法.
 
-    冒号后没有名字时抛 400. 名字后的文字是请求, 不进技能名.
+    /skill: 后面没有合法名字时抛 400. /usr/bin 与 5/8 对不上边界, 不会进来.
     """
-    if text.startswith("/skill:"):
-        rest = text[len("/skill:") :].strip()
-    elif text.startswith("skill:"):
-        rest = text[len("skill:") :].strip()
-    else:
-        return None
-    if not rest:
+    if _EXPLICIT_EMPTY.search(text):
         raise WebRequestError(400, "用法: /skill:<名字>")
-    return _split_name_request(rest)
+    hits: list[_SkillHit] = []
+    if text.startswith("skill:"):
+        rest = text[len("skill:") :].strip()
+        if not rest:
+            raise WebRequestError(400, "用法: /skill:<名字>")
+        name, _request = _split_name_request(rest)
+        hits.append(_SkillHit(0, name, True))
+    for match in _EXPLICIT_GESTURE.finditer(text):
+        name = match.group(1)
+        if name:
+            hits.append(_SkillHit(match.start(), name, True))
+    for match in _SKILL_GESTURE.finditer(text):
+        name = match.group(1)
+        if name:
+            hits.append(_SkillHit(match.start(), name, False))
+    hits.sort(key=lambda hit: hit.start)
+    return hits
 
 
 def _slash_skill_token(text: str) -> tuple[str, str] | None:
-    """行首 /<名字>, 名字符合技能名语法. /skill: 交给显式形式."""
+    """整行以 /<名字> 开头, 名字符合技能名语法. 用来让同名命令优先."""
     if not text.startswith("/") or text.startswith("/skill:"):
         return None
     name, request = _split_name_request(text[1:])
@@ -434,11 +457,12 @@ def _slash_skill_token(text: str) -> tuple[str, str] | None:
     return name, request
 
 
-def _skill_turn(body: str, request: str) -> str:
-    """技能正文在前. 有请求时隔一行接上, 没有请求时只留正文."""
-    if request and body:
-        return f"{body}\n\n{request}"
-    return request or body
+def _compose_skill_turn(bodies: Sequence[str], message: str) -> str:
+    """技能正文按出现顺序放在前面, 用户原文整段留在后面."""
+    parts = [body for body in bodies if body]
+    if message:
+        parts.append(message)
+    return "\n\n".join(parts)
 
 
 class WebApp:
@@ -1120,39 +1144,61 @@ class WebApp:
             return True
         if self._extension_alias(message) is not None:
             return True
-        token = _slash_skill_token(message)
-        if token is None or token[0] in self._command_names():
-            return False
-        catalog = self.runtime.skills
-        return catalog is not None and token[0] in catalog.by_name
+        return self._mentions_skill(message)
 
-    def _load_skill(self, name: str, request: str, *, required: bool) -> str | None:
-        """按目录里的名字取正文. required 时未知名字抛 404, 否则返回 None."""
+    def _mentions_skill(self, message: str) -> bool:
+        """文中有显式技能写法, 或有会载入的 /名字."""
+        if _EXPLICIT_EMPTY.search(message) or message.startswith("skill:"):
+            return True
+        if _EXPLICIT_GESTURE.search(message):
+            return True
         catalog = self.runtime.skills
-        skill = None if catalog is None else catalog.by_name.get(name)
-        if skill is None:
-            if not required:
-                return None
-            available = "" if catalog is None else ", ".join(sorted(catalog.by_name))
-            hint = f"; 可用 {available}" if available else ""
-            raise WebRequestError(404, f"未知技能: {name}{hint}")
-        return _skill_turn(skill.body, request)
+        if catalog is None:
+            return False
+        commands = self._command_names()
+        return any(
+            match.group(1) not in commands and match.group(1) in catalog.by_name
+            for match in _SKILL_GESTURE.finditer(message)
+        )
+
+    def _unknown_skill(self, name: str) -> None:
+        catalog = self.runtime.skills
+        available = "" if catalog is None else ", ".join(sorted(catalog.by_name))
+        hint = f"; 可用 {available}" if available else ""
+        raise WebRequestError(404, f"未知技能: {name}{hint}")
+
+    def _invoked_skill_names(self, text: str) -> list[str]:
+        """按首次出现的顺序收集要载入的技能. 显式未知名字抛 404."""
+        catalog = self.runtime.skills
+        commands = self._command_names()
+        chosen: list[str] = []
+        seen: set[str] = set()
+        for hit in _skill_hits(text):
+            known = catalog is not None and hit.name in catalog.by_name
+            if hit.explicit and not known:
+                self._unknown_skill(hit.name)
+            reserved = hit.name in commands and not hit.explicit
+            if not known or reserved or hit.name in seen:
+                continue
+            seen.add(hit.name)
+            chosen.append(hit.name)
+        return chosen
 
     def _expand_skill(self, text: str) -> str | None:
-        """展开显式技能写法和不与命令重名的 /<技能名>.
+        """载入文中每一处已知技能, 用户原文整段留在正文之后.
 
-        名字后的文字留作这一轮的请求. 不是技能调用时返回 None.
-        显式形式找不到技能时抛 404; 单独的 /未知名字 按普通消息发送.
+        /名字 和 /skill:名字 可以出现在句子中间. 同一个名字只载入一次.
+        显式形式找不到技能时抛 404; 对不上的 /名字 留在原文里.
+        与命令同名的 /名字 不载入技能. 行首 skill: 仍是显式写法.
         """
-        explicit = _explicit_skill(text)
-        if explicit is not None:
-            name, request = explicit
-            return self._load_skill(name, request, required=True)
-        token = _slash_skill_token(text)
-        if token is None or token[0] in self._command_names():
+        names = self._invoked_skill_names(text)
+        if not names:
             return None
-        name, request = token
-        return self._load_skill(name, request, required=False)
+        catalog = self.runtime.skills
+        if catalog is None:
+            return None
+        bodies = [catalog.by_name[name].body for name in names]
+        return _compose_skill_turn(bodies, text)
 
     # ---- 一轮对话 ----
 
