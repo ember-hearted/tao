@@ -837,7 +837,8 @@ class CommandsTest(ServerTest):
         entries = [cast(dict[str, JsonValue], entry) for entry in commands]
         names = [cast(str, entry["name"]) for entry in entries]
         kinds = {cast(str, entry["kind"]) for entry in entries}
-        self.assertIn("/skill:demo", names)
+        self.assertIn("/demo", names)
+        self.assertNotIn("/skill:demo", names)
         self.assertIn("ping", names)
         self.assertIn("/help", names)
         self.assertEqual(kinds, {"builtin", "extension", "skill"})
@@ -1022,7 +1023,7 @@ class ChatTest(ServerTest):
         events.wait("agent_end")
         first = stream.requests[0].messages[-1]
         self.assertIsInstance(first, UserMessage)
-        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.")
+        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.\n\n/skill:demo")
 
     def test_unknown_skill_is_a_404(self) -> None:
         server = self.start(self.runtime(FauxStream([]), skills=(self.write_skill(),)))
@@ -1041,7 +1042,7 @@ class ChatTest(ServerTest):
         events.wait("agent_end")
         first = stream.requests[0].messages[-1]
         self.assertIsInstance(first, UserMessage)
-        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.")
+        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.\n\nskill:demo")
 
     def test_empty_skill_name_is_a_400(self) -> None:
         server = self.start(self.runtime(FauxStream([]), skills=(self.write_skill(),)))
@@ -1054,6 +1055,206 @@ class ChatTest(ServerTest):
         status, payload = self.post_json(server, "/api/chat", {"text": "/skill:demo"})
         self.assertEqual(status, 404)
         self.assertIn("未知技能", cast(str, payload["error"]))
+
+    def test_slash_name_loads_the_skill(self) -> None:
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream, skills=(self.write_skill(),)))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(server, "/api/chat", {"text": "/demo"})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        first = stream.requests[0].messages[-1]
+        self.assertIsInstance(first, UserMessage)
+        self.assertEqual(cast(UserMessage, first).content, "# 步骤\n先做这个.\n\n/demo")
+
+    def test_skill_forms_keep_the_trailing_request(self) -> None:
+        root = self.write_skill()
+        hyphen = root / "demo-two" / "SKILL.md"
+        hyphen.parent.mkdir()
+        hyphen.write_text(
+            "---\nname: demo-two\ndescription: 连字符\n---\n连字符正文\n",
+            encoding="utf-8",
+        )
+        expected = {
+            "/demo 请做这个": "# 步骤\n先做这个.\n\n/demo 请做这个",
+            "/skill:demo 请做这个": "# 步骤\n先做这个.\n\n/skill:demo 请做这个",
+            "skill:demo 再看一眼": "# 步骤\n先做这个.\n\nskill:demo 再看一眼",
+            "/demo-two 用连字符": "连字符正文\n\n/demo-two 用连字符",
+        }
+        for text, body in expected.items():
+            stream = FauxStream([FauxStep(text="好")])
+            server = self.start(self.runtime(stream, skills=(root,)))
+            events = EventStream(server)
+            self.addCleanup(events.close)
+            status, _ = self.post_json(server, "/api/chat", {"text": text})
+            self.assertEqual(status, 200, text)
+            events.wait("agent_end")
+            first = stream.requests[0].messages[-1]
+            self.assertIsInstance(first, UserMessage, text)
+            self.assertEqual(cast(UserMessage, first).content, body, text)
+
+    def test_skill_gesture_is_recognized_anywhere(self) -> None:
+        root = self.write_skill()
+        hyphen = root / "demo-two" / "SKILL.md"
+        hyphen.parent.mkdir()
+        hyphen.write_text(
+            "---\nname: demo-two\ndescription: 连字符\n---\n连字符正文\n",
+            encoding="utf-8",
+        )
+        help_skill = root / "help" / "SKILL.md"
+        help_skill.parent.mkdir()
+        help_skill.write_text(
+            "---\nname: help\ndescription: 不是帮助\n---\n帮助技能\n",
+            encoding="utf-8",
+        )
+        demo = "# 步骤\n先做这个."
+        cases = {
+            "请用/demo处理这个": f"{demo}\n\n请用/demo处理这个",
+            "先看\uff1a/skill:demo\uff0c继续": f"{demo}\n\n先看\uff1a/skill:demo\uff0c继续",
+            "前文\n/demo\n后文": f"{demo}\n\n前文\n/demo\n后文",
+            "请用 /demo 处理这个": f"{demo}\n\n请用 /demo 处理这个",
+            "处理完再调用 /demo": f"{demo}\n\n处理完再调用 /demo",
+            "请看 /skill:demo 这里": f"{demo}\n\n请看 /skill:demo 这里",
+            "用 /demo 读 /usr/bin 不要管 5/8": f"{demo}\n\n用 /demo 读 /usr/bin 不要管 5/8",
+            "句子里的 /help 仍是文字": "句子里的 /help 仍是文字",
+        }
+        for text, body in cases.items():
+            stream = FauxStream([FauxStep(text="好")])
+            server = self.start(self.runtime(stream, skills=(root,)))
+            events = EventStream(server)
+            self.addCleanup(events.close)
+            status, _ = self.post_json(server, "/api/chat", {"text": text})
+            self.assertEqual(status, 200, text)
+            events.wait("agent_end")
+            first = stream.requests[0].messages[-1]
+            self.assertIsInstance(first, UserMessage, text)
+            self.assertEqual(cast(UserMessage, first).content, body, text)
+
+        both = "先 /demo-two 再 /demo 然后再 /demo"
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream, skills=(root,)))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(server, "/api/chat", {"text": both})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        first = stream.requests[0].messages[-1]
+        self.assertIsInstance(first, UserMessage)
+        self.assertEqual(
+            cast(UserMessage, first).content,
+            f"连字符正文\n\n{demo}\n\n{both}",
+        )
+
+    def test_unknown_explicit_skill_reports_only_the_name(self) -> None:
+        server = self.start(self.runtime(FauxStream([]), skills=(self.write_skill(),)))
+        status, payload = self.post_json(server, "/api/chat", {"text": "/skill:nope 请做"})
+        self.assertEqual(status, 404)
+        error = cast(str, payload["error"])
+        self.assertIn("未知技能: nope", error)
+        self.assertNotIn("请做", error)
+        status, payload = self.post_json(server, "/api/chat", {"text": "skill:nope"})
+        self.assertEqual(status, 404)
+        self.assertIn("未知技能: nope", cast(str, payload["error"]))
+        status, payload = self.post_json(server, "/api/chat", {"text": "请看 /skill:nope 这里"})
+        self.assertEqual(status, 404)
+        error = cast(str, payload["error"])
+        self.assertIn("未知技能: nope", error)
+        self.assertNotIn("这里", error)
+
+    def test_unknown_slash_name_stays_ordinary_text(self) -> None:
+        root = self.write_skill()
+        for text in (
+            "/missing",
+            "/demo.",
+            "/",
+            "看 /usr/bin 与 5/8",
+            "https://x/demo foo/demo /demo/sub",
+            "提到 skill:demo 即可",
+        ):
+            stream = FauxStream([FauxStep(text="好")])
+            server = self.start(self.runtime(stream, skills=(root,)))
+            events = EventStream(server)
+            self.addCleanup(events.close)
+            status, _ = self.post_json(server, "/api/chat", {"text": text})
+            self.assertEqual(status, 200, text)
+            events.wait("agent_end")
+            first = stream.requests[0].messages[-1]
+            self.assertIsInstance(first, UserMessage, text)
+            self.assertEqual(cast(UserMessage, first).content, text, text)
+
+    def test_skill_does_not_replace_a_builtin_command(self) -> None:
+        root = self.write_skill()
+        help_skill = root / "help" / "SKILL.md"
+        help_skill.parent.mkdir()
+        help_skill.write_text(
+            "---\nname: help\ndescription: 不是帮助\n---\n帮助技能\n",
+            encoding="utf-8",
+        )
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream, skills=(root,)))
+        names = [entry.name for entry in server.app.commands()]
+        self.assertEqual(names.count("/help"), 1)
+        self.assertIn("/skill:help", names)
+        self.assertIn("/demo", names)
+        status, payload = self.post_json(server, "/api/chat", {"text": "/help"})
+        self.assertEqual(status, 200)
+        self.assertIn("命令:", cast(str, payload["output"]))
+        self.assertEqual(stream.requests, [])
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(server, "/api/chat", {"text": "/skill:help 请用"})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        first = stream.requests[0].messages[-1]
+        self.assertIsInstance(first, UserMessage)
+        self.assertEqual(cast(UserMessage, first).content, "帮助技能\n\n/skill:help 请用")
+
+    def test_skill_named_like_an_extension_requires_explicit_prefix(self) -> None:
+        root = self.write_skill()
+        ping = root / "ping" / "SKILL.md"
+        ping.parent.mkdir()
+        ping.write_text("---\nname: ping\ndescription: 技能\n---\n技能正文\n", encoding="utf-8")
+        extension = self.write_extension()
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream, extensions=(extension,), skills=(root,)))
+        names = [entry.name for entry in server.app.commands()]
+        self.assertIn("ping", names)
+        self.assertIn("/skill:ping", names)
+        self.assertNotIn("/ping", names)
+        self.assertEqual(stream.requests, [])
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(server, "/api/chat", {"text": "/skill:ping 请用"})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        first = stream.requests[0].messages[-1]
+        self.assertIsInstance(first, UserMessage)
+        self.assertEqual(cast(UserMessage, first).content, "技能正文\n\n/skill:ping 请用")
+        prose = FauxStream([FauxStep(text="好")])
+        prose_server = self.start(self.runtime(prose, extensions=(extension,), skills=(root,)))
+        prose_events = EventStream(prose_server)
+        self.addCleanup(prose_events.close)
+        status, _ = self.post_json(prose_server, "/api/chat", {"text": "请调用 /ping"})
+        self.assertEqual(status, 200)
+        prose_events.wait("agent_end")
+        prose_message = prose.requests[0].messages[-1]
+        self.assertIsInstance(prose_message, UserMessage)
+        self.assertEqual(cast(UserMessage, prose_message).content, "请调用 /ping")
+
+    def test_extension_name_without_a_skill_stays_text(self) -> None:
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(
+            self.runtime(stream, extensions=(self.write_extension(),), skills=(self.write_skill(),))
+        )
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(server, "/api/chat", {"text": "/slow"})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        first = stream.requests[0].messages[-1]
+        self.assertIsInstance(first, UserMessage)
+        self.assertEqual(cast(UserMessage, first).content, "/slow")
 
     def test_extension_command_returns_output_without_a_run(self) -> None:
         stream = FauxStream([])
@@ -1075,8 +1276,9 @@ class ChatTest(ServerTest):
         help_status, help_payload = self.post_json(server, "/api/chat", {"text": "/help"})
         self.assertEqual(help_status, 200)
         self.assertIn("/skill:", cast(str, help_payload["output"]))
+        self.assertIn("/<技能名>", cast(str, help_payload["output"]))
         commands = self.post_json(server, "/api/chat", {"text": "/commands"})[1]
-        self.assertIn("/skill:demo", cast(str, commands["output"]))
+        self.assertIn("/demo", cast(str, commands["output"]))
         settings = self.post_json(server, "/api/chat", {"text": "/settings"})[1]
         self.assertIn("provider: faux", cast(str, settings["output"]))
         hint = self.post_json(server, "/api/chat", {"text": "/settings thinking high"})[1]
@@ -1313,6 +1515,30 @@ class ChatImagesTest(ServerTest):
             self.assertEqual(status, 400, command)
             self.assertIn("不带图", cast(str, payload["error"]))
 
+    def test_skill_slash_with_images_is_a_400(self) -> None:
+        server = self.start(self.runtime(FauxStream([]), skills=(self.write_skill(),)))
+        for command in ("/demo", "/demo 请看", "/skill:demo 请看", "请用 /demo 看图"):
+            status, payload = self.post_json(
+                server, "/api/chat", {"text": command, "images": [self.image()]}
+            )
+            self.assertEqual(status, 400, command)
+            self.assertIn("不带图", cast(str, payload["error"]))
+
+    def test_unknown_slash_with_images_stays_a_message(self) -> None:
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream, skills=(self.write_skill(),)))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(
+            server, "/api/chat", {"text": "/missing", "images": [self.image()]}
+        )
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        content = self.last_user(stream).content
+        self.assertIsInstance(content, list)
+        blocks = cast(list[TextContent | ImageContent], content)
+        self.assertEqual(blocks[0], TextContent(text="/missing"))
+
 
 class SteerAbortTest(ServerTest):
     def test_steer_when_idle_is_a_conflict(self) -> None:
@@ -1351,6 +1577,22 @@ class SteerAbortTest(ServerTest):
             if isinstance(message, UserMessage) and isinstance(message.content, str)
         ]
         self.assertEqual(users, ["第一问", "插话"])
+
+    def test_inline_skill_in_steering_message(self) -> None:
+        stream = self.slow_stream("收到")
+        runtime = self.runtime(stream, skills=(self.write_skill(),), tools={"slow": SlowTool(0.3)})
+        server = self.start(runtime)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        text = "插话 /skill:demo 接着看"
+        self.assertEqual(self.post_json(server, "/api/steer", {"text": text})[0], 200)
+        events.wait("agent_end")
+        self.assertIn(
+            "# 步骤\n先做这个.\n\n" + text,
+            [m.content for m in stream.requests[1].messages if isinstance(m, UserMessage)],
+        )
 
     def test_abort_stops_the_running_turn(self) -> None:
         runtime, stream = self.slow_runtime(delay=0.3, answer="不该出现")
@@ -2549,7 +2791,7 @@ class SessionsTest(SessionTestCase):
         self.assertEqual(runtime.thinking_level, "high")
         self.assertIs(runtime.skills, catalog)
         self.assertEqual((server.app.provider, server.app.model), ("faux", "faux-1"))
-        self.assertIn("/skill:demo", [entry.name for entry in server.app.commands()])
+        self.assertIn("/demo", [entry.name for entry in server.app.commands()])
 
     def test_new_reuses_empty_current_session(self) -> None:
         server = self.start_with_sessions()

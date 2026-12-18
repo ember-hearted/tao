@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import inspect
 import io
+import re
 import threading
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
@@ -83,7 +84,9 @@ HELP_TEXT = (
     "  /settings           打开设置面板; 改 provider/model/thinking\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
-    "  /skill:<名字>       展开技能正文并作为一轮发送\n"
+    "  /<技能名> [要求]    可在消息中途插入技能, 保留完整原文\n"
+    "  /skill:<技能名> [要求]\n"
+    "                      同上; 未知技能名会报错\n"
     "运行中再发一条是插话 (steering); 设置只在一轮结束后可改.\n"
 )
 
@@ -387,8 +390,13 @@ def _model_image_input(provider: str, model: str) -> bool | None:
         return None
 
 
-# 带图请求只接受普通消息; 斜杠命令与技能展开不带图.
-_COMMAND_PREFIXES = ("/cmd ", "/skill:", "skill:")
+# 技能名不能吞掉后续要求, 也不匹配 URL、分数和路径中的片段。
+# 中文可以紧接技能, 英文单词间仍以空白分隔。
+_SKILL_BOUNDARY = r"\s\u3400-\u9fff、。，！？；："  # noqa: RUF001
+_SKILL_REFERENCE = re.compile(
+    rf"(?:(?:^|(?<=[{_SKILL_BOUNDARY}\uff08]))/(?P<explicit>skill:)?|^(?P<legacy>skill:))"
+    rf"(?P<name>[a-z0-9]+(?:-[a-z0-9]+)*)?(?=$|[{_SKILL_BOUNDARY}\uff09])"
+)
 
 
 class WebApp:
@@ -981,7 +989,11 @@ class WebApp:
     # ---- 命令与技能 ----
 
     def commands(self) -> list[CommandEntry]:
-        """内置命令, 扩展命令与技能. 工具名不在这里出现."""
+        """内置命令, 扩展命令与技能. 工具名不在这里出现.
+
+        技能按 `/<技能名>` 列出, 菜单用这个名字做前缀匹配.
+        与内置命令或扩展命令同名时改为 `/skill:<技能名>`.
+        """
         entries = list(BUILTIN_COMMANDS)
         if isinstance(self.runtime, GeneralAgent) and self.runtime.can_plan:
             entries.append(
@@ -995,15 +1007,14 @@ class WebApp:
                 entries.append(
                     CommandEntry(name=name, description=command.description, kind="extension")
                 )
+        reserved = self._command_names()
         catalog = self.runtime.skills
         if catalog is not None:
             for skill in catalog.skills:
+                prefix = "/skill:" if skill.name in reserved else "/"
+                shown = prefix + skill.name
                 entries.append(
-                    CommandEntry(
-                        name=f"/skill:{skill.name}",
-                        description=skill.description,
-                        kind="skill",
-                    )
+                    CommandEntry(name=shown, description=skill.description, kind="skill")
                 )
         return entries
 
@@ -1028,23 +1039,36 @@ class WebApp:
             return "关闭页面即可结束会话"
         return self._settings_output()
 
+    def _command_names(self) -> set[str]:
+        """内置斜杠名加上扩展命令名. 技能不占用这些名字."""
+        names = {entry.name[1:] for entry in BUILTIN_COMMANDS} | {"plan", "cmd"}
+        registry = self.runtime.extensions
+        if registry is not None:
+            names.update(registry.commands())
+        return names
+
     def _expand_skill(self, text: str) -> str | None:
-        """展开 /skill:<名字> 与 skill:<名字>. 不是技能调用时返回 None."""
-        if text.startswith("/skill:"):
-            name = text[len("/skill:") :].strip()
-        elif text.startswith("skill:"):
-            name = text[len("skill:") :].strip()
-        else:
+        """只扫描用户原文。按首次出现顺序添加技能正文, 保留完整请求。"""
+        if "/" not in text and not text.startswith("skill:"):
             return None
-        if not name:
-            raise WebRequestError(400, "用法: /skill:<名字>")
         catalog = self.runtime.skills
-        skill = None if catalog is None else catalog.by_name.get(name)
-        if skill is None:
-            available = "" if catalog is None else ", ".join(sorted(catalog.by_name))
-            hint = f"; 可用 {available}" if available else ""
-            raise WebRequestError(404, f"未知技能: {name}{hint}")
-        return skill.body
+        reserved = self._command_names()
+        bodies: dict[str, str] = {}
+        for match in _SKILL_REFERENCE.finditer(text):
+            name = match["name"]
+            explicit = match["explicit"] or match["legacy"]
+            if not explicit and (not name or name in reserved):
+                continue
+            if not name:
+                raise WebRequestError(400, "用法: /skill:<名字>")
+            skill = catalog.by_name.get(name) if catalog else None
+            if skill is not None:
+                bodies[name] = skill.body
+            elif explicit:
+                available = ", ".join(sorted(catalog.by_name)) if catalog else ""
+                hint = f"; 可用 {available}" if available else ""
+                raise WebRequestError(404, f"未知技能: {name}{hint}")
+        return "\n\n".join([*bodies.values(), text]) if bodies else None
 
     # ---- 一轮对话 ----
 
@@ -1063,13 +1087,11 @@ class WebApp:
             if not isinstance(self.runtime, GeneralAgent) or not self.runtime.can_plan:
                 raise WebRequestError(403, "当前会话未启用计划编辑")
         if images:
-            if message in (
-                "/help",
-                "/commands",
-                "/quit",
-                "/settings",
-                "/cmd",
-            ) or message.startswith(("/settings ", *_COMMAND_PREFIXES)):
+            if (
+                message in ("/help", "/commands", "/quit", "/settings", "/cmd")
+                or message.startswith(("/settings ", "/cmd ", "/skill:", "skill:"))
+                or self._expand_skill(message) is not None
+            ):
                 raise WebRequestError(400, "图片只能随普通消息发送, 斜杠命令不带图")
             if _model_image_input(self.provider, self.model) is False:
                 raise WebRequestError(
@@ -1177,7 +1199,7 @@ class WebApp:
             raise WebRequestError(409, "请等当前轮次结束再规划")
         if not self._running:
             raise WebRequestError(409, "当前没有运行中的轮次")
-        await self.runtime.steer(text)
+        await self.runtime.steer(self._expand_skill(text) or text)
 
     def abort(self) -> dict[str, JsonValue]:
         self._submit(self._abort())
