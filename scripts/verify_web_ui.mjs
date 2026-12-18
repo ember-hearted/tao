@@ -1295,8 +1295,11 @@ async function checkInlineAgents(cdp, checks) {
     const agents = ["lead/review", "lead/review-2"].map(name => ({ name, status: "idle" }));
     const tick = () => new Promise(resolve => requestAnimationFrame(resolve));
     const select = name => {
-      agentPicker.click();
-      [...byId("agent-picker-options").children].find(el => el.dataset.value === name).click();
+      activityButton.click();
+      byId("activity-tab-subagents").click();
+      const rows = [...activityPanes.subagents.querySelectorAll(".panel-row")];
+      const row = rows.find(el => el.querySelector(".panel-row__title").textContent === name);
+      row.querySelector(".child-view").click();
     };
     let resolveLate;
     window.fetch = (path, options) => {
@@ -1315,12 +1318,12 @@ async function checkInlineAgents(cdp, checks) {
       threadScroll.scrollTop = 190;
       syncScrollButton();
       activityData = normalizeActivity({subagents: agents});
-      syncAgentPicker();
       select(agents[0].name);
       select(agents[1].name);
       resolveLate(Response.json({messages:[{role:"user", text:"过期任务"}]}));
       await tick(); await tick();
-      const child = !childDialog.open && !agentChat.hidden && chatEl.hidden && composerEl.hidden &&
+      const child = !byId("agent-picker") && byId("agent-name").textContent === agents[1].name &&
+        document.activeElement === backToLead && !childDialog.open && !agentChat.hidden && chatEl.hidden && composerEl.hidden &&
         agentChat.querySelector("strong")?.textContent === "分支回复" && !agentChat.innerText.includes("过期任务") &&
         byId("message-nav").textContent === "子任务";
       appendCommandOutput("主代理新结果");
@@ -1329,18 +1332,17 @@ async function checkInlineAgents(cdp, checks) {
         chatEl.textContent.includes("主代理新结果") && !chatEl.textContent.includes("子任务") &&
         inputEl.value === "主会话草稿" && currentPath === initialPath && threadScroll.scrollTop === 190;
       select(agents[1].name);
-      agentPicker.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
+      backToLead.dispatchEvent(new KeyboardEvent("keydown", {key: "Escape", bubbles: true}));
       return {child, lead, escaped: !agentView && !chatEl.hidden};
     } finally {
       window.fetch = fetchReal;
       if (agentView) switchAgent("lead");
       inputEl.value = "";
       activityData = savedActivity;
-      syncAgentPicker();
       resetChat();
     }
   })()`);
-  pushCheck(checks, "子代理在对话区只读展示，忽略旧分支的迟到响应", result.child);
+  pushCheck(checks, "从概览切换只读子会话，顶栏无重复入口，忽略旧分支的迟到响应", result.child);
   pushCheck(checks, "返回主会话保留阅读位置、草稿和期间收到的回复", result.lead);
   pushCheck(checks, "Esc 从子会话返回", result.escaped);
 }
@@ -1945,7 +1947,7 @@ async function checkActivity(cdp, checks) {
   );
   await waitUntil(
     cdp,
-    `parseFloat(getComputedStyle(threadScroll).paddingRight) >= 440`,
+    `parseFloat(getComputedStyle(threadScroll).paddingRight) >= 364`,
     2000,
     "会话概览预留右侧空间",
   );
@@ -1958,6 +1960,10 @@ async function checkActivity(cdp, checks) {
       const input = inputEl.getBoundingClientRect();
       const contentRight = input.right - inset;
       return {
+        panelWidth: activityPanel.offsetWidth,
+        labelsFit: [...activityPanel.querySelectorAll(".activity-tab__label")].every(
+          label => label.scrollWidth <= label.clientWidth
+        ),
         padRight: parseFloat(scrollStyle.paddingRight),
         contentRight,
         panelLeft: panel.left,
@@ -1968,7 +1974,7 @@ async function checkActivity(cdp, checks) {
   pushCheck(
     checks,
     "会话概览展开时缩小对话区，不遮挡会话内容",
-    reserved.padRight >= 440 && reserved.gap >= 8,
+    reserved.panelWidth === 336 && reserved.labelsFit && reserved.padRight === 364 && reserved.gap >= 8,
     JSON.stringify(reserved),
   );
   const opened = await evaluate(

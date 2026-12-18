@@ -323,9 +323,6 @@
             <button type="button" id="back-to-lead" hidden aria-label="返回主会话" data-tip="返回主会话 (Esc)">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>主会话
             </button>
-            <button class="picker agent-picker" id="agent-picker" type="button" role="combobox" aria-expanded="false" aria-label="切换代理会话" hidden>
-              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-users" /></svg>
-            </button>
           </div>
           <div class="stage__head-right">
             <button
@@ -464,6 +461,7 @@
           </div>
         </footer>
         <footer id="agent-readonly" hidden>
+          <span id="agent-name"></span>
           <span id="agent-progress" role="status"></span>
           <span>只读 · 返回主会话后可发送消息</span>
         </footer>

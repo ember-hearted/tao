@@ -567,7 +567,6 @@ async function runQuickAction(id, enabled) {
 
 const agentChat = byId("agent-chat");
 const backToLead = byId("back-to-lead");
-const agentPicker = byId("agent-picker");
 let agentView = null;
 let leadPosition = null;
 let archivePreview = 0;
@@ -604,23 +603,6 @@ async function previewArchive(name, url) {
   }
 }
 
-function syncAgentPicker() {
-  const agents = activityData?.subagents || [];
-  agentPicker.hidden = !agents.length && !agentView;
-  if (agentPicker.hidden || agentPicker.ariaExpanded === "true") return;
-  const options = [{ value: "lead", label: "主会话" }];
-  for (const { name, status } of agents) {
-    options.push({ value: name, label: name + " · " + (ACTIVITY_STATUS[status]?.[0] || status) });
-  }
-  if (agentView && !agents.some(item => item.name === agentView.name)) {
-    options.push({ value: agentView.name, label: agentView.name });
-  }
-  fillAgents(options, agentView?.name || "lead");
-  agentPicker.querySelector("span").textContent = agentView
-    ? agentView.name.replace(/^lead\//, "")
-    : "子代理 " + agents.length;
-}
-
 function switchAgent(name) {
   closeActivity();
   closeModelMenu();
@@ -641,11 +623,11 @@ function switchAgent(name) {
   chatEl.hidden = composerEl.hidden = child;
   agentChat.hidden = backToLead.hidden = byId("agent-readonly").hidden = !child;
   agentChat.replaceChildren();
-  syncAgentPicker();
   if (child) {
     agentChat.textContent = "正在读取…";
     byId("agent-progress").textContent = "子代理";
-    agentPicker.focus({ preventScroll: true });
+    byId("agent-name").textContent = name;
+    backToLead.focus({ preventScroll: true });
     refreshChild(agentView);
   } else {
     autoGrow();
@@ -691,7 +673,6 @@ async function refreshChild(view) {
 }
 
 backToLead.addEventListener("click", () => switchAgent("lead"));
-agentPicker.addEventListener("change", () => switchAgent(agentPicker.value));
 byId("child-close").addEventListener("click", () => childDialog.close());
 
 function setBusy(value) {
@@ -1297,7 +1278,6 @@ function resetChat() {
 function showSession(path) {
   if (agentView) switchAgent("lead");
   activityData = null;
-  syncAgentPicker();
   closeActivity();
   closeModelMenu();
   scheduleActivityRefresh(0);
@@ -3332,7 +3312,7 @@ function createPicker(button) {
     const rect = button.getBoundingClientRect();
     const below = window.innerHeight - rect.bottom;
     const above = below < 240 && rect.top > below;
-    const width = panel ? rect.width : Math.min(window.innerWidth - 20, button === agentPicker ? 260 : 180);
+    const width = panel ? rect.width : Math.min(window.innerWidth - 20, 180);
     Object.assign(list.style, {
       width: width + "px",
       left: Math.min(rect.left, window.innerWidth - width - 10) + "px",
@@ -3408,7 +3388,6 @@ function createPicker(button) {
   };
 }
 
-const fillAgents = createPicker(agentPicker);
 const approvalPicker = byId("approval");
 const defaultApproval = byId("default-approval");
 const fillApproval = createPicker(approvalPicker);
@@ -5187,7 +5166,6 @@ async function refreshActivity() {
     renderInteraction(raw.pending_interaction, raw.session_id, raw.workspace?.path);
     activityData = normalizeActivity(raw);
     renderPlanDock(activityData.plan);
-    syncAgentPicker();
     if (agentView && !agentView.timer) {
       const status = activityData.subagents.find(item => item.name === agentView.name)?.status;
       if (status === "running" || status !== agentView.status) refreshChild(agentView);

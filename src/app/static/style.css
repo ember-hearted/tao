@@ -61,6 +61,8 @@
   --r-pill: 999px;
   --side-w: 284px;
   --top-h: 58px;
+  --activity-width: 336px;
+  --activity-right: 16px;
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
 
   --font-ui:
@@ -2243,7 +2245,6 @@ svg {
   background: var(--row-hover);
 }
 
-.agent-picker,
 #back-to-lead,
 .approval-picker,
 .agent-link {
@@ -2256,7 +2257,6 @@ svg {
   white-space: nowrap;
 }
 
-.agent-picker,
 #back-to-lead {
   height: 30px;
   padding: 0 8px;
@@ -2264,16 +2264,10 @@ svg {
   background: var(--card-bg);
 }
 
-.agent-picker {
-  max-width: 240px;
-  flex: none;
-}
-
 #back-to-lead .icon {
   transform: rotate(90deg);
 }
 
-#agent-picker .icon,
 #back-to-lead .icon,
 #approval .icon {
   width: 15px;
@@ -2281,12 +2275,10 @@ svg {
   flex: none;
 }
 
-#agent-picker-options,
 #approval-options {
   z-index: 40;
 }
 
-#agent-picker:hover,
 #back-to-lead:hover,
 #approval:hover:not(:disabled),
 .agent-link:hover {
@@ -2326,13 +2318,6 @@ svg {
   display: none;
 }
 
-.is-child .agent-picker {
-  flex: 0 1 auto;
-  color: var(--ink);
-  background: var(--accent-soft);
-  border-color: transparent;
-}
-
 #agent-readonly {
   display: flex;
   flex-wrap: wrap;
@@ -2344,23 +2329,12 @@ svg {
   color: var(--muted);
 }
 
-#agent-progress {
-  color: var(--accent-text);
+#agent-name {
+  overflow-wrap: anywhere;
 }
 
-@media (max-width: 640px) {
-  .stage:has(#agent-picker:not([hidden])) #status {
-    display: none;
-  }
-
-  .stage:not(.is-child) #agent-picker {
-    gap: 3px;
-    padding: 0 5px;
-  }
-
-  .stage:not(.is-child) #agent-picker .icon:first-child {
-    display: none;
-  }
+#agent-progress {
+  color: var(--accent-text);
 }
 
 .settings.child-dialog {
@@ -3535,11 +3509,11 @@ svg {
 .activity {
   position: fixed;
   top: calc(var(--top-h) + 10px);
-  right: 16px;
+  right: var(--activity-right);
   bottom: auto;
   left: auto;
   z-index: 38;
-  width: min(420px, calc(100vw - 24px));
+  width: min(var(--activity-width), calc(100vw - 24px));
   max-height: min(76dvh, 640px);
   margin: 0;
   padding: 0;
@@ -3651,7 +3625,7 @@ svg {
 
 .activity__tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: 1fr 1.15fr 1fr;
   gap: 3px;
   margin: 0 14px;
   padding: 3px;
@@ -3666,8 +3640,8 @@ svg {
   min-height: 38px;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  padding: 0 6px;
+  gap: 3px;
+  padding: 0 2px;
   border: 1px solid transparent;
   border-radius: 9px;
   color: var(--muted);
