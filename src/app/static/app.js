@@ -123,6 +123,7 @@ let archiveRequest = 0;
 let collapsed = readCollapsed();
 let commandsPromise = null;
 let menuVisible = false;
+let menuTarget = null;
 let menuIndex = 0;
 let menuEntries = [];
 let source = null;
@@ -1278,6 +1279,7 @@ function resetChat() {
 function showSession(path) {
   if (agentView) switchAgent("lead");
   activityData = null;
+  hideMenu();
   closeActivity();
   closeModelMenu();
   scheduleActivityRefresh(0);
@@ -2782,11 +2784,6 @@ async function loadCommands() {
   return commandsPromise;
 }
 
-function typedName(entry) {
-  if (entry.kind === "extension") return "/cmd " + entry.name;
-  return entry.name;
-}
-
 function kindLabel(kind) {
   if (kind === "skill") return "技能";
   if (kind === "extension") return "扩展";
@@ -2807,7 +2804,7 @@ function renderMenu(entries) {
 
     const name = document.createElement("span");
     name.className = "slash-name";
-    name.textContent = typedName(entry);
+    name.textContent = slashTypedName(entry);
 
     const kind = document.createElement("span");
     kind.className = "slash-kind";
@@ -2818,6 +2815,7 @@ function renderMenu(entries) {
     description.textContent = entry.description || "";
 
     row.append(name, kind, description);
+    row.addEventListener("mousedown", event => event.preventDefault());
     row.addEventListener("click", () => applyEntry(entry));
     menuEl.append(row);
   });
@@ -2829,27 +2827,23 @@ function renderMenu(entries) {
   inputEl.setAttribute("aria-activedescendant", "slash-option-0");
 }
 
-async function updateMenu() {
-  const value = inputEl.value;
-  if (!value.startsWith("/") || value.includes("\n")) {
-    hideMenu();
-    return;
-  }
-  const token = value.trimStart();
-  const entries = await loadCommands();
-  if (inputEl.value.trimStart() !== token) return;
-  const matches = entries.filter((entry) => typedName(entry).startsWith(token));
-  if (matches.length === 0) {
-    hideMenu();
-    return;
-  }
-  renderMenu(matches);
+function menuTargetCurrent() {
+  return menuTarget && menuTarget.value === inputEl.value &&
+    menuTarget.caret === inputEl.selectionStart && menuTarget.end === inputEl.selectionEnd;
 }
 
-async function showAllCommands() {
+async function updateMenu(manual = false) {
+  const { value, selectionStart: caret, selectionEnd: end } = inputEl;
+  const target = slashTarget(value, caret, end, manual);
+  hideMenu();
+  if (!target) return;
+  menuTarget = { ...target, value, caret };
+  const pending = menuTarget;
   const entries = await loadCommands();
-  if (entries.length === 0) return;
-  renderMenu(entries);
+  if (pending !== menuTarget || !menuTargetCurrent()) return;
+  const matches = slashMatches(entries, target.token, target.inline);
+  if (matches.length) renderMenu(matches);
+  else hideMenu();
 }
 
 function moveMenu(delta) {
@@ -2865,6 +2859,7 @@ function moveMenu(delta) {
 }
 
 function hideMenu() {
+  menuTarget = null;
   menuVisible = false;
   menuIndex = 0;
   menuEntries = [];
@@ -2876,12 +2871,16 @@ function hideMenu() {
 }
 
 function applyEntry(entry) {
-  const command = typedName(entry);
-  inputEl.value = entry.kind === "extension" || command === "/plan" ? command + " " : command;
+  if (!menuTargetCurrent()) return hideMenu();
+  const { start, end, value } = menuTarget;
+  let insert = slashInsert(entry);
+  if (start && !/\s/.test(value[start - 1])) insert = " " + insert;
+  // 已有分隔空格时复用它，光标落在空格之后。
+  const reuse = insert.endsWith(" ") && value[end] === " ";
+  inputEl.setRangeText(insert, start, reuse ? end + 1 : end, "end");
   autoGrow();
   hideMenu();
   inputEl.focus();
-  inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
 }
 
 async function sendCurrent() {
@@ -5351,7 +5350,11 @@ inputEl.addEventListener("input", () => {
   autoGrow();
   updateMenu();
 });
+inputEl.addEventListener("selectionchange", () => {
+  if (menuTarget && !menuTargetCurrent()) hideMenu();
+});
 inputEl.addEventListener("keydown", (event) => {
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key === "Escape") {
     hideMenu();
     return;
@@ -5361,7 +5364,7 @@ inputEl.addEventListener("keydown", (event) => {
     moveMenu(event.key === "ArrowDown" ? 1 : -1);
     return;
   }
-  if (menuVisible && event.key === "Enter" && !event.shiftKey) {
+  if (menuVisible && (event.key === "Enter" || event.key === "Tab") && !event.shiftKey) {
     event.preventDefault();
     const entry = menuEntries[menuIndex];
     if (entry) applyEntry(entry);
@@ -5384,7 +5387,7 @@ slashButton.addEventListener("click", async () => {
   if (menuVisible) {
     hideMenu();
   } else {
-    await showAllCommands();
+    await updateMenu(true);
   }
   inputEl.focus();
 });

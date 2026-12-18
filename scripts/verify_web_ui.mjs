@@ -53,6 +53,63 @@ async function checkRenderer(cdp, checks) {
   }
 }
 
+async function checkSlashMenu(cdp, checks) {
+  const result = await evaluate(cdp, `(async () => {
+    const saved = commandsPromise;
+    const draft = inputEl.value;
+    const tick = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const type = async (before, after = "") => {
+      inputEl.value = before + after;
+      inputEl.setSelectionRange(before.length, before.length);
+      inputEl.dispatchEvent(new Event("input"));
+      await tick();
+    };
+    const key = (key, isComposing = false) => inputEl.dispatchEvent(
+      new KeyboardEvent("keydown", {key, isComposing, bubbles: true, cancelable: true})
+    );
+    try {
+      commandsPromise = Promise.resolve([
+        {kind: "builtin", name: "/help"}, {kind: "skill", name: "/demo"}
+      ]);
+      inputEl.focus();
+      await type("首行\\n请用/de", "检查");
+      const opened = menuVisible && menuEntries.length === 1;
+      key("Enter", true);
+      const composing = menuVisible && inputEl.value.endsWith("/de检查");
+      key("Enter");
+      const middle = inputEl.value === "首行\\n请用 /demo 检查" &&
+        inputEl.selectionStart === inputEl.value.indexOf("检查") && !menuVisible;
+      await type("用 /skill:de", " 继续");
+      menuEl.querySelector(".slash-row").click();
+      const explicit = inputEl.value === "用 /demo 继续";
+      await type("先", "后");
+      slashButton.click();
+      await tick();
+      key("Tab");
+      const button = inputEl.value === "先 /demo 后";
+      await type("/skill:demo 我在输入文字");
+      const closed = !menuVisible;
+      let resolve;
+      commandsPromise = new Promise(done => { resolve = done; });
+      await type("用 /");
+      key("Escape");
+      resolve([{kind: "skill", name: "/demo"}]);
+      await tick();
+      return {opened, composing, middle, explicit, button, closed, cancelled: !menuVisible};
+    } finally {
+      commandsPromise = saved;
+      inputEl.value = draft;
+      hideMenu();
+      autoGrow();
+    }
+  })()`);
+  pushCheck(checks, "句中技能补全保留前后文与光标，不干扰输入法",
+    result.opened && result.composing && result.middle, JSON.stringify(result));
+  pushCheck(checks, "兼容 /skill: 前缀和按钮插入，后续文字关闭菜单",
+    result.explicit && result.button && result.closed, JSON.stringify(result));
+  pushCheck(checks, "取消后迟到的技能列表不重开菜单", result.cancelled);
+}
+
 async function checkStats(cdp, checks) {
   const result = await evaluate(cdp, `(() => {
     const original = sessionStats;
@@ -2386,18 +2443,17 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
         ],
         updated_at: new Date(now).toISOString(),
       };
+      // 定时刷新的概览和关闭接口共用同一份模拟任务，避免真实空会话覆盖时间线。
+      let overview = fakeOverview;
       window.fetch = (path, options) => {
+        if (path === "/api/overview") return Promise.resolve(Response.json(overview));
         if (path === "/api/tasks/close") {
           closeCalls.push(JSON.parse(options.body));
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                ...fakeOverview, tasks: [], closed: ["task-1", "task-2"],
-                task_history: [{op:"delete", id:"task-1", subject:"任务一", at:new Date(now).toISOString(), revision:3}],
-              }),
-              { status: 200, headers: { "Content-Type": "application/json" } },
-            ),
-          );
+          overview = {
+            ...fakeOverview, tasks: [],
+            task_history: [{op:"delete", id:"task-1", subject:"任务一", at:new Date(now).toISOString(), revision:3}],
+          };
+          return Promise.resolve(Response.json({...overview, closed: ["task-1", "task-2"]}));
         }
         return originalFetch(path, options);
       };
@@ -2539,7 +2595,15 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
         inputEl.value = "支持离线登录";
         pane.querySelector(".plan-action").click();
         after.create = inputEl.value;
-        applyEntry({name: "/plan", kind: "builtin"});
+        const savedCommands = commandsPromise;
+        try {
+          commandsPromise = Promise.resolve([{name: "/plan", kind: "builtin"}]);
+          inputEl.value = "/pl";
+          await updateMenu();
+          menuEl.querySelector(".slash-row").click();
+        } finally {
+          commandsPromise = savedCommands;
+        }
         after.command = inputEl.value;
         inputEl.value += "保留草稿";
         const prevBusy = busy;
@@ -2762,6 +2826,7 @@ async function main() {
     });
     await checkChrome(cdp, checks);
     await checkStats(cdp, checks);
+    await checkSlashMenu(cdp, checks);
     await checkNoNativeTitles(cdp, checks);
     await checkModeRail(cdp, checks);
     await checkModelsConfig(cdp, checks);
