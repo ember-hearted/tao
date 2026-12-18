@@ -130,7 +130,7 @@ export async function waitUntil(cdp, expression, timeoutMs, label) {
 }
 
 /** 起一个 headless 浏览器, 打开 url, 等到 readyExpression 为真. 用完调 dispose(). */
-export async function launchPage({ url, edgePath, readyExpression, readyTimeoutMs = 10000 }) {
+export async function launchPage({ url, edgePath, readyExpression, readyTimeoutMs = 10000, extraArgs = [] }) {
   const browser = findBrowser(edgePath);
   if (!browser) throw new Error("找不到 Edge/Chrome; 用 --edge 指定");
   const dir = await mkdtemp(path.join(tmpdir(), "tao-browser-"));
@@ -139,10 +139,13 @@ export async function launchPage({ url, edgePath, readyExpression, readyTimeoutM
     [
       "--headless=new",
       "--disable-gpu",
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
       "--no-first-run",
       "--no-default-browser-check",
       "--remote-debugging-port=0",
       `--user-data-dir=${dir}`,
+      ...extraArgs,
       "about:blank",
     ],
     { stdio: "ignore", windowsHide: true },
