@@ -526,6 +526,15 @@ class LoopTest(unittest.TestCase):
         self.assertIn("preamble", first.sections or {})
         self.assertEqual([declaration.name for declaration in first.tools_added or []], ["echo"])
 
+    def test_first_thinking_delta_starts_decode_timing(self) -> None:
+        agent = self.make_agent(FauxStream([FauxStep(thinking="想", text="你好")]))
+        events = asyncio.run(collect(agent.run("在吗")))
+        message = next(e.message for e in events if isinstance(e, MessageEnd))
+        assert isinstance(message, AssistantMessage)
+        self.assertEqual(message.first_token_ms, 1)
+        self.assertEqual(message.duration_ms, 4)
+        self.assertEqual(AssistantMessage.from_dict(message.to_dict()), message)
+
     def test_tool_batch_order_and_all_nine_events(self) -> None:
         call = tool_call("c1", text="hi")
         stream = FauxStream(

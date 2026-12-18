@@ -69,8 +69,8 @@ async def _windows_tree(
             startup.dwFlags = constants.STARTF_USESTDHANDLES
             startup.hStdInput = crt.get_osfhandle(null.fileno())
             startup.hStdOutput = startup.hStdError = crt.get_osfhandle(log.fileno())
-            os.set_handle_inheritable(int(startup.hStdInput), True)
-            os.set_handle_inheritable(int(startup.hStdOutput), True)
+            os.set_inheritable(null.fileno(), True)
+            os.set_inheritable(log.fileno(), True)
             process, thread, _, _ = processes.CreateProcess(
                 argv[0],
                 subprocess.list2cmdline(argv),

@@ -1600,6 +1600,16 @@ svg {
   border-top: 1px solid var(--line);
 }
 
+.msg--agent .tool-group__body > .text {
+  padding: 8px 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.msg--agent .thinking__steps .tool-group__body > .text {
+  padding-inline: 0;
+}
+
 .thinking__steps .tool__head {
   padding-inline: 0 2px;
 }
@@ -3887,6 +3897,160 @@ svg {
   white-space: nowrap;
 }
 
+.plan-dock {
+  display: flex;
+  align-items: center;
+  width: calc(100% - 2 * var(--composer-inset));
+  margin: 0 var(--composer-inset);
+  padding: 10px 0;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+
+.plan-dock strong {
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.plan-dock:hover {
+  color: var(--ink);
+}
+
+#plan-goal {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-next {
+  color: var(--ink);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.plan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.plan-action,
+.task-toggle {
+  padding: 5px 9px;
+  border-radius: 7px;
+  color: var(--text);
+  background: var(--surface-2);
+  font-size: 12px;
+}
+
+.plan-action:first-child,
+.task-toggle {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.plan-action:hover,
+.task-toggle:hover {
+  background: var(--accent-tint);
+}
+
+.task-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 3px 6px;
+}
+
+.task-toggle .icon {
+  width: 12px;
+  height: 12px;
+}
+
+.task-toggle[aria-expanded="false"] .icon {
+  transform: rotate(-90deg);
+}
+
+.task-priority[data-priority="0"],
+.task-priority[data-priority="1"] {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.task-note {
+  margin-top: 6px;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.task-card .is-blocked {
+  color: var(--error);
+}
+
+.task-stat[data-tone="error"] i {
+  background: var(--error);
+}
+
+.task-history {
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.task-history summary {
+  padding: 8px 4px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.task-history summary:hover {
+  color: var(--ink);
+}
+
+.task-history ol {
+  list-style: none;
+  margin: 4px 10px;
+  border-left: 1px solid var(--line-strong);
+  padding: 0;
+}
+
+.task-history li {
+  position: relative;
+  padding: 0 0 12px 15px;
+  overflow-wrap: anywhere;
+}
+
+.task-history li::before {
+  content: "";
+  position: absolute;
+  top: 5px;
+  left: -4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.task-history small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  margin-bottom: 2px;
+}
+
+.task-history p {
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+
 .task-tree-bar {
   display: flex;
   flex-direction: column;
@@ -3998,11 +4162,6 @@ svg {
 
 .task-stat[data-tone="live"] i {
   background: var(--accent);
-}
-
-.task-tree-bar__branches {
-  margin-left: auto;
-  color: var(--faint);
 }
 
 .task-tree,
@@ -4165,20 +4324,15 @@ svg {
 
 .task-chip {
   display: inline-flex;
-  height: 19px;
+  min-height: 19px;
+  max-width: 100%;
   align-items: center;
   padding: 0 6px;
   border: 1px solid var(--line);
   border-radius: 5px;
   color: var(--muted);
-  font: 9.5px/1 var(--font-mono);
-  white-space: nowrap;
-}
-
-.task-chip--fork {
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  font: 10px/1.4 var(--font-mono);
+  overflow-wrap: anywhere;
 }
 
 .task-node--root > .task-card {
@@ -4225,6 +4379,17 @@ svg {
   margin: 2px 0 0 7px;
   padding: 0 0 0 22px;
   list-style: none;
+}
+
+.task-children .task-children .task-children .task-children {
+  margin-left: 0;
+  padding-left: 0;
+}
+
+.task-children .task-children .task-children .task-children::before,
+.task-children .task-children .task-children .task-children > .task-node::before,
+.task-children .task-children .task-children .task-children > .task-node::after {
+  display: none;
 }
 
 .task-node--branch > .task-children::before {
@@ -4863,4 +5028,118 @@ svg {
   to {
     opacity: 1;
   }
+}
+
+#workspace-switch {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink);
+}
+
+#workspace-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+#workspace-switch .icon:first-child {
+  color: var(--accent-text);
+}
+
+#workspace-list {
+  max-height: 44dvh;
+  overflow: auto;
+  margin-bottom: 16px;
+}
+
+#workspace-list > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+#workspace-list a,
+#workspace-list button {
+  padding: 8px;
+  border-radius: 6px;
+  font-size: 12px;
+  text-decoration: none;
+  color: var(--muted);
+}
+
+#workspace-list > div > :first-child {
+  flex: 1;
+  text-align: left;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  color: var(--ink);
+}
+
+#workspace-list small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+}
+
+#workspace-list [aria-current] strong {
+  color: var(--accent-text);
+}
+
+#workspace-switch:hover,
+#workspace-list a:hover,
+#workspace-list button:hover,
+#session-stats button:hover {
+  background: var(--row-hover);
+  color: var(--ink);
+}
+
+#workspace-add input {
+  min-width: 0;
+  width: 100%;
+}
+
+#session-stats:not([hidden]) {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin: 6px auto -6px;
+  width: min(var(--chat-w, 760px), 100%);
+}
+
+#session-stats button {
+  padding: 3px 7px;
+  border-radius: var(--r-pill);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+#stats-details {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 10px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+#stats-details dd {
+  margin: 0;
+  text-align: right;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
 }

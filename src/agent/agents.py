@@ -484,14 +484,19 @@ class SubagentManager:
             raise AgentRegistryError(f"子会话不存在: {descriptor.name}")
         return SessionStore(path, cwd=descriptor.cwd, backend=parent.backend)
 
-    def dispatch(self, name: str, task: str) -> Dispatch:
+    def dispatch(self, name: str, task: str = "", task_id: str | None = None) -> Dispatch:
         """无 await 的入队操作。一个名字只有一个消费任务。"""
         board = self._board
         if not self.management or board is None or not board.enabled:
             raise AgentRegistryError("未开启超管模式")
+        planned = board.ready(task_id) if task_id is not None else None
+        if planned is not None:
+            if task:
+                raise AgentRegistryError("派发已有计划项不能同时指定临时任务")
+            task = planned.instructions
         if not task.strip() or not _NAME_PATTERN.fullmatch(name) or name == LEAD_NAME:
             raise AgentRegistryError("需要稳定的子代理短名和非空任务")
-        if board.active_count >= board.max_tasks:
+        if planned is None and board.active_count >= board.max_tasks:
             raise AgentRegistryError("任务板已满, 请先整理已完成任务")
         parent = self._require_parent()
         target = f"{self._parent}/{name}"
@@ -529,7 +534,8 @@ class SubagentManager:
             raise AgentRegistryError(f"并发已达上限 {MAX_ACTIVE}, 请等待结果后重试")
         if handle is None:
             handle = self._new_worker(parent, name, source)
-        item = board.add(subject=_limit_description(task), description=task)
+        item = planned or board.add(subject=_limit_description(task), description=task)
+        board.queued[item.id] = handle.descriptor.name
         if handle.run_status == "running":
             handle.queue.append(item)
         else:
@@ -904,6 +910,7 @@ class SubagentManager:
                 item = handle.assignment
                 board = self._board
                 if item is not None and board is not None:
+                    board.queued.pop(item.id, None)
                     item = board.claim(
                         task_id=item.id,
                         owner=handle.descriptor.name,
@@ -923,21 +930,30 @@ class SubagentManager:
                 if item is None or board is None:
                     self._settle(parent_runtime, parent_session, handle, status, error_text)
                     return
-                finish = board.complete if status == "completed" else board.release
-                finish(
-                    task_id=item.id, owner=handle.descriptor.name, expected_revision=item.revision
-                )
+                if status == "completed":
+                    item = board.complete(
+                        task_id=item.id,
+                        owner=handle.descriptor.name,
+                        expected_revision=item.revision,
+                        result=_summary(handle.runtime, status, error_text),
+                    )
+                else:
+                    board.release(
+                        task_id=item.id,
+                        owner=handle.descriptor.name,
+                        expected_revision=item.revision,
+                    )
                 self._report(parent_runtime, handle, item, status, error_text)
                 if status == "aborted":
                     while handle.queue:
-                        self._report(
-                            parent_runtime, handle, handle.queue.popleft(), "aborted", None
-                        )
+                        cancelled = handle.queue.popleft()
+                        board.queued.pop(cancelled.id, None)
+                        self._report(parent_runtime, handle, cancelled, "aborted", None)
                 if not handle.queue:
                     handle.settle(status)
                     break
                 handle.assignment = handle.queue.popleft()
-                task = handle.assignment.description
+                task = handle.assignment.instructions
                 handle.description = handle.assignment.subject
         except Exception as error:
             if handle.assignment is None:
@@ -946,6 +962,9 @@ class SubagentManager:
                 self._report(parent_runtime, handle, unfinished, "failed", str(error))
         finally:
             if handle.assignment is not None:
+                if self._board is not None:
+                    for unfinished in (handle.assignment, *handle.queue):
+                        self._board.queued.pop(unfinished.id, None)
                 handle.assignment = None
                 handle.queue.clear()
                 if not handle.notified:
@@ -962,7 +981,7 @@ class SubagentManager:
         status: SubagentStatus,
         error: str | None,
     ) -> None:
-        summary = _summary(handle.runtime, status, error)
+        summary = item.result or _summary(handle.runtime, status, error)
         notice = SubagentNotice(
             name=handle.descriptor.name,
             status=status,

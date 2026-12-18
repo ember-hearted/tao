@@ -535,6 +535,14 @@ class Runtime:
         """当前上下文消息. 每次读都从事件流重新投影, 没有第二份消息列表."""
         return _project_messages(self._event_source(), self._projection_leaf())
 
+    def branch_messages(self) -> list[Message]:
+        """当前分支上的原始消息, 包含已被上下文压缩的记录。"""
+        if self._session is None:
+            return self.messages
+        return [
+            entry.message for entry in self._session.branch() if isinstance(entry, MessageEntry)
+        ]
+
     @property
     def prompt_text(self) -> str:
         """当前提示渲染出来的样子. 唯一来源是回放后的系统消息."""

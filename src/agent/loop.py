@@ -597,6 +597,8 @@ async def _stream_turn(
         stop_reason="pending",
         timestamp=config.now_ms(),
     )
+    started = partial.timestamp
+    first_token_ms = None
     yield MessageStart(message=partial)
     text = ""
     thinking = ""
@@ -620,10 +622,14 @@ async def _stream_turn(
             case ThinkingDelta():
                 thinking += chunk.text
                 partial = _partial_message(config, model, thinking, text, partial.usage)
+                if first_token_ms is None and chunk.text:
+                    first_token_ms = max(0, partial.timestamp - started)
                 yield MessageUpdate(message=partial, delta="", thinking_delta=chunk.text)
             case TextDelta():
                 text += chunk.text
                 partial = _partial_message(config, model, thinking, text, partial.usage)
+                if first_token_ms is None and chunk.text:
+                    first_token_ms = max(0, partial.timestamp - started)
                 yield MessageUpdate(message=partial, delta=chunk.text)
             case StreamDone():
                 content: list[AssistantContent] = []
@@ -632,13 +638,16 @@ async def _stream_turn(
                 if chunk.content:
                     content.append(TextContent(text=chunk.content))
                 content.extend(chunk.tool_calls)
+                completed = config.now_ms()
                 final = AssistantMessage(
                     content=content,
                     provider=config.provider,
                     model=model,
                     usage=chunk.usage,
                     stop_reason=chunk.stop_reason,
-                    timestamp=config.now_ms(),
+                    timestamp=completed,
+                    duration_ms=max(0, completed - started),
+                    first_token_ms=first_token_ms,
                 )
                 yield MessageEnd(message=final)
                 state.assistant = final
