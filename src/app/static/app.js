@@ -2628,7 +2628,9 @@ function renderStats(stats) {
   }
   const seconds = (ms) => ms == null ? "" : (ms / 1000).toFixed(2) + " 秒";
   const label = (left, right) => [detailedStats && left, right].filter(Boolean).join(" · ");
-  pill("performance", label(counts, speed), "会话性能", [
+  const performanceLabel = [label(counts, speed), contextLabel(stats, detailedStats)].filter(Boolean).join(" · ");
+  pill("performance", performanceLabel, "会话性能", [
+    ["最近输入（含缓存）", stats.context_tokens], ["上下文窗口", stats.context_window || null],
     ["用户轮次", stats.turns], ["模型调用", stats.steps],
     ["模型总耗时", seconds(stats.llm_ms || null)], ["工具累计耗时", seconds(stats.tool_ms || null)],
     ["平均首个输出耗时", seconds(stats.first_token_ms)], ["生成速度", speed],

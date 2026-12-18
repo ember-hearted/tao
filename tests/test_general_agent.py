@@ -341,7 +341,11 @@ def test_general_agent_enables_compaction_from_model_config(tmp_path: Path) -> N
         cwd=str(tmp_path),
         permissions=Permissions(mode="allow"),
     )
-    assert configured._context_window == 128000
+    assert configured.context_window == 128000
+    configured.set_model("faux", "faux-1")
+    assert configured.context_window is None
+    agent.set_model("deepseek", "deepseek-chat")
+    assert agent.context_window == 1000
 
 
 def test_external_profile_runs_through_print_without_workspace_tools(tmp_path: Path) -> None:

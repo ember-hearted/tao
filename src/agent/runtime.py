@@ -531,6 +531,10 @@ class Runtime:
         return self._agent.pending
 
     @property
+    def context_window(self) -> int | None:
+        return self._context_window
+
+    @property
     def messages(self) -> list[Message]:
         """当前上下文消息. 每次读都从事件流重新投影, 没有第二份消息列表."""
         return _project_messages(self._event_source(), self._projection_leaf())

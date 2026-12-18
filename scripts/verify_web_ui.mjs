@@ -58,7 +58,7 @@ async function checkStats(cdp, checks) {
     const original = sessionStats;
     const preference = detailedStats;
     const sample = {turns: 2, steps: 4, llm_ms: 2500, tool_ms: 1250, first_token_ms: 500,
-      tokens_per_second: 32, input: 20, cache_read: 70, cache_write: 10, output: 40, total: 140};
+      context_tokens: 50, context_window: 200, tokens_per_second: 32, input: 20, cache_read: 70, cache_write: 10, output: 40, total: 140};
     detailedStats = true;
     renderStats(sample);
     const bar = byId("session-stats");
@@ -112,12 +112,12 @@ async function checkStats(cdp, checks) {
     return {detail, time: opened.text, usage, compact, hidden, opened, toggled, escaped, outside};
   })()`);
   pushCheck(checks, "输入框下方显示轮次、速度、用量和缓存命中率",
-    ["2 轮 4 步", "32.0 tok/s", "140 tokens", "70.0%"].every(s => result.detail.includes(s)), result.detail);
+    ["2 轮 4 步", "上下文 50/200", "32.0 tok/s", "140 tokens", "70.0%"].every(s => result.detail.includes(s)), result.detail);
   pushCheck(checks, "两个统计按钮分别展示计时与 token 明细",
-    ["2.50 秒", "1.25 秒", "0.50 秒"].every(s => result.time.includes(s)) &&
+    ["最近输入（含缓存）", "上下文窗口", "2.50 秒", "1.25 秒", "0.50 秒"].every(s => result.time.includes(s)) &&
     ["缓存读取", "70", "缓存写入", "10"].every(s => result.usage.includes(s)), JSON.stringify(result));
-  pushCheck(checks, "简洁模式只保留速度与命中率，空会话隐藏统计",
-    result.hidden && result.compact.includes("32.0 tok/s") && result.compact.includes("70.0%") &&
+  pushCheck(checks, "简洁模式显示速度、上下文与命中率，空会话隐藏统计",
+    result.hidden && result.compact.includes("上下文 25.0%") && result.compact.includes("32.0 tok/s") && result.compact.includes("70.0%") &&
     !result.compact.includes("步") && !result.compact.includes("tokens"), result.compact);
   const opened = result.opened;
   pushCheck(checks, "性能与用量在触发器上方展开浮层，没有遮罩",

@@ -35,4 +35,13 @@ function createStatsPopover() {
   };
 }
 
-if (typeof module !== "undefined") module.exports = { createStatsPopover };
+function contextLabel({ context_tokens: used, context_window: limit }, detailed) {
+  if (!(used > 0)) return "";
+  const count = (n) => n < 1000 ? String(n) : Number((n / 1000).toFixed(1)) + "K";
+  if (!(limit > 0)) return "上下文 " + count(used);
+  const percent = (100 * used / limit).toFixed(1) + "%";
+  const size = detailed ? count(used) + "/" + count(limit) + " · " : "";
+  return "上下文 " + size + percent;
+}
+
+if (typeof module !== "undefined") module.exports = { createStatsPopover, contextLabel };

@@ -1,9 +1,4 @@
-"""工具结果裁剪插件。
-
-旧的成功工具结果占着上下文, 但模型已经不再需要全文。这个插件保留最近若干条
-工具结果原样, 更早的、超过字符预算的折成一行占位。错误结果永远不裁, 因为错误
-信息往往还要被引用。
-"""
+"""上下文接近窗口上限时, 只缩短发给模型的工具结果副本。"""
 
 from __future__ import annotations
 
@@ -13,43 +8,57 @@ from dataclasses import replace
 from ai.message import Message, TextContent, ToolResultMessage
 from ai.tool import AbortHandle
 
-# 钩子形状与循环的 transform_context 一致: 可以同步, 循环会统一收口.
+from ..compaction import estimate_tokens
+
 type PruneToolResultsHook = Callable[[list[Message], AbortHandle], list[Message]]
 
+PREVIEW_CHARS = 500
+ERROR_CHARS = 8000
 
-def prune_tool_results(*, keep_recent: int = 3, max_chars: int = 2000) -> PruneToolResultsHook:
-    """保留最近 keep_recent 条工具结果; 更早且超过 max_chars 的成功结果折成占位."""
+
+def prune_tool_results(
+    *,
+    context_window: int | Callable[[], int | None] | None = None,
+    keep_recent: int = 3,
+    max_chars: int = 2000,
+) -> PruneToolResultsHook:
+    """窗口用到 75% 后, 保留最近的成功结果、旧结果开头和长报错首尾。"""
 
     def hook(messages: list[Message], abort: AbortHandle) -> list[Message]:
         del abort
+        window = context_window() if callable(context_window) else context_window
+        if not window or window <= 0 or estimate_tokens(messages) < window * 0.75:
+            return messages
+
         seen = 0
-        outcome: list[Message] = []
-        for message in reversed(messages):
-            if isinstance(message, ToolResultMessage) and not message.is_error:
+        outcome = messages.copy()
+        for index in reversed(range(len(messages))):
+            message = messages[index]
+            if not isinstance(message, ToolResultMessage):
+                continue
+            if not message.is_error:
                 seen += 1
-                if seen > keep_recent:
-                    chars = _content_chars(message)
-                    if chars > max_chars:
-                        outcome.append(
-                            replace(
-                                message,
-                                content=[TextContent(text=f"[旧工具结果已裁剪: 原 {chars} 字符]")],
-                            )
-                        )
-                        continue
-            outcome.append(message)
-        outcome.reverse()
+                if seen <= keep_recent:
+                    continue
+            text = "".join(b.text for b in message.content if isinstance(b, TextContent))
+            chars = len(text)
+            if message.is_error:
+                if chars <= ERROR_CHARS:
+                    continue
+                marker = f"\n[长报错已裁剪: 原 {chars} 字符]\n"
+                half = (ERROR_CHARS - len(marker)) // 2
+                preview = text[:half] + marker + text[-half:]
+            elif chars > max_chars:
+                preview = (
+                    text[: min(PREVIEW_CHARS, max_chars)] + f"\n[旧工具结果已裁剪: 原 {chars} 字符]"
+                )
+            else:
+                continue
+            images = [b for b in message.content if not isinstance(b, TextContent)]
+            outcome[index] = replace(message, content=[TextContent(text=preview), *images])
         return outcome
 
     return hook
-
-
-def _content_chars(message: ToolResultMessage) -> int:
-    chars = 0
-    for block in message.content:
-        if isinstance(block, TextContent):
-            chars += len(block.text)
-    return chars
 
 
 __all__ = ("PruneToolResultsHook", "prune_tool_results")

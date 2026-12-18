@@ -660,7 +660,7 @@ class WebApp:
         workspace = Path(self.cwd).resolve()
         pending = self._interaction.pending
         return {
-            "stats": session_stats(self.runtime.branch_messages()),
+            "stats": session_stats(self.runtime.branch_messages(), self.runtime.context_window),
             "pending_interaction": pending.payload()
             if pending and not pending.answer.done()
             else None,

@@ -4,7 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { createStatsPopover } = require("../../src/app/static/stats-popover.js");
+const { createStatsPopover, contextLabel } = require("../../src/app/static/stats-popover.js");
 
 const root = path.join(__dirname, "..", "..", "src", "app", "static");
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
@@ -64,4 +64,12 @@ test("the page anchors the usage panel above the trigger and does not open a dia
   assert.match(css, /border-radius:\s*12px/);
   assert.doesNotMatch(css, /stats-popover::backdrop/);
   assert.doesNotMatch(css, /stats-backdrop/);
+});
+
+test("context shows the latest prompt against the window, even in compact mode", () => {
+  const stats = { context_tokens: 32000, context_window: 128000, total: 500000 };
+  assert.equal(contextLabel(stats, true), "上下文 32K/128K · 25.0%");
+  assert.equal(contextLabel(stats, false), "上下文 25.0%");
+  assert.equal(contextLabel({ context_tokens: 321 }, true), "上下文 321");
+  assert.equal(contextLabel({ context_window: 128000 }, false), "");
 });

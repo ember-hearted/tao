@@ -251,6 +251,7 @@ class GeneralAgent(Runtime):
             tools[name] = tool
 
         resolved_system = system if system.strip() else profile.system
+        self._auto_context_window = context_window is None
         resolved_context = context_window
         if resolved_context is None:
             resolved_context = _model_context_window(provider, model)
@@ -270,7 +271,9 @@ class GeneralAgent(Runtime):
             extensions=registry,
             skills=skills,
             context_window=resolved_context,
-            transform_context=prune_tool_results() if prune_tools else None,
+            transform_context=prune_tool_results(context_window=lambda: self.context_window)
+            if prune_tools
+            else None,
         )
         self._subagent_registry = subagent_registry
         self._team_board = board
@@ -397,6 +400,8 @@ class GeneralAgent(Runtime):
         ]
 
     def set_model(self, provider: str, model: str) -> None:
+        if self._auto_context_window:
+            self._context_window = _model_context_window(provider, model)
         super().set_model(provider, model)
         self._subagent_manager.set_model(provider, model)
 
