@@ -313,3 +313,30 @@ def test_planned_dispatch_reserves_before_child_starts(tmp_path: Path) -> None:
         await agent.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_limit_does_not_spawn_duplicate_tasks_on_continue(tmp_path: Path) -> None:
+    def limited(request: StreamRequest) -> Iterator[StreamChunk]:
+        raise RuntimeError("HTTP 429: TPM exceeded")
+
+    async def scenario() -> None:
+        agent = lead(tmp_path, FauxStream([]), limited)
+        agent.set_management(True)
+        manager = agent.subagent_manager
+        board = agent.team_board
+        board.plan(
+            [
+                {"id": "goal", "subject": "发布"},
+                {"id": "s5", "subject": "验收", "parent_id": "goal"},
+            ]
+        )
+        manager.dispatch("probe", task_id="s5")
+        await agent.wait_for_idle()
+        for name in ("review", "retry"):
+            with pytest.raises(AgentRegistryError):
+                manager.dispatch(name, task="验收")
+        assert [task.id for task in board.list()] == ["goal", "s5"]
+        assert [a.name for a in manager.list_agents() if a.parent] == ["lead/probe"]
+        await agent.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
