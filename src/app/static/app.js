@@ -4414,6 +4414,9 @@ const SCHEDULE_STATUS = {
 };
 
 const TASK_STATUS = {
+  rate_limit: ["限流中", "error", "paused"],
+  failed: ["待重试", "error", "failed"],
+  cancelled: ["已取消", "none", "paused"],
   blocked: ["阻塞", "error", "paused"],
   queued: ["排队中", "none", "pending"],
   pending: ["待开始", "none", "pending"],
@@ -4815,18 +4818,53 @@ function taskMarkdown(source) {
   return wrap;
 }
 
+function retryTime(task) {
+  return new Date(task.cooldown_until).toLocaleTimeString("zh-CN", { hour12: false });
+}
+
+function taskActions(task, session) {
+  const labels = { retry: "重试", cancel: "取消执行", remove: "移除任务" };
+  const actions = document.createElement("div");
+  actions.className = "task-actions";
+  for (const action of task.actions) {
+    if (!Object.hasOwn(labels, action)) continue;
+    const button = messageButton(labels[action], async () => {
+      for (const child of actions.children) child.disabled = true;
+      try {
+        await postJson("/api/tasks/action", {
+          session_id: session, id: task.id, expected_revision: task.revision, action,
+        });
+        hideTaskDetail();
+        showToast({ retry: "已提交重试", cancel: "已取消执行", remove: "任务已移除" }[action]);
+      } catch (error) {
+        showToast(error.message, true);
+      } finally {
+        for (const child of actions.children) child.disabled = false;
+        refreshActivity();
+      }
+    });
+    button.dataset.action = action;
+    actions.append(button);
+  }
+  return actions;
+}
+
 function showTaskDetail(task, anchor) {
   clearTimeout(detailTimer);
   if (anchor === detailAnchor) return;
   detailAnchor = anchor;
   const meta = document.createElement("small");
   meta.textContent = [
-    "#" + task.id, taskStatusMeta(task).label, task.owner || task.queued_for || "未领取",
+    "#" + task.id, taskStatusMeta(task).label, task.owner || task.queued_for || task.failure?.worker || "未领取",
+    task.attempts && "尝试 " + task.attempts + " 次",
     "P" + task.priority, "权重 " + task.weight, taskPercent(task.progress) + "%",
     task.revision && "修订 " + task.revision,
   ].filter(Boolean).join(" · ");
   taskDetail.replaceChildren(meta, taskMarkdown(task.subject));
+  if (task.actions?.length) taskDetail.append(taskActions(task, activityData.session_id));
   for (const [label, value] of [
+    ["限流", task.cooldown_until && retryTime(task) + " 后可重试"],
+    ["上次执行", task.failure?.reason],
     ["说明", task.description], ["验收", task.acceptance], ["阻塞", task.blocked_reason],
     ["结果", task.result], ["写域", task.write_scopes?.join("、")],
     ["依赖", task.dependencies.map(dep =>
@@ -4954,6 +4992,9 @@ function taskPlanBar(plan, data) {
   stat("排队", queued, "none");
   stat("可执行", count("pending"), "none");
   stat("阻塞", blocked, "error");
+  stat("限流", count("rate_limit"), "error");
+  stat("待重试", count("failed"), "error");
+  stat("取消", count("cancelled"), "none");
   bar.append(head, meter, stats);
   if (data.can_plan && !closeTree.disabled) {
     const actions = document.createElement("div");
@@ -4988,9 +5029,12 @@ function renderPlanDock(plan) {
   planDock.hidden = !plan?.roots.length;
   if (planDock.hidden) return;
   const goal = plan.roots.length === 1 ? plan.roots[0].subject : plan.roots.length + " 个目标";
-  const target = plan.next || plan.steps.find(step => step.status === "in_progress") || plan.roots[0];
+  const waiting = plan.steps.find(step => step.status === "rate_limit");
+  const target = waiting || plan.next || plan.steps.find(step => step.status === "failed") || plan.steps.find(step => step.status === "in_progress") || plan.roots[0];
   planDock.dataset.taskId = target.id;
-  const label = plan.roots.length === 1 && target === plan.roots[0]
+  const label = waiting ? "限流 · " + retryTime(waiting) + " 后重试 · " + target.subject
+    : target.status === "failed" ? "待重试 · " + target.subject
+    : plan.roots.length === 1 && target === plan.roots[0]
     ? goal : goal + (plan.next ? " · 下一步 " : " · ") + target.subject;
   const preview = document.createElement("span");
   preview.innerHTML = markdown.inline(label);
@@ -5017,12 +5061,15 @@ function renderTimeline(history) {
     const row = document.createElement("li");
     const meta = document.createElement("small");
     meta.textContent = [
-      activityDateTime(change.at), change.owner, "#" + change.id, "修订 " + change.revision,
+      activityDateTime(change.at), change.owner || change.failure?.worker,
+      change.attempts && "第 " + change.attempts + " 次", "#" + change.id, "修订 " + change.revision,
     ].filter(Boolean).join(" · ");
     const title = document.createElement("span");
-    title.innerHTML = markdown.inline((TASK_OPS[change.op] || "更新") + " · " + change.subject);
+    const failure = change.op === "release" && change.failure;
+    const op = failure ? { cancelled: "取消", rate_limit: "限流", failed: "失败" }[failure.kind] : TASK_OPS[change.op];
+    title.innerHTML = markdown.inline((op || "更新") + " · " + change.subject);
     row.append(meta, title);
-    const note = change.blocked_reason || change.result;
+    const note = failure?.reason || change.blocked_reason || change.result;
     if (note) row.append(taskMarkdown(note));
     list.append(row);
   }

@@ -2795,6 +2795,7 @@ async function checkTaskTooltip(cdp, checks) {
     const fetchReal = window.fetch;
     window.__tipFetch = fetchReal;
     window.__tipOverview = {
+      session_id: "action-session",
       workspace: { name: "tao", path: "E:/tmp/tao" },
       profile: "default",
       running: false,
@@ -2803,6 +2804,7 @@ async function checkTaskTooltip(cdp, checks) {
       tasks: [
         {
           id: "tip-1",
+          attempts: 2, actions: ["cancel"],
           subject: "悬停提示测试任务",
           description: "这是一段用来触发自绘提示的任务说明。",
           status: "in_progress",
@@ -2816,6 +2818,10 @@ async function checkTaskTooltip(cdp, checks) {
     };
     window.fetch = (path, options) => {
       if (path === "/api/overview") return Promise.resolve(Response.json(window.__tipOverview));
+      if (path === "/api/tasks/action") {
+        window.__taskAction = JSON.parse(options.body);
+        return Promise.resolve(Response.json(window.__tipOverview));
+      }
       return fetchReal(path, options);
     };
     const showTipTask = () => {
@@ -2870,7 +2876,18 @@ async function checkTaskTooltip(cdp, checks) {
   await sleep(240);
   const hidden = await run(`byId("task-detail").hidden`);
   pushCheck(checks, "移开鼠标后任务树提示收起", hidden === true, String(hidden));
+  const action = await run(`(() => {
+    activityPanes.tasks.querySelector(".task-card").click();
+    const tip = byId("task-detail");
+    const attempts = tip.textContent.includes("尝试 2 次");
+    tip.querySelector('[data-action="cancel"]')?.click();
+    return { ...window.__taskAction, attempts };
+  })()`);
+  pushCheck(checks, "单项取消绑定会话、任务和版本", action.attempts && action.id === "tip-1" &&
+    action.action === "cancel" && action.expected_revision === 2 && action.session_id === "action-session",
+    JSON.stringify(action));
   await run(`(() => {
+    delete window.__taskAction;
     window.fetch = window.__tipFetch;
     delete window.__tipFetch;
     delete window.__tipOverview;

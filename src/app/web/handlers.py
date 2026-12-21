@@ -36,6 +36,7 @@ from agent.session import (
     session_id_from_path,
 )
 from agent.skills import SkillCatalog
+from agent.team import TeamBoardError
 from agent.titles import session_title, title_from_entries
 from ai.message import (
     AssistantMessage,
@@ -670,10 +671,15 @@ class WebApp:
                     )
                     scheduled.append(payload)
             board = self.runtime.team_board
-            tasks.extend(
-                {**task.to_payload(), "queued_for": board.queued.get(task.id)}
-                for task in board.list()
-            )
+            for task in board.list():
+                row = task.to_payload()
+                row["queued_for"] = board.queued.get(task.id)
+                row["actions"] = list(self.runtime.task_actions(task))
+                if task.failure:
+                    until = board.cooldown_until(task.failure.provider, task.failure.model)
+                    if until > int(time.time() * 1000):
+                        row["cooldown_until"] = until
+                tasks.append(row)
             history.extend(board.history())
         workspace = Path(self.cwd).resolve()
         pending = self._interaction.pending
@@ -715,6 +721,32 @@ class WebApp:
             "messages": _history_messages(messages),
             "running": name in manager.running,
         }
+
+    def task_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return self._submit(self._task_action(payload))
+
+    async def _task_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        agent = self.runtime
+        if not isinstance(agent, GeneralAgent) or not agent.can_plan:
+            raise WebRequestError(403, "当前会话未启用计划编辑")
+        if not agent.session_id or payload.get("session_id") != agent.session_id:
+            raise WebRequestError(409, "会话已切换, 请刷新")
+        task_id = payload.get("id")
+        revision = payload.get("expected_revision")
+        action = payload.get("action")
+        if (
+            not isinstance(task_id, str)
+            or not isinstance(revision, int)
+            or isinstance(revision, bool)
+            or not isinstance(action, str)
+            or action not in ("remove", "retry", "cancel")
+        ):
+            raise WebRequestError(400, "需要任务 ID、修订号和操作")
+        try:
+            await agent.task_action(task_id, revision, action)
+        except (ValueError, AgentRegistryError, TeamBoardError) as error:
+            raise WebRequestError(409, str(error)) from error
+        return self._overview_payload()
 
     def close_tasks(self) -> dict[str, JsonValue]:
         """整棵任务树一起完成并关闭: 当前会话所有未 retire 任务都留墓碑."""
@@ -1138,9 +1170,36 @@ class WebApp:
             return {"ok": True, "output": self._builtin_output(message)}
         if message == "/cmd" or message.startswith("/cmd "):
             return {"ok": True, "output": self._submit(self._run_command(message))}
+        if message.rstrip("。! ") == "继续":
+            result = self._submit(self._resume_task())
+            if result:
+                return {"ok": True, "output": result}
         prompt = self._input_message(message)
         self._submit(self._start_turn(prompt if prompt.source_text else message, interactive))
         return {"ok": True}
+
+    async def _resume_task(self) -> str | None:
+        agent = self.runtime
+        if not isinstance(agent, GeneralAgent) or not agent.management or self._running:
+            return None
+        manager = agent.subagent_manager
+        remaining = manager.cooldown_until - int(time.time() * 1000)
+        if remaining > 0:
+            return f"模型限流中, 请在 {(remaining + 999) // 1000} 秒后继续。未派发新任务。"
+        if manager.running:
+            return "子代理仍在执行, 完成后将合并汇报。"
+        for task in sorted(agent.team_board.list(), key=lambda t: t.priority):
+            if (
+                task.failure
+                and task.failure.kind != "cancelled"
+                and "retry" in agent.task_actions(task)
+            ):
+                try:
+                    await agent.task_action(task.id, task.revision, "retry")
+                except (ValueError, AgentRegistryError, TeamBoardError) as error:
+                    raise WebRequestError(409, str(error)) from error
+                return f"已在原任务 #{task.id} 重试。"
+        return None
 
     async def _run_command(self, text: str) -> str:
         """跑一条扩展命令, 输出文本与 REPL 同源 (/cmd 分派)."""

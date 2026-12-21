@@ -42,3 +42,15 @@ test("old task snapshots default to equal weights and registration order", () =>
   assert.equal(plan.next.id, "B");
   assert.equal(buildTaskPlan([]).next, undefined);
 });
+
+test("attempts stay on one leaf and paused tasks are never suggested as ready", () => {
+  const plan = buildTaskPlan([
+    { id: "a", status: "pending", failure: { kind: "rate_limit" }, cooldown_until: 1000, attempts: 3 },
+    { id: "b", status: "pending", failure: { kind: "cancelled" } },
+    { id: "c", status: "pending", failure: { kind: "failed" } },
+    { id: "d", status: "completed" },
+  ]);
+  assert.equal(plan.progress, 0.25);
+  assert.equal(plan.next, undefined);
+  assert.deepEqual(plan.steps.map(s => s.status), ["rate_limit", "cancelled", "failed", "completed"]);
+});
