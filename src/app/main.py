@@ -1,5 +1,3 @@
-"""打印模式, 行式 REPL 与 Web 外壳的命令行入口. 只做参数解析与一次运行."""
-
 from __future__ import annotations
 
 import argparse
@@ -17,6 +15,7 @@ from ai.providers.config import ProviderError, load_providers
 from ai.sse import EventRelay
 
 from .agents import resolve_profile
+from .client import Client, ClientError
 from .print_mode import PrintOptions, run_print
 from .repl import THINKING_LEVELS, ReplOptions, run_repl
 from .settings import (
@@ -34,7 +33,8 @@ DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
 
 
 class _ShellArgs(argparse.Namespace):
-    """print, run 与 serve 子命令的解析结果. 字段由 argparse 按 add_argument 填充."""
+    url: str
+    workspace: str
 
     command: str
     prompt: str | None
@@ -104,7 +104,7 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         default=None,
         help=(
             "写与执行的审批方式: ask 询问后执行, allow 直接执行, read-only 只给只读工具. "
-            "print 与 serve 没有确认通道, ask 会拒绝调用"
+            "没有交互式确认通道时, ask 会拒绝调用"
         ),
     )
     parser.add_argument(
@@ -117,9 +117,15 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """构造 `tao print`, `tao run` 与 `tao serve` 的命令行解析器."""
     parser = argparse.ArgumentParser(prog="tao", description="tao 应用层")
     commands = parser.add_subparsers(dest="command", required=True)
+    tui = commands.add_parser("tui", aliases=["attach"], help="连接常驻服务的全屏终端界面")
+    acp = commands.add_parser("acp", help="通过标准输入输出接入 ACP 编辑器")
+    for client in (tui, acp):
+        client.add_argument(
+            "--url", default=f"http://{HOST}:{DEFAULT_PORT}", help="本机 tao serve 地址"
+        )
+        client.add_argument("--workspace", default="main", help="已打开工作区的 ID (默认 main)")
     printer = commands.add_parser("print", help="一次性打印模式")
     printer.add_argument("prompt", nargs="?", default=None, help="要发送的 prompt; 缺省读 stdin")
     printer.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
@@ -136,7 +142,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="新建带会话 ID 的时间戳会话文件, 不删旧文件",
     )
     _add_common_options(runner)
-    server = commands.add_parser("serve", help="Web 外壳")
+    server = commands.add_parser("serve", aliases=["web"], help="常驻服务与 Web 界面")
     session = server.add_mutually_exclusive_group()
     session.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
     session.add_argument(
@@ -269,10 +275,26 @@ def _serve_options(args: _ShellArgs) -> ServeOptions:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """解析参数并跑 print, run 或 serve, 返回退出码."""
+    """解析参数并运行子命令, 返回退出码。"""
     # argparse 只返回 Namespace; 字段由 add_argument 的 default 与 type 保证,
     # 这里按子类收窄, 让后面的构造不再碰 Any.
-    args = cast(_ShellArgs, build_parser().parse_args(argv))
+    argv = sys.argv[1:] if argv is None else argv
+    args = cast(_ShellArgs, build_parser().parse_args(argv or ["tui"]))
+    if args.command in ("tui", "attach", "acp"):
+        try:
+            client = Client(args.url, args.workspace)
+            if args.command == "acp":
+                from .acp import run_acp
+
+                return run_acp(client)
+            from .tui import run_tui
+
+            return run_tui(client)
+        except ClientError as error:
+            sys.stderr.write(f"{error}\n")
+            return 2
+    if args.command == "web":
+        args.command = "serve"
     try:
         args.provider, args.model = resolve_model_selection(args.provider, args.model)
     except ProviderError as error:

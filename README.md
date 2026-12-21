@@ -13,7 +13,7 @@
 | `src/ai` | 消息、工具契约、流、事件、供应商 | 无 |
 | `src/agent` | 核心运行时 | `ai` |
 | `src/workspace` | read、write、edit、bash、ls、grep、find | `ai`, 不导入 `agent` |
-| `src/app` | print、行式 REPL、Web | `ai`、`agent`、`workspace` |
+| `src/app` | print、行式 REPL、Web 服务、TUI、ACP | `ai`、`agent`、`workspace` |
 
 ## 安装
 
@@ -43,10 +43,20 @@ just serve
 | --- | --- |
 | `print` | 一轮文本. 可创建定时任务, 可操作 IM. 不调用 `AgentHost.start` |
 | `run` | 行式 REPL. 缺省新时间戳会话. `--continue` 续最近未归档会话 |
-| `serve` | 缺省 `127.0.0.1:8000`. 有流工厂时 `run` / `serve` 启动宿主 |
+| `serve` 或 `web` | 启动常驻服务和网页，默认地址为 `http://127.0.0.1:8000` |
+| `tao`、`tao tui` 或 `tao attach` | 在全屏终端接入已启动的本机服务 |
+| `tao acp` | 让编辑器通过标准输入输出接入同一服务，支持 Agent Client Protocol v1 |
 | `--agent` | 缺省 `default`. 声明文件, 或 `cwd` / `~` 下 `.agents/agents/<名字>.py` |
 | `--approval` | `ask`、`allow`、`read-only`. 未传则读 `~/.tao/settings.json` 的 `approval`, 没有则 `ask` |
-| 审批 | `y` 允许, 回车拒绝. 网页显示名字、目录、参数. 「仅本次允许」执行, 「拒绝」不改设置. 提问不授权. [说明](docs/internals/ask-user.md) |
+| 审批 | 行式 REPL 输入 `y` 允许, 回车拒绝. 网页显示名字、目录、参数. 「仅本次允许」执行, 「拒绝」不改设置. 提问不授权. [说明](docs/internals/ask-user.md) |
+
+### 在网页、终端和编辑器中接续对话
+
+1. 在项目目录运行 `tao serve`，保持服务运行。打开 <http://127.0.0.1:8000>。
+2. 在另一个终端运行 `tao`。输入 `/sessions` 查看会话，输入 `/load 1` 载入列表第一项。按 Ctrl+D 断开终端，任务会继续执行。
+3. 在支持 ACP 的编辑器中打开同一目录。把代理命令设为 `tao`，参数设为 `["acp"]`。选择加载已有会话即可接续对话。如果编辑器发起新会话，网页和终端也会切换过去。
+
+服务端口或工作区不同，可用 `tao tui --url http://127.0.0.1:9000 --workspace main`。`tao acp` 接受相同参数。详见[客户端与会话](docs/A8.md#客户端与会话)。
 
 ## 路径
 
