@@ -35,13 +35,31 @@ function createStatsPopover() {
   };
 }
 
+function compactTokens(n) {
+  if (n < 1000) return String(n);
+  const unit = n >= 999500 ? 1000000 : 1000;
+  const value = n / unit;
+  return Number(value.toFixed(value < 100 ? 1 : 0)) + (unit === 1000 ? "K" : "M");
+}
+
+function cachePercent(read, prompt) {
+  if (!prompt) return "";
+  if (read === prompt) return "100%";
+  const value = read * 100 / prompt;
+  for (let decimals = 0; decimals <= 3; decimals++) {
+    const rounded = value.toFixed(decimals);
+    if (Number(rounded) < 100) return rounded + "%";
+  }
+  return ">99.999%";
+}
+
 function contextLabel({ context_tokens: used, context_window: limit }, detailed) {
   if (!(used > 0)) return "";
-  const count = (n) => n < 1000 ? String(n) : Number((n / 1000).toFixed(1)) + "K";
+  const count = compactTokens;
   if (!(limit > 0)) return "上下文 " + count(used);
   const percent = (100 * used / limit).toFixed(1) + "%";
   const size = detailed ? count(used) + "/" + count(limit) + " · " : "";
   return "上下文 " + size + percent;
 }
 
-if (typeof module !== "undefined") module.exports = { createStatsPopover, contextLabel };
+if (typeof module !== "undefined") module.exports = { createStatsPopover, contextLabel, compactTokens, cachePercent };

@@ -125,17 +125,17 @@ class PendingMessages:
     drain 按 queue_mode 取: all 全取, one-at-a-time 只取最旧一条.
     """
 
-    steering: deque[str] = field(default_factory=lambda: deque[str]())
+    steering: deque[str | UserMessage] = field(default_factory=lambda: deque[str | UserMessage]())
     follow_up: deque[str] = field(default_factory=lambda: deque[str]())
 
-    def drain_steering(self, mode: QueueMode = "all") -> list[str]:
+    def drain_steering(self, mode: QueueMode = "all") -> list[str | UserMessage]:
         return _drain(self.steering, mode)
 
     def drain_follow_up(self, mode: QueueMode = "all") -> list[str]:
         return _drain(self.follow_up, mode)
 
 
-def _drain(queue: deque[str], mode: QueueMode) -> list[str]:
+def _drain[T](queue: deque[T], mode: QueueMode) -> list[T]:
     if mode == "one-at-a-time":
         if not queue:
             return []
@@ -338,9 +338,14 @@ async def _pull_messages(hook: PullMessagesHook | None) -> list[Message]:
 
 async def _drain_steering(config: LoopConfig, pending: PendingMessages) -> list[Message]:
     """一个 steering drain 点: 先拉钩子, 再取本地队列, 顺序稳定."""
-    pulled = await _pull_messages(config.get_steering_messages)
-    queued = _user_messages(pending.drain_steering(config.queue_mode), config.now_ms)
-    return [*pulled, *queued]
+    pulled = list(await _pull_messages(config.get_steering_messages))
+    for item in pending.drain_steering(config.queue_mode):
+        pulled.append(
+            item
+            if isinstance(item, UserMessage)
+            else UserMessage(content=item, timestamp=config.now_ms())
+        )
+    return pulled
 
 
 async def _drain_follow_up(config: LoopConfig, pending: PendingMessages) -> list[Message]:
@@ -390,6 +395,10 @@ async def _run_loop(
     injected: list[Message] = []
     while True:
         if config.signal.aborted:
+            # 准备下轮期间可能中止, 将还没有 message_end 的排队消息退回外壳。
+            for item in reversed(injected):
+                if isinstance(item, UserMessage) and item.queue_id:
+                    pending.steering.appendleft(item)
             break
         turn += 1
         yield TurnStart(turn=turn)
@@ -399,6 +408,11 @@ async def _run_loop(
             injected = await _drain_steering(config, pending)
         if injected:
             messages.extend(injected)
+            # 带排队标识的用户输入在实际采用时落盘, 钩子返回的内部通知已经落盘。
+            for item in injected:
+                if isinstance(item, UserMessage) and item.queue_id:
+                    yield MessageStart(message=item)
+                    yield MessageEnd(message=item)
             injected = []
 
         # prepare_request 看到的是追加之后的状态, 返回的字段覆盖这一次及其后的请求.

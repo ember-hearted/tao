@@ -765,7 +765,7 @@ class Runtime:
         self._persist(UserMessage(content=content, timestamp=self._now_ms()))
 
     async def run(
-        self, user_text: str | list[TextContent | ImageContent] | None = None
+        self, user_text: str | list[TextContent | ImageContent] | UserMessage | None = None
     ) -> AsyncIterator[AgentEvent]:
         """跑一次 run. 给了用户内容就先记一条用户消息, 有会话就同时落盘.
 
@@ -776,7 +776,11 @@ class Runtime:
         self._ensure_session_prompt()
         self._refresh_project_context()
         if user_text is not None:
-            self._persist(UserMessage(content=user_text, timestamp=self._now_ms()))
+            self._persist(
+                user_text
+                if isinstance(user_text, UserMessage)
+                else UserMessage(content=user_text, timestamp=self._now_ms())
+            )
         self.maybe_compact()
         # 每条请求前落一条请求头事件; 之后的连续请求都记 series.
         self._persist_header(self._header_reason)

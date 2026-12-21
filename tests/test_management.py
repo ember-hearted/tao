@@ -113,7 +113,10 @@ def test_dispatch_returns_immediately_and_results_wake_idle_manager(tmp_path: Pa
             "team_plan",
         }
         assert any(
-            isinstance(m, SystemMessage) and "超管模式" in str(m.content) for m in first.messages
+            isinstance(m, SystemMessage)
+            and "超管模式" in str(m.content)
+            and "再向用户回复一次" in str(m.content)
+            for m in first.messages
         )
         # 派单后主代理立即结束本轮, 不在工具调用里等待子代理执行.
         assert not agent.is_streaming

@@ -4,7 +4,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { createStatsPopover, contextLabel } = require("../../src/app/static/stats-popover.js");
+const { createStatsPopover, contextLabel, compactTokens, cachePercent } = require("../../src/app/static/stats-popover.js");
 
 const root = path.join(__dirname, "..", "..", "src", "app", "static");
 const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
@@ -72,4 +72,15 @@ test("context shows the latest prompt against the window, even in compact mode",
   assert.equal(contextLabel(stats, false), "上下文 25.0%");
   assert.equal(contextLabel({ context_tokens: 321 }, true), "上下文 321");
   assert.equal(contextLabel({ context_window: 128000 }, false), "");
+});
+
+test("usage abbreviates counts but only full cache hits read 100%", () => {
+  assert.equal(compactTokens(517), "517");
+  assert.equal(compactTokens(12200), "12.2K");
+  assert.equal(compactTokens(517123), "517K");
+  assert.equal(compactTokens(1200000), "1.2M");
+  assert.equal(cachePercent(0, 0), "");
+  assert.equal(cachePercent(70, 100), "70%");
+  assert.equal(cachePercent(9999, 10000), "99.99%");
+  assert.equal(cachePercent(10, 10), "100%");
 });

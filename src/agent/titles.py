@@ -48,7 +48,7 @@ def _human_text(message: Message) -> str | None:
     if not isinstance(message, UserMessage):
         return None
     if isinstance(message.content, str):
-        text = message.content
+        text = message.source_text or message.content
     else:
         text = " ".join(block.text for block in message.content if isinstance(block, TextContent))
     if text.lstrip().startswith(_INJECTION_PREFIX):

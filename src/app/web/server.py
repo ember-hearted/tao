@@ -249,6 +249,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.chat(text)
         if path == "/api/steer":
             return self.app.steer(self._require_text(payload))
+        if path == "/api/queue":
+            return self.app.update_queue(payload)
         if path == "/api/abort":
             return self.app.abort()
         if path == "/api/settings":

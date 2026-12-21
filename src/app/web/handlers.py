@@ -13,11 +13,13 @@ import inspect
 import io
 import re
 import threading
+import time
 from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar, cast
+from uuid import uuid4
 
 from agent.agents import AgentRegistryError
 from agent.extensions import QuickActionContext
@@ -316,7 +318,7 @@ def _history_message(message: Message) -> dict[str, JsonValue] | None:
             )
             row: dict[str, JsonValue] = {
                 "role": "user",
-                "text": text,
+                "text": message.source_text or text,
                 "timestamp": message.timestamp,
             }
             # 没有图的旧行保持原形状, 前端按缺省空列表处理.
@@ -351,7 +353,9 @@ def _history_message(message: Message) -> dict[str, JsonValue] | None:
                 "tool_call_id": message.tool_call_id,
                 "name": message.tool_name,
                 **tool_metrics(message),
-                "text": _joined_text(message.content),
+                "text": ""
+                if message.tool_name == "skill" and not message.is_error
+                else _joined_text(message.content),
                 "is_error": message.is_error,
                 "timestamp": message.timestamp,
             }
@@ -359,12 +363,18 @@ def _history_message(message: Message) -> dict[str, JsonValue] | None:
             return None
 
 
-def _history_messages(messages: Sequence[Message]) -> list[JsonValue]:
+def _history_messages(
+    messages: Sequence[Message], legacy_source: Callable[[str], str] | None = None
+) -> list[JsonValue]:
     """投影消息序列转成按原顺序排列的线形状, 跳过系统消息."""
     rows: list[JsonValue] = []
     for message in messages:
         row = _history_message(message)
         if row is not None:
+            if legacy_source and isinstance(message, UserMessage) and message.source_text is None:
+                text = row["text"]
+                if isinstance(text, str) and "\n\n" in text:
+                    row["text"] = legacy_source(text)
             rows.append(row)
     return rows
 
@@ -684,6 +694,7 @@ class WebApp:
             "schedule": scheduled,
             "tasks": tasks,
             "task_history": history,
+            "queued_messages": self._queued_messages(),
             "can_plan": isinstance(self.runtime, GeneralAgent) and self.runtime.can_plan,
             "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
@@ -972,7 +983,8 @@ class WebApp:
         messages: list[JsonValue] = []
         if self.session_backend.exists(target):
             messages = _history_messages(
-                SessionStore(target, cwd=self.cwd, backend=self.session_backend).messages()
+                SessionStore(target, cwd=self.cwd, backend=self.session_backend).messages(),
+                self._legacy_skill_source,
             )
         history: dict[str, JsonValue] = {
             "path": str(target),
@@ -1047,6 +1059,23 @@ class WebApp:
             names.update(registry.commands())
         return names
 
+    def _legacy_skill_source(self, text: str) -> str:
+        catalog = self.runtime.skills
+        if not catalog:
+            return text
+        rest = text
+        seen: set[str] = set()
+        for match in _SKILL_REFERENCE.finditer(text):
+            name = match["name"]
+            skill = catalog.by_name.get(name)
+            if skill and name not in seen and rest.startswith(skill.body + "\n\n"):
+                seen.add(name)
+                rest = rest[len(skill.body) + 2 :]
+                with contextlib.suppress(WebRequestError):
+                    if self._expand_skill(rest) == text:
+                        return rest
+        return text
+
     def _expand_skill(self, text: str) -> str | None:
         """只扫描用户原文。按首次出现顺序添加技能正文, 保留完整请求。"""
         if "/" not in text and not text.startswith("skill:"):
@@ -1109,10 +1138,8 @@ class WebApp:
             return {"ok": True, "output": self._builtin_output(message)}
         if message == "/cmd" or message.startswith("/cmd "):
             return {"ok": True, "output": self._submit(self._run_command(message))}
-        skill_prompt = self._expand_skill(message)
-        self._submit(
-            self._start_turn(skill_prompt if skill_prompt is not None else message, interactive)
-        )
+        prompt = self._input_message(message)
+        self._submit(self._start_turn(prompt if prompt.source_text else message, interactive))
         return {"ok": True}
 
     async def _run_command(self, text: str) -> str:
@@ -1141,7 +1168,7 @@ class WebApp:
         self._turn = asyncio.create_task(self._drive(None))
 
     async def _start_turn(
-        self, prompt: str | list[TextContent | ImageContent] | None, interactive: bool
+        self, prompt: str | list[TextContent | ImageContent] | UserMessage | None, interactive: bool
     ) -> None:
         if self._running:
             raise WebRequestError(409, "已有运行中的轮次; 用 /api/steer 插话")
@@ -1149,7 +1176,9 @@ class WebApp:
         self._interaction.enabled = interactive
         self._turn = asyncio.create_task(self._drive(prompt))
 
-    async def _drive(self, prompt: str | list[TextContent | ImageContent] | None) -> None:
+    async def _drive(
+        self, prompt: str | list[TextContent | ImageContent] | UserMessage | None
+    ) -> None:
         """跑一轮并逐条发布线事件. 每次发布让出一次事件循环, 好让插话与中止落地."""
         try:
             async for event in self.runtime.run(prompt):
@@ -1160,6 +1189,11 @@ class WebApp:
             self._publish(WireEvent(type="run_error", data={"message": str(error)}))
         finally:
             self._interaction.stop()
+            # 终止或失败时把尚未消费的消息退还给发送者, 避免落入下一轮。
+            for queued in self._queued_messages():
+                if isinstance(queued, dict):
+                    self._update_queue(queued["id"], "remove", None)
+                    self._publish(WireEvent(type="queue_returned", data=queued))
             self._running = False
             self._turn = None
             message = self.runtime.error_message
@@ -1190,16 +1224,60 @@ class WebApp:
         except ValueError as error:
             raise WebRequestError(400, str(error)) from error
 
-    def steer(self, text: str) -> dict[str, JsonValue]:
-        self._submit(self._steer(text.strip()))
-        return {"ok": True}
+    def _input_message(self, text: str, queue_id: str | None = None) -> UserMessage:
+        expanded = self._expand_skill(text)
+        return UserMessage(
+            content=expanded or text,
+            source_text=text if expanded else None,
+            queue_id=queue_id,
+            timestamp=time.time_ns() // 1_000_000,
+        )
 
-    async def _steer(self, text: str) -> None:
+    def _queued_messages(self) -> list[JsonValue]:
+        return [
+            {"id": item.queue_id, "text": item.source_text or item.content}
+            for item in self.runtime.pending.steering
+            if isinstance(item, UserMessage) and item.queue_id and isinstance(item.content, str)
+        ]
+
+    def steer(self, text: str) -> dict[str, JsonValue]:
+        return self._submit(self._steer(text.strip()))
+
+    async def _steer(self, text: str) -> dict[str, JsonValue]:
         if text.split(maxsplit=1)[:1] == ["/plan"]:
             raise WebRequestError(409, "请等当前轮次结束再规划")
         if not self._running:
             raise WebRequestError(409, "当前没有运行中的轮次")
-        await self.runtime.steer(self._expand_skill(text) or text)
+        item = self._input_message(text, uuid4().hex)
+        self.runtime.pending.steering.append(item)
+        return {"ok": True, "id": item.queue_id, "queued_messages": self._queued_messages()}
+
+    def update_queue(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return self._submit(self._queue_action(payload))
+
+    async def _queue_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        self._update_queue(payload.get("id"), payload.get("action"), payload.get("text"))
+        return {"ok": True, "queued_messages": self._queued_messages()}
+
+    def _update_queue(self, ident: JsonValue, action: JsonValue, text: JsonValue) -> None:
+        queue = self.runtime.pending.steering
+        for index, item in enumerate(queue):
+            if not isinstance(item, UserMessage) or not item.queue_id or item.queue_id != ident:
+                continue
+            if action == "edit":
+                if not isinstance(text, str) or not text.strip():
+                    raise WebRequestError(400, "消息不能为空")
+                if text.split(maxsplit=1)[:1] == ["/plan"]:
+                    raise WebRequestError(409, "请等当前轮次结束再规划")
+                queue[index] = self._input_message(text.strip(), item.queue_id)
+            elif action in ("promote", "remove"):
+                del queue[index]
+                if action == "promote":
+                    queue.appendleft(item)
+            else:
+                raise WebRequestError(400, "未知排队操作")
+            return
+        raise WebRequestError(409, "消息已被取走或移除, 无法再修改")
 
     def abort(self) -> dict[str, JsonValue]:
         self._submit(self._abort())
