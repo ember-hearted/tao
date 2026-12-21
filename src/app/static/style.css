@@ -1906,7 +1906,7 @@ svg {
   border: 1px solid var(--line-strong);
   border-radius: 10px;
   background: var(--sheet-bg);
-  color: var(--text);
+  color: var(--ink);
   font-size: 12px;
   line-height: 1.55;
   box-shadow: var(--shadow-menu);
@@ -1932,8 +1932,6 @@ svg {
 
 .toast--error {
   border-color: var(--error);
-  background: var(--error-soft);
-  color: var(--error);
 }
 
 .toast--error > .icon {
@@ -1949,8 +1947,8 @@ svg {
   padding: 6px 10px;
   border: 1px solid var(--line-strong);
   border-radius: 8px;
-  background: var(--sheet-bg);
-  color: var(--text);
+  background: var(--btn-fill);
+  color: var(--btn-ink);
   font-size: 12px;
   line-height: 1.5;
   box-shadow: var(--shadow-menu);
