@@ -2361,6 +2361,27 @@ async function checkToasts(cdp, checks) {
       shown.position === "fixed",
     JSON.stringify(shown),
   );
+  const surfaces = await evaluate(cdp, `(() => {
+    const root = document.documentElement;
+    const original = root.dataset.theme;
+    const toast = document.querySelector("#toasts .toast--error");
+    showTip(byId("models-settings-button"));
+    try {
+      return ["light", "dark"].flatMap(theme => {
+        root.dataset.theme = theme;
+        return [toast, tipEl].map(el => {
+          const style = getComputedStyle(el);
+          return { theme, name: el.className, bg: style.backgroundColor, text: style.color };
+        });
+      });
+    } finally {
+      root.dataset.theme = original;
+      hideTip();
+    }
+  })()`);
+  pushCheck(checks, "深浅主题的错误提示和悬停提示均使用不透明底色",
+    surfaces.every(({ bg, text }) => bg.startsWith("rgb(") && bg !== text),
+    JSON.stringify(surfaces));
   await waitUntil(
     cdp,
     `document.querySelector("#toasts .toast--error") === null`,
