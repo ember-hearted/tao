@@ -731,6 +731,7 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(attempts, 1)
         self.assertEqual(sleeps, [])
         self.assertIn("120", str(caught.exception))
+        self.assertEqual(caught.exception.retry_after, 120)
 
     def test_http_error_redacts_echoed_key(self) -> None:
         with fake_server(statuses=[401]) as server:

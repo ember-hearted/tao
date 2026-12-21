@@ -117,6 +117,7 @@ class OpenAIChatStream:
                         f"{self._config.id} 返回 HTTP {status}: {detail}",
                         status=status,
                         body=detail,
+                        retry_after=_retry_after(headers),
                     ) from error
                 delay = _retry_delay(headers, attempt, self._jitter)
                 if delay > self._max_retry_delay:
@@ -125,6 +126,7 @@ class OpenAIChatStream:
                         f"超过上限 {self._max_retry_delay:.0f}s: {detail}",
                         status=status,
                         body=detail,
+                        retry_after=delay,
                     ) from error
                 self._sleep(delay)
                 attempt += 1
@@ -589,6 +591,14 @@ def _retry_delay(
     attempt: int,
     jitter: Callable[[], float],
 ) -> float:
+    after = _retry_after(headers)
+    if after is not None:
+        return after
+    delay = min(0.5 * 2**attempt, 8.0)
+    return delay * (1.0 - 0.25 * jitter())
+
+
+def _retry_after(headers: Mapping[str, str]) -> float | None:
     milliseconds = _parse_float(headers.get("retry-after-ms"))
     if milliseconds is not None:
         return max(0.0, milliseconds / 1000.0)
@@ -604,8 +614,7 @@ def _retry_delay(
         if target is not None:
             delay = target.timestamp() - time.time()
             return max(0.0, delay)
-    delay = min(0.5 * 2**attempt, 8.0)
-    return delay * (1.0 - 0.25 * jitter())
+    return None
 
 
 def _parse_float(value: str | None) -> float | None:

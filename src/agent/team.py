@@ -23,6 +23,7 @@ EVENT_TYPES 里登记.
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -79,6 +80,46 @@ class TeamBoardError(Exception):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class TaskFailure:
+    kind: Literal["rate_limit", "failed", "cancelled"]
+    reason: str
+    worker: str
+    provider: str
+    model: str
+    retry_at: int | None = None
+
+    def to_payload(self) -> dict[str, JsonValue]:
+        return {
+            "kind": self.kind,
+            "reason": self.reason,
+            "worker": self.worker,
+            "provider": self.provider,
+            "model": self.model,
+            "retry_at": self.retry_at,
+        }
+
+    @classmethod
+    def parse(cls, raw: JsonValue) -> Self | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, dict):
+            raise ValueError("failure 需要对象")
+        kind = raw.get("kind")
+        if not isinstance(kind, str) or (
+            kind != "rate_limit" and kind != "cancelled" and kind != "failed"
+        ):
+            raise ValueError("未知失败类型")
+        return cls(
+            kind=kind,
+            reason=_payload_str(raw, "reason"),
+            worker=_payload_str(raw, "worker"),
+            provider=_payload_str(raw, "provider"),
+            model=_payload_str(raw, "model"),
+            retry_at=_payload_int(raw, "retry_at") if raw.get("retry_at") is not None else None,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class TeamTask:
     """一条任务的完整快照. revision 每次变更加一, 用作比较交换的版本号."""
 
@@ -96,6 +137,8 @@ class TeamTask:
     acceptance: str = ""
     blocked_reason: str | None = None
     result: str | None = None
+    attempts: int = 0
+    failure: TaskFailure | None = None
 
     @property
     def instructions(self) -> str:
@@ -129,6 +172,8 @@ class TeamTask:
             "acceptance": self.acceptance,
             "blocked_reason": self.blocked_reason,
             "result": self.result,
+            "attempts": self.attempts,
+            "failure": self.failure.to_payload() if self.failure else None,
         }
 
     @classmethod
@@ -138,7 +183,12 @@ class TeamTask:
         priority = _payload_int(data, "priority") if "priority" in data else 2
         if not 1 <= weight <= 1000000 or not 0 <= priority <= 3:
             raise ValueError("weight 需要 1 至 1000000 的整数, priority 需要 0 至 3 的整数")
+        attempts = _payload_int(data, "attempts") if "attempts" in data else 0
+        if attempts < 0:
+            raise ValueError("attempts 不能为负数")
         return cls(
+            attempts=attempts,
+            failure=TaskFailure.parse(data.get("failure")),
             weight=weight,
             priority=priority,
             parent_id=_payload_optional_str(data, "parent_id"),
@@ -280,6 +330,8 @@ class TeamBoard:
         self._tasks: dict[str, TeamTask] = {}
         self._view: dict[str, TeamTask] = {}
         self._groups: set[str] = set()
+        self._planned: set[str] = set()
+        self._cooldowns: dict[tuple[str, str], int] = {}
         self._history: deque[dict[str, JsonValue]] = deque(maxlen=100)
         self.queued: dict[str, str] = {}
         if session is not None:
@@ -409,6 +461,14 @@ class TeamBoard:
 
     def _remember(self, task: TeamTask, event: Event) -> None:
         op = event.payload.get("op")
+        if task.status == "retired":
+            self._planned.discard(task.id)
+        elif op == "plan" and task.id not in self._tasks:
+            self._planned.add(task.id)
+        failure = task.failure
+        if failure and failure.kind == "rate_limit" and failure.retry_at:
+            key = (failure.provider, failure.model)
+            self._cooldowns[key] = max(self.cooldown_until(*key), failure.retry_at)
         if op == "plan":
             old = self._tasks.get(task.id)
             if task.status == "retired":
@@ -430,13 +490,41 @@ class TeamBoard:
                 "revision": task.revision,
                 "blocked_reason": task.blocked_reason,
                 "result": task.result,
+                "attempts": task.attempts,
+                "failure": failure.to_payload() if failure else None,
             }
         )
+
+    @property
+    def has_plan(self) -> bool:
+        return bool(self._planned)
+
+    def cooldown_until(self, provider: str, model: str) -> int:
+        return self._cooldowns.get((provider, model), 0)
+
+    def can_remove(self, task: TeamTask) -> bool:
+        return (
+            task.status in ("pending", "completed")
+            and task.id not in self._groups
+            and task.id not in self.queued
+            and not any(task.id in other.deps for other in self.list())
+        )
+
+    def remove_leaf(self, task_id: str, expected_revision: int) -> TeamTask:
+        task = self._require_task(task_id)
+        self._require_revision(task, expected_revision)
+        if not self.can_remove(task):
+            raise TeamBoardError("WRONG_STATUS", "仅可移除未在执行且无依赖方的叶节点")
+        return self.delete(task_id=task_id, expected_revision=expected_revision)
 
     def ready(self, task_id: str) -> TeamTask:
         task = self._require_task(task_id)
         if task.status != "pending" or task_id in self._groups or task_id in self.queued:
             raise TeamBoardError("WRONG_STATUS", f"{task_id} 不是可领取的待办叶节点")
+        if task.failure and self.cooldown_until(task.failure.provider, task.failure.model) > int(
+            time.time() * 1000
+        ):
+            raise TeamBoardError("WRONG_STATUS", f"{task.id} 模型限流中")
         if task.blocked_reason:
             raise TeamBoardError("WRONG_STATUS", f"{task_id} 已阻塞: {task.blocked_reason}")
         if unfinished := self._unfinished_deps(task):
@@ -490,6 +578,8 @@ class TeamBoard:
         claimed = replace(
             task,
             status="in_progress",
+            attempts=task.attempts + 1,
+            failure=None,
             owner=_required_text(owner, "owner"),
             revision=task.revision + 1,
         )
@@ -516,7 +606,14 @@ class TeamBoard:
         self._commit(done, "complete")
         return done
 
-    def release(self, *, task_id: str, owner: str, expected_revision: int) -> TeamTask:
+    def release(
+        self,
+        *,
+        task_id: str,
+        owner: str,
+        expected_revision: int,
+        failure: TaskFailure | None = None,
+    ) -> TeamTask:
         """把自己领的任务放回 pending, 清掉 owner, 让别的代理可以领."""
         self._require_enabled()
         task = self._require_task(task_id)
@@ -530,7 +627,9 @@ class TeamBoard:
             raise TeamBoardError(
                 "OWNER_ONLY", f"任务 {task.id} 的 owner 是 {task.owner!r}, 只有 owner 能释放"
             )
-        released = replace(task, status="pending", owner=None, revision=task.revision + 1)
+        released = replace(
+            task, status="pending", owner=None, failure=failure, revision=task.revision + 1
+        )
         self._commit(released, "release")
         return released
 
@@ -572,6 +671,8 @@ class TeamBoard:
         assigned = replace(
             task,
             status="in_progress",
+            attempts=task.attempts + 1 if task.status == "pending" else task.attempts,
+            failure=None,
             owner=_required_text(owner, "owner"),
             revision=task.revision + 1,
         )

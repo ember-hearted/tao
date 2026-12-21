@@ -18,6 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
+from unittest.mock import patch
 
 from agent.agent import ManualAbort
 from agent.entry import EVENT_TYPES, Event
@@ -33,6 +34,7 @@ from agent.multiagent import (
 from agent.session import SessionStore
 from agent.team import (
     MAX_TASKS,
+    TaskFailure,
     TeamBoard,
     TeamBoardError,
     TeamClaim,
@@ -251,9 +253,117 @@ class PlanTest(TeamTestCase):
     def test_legacy_event_keeps_default_plan_fields(self) -> None:
         old = self.add("旧任务")
         event = task_event(old, "add")
-        for key in ("parent_id", "weight", "priority", "acceptance", "blocked_reason", "result"):
+        for key in (
+            "parent_id",
+            "weight",
+            "priority",
+            "acceptance",
+            "blocked_reason",
+            "result",
+            "attempts",
+            "failure",
+        ):
             del event.payload[key]
         self.assertEqual(TeamBoard.recover([event]).list(), [old])
+
+
+class RetryTest(TeamTestCase):
+    def test_retry_preserves_prior_failure_and_id_on_reopen(self) -> None:
+        board = self.board
+        task = board.plan([{"id": "s5", "subject": "验收"}])[0]
+        first = claimed(board, task).task
+        failure = TaskFailure(
+            kind="rate_limit",
+            reason="429 TPM",
+            worker=SCOUT,
+            retry_at=90000,
+            provider="a",
+            model="b",
+        )
+        released = board.release(
+            task_id="s5", owner=SCOUT, expected_revision=first.revision, failure=failure
+        )
+        self.assertEqual(released.attempts, 1)
+        board = TeamBoard(session=SessionStore(self.path, cwd=self.tmp), enabled=True)
+        self.assertTrue(board.has_plan)
+        self.assertEqual(board.get("s5"), released)
+        with patch("time.time", return_value=89.999):
+            self.assert_reason("WRONG_STATUS", lambda: claimed(board, released))
+        with patch("time.time", return_value=90):
+            retry = claimed(board, released, owner=WORKER).task
+        self.assertEqual((retry.id, retry.attempts, retry.failure), ("s5", 2, None))
+        completed(board, retry, owner=WORKER)
+        recovered = TeamBoard(session=SessionStore(self.path, cwd=self.tmp))
+        record = next(row for row in recovered.history() if row["op"] == "release")
+        self.assertEqual(record["attempts"], 1)
+        self.assertEqual(
+            record["failure"],
+            {
+                "kind": "rate_limit",
+                "reason": "429 TPM",
+                "worker": SCOUT,
+                "retry_at": 90000,
+                "provider": "a",
+                "model": "b",
+            },
+        )
+        self.assertEqual(recovered.list()[0].attempts, 2)
+        self.assertIsNone(recovered.list()[0].failure)
+
+    def test_cooldown_survives_removal_and_shorter_overlapping_limit(self) -> None:
+        for until in (8000, 5000):
+            task = claimed(self.board, self.add()).task
+            failure = TaskFailure(
+                kind="rate_limit",
+                reason="TPM",
+                worker=SCOUT,
+                retry_at=until,
+                provider="a",
+                model="b",
+            )
+            pending = self.board.release(
+                task_id=task.id, owner=SCOUT, expected_revision=task.revision, failure=failure
+            )
+            self.board.remove_leaf(task.id, pending.revision)
+        board = TeamBoard.recover(self.team_events())
+        self.assertFalse(board.list())
+        self.assertEqual(board.cooldown_until("a", "b"), 8000)
+        self.assertEqual(board.cooldown_until("a", "other"), 0)
+        self.assertEqual(board.cooldown_until("other", "b"), 0)
+
+    def test_plan_lock_excludes_legacy_add_and_retired_tasks(self) -> None:
+        self.add()
+        self.assertFalse(self.board.has_plan)
+        task = self.board.plan([{"id": "s5", "subject": "验收"}])[0]
+        self.assertTrue(self.board.has_plan)
+        done = completed(self.board, claimed(self.board, task).task)
+        self.assertTrue(self.board.has_plan)
+        self.board.remove_leaf(done.id, done.revision)
+        self.assertFalse(self.board.has_plan)
+        self.assertFalse(TeamBoard.recover(self.team_events()).has_plan)
+        self.assertEqual(self.board.history()[0]["op"], "delete")
+
+    def test_remove_leaf_keeps_running_queued_and_referenced_work(self) -> None:
+        board = self.board
+        board.plan(
+            [
+                {"id": "root", "subject": "发布"},
+                {"id": "a", "subject": "检查", "parent_id": "root"},
+                {"id": "b", "subject": "打包", "deps": ["a"]},
+                {"id": "c", "subject": "准备"},
+            ]
+        )
+        running = board.claim(task_id="c", owner=SCOUT, expected_revision=1).task
+        board.queued["b"] = WORKER
+        for ident in ("root", "a", "b", "c"):
+            with self.subTest(ident=ident), self.assertRaises(TeamBoardError):
+                board.remove_leaf(ident, running.revision if ident == "c" else 1)
+        self.assertEqual(len(board.list()), 4)
+        board.queued.clear()
+        self.assert_reason("STALE_REVISION", lambda: board.remove_leaf("b", 2))
+        board.remove_leaf("b", 1)
+        board.remove_leaf("a", 1)
+        self.assertEqual([task.id for task in board.list()], ["root", "c"])
 
 
 class AddTest(TeamTestCase):
@@ -735,6 +845,11 @@ class PersistenceTest(TeamTestCase):
             {**good, "deps": "one"},
             {**good, "deps": [1]},
             {**good, "revision": True},
+            {**good, "attempts": -1},
+            {**good, "attempts": True},
+            {**good, "failure": "429"},
+            {**good, "failure": {"kind": "unknown"}},
+            {**good, "failure": {"kind": "rate_limit", "retry_at": True}},
             {k: v for k, v in good.items() if k != "description"},
         ]
         for payload in bad_payloads:
@@ -950,7 +1065,7 @@ class TeamToolTest(unittest.TestCase):
         result = call_tool(self.list_tool, {"status": "in_progress"})
         self.assertEqual(
             result_text(result),
-            f"- {first.id} status=in_progress owner=lead/scout revision=2 subject=一",
+            f"- {first.id} status=in_progress owner=lead/scout revision=2 subject=一 attempts=1",
         )
         result = call_tool(self.list_tool, {"owner": WORKER})
         self.assertIn("(没有任务)", result_text(result))

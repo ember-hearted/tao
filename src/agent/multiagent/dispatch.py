@@ -1,4 +1,4 @@
-"""超管模式的单一派单入口, 新建、复用、排队、分流由管理器决定。"""
+"""超管模式的派单入口, 管理器按任务 ID 选择子会话。"""
 
 from __future__ import annotations
 
@@ -33,9 +33,7 @@ class Receipt(Protocol):
 class DispatchTool:
     name = "dispatch_task"
     label = "分派任务"
-    description = (
-        "提交一项可独立验收的任务。相同短名复用上下文, 忙时排队, 队满自动分流。可一批派多项。"
-    )
+    description = "已有计划只按 task_id 派单。重试同一任务沿用会话, 跨任务独立。最多同时执行 4 项。"
     prompt_snippet: str | None = description
     prompt_guidelines: str | None = None
     constrained_sampling: ConstrainedSampling | None = None

@@ -493,6 +493,10 @@ class Runtime:
         return self._agent.pending_tool_calls
 
     @property
+    def rate_limit_until(self) -> int | None:
+        return self._agent.rate_limit_until
+
+    @property
     def error_message(self) -> str | None:
         """最近一次失败或中止的助手轮次的错误文本; 没有则为 None."""
         return self._agent.error_message
