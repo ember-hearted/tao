@@ -23,6 +23,9 @@ function buildTaskPlan(tasks) {
     if (item.status === "pending") {
       if (item.blocked_reason || item.dependencies.some(dep => !dep.done)) item.status = "blocked";
       else if (item.queued_for) item.status = "queued";
+      else if (item.failure?.kind === "cancelled") item.status = "cancelled";
+      else if (item.cooldown_until) item.status = "rate_limit";
+      else if (item.failure) item.status = "failed";
     }
   }
 

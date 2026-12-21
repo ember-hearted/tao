@@ -4273,6 +4273,17 @@ svg {
   overflow-wrap: anywhere;
 }
 
+.task-actions { display: flex; gap: 8px; margin: 8px 0; }
+.task-actions button {
+  padding: 5px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  color: var(--accent-text);
+  font-size: 13px;
+}
+.task-actions button[data-action="remove"] { color: var(--muted); }
+.task-actions button:is(:hover, :focus-visible) { background: var(--accent-tint); }
+
 .task-detail small { color: var(--muted); font-size: 12px; }
 .task-markdown .text { font-size: 13px; line-height: 1.6; overflow-x: auto; margin: 3px 0 8px; }
 .task-markdown .text .md-h { font-size: 14px; }

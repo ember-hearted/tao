@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
+import re
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 
@@ -22,6 +24,7 @@ from ai.event import (
     TurnEnd,
 )
 from ai.message import AssistantMessage, Message, TextContent, Usage, UserMessage
+from ai.providers import ProviderError
 from ai.stream import StreamFn
 from ai.tool import Tool
 
@@ -147,6 +150,7 @@ class Agent:
         self._streaming_message: Message | None = None
         self._pending_tool_calls: set[str] = set()
         self._error_message: str | None = None
+        self.rate_limit_until: int | None = None
         # 已取消但还没执行的调用 id; 每次 run 重新开始.
         self._cancelled_tool_call_ids: set[str] = set()
         # 每次请求解析到的流函数, 只增不删, 便于回看模型切换落在哪条流上.
@@ -220,6 +224,7 @@ class Agent:
             return
         self._provider = provider
         self._model = model
+        self.rate_limit_until = None
 
     def set_stream(self, stream: StreamFn) -> None:
         """换流函数. 只换下一条请求用的流; 消息、队列与运行状态都不动."""
@@ -245,6 +250,7 @@ class Agent:
         self._streaming_message = None
         self._pending_tool_calls = set()
         self._error_message = None
+        self.rate_limit_until = None
         self._cancelled_tool_call_ids = set()
         self._idle_event = asyncio.Event()
         # 上一轮用过的中止标记到下一轮才清; 空闲时新按的中止仍能拦住这一次 run.
@@ -264,6 +270,16 @@ class Agent:
             if self._abort.aborted and self._error_message is None:
                 self._error_message = "已中止"
         except Exception as error:  # 循环是外部代码; 按 pi 的失败路径转成一条助手消息
+            limited = (
+                error.status == 429
+                if isinstance(error, ProviderError) and error.status is not None
+                else re.search(r"\bHTTP\s*429\b|\bTPM (?:limit|exceeded)\b", str(error), re.I)
+            )
+            if limited:
+                delay = error.retry_after if isinstance(error, ProviderError) else None
+                if not delay or delay < 0 or not math.isfinite(delay * 1000):
+                    delay = 60
+                self.rate_limit_until = int(time.time() * 1000) + math.ceil(delay * 1000)
             failure = self._failure_message(error)
             self._error_message = failure.error_message
             self.messages.append(failure)

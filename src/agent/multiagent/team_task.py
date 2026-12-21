@@ -10,7 +10,7 @@ owner 身份由参数显式传. 当前 ToolContext 里没有 agent 名, 任务�
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal, Protocol, cast
 
 from ai.message import JsonValue
@@ -133,6 +133,14 @@ class _TeamTool:
 
 
 class TeamPlanTool(_TeamTool):
+    def __init__(
+        self,
+        board: TeamBoardPort,
+        guard: Callable[[list[dict[str, JsonValue]]], None] | None = None,
+    ) -> None:
+        super().__init__(board)
+        self.guard = guard
+
     name = "team_plan"
     label = "编排计划"
     description = (
@@ -203,7 +211,10 @@ class TeamPlanTool(_TeamTool):
         if not isinstance(raw, list) or not all(isinstance(row, dict) for row in raw):
             return make_result("tasks 需要对象数组", is_error=True)
         try:
-            tasks = self.board.plan(cast("list[dict[str, JsonValue]]", raw))
+            rows = cast("list[dict[str, JsonValue]]", raw)
+            if self.guard:
+                self.guard(rows)
+            tasks = self.board.plan(rows)
         except Exception as error:
             return _failure(error)
         return make_result(
@@ -574,11 +585,13 @@ def _describe(task: TeamTaskShape) -> str:
         "acceptance",
         "blocked_reason",
         "result",
+        "attempts",
+        "failure",
         "write_scopes",
     ):
         if (key == "weight" and fields[key] == 1) or (key == "priority" and fields[key] == 2):
             continue
-        if fields[key] or key == "priority":
+        if fields.get(key) or key == "priority":
             text += f" {key}={fields[key]}"
     return text
 

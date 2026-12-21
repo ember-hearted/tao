@@ -264,6 +264,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.run_quick_action(payload)
         if path == "/api/models":
             return self.app.update_models(payload)
+        if path == "/api/tasks/action":
+            return self.app.task_action(payload)
         if path == "/api/tasks/close":
             return self.app.close_tasks()
         raise WebRequestError(404, f"没有这个接口: {path}")

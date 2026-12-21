@@ -3846,6 +3846,91 @@ class RunWebTest(ServerTest):
         self.assertEqual(err.getvalue(), "")
         return self.start_app(KeepOpenServer.instances[0].app)
 
+    def test_management_single_task_actions_and_continue(self) -> None:
+        path = self.root / "sessions" / "lead.jsonl"
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[StreamRequest] = []
+
+        def child(request: StreamRequest) -> Iterator[StreamChunk]:
+            calls.append(request)
+            if len(calls) == 1:
+                raise ProviderError("TPM", status=429, retry_after=60)
+            if len(calls) == 2:
+                started.set()
+                assert release.wait(5)
+            yield from FauxStream([FauxStep(text="ok")])(request)
+
+        dispatch = ToolCall(
+            id="go", name="dispatch_task", arguments={"name": "audit", "task_id": "s5"}
+        )
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=(dispatch,), stop_reason="toolUse"),
+                FauxStep(text="ok"),
+                FauxStep(text="done"),
+            ]
+        )
+        agent = GeneralAgent(
+            profile=build_profile(),
+            stream=stream,
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            session=SessionStore(path, cwd=str(self.root)),
+            stream_factory=lambda _p, _m: child,
+        )
+        agent.set_management(True)
+        agent.team_board.plan(
+            [{"id": "s5", "subject": "验收"}, {"id": "duplicate", "subject": "旧重复项"}]
+        )
+        app = WebApp(
+            agent, provider="faux", model="faux-1", cwd=str(self.root), session_path=str(path)
+        )
+        self.addCleanup(app.close)
+        self.addCleanup(release.set)
+        server = self.start_app(app)
+        self.assertEqual(self.post(server, "/api/chat", {"text": "派单"})[0], 200)
+
+        def until(revision: int) -> dict[str, JsonValue]:
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                _, overview = self.get_json(server, "/api/overview")
+                row = cast(list[dict[str, JsonValue]], overview["tasks"])[0]
+                if row["revision"] == revision and not overview["running"]:
+                    return row
+                time.sleep(0.01)
+            raise AssertionError(f"任务未到修订 {revision}")
+
+        row = until(3)
+        self.assertEqual(row["actions"], ["remove"])
+        endpoint = "/api/tasks/action"
+        base = {
+            "id": "s5",
+            "session_id": agent.session_id,
+            "expected_revision": 3,
+            "action": "retry",
+        }
+        self.assertEqual(self.post(server, endpoint, base)[0], 409)
+        for _ in range(2):
+            self.assertIn("限流", str(self.post_json(server, "/api/chat", {"text": "继续"})[1]))
+        self.assertEqual((len(calls), len(stream.requests)), (1, 2))
+        with mock.patch("time.time", return_value=time.time() + 61):
+            self.assertIn("s5", str(self.post_json(server, "/api/chat", {"text": "继续"})[1]))
+            self.assertTrue(started.wait(2))
+            self.assertEqual(self.post(server, endpoint, base)[0], 409)
+            cancel = {**base, "action": "cancel", "expected_revision": 4}
+            self.assertEqual(self.post(server, endpoint, {**cancel, "session_id": "other"})[0], 409)
+            self.assertEqual(self.post(server, endpoint, cancel)[0], 200)
+            self.assertIn("cancelled", str(until(5)["failure"]))
+            remove = {**base, "id": "duplicate", "action": "remove", "expected_revision": 1}
+            self.assertEqual(self.post(server, endpoint, remove)[0], 200)
+            self.assertEqual(self.post(server, endpoint, remove)[0], 409)
+            self.assertEqual(self.post(server, endpoint, {**base, "expected_revision": 5})[0], 200)
+            self.assertEqual(until(7)["attempts"], 3)
+            self.assertEqual(len(agent.subagent_manager.list_agents()), 2)
+            self.assertEqual(len(agent.team_board.list()), 1)
+
     def test_management_results_wake_a_new_turn(self) -> None:
         session_path = self.root / "sessions" / "lead.jsonl"
         release = threading.Event()
