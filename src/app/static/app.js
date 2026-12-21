@@ -5448,6 +5448,10 @@ function connectEvents(since) {
 }
 
 function bindEvents() {
+  onEvent("client_prompt", ({ text }) => {
+    finishTurn();
+    delivery(appendUser(text, [], chatEl, true), "sent", "已发送");
+  });
   onEvent("agent_start", () => {
     finishTurn();
     current = createTurn(true);

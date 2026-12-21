@@ -541,7 +541,7 @@ class Runtime:
     @property
     def messages(self) -> list[Message]:
         """当前上下文消息. 每次读都从事件流重新投影, 没有第二份消息列表."""
-        return _project_messages(self._event_source(), self._projection_leaf())
+        return _project_messages(self._event_source(), self.projection_leaf)
 
     def branch_messages(self) -> list[Message]:
         """当前分支上的原始消息, 包含已被上下文压缩的记录。"""
@@ -924,7 +924,8 @@ class Runtime:
         self._session_id = header.id
         self._agent.set_session_id(header.id)
 
-    def _projection_leaf(self) -> str | None:
+    @property
+    def projection_leaf(self) -> str | None:
         """投影沿哪个叶子回溯分支. 与会话的当前叶子保持一致."""
         if self._session is not None:
             return self._session.leaf

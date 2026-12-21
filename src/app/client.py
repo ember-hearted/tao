@@ -1,0 +1,196 @@
+"""本机 tao serve 客户端。每次请求独立连接, 允许另一个线程取消正在读取的轮次。"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException
+from typing import cast
+from urllib.parse import urlencode, urlsplit
+
+from ai.message import JsonValue
+
+type Row = dict[str, JsonValue]
+
+
+class ClientError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    session_id: str
+    cwd: str
+    model: str
+    running: bool
+    turn_id: str
+    messages: list[Row]
+    draft: str
+    pending: Row | None
+    tasks: list[Row]
+    error: str
+    revision: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Turn:
+    session_id: str
+    turn_id: str
+    cursor: int
+    output: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Event:
+    type: str
+    data: Row
+
+
+def _row(value: JsonValue) -> Row:
+    if not isinstance(value, dict):
+        raise ClientError("服务返回了无效对象")
+    return value
+
+
+def _rows(value: JsonValue) -> list[Row]:
+    if not isinstance(value, list):
+        raise ClientError("服务返回了无效列表")
+    return [_row(item) for item in value]
+
+
+def _string(row: Row, key: str) -> str:
+    value = row.get(key)
+    if not isinstance(value, str):
+        raise ClientError(f"服务响应缺少文本字段 {key}")
+    return value
+
+
+def _cursor(row: Row) -> int:
+    value = row.get("cursor")
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ClientError("服务返回的事件游标无效")
+    return value
+
+
+class Client:
+    def __init__(self, url: str = "http://127.0.0.1:8000", workspace: str = "main"):
+        try:
+            parts = urlsplit(url)
+            self.port = parts.port or 80
+        except ValueError as error:
+            raise ClientError("无效的服务地址") from error
+        if (
+            parts.scheme != "http"
+            or parts.hostname not in ("localhost", "127.0.0.1")
+            or parts.username is not None
+            or parts.path not in ("", "/")
+            or parts.query
+            or parts.fragment
+            or parts.port == 0
+            or not workspace
+        ):
+            raise ClientError("请使用本机服务地址, 例如 http://127.0.0.1:8000")
+        self.path = "/api/client?" + urlencode({"workspace": workspace})
+
+    def _call(self, method: str, **params: JsonValue) -> Row:
+        connection = HTTPConnection("127.0.0.1", self.port, timeout=35)
+        try:
+            body = json.dumps({"method": method, **params}).encode()
+            connection.request("POST", self.path, body, {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            result = _row(cast(JsonValue, json.loads(response.read())))
+            if response.status != 200:
+                raise ClientError(str(result.get("error") or response.reason))
+            return result
+        except (OSError, HTTPException, ValueError) as error:
+            raise ClientError(
+                f"无法访问本机 tao 服务 (端口 {self.port}), 请检查 tao serve。{error}"
+            ) from error
+        finally:
+            connection.close()
+
+    def _snapshot(
+        self, method: str, previous: Snapshot | None = None, **params: JsonValue
+    ) -> Snapshot:
+        if previous is not None:
+            params["revision"] = previous.revision
+        row = self._call(method, **params)
+        pending = row.get("pending")
+        revision = _string(row, "revision")
+        messages = (
+            previous.messages
+            if previous is not None and previous.revision == revision
+            else _rows(row.get("messages"))
+        )
+        return Snapshot(
+            session_id=_string(row, "session_id"),
+            cwd=_string(row, "cwd"),
+            model=_string(row, "model"),
+            running=row.get("running") is True,
+            turn_id=_string(row, "turn_id"),
+            messages=messages,
+            revision=revision,
+            draft=_string(row, "draft"),
+            pending=None if pending is None else _row(pending),
+            tasks=_rows(row.get("tasks")),
+            error=_string(row, "error"),
+        )
+
+    def snapshot(self, previous: Snapshot | None = None) -> Snapshot:
+        return self._snapshot("snapshot", previous)
+
+    def sessions(self) -> list[Row]:
+        return _rows(self._call("sessions").get("sessions"))
+
+    def new(self) -> Snapshot:
+        return self._snapshot("new")
+
+    def load(self, session_id: str) -> Snapshot:
+        return self._snapshot("load", session_id=session_id)
+
+    def start(self, session_id: str, text: str) -> Turn:
+        row = self._call("start", session_id=session_id, text=text)
+        return Turn(
+            session_id,
+            _string(row, "turn_id"),
+            _cursor(row),
+            _string(row, "output") if "output" in row else None,
+        )
+
+    def events(self, turn: Turn) -> Iterator[Event]:
+        if turn.output is not None:
+            yield Event("message_update", {"delta": turn.output, "thinking": ""})
+            yield Event("done", {"cancelled": False})
+            return
+        cursor = turn.cursor
+        answered = None
+        while True:
+            batch = self._call(
+                "events", session_id=turn.session_id, turn_id=turn.turn_id, cursor=cursor
+            )
+            for item in _rows(batch.get("events")):
+                yield Event(_string(item, "type"), _row(item.get("data")))
+            if batch.get("done"):
+                if batch.get("error"):
+                    yield Event("run_error", {"message": batch["error"]})
+                yield Event("done", {"cancelled": batch.get("cancelled") is True})
+                return
+            pending = batch.get("pending")
+            if isinstance(pending, dict) and pending.get("request_id") != answered:
+                answered = pending.get("request_id")
+                yield Event("interaction", pending)
+            cursor = _cursor(batch)
+            time.sleep(0.08 if pending is None else 0.25)
+
+    def cancel(self, session_id: str, turn_id: str) -> None:
+        self._call("cancel", session_id=session_id, turn_id=turn_id)
+
+    def respond(
+        self, session_id: str, request_id: str, action: str, answer: str | None = None
+    ) -> None:
+        params: Row = {"session_id": session_id, "request_id": request_id, "action": action}
+        if answer is not None:
+            params["answer"] = answer
+        self._call("respond", **params)

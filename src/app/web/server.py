@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TextIO, cast
 from urllib.parse import parse_qs, urlsplit
 
+from agent.loop import ThreadedStream
 from agent.runtime import Runtime
 from ai.message import ImageContent, JsonValue
 from ai.providers.config import ProviderError, find_model, find_provider
@@ -217,7 +218,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.archive_session(payload, archived=True)
         if path == "/api/sessions/restore":
             return self.app.archive_session(payload, archived=False)
-        if path in ("/api/interactions/respond", "/api/workspaces", "/api/workspaces/pick"):
+        if path in (
+            "/api/client",
+            "/api/interactions/respond",
+            "/api/workspaces",
+            "/api/workspaces/pick",
+        ):
             origin = self.headers.get("Origin")
             host = self.headers.get("Host")
             if (
@@ -226,6 +232,13 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 or (origin is not None and origin not in (f"http://{host}", f"https://{host}"))
             ):
                 raise WebRequestError(403, "只能通过同源 JSON 请求操作")
+            if path == "/api/client":
+                if (
+                    self.client_address[0] != "127.0.0.1"
+                    or host != f"127.0.0.1:{cast(WebServer, self.server).port}"
+                ):
+                    raise WebRequestError(403, "客户端接口只允许本机连接")
+                return self.app.client_request(payload)
             if path in ("/api/workspaces", "/api/workspaces/pick"):
                 if host not in (
                     f"127.0.0.1:{cast(WebServer, self.server).port}",
@@ -375,7 +388,7 @@ def _web_stream_factory(env: Mapping[str, str] | None, timeout: float) -> Stream
             adapter = create_stream(provider=provider, model=model, env=source, timeout=timeout)
             return adapter(request)
 
-        return stream
+        return ThreadedStream(stream)
 
     return factory
 
@@ -398,6 +411,8 @@ def run_web(
             err.write(f"{error}\n")
             err.flush()
             return 2
+    else:
+        stream = ThreadedStream(stream)
     app = _build_web_app(options, stream, factory, err)
 
     def build_workspace(path: Path, directory: Path) -> WebApp:

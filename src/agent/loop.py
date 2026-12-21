@@ -568,7 +568,23 @@ class ThreadedStream:
         self.source = source
 
     def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
-        yield from self.source(request)
+        has_text = False
+        for chunk in self.source(request):
+            if isinstance(chunk, TextDelta) and chunk.text:
+                has_text = True
+            elif isinstance(chunk, StreamDone) and not has_text and chunk.content:
+                yield TextDelta(text=chunk.content)
+            yield chunk
+
+
+async def _threaded_chunk(chunks: Iterator[StreamChunk], signal: AbortHandle) -> StreamChunk | None:
+    read = asyncio.create_task(asyncio.to_thread(next, chunks, None))
+    try:
+        while not read.done() and not signal.aborted:
+            await asyncio.wait({read}, timeout=0.1)
+        return read.result() if read.done() else None
+    finally:
+        read.cancel()
 
 
 async def _stream_turn(
@@ -625,7 +641,7 @@ async def _stream_turn(
             state.assistant = final
             return
         if isinstance(stream, ThreadedStream):
-            chunk = await asyncio.to_thread(next, chunks, None)
+            chunk = await _threaded_chunk(chunks, config.signal)
             if config.signal.aborted:
                 continue
         else:
