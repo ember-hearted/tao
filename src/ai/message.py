@@ -165,10 +165,14 @@ class UserMessage:
     content: str | list[TextContent | ImageContent]
     timestamp: int
     role: Literal["user"] = "user"
+    source_text: str | None = None
+    queue_id: str | None = None
 
     def to_dict(self) -> dict[str, JsonValue]:
         return {
             "role": self.role,
+            **({"source_text": self.source_text} if self.source_text is not None else {}),
+            **({"queue_id": self.queue_id} if self.queue_id else {}),
             "content": self.content
             if isinstance(self.content, str)
             else [block.to_dict() for block in self.content],
@@ -178,6 +182,8 @@ class UserMessage:
     @classmethod
     def from_dict(cls, data: dict[str, JsonValue], lineno: int = 0) -> Self:
         return cls(
+            source_text=_optional_str(data, "source_text", lineno),
+            queue_id=_optional_str(data, "queue_id", lineno),
             content=_user_content_from_dict(data.get("content"), lineno),
             timestamp=_expect_int(data, "timestamp", lineno),
         )

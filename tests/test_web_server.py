@@ -565,7 +565,7 @@ class StaticTest(ServerTest):
         self.assertIn(b".task-tree", body)
         self.assertIn(b".task-tree-bar__close", body)
         self.assertIn(b".task-card", body)
-        self.assertIn(b".task-lane", body)
+        self.assertIn(b".task-detail", body)
         self.assertIn(b".schedule-group", body)
         self.assertNotIn(b".panel-row__close", body)
 
@@ -1577,6 +1577,47 @@ class SteerAbortTest(ServerTest):
             if isinstance(message, UserMessage) and isinstance(message.content, str)
         ]
         self.assertEqual(users, ["第一问", "插话"])
+
+    def test_queue_changes_apply_to_the_actual_request_and_history(self) -> None:
+        runtime, stream = self.slow_runtime(delay=0.65, answer="收到")
+        server = self.start(runtime)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        first, second, last = [
+            self.post_json(server, "/api/steer", {"text": text})[1]["id"]
+            for text in ["甲", "甲", "丙"]
+        ]
+        self.assertNotEqual(first, second)
+        for ident, action in [(second, "edit"), (second, "promote"), (last, "remove")]:
+            status, _ = self.post_json(
+                server, "/api/queue", {"id": ident, "action": action, "text": "乙"}
+            )
+            self.assertEqual(status, 200)
+        self.assertEqual(
+            self.get_json(server, "/api/overview")[1]["queued_messages"],
+            [{"id": second, "text": "乙"}, {"id": first, "text": "甲"}],
+        )
+        events.wait("agent_end")
+        for messages in (stream.requests[-1].messages, runtime.messages):
+            self.assertEqual(
+                [m.content for m in messages if isinstance(m, UserMessage)], ["第一问", "乙", "甲"]
+            )
+        status, _ = self.post_json(server, "/api/queue", {"id": second, "action": "remove"})
+        self.assertEqual(status, 409)
+
+    def test_aborted_steering_is_returned_without_leaking_to_next_request(self) -> None:
+        runtime, _ = self.slow_runtime(delay=0.35, answer="收到")
+        server = self.start(runtime)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        self.post_json(server, "/api/steer", {"text": "尚未发送"})
+        self.post_json(server, "/api/abort", {})
+        self.assertIn("尚未发送", str(events.wait("queue_returned")))
+        self.assertFalse(runtime.pending.steering)
 
     def test_inline_skill_in_steering_message(self) -> None:
         stream = self.slow_stream("收到")
@@ -3304,6 +3345,27 @@ class HistoryTest(SessionTestCase):
         assert isinstance(stats, dict)
         self.assertEqual(stats["steps"], 0)
         self.assertIsNone(stats["tokens_per_second"])
+
+    def test_skill_history_retains_the_request_without_skill_instructions(self) -> None:
+        root = self.write_skill()
+        store = SessionStore(self.initial, cwd=str(self.root))
+        store.append_message(UserMessage(content="# 步骤\n先做这个.\n\n/demo 旧问题", timestamp=1))
+        server = self.start_with_sessions(skills=(root,))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        request = "先 /skill:demo 处理\n\n第二段"
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": request})[0], 200)
+        events.wait("agent_end")
+        rows = cast(
+            list[dict[str, JsonValue]], self.get_json(server, "/api/history")[1]["messages"]
+        )
+        self.assertEqual(
+            [row["text"] for row in rows if row["role"] == "user"], ["/demo 旧问题", request]
+        )
+        reopened = SessionStore(self.initial, cwd=str(self.root))
+        saved = [m for m in reopened.messages() if isinstance(m, UserMessage)]
+        self.assertEqual(saved[-1].source_text, request)
+        self.assertEqual(saved[-1].content, "# 步骤\n先做这个.\n\n" + request)
 
     def test_history_projects_mixed_messages_in_order(self) -> None:
         store = SessionStore(str(self.initial), cwd=str(self.root))

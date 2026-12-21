@@ -167,6 +167,14 @@
           <path d="M17.4 14.7c1.7.6 2.7 2.1 3.1 4.3" />
         </g>
       </symbol>
+      <symbol id="i-gauge" viewBox="0 0 24 24">
+        <path d="M3 18a10 10 0 1 1 18 0H3Zm9-5 5-5M6 12h1m5-7v1m5 6h1"/>
+        <circle cx="12" cy="13" r="1.3"/>
+      </symbol>
+      <symbol id="i-database" viewBox="0 0 24 24">
+        <ellipse cx="12" cy="5" rx="8" ry="3"/>
+        <path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/>
+      </symbol>
       <symbol id="i-clock" viewBox="0 0 24 24">
         <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <circle cx="12" cy="12" r="8.2" />
@@ -373,6 +381,7 @@
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow-down" /></svg>
             </button>
             <div id="slash-menu" class="slash hidden" role="listbox" aria-label="命令与技能"></div>
+            <div id="queue" aria-label="排队消息" aria-live="polite" hidden></div>
             <button type="button" class="plan-dock" id="plan-dock" aria-controls="activity-pane-tasks" hidden>
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-tree" /></svg>
               <strong id="plan-progress"></strong>
@@ -406,6 +415,7 @@
             </div>
             <div class="composer__box">
               <label class="visually-hidden" for="input">消息</label>
+              <div id="skill-mirror" aria-hidden="true"></div>
               <textarea
                 id="input"
                 rows="1"
@@ -424,6 +434,9 @@
               <p class="composer__hint" id="composer-hint">
                 Enter 发送 · Shift+Enter 换行 · <kbd>/</kbd> 命令
               </p>
+              <div class="stats-anchor" hidden>
+                <button id="context-meter" type="button" aria-expanded="false" aria-haspopup="dialog" aria-controls="stats-popover" hidden></button>
+              </div>
               <div class="composer__actions">
                 <input
                   id="image-input"
@@ -452,6 +465,7 @@
               <button id="performance" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="stats-popover" hidden></button>
               <div id="stats-popover" class="stats-popover" role="dialog" aria-labelledby="stats-title" hidden>
                 <p id="stats-title" class="stats-popover__title"></p>
+                <div id="context-bar" hidden></div>
                 <dl id="stats-details"></dl>
               </div>
             </div>
@@ -572,7 +586,7 @@
             <div class="field">
               <label for="stats-view">性能与用量</label>
               <button id="stats-view" role="combobox" type="button" class="picker" aria-expanded="false"></button>
-              <p class="field__note">在输入框下方显示本会话的生成速度、上下文用量与缓存命中率，详细模式还显示轮次、步数和总用量。</p>
+              <p class="field__note">输入框内显示上下文占用。下方显示生成速度与缓存命中率，详细模式还显示轮次、步数和总用量，可点击查看明细。</p>
             </div>
             <div class="field">
               <label for="default-approval">默认审批模式</label>
@@ -705,11 +719,26 @@
           <span class="activity-tab__label">任务树</span>
           <span class="activity-tab__count" id="activity-count-tasks">0</span>
         </button>
+        <button
+          class="activity-tab"
+          id="activity-tab-timeline"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          aria-controls="activity-pane-timeline"
+          tabindex="-1"
+          data-activity-tab="timeline"
+        >
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-clock" /></svg>
+          <span class="activity-tab__label">时间线</span>
+          <span class="activity-tab__count" id="activity-count-timeline">0</span>
+        </button>
       </div>
       <div class="activity__body">
         <section class="activity-pane" id="activity-pane-subagents" role="tabpanel" aria-labelledby="activity-tab-subagents" tabindex="0"></section>
         <section class="activity-pane" id="activity-pane-schedule" role="tabpanel" aria-labelledby="activity-tab-schedule" tabindex="0" hidden></section>
         <section class="activity-pane" id="activity-pane-tasks" role="tabpanel" aria-labelledby="activity-tab-tasks" tabindex="0" hidden></section>
+        <section class="activity-pane" id="activity-pane-timeline" role="tabpanel" aria-labelledby="activity-tab-timeline" tabindex="0" hidden></section>
       </div>
       <footer class="activity__foot">
         <span class="activity__stamp" id="activity-updated" role="status" aria-live="polite">正在读取…</span>

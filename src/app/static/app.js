@@ -97,11 +97,13 @@ const activityPanes = {
   subagents: byId("activity-pane-subagents"),
   schedule: byId("activity-pane-schedule"),
   tasks: byId("activity-pane-tasks"),
+  timeline: byId("activity-pane-timeline"),
 };
 const activityCounts = {
   subagents: byId("activity-count-subagents"),
   schedule: byId("activity-count-schedule"),
   tasks: byId("activity-count-tasks"),
+  timeline: byId("activity-count-timeline"),
 };
 const activityUpdated = byId("activity-updated");
 const activityRefresh = byId("activity-refresh");
@@ -501,39 +503,7 @@ layoutModeRail();
 
 async function sendQuickText(text) {
   const trimmed = String(text || "").trim();
-  if (!trimmed) return;
-  if (busy) {
-    appendUser(trimmed);
-    const commandLike =
-      trimmed === "/cmd" ||
-      trimmed.startsWith("/cmd ") ||
-      trimmed === "/help" ||
-      trimmed === "/commands" ||
-      trimmed === "/quit";
-    try {
-      if (commandLike) {
-        const data = await postJson("/api/chat", { text: trimmed });
-        if (data.output) appendCommandOutput(data.output);
-      } else {
-        await postJson("/api/steer", { text: trimmed });
-      }
-    } catch (error) {
-      showToast(error.message, true);
-    }
-    return;
-  }
-  appendUser(trimmed);
-  setBusy(true);
-  try {
-    const data = await postJson("/api/chat", { text: trimmed, interactive: true });
-    if (data.output !== undefined) {
-      if (data.output) appendCommandOutput(data.output);
-      setBusy(false);
-    }
-  } catch (error) {
-    showToast(error.message, true);
-    setBusy(false);
-  }
+  if (trimmed) await submitMessage(trimmed);
 }
 
 async function runQuickAction(id, enabled) {
@@ -592,7 +562,8 @@ async function previewArchive(name, url) {
       label.textContent = { user: "你", assistant: "助手", tool: "工具结果" }[row.role];
       const text = document.createElement("p");
       const calls = (row.tool_calls || []).map(call => call.name + " " + JSON.stringify(call.arguments));
-      text.textContent = [row.text, ...calls].filter(Boolean).join("\n");
+      if (row.role === "user") renderSkillText(text, row.text || "");
+      else text.textContent = [row.text, ...calls].filter(Boolean).join("\n");
       rows.append(label);
       appendMessageImages(rows, row.images);
       rows.append(text);
@@ -1297,6 +1268,7 @@ function showSession(path) {
   resetChat();
   renderStats(null);
   renderPlanDock(null);
+  renderQueue([]);
   if (!next) return;
   loadHistory(next, historySeq);
 }
@@ -1533,9 +1505,66 @@ function openImageLightbox(url) {
   if (!lightboxEl.open) lightboxEl.showModal();
 }
 
-function appendUser(text, images = [], thread = chatEl) {
+const skillMirror = byId("skill-mirror");
+const skillNames = new Set();
+
+function renderSkillText(node, text, draft = false) {
+  node.replaceChildren();
+  let start = 0;
+  const pattern = /(?:^|(?<=[\s\u3400-\u9fff、。，！？；：（]))(?:\/(skill:)?|^(skill:))([a-z0-9]+(?:-[a-z0-9]+)*)(?=$|[\s\u3400-\u9fff、。，！？；：）])/gu;
+  for (const match of text.matchAll(pattern)) {
+    if (!match[1] && !match[2] && !skillNames.has(match[0])) continue;
+    const chip = document.createElement("span");
+    chip.className = "skill-tag";
+    chip.textContent = draft ? match[0] : match[3];
+    node.append(text.slice(start, match.index), chip);
+    start = match.index + match[0].length;
+  }
+  node.append(text.slice(start));
+}
+
+function syncSkillMirror() {
+  renderSkillText(skillMirror, inputEl.value, true);
+  skillMirror.style.height = inputEl.clientHeight + "px";
+  skillMirror.scrollTop = inputEl.scrollTop;
+}
+
+inputEl.addEventListener("scroll", () => { skillMirror.scrollTop = inputEl.scrollTop; });
+new ResizeObserver(syncSkillMirror).observe(inputEl);
+
+function messageButton(label, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.addEventListener("click", action);
+  return button;
+}
+
+function editMessage(row, text, saveLabel, save) {
+  const existing = row.querySelector(".message-edit");
+  if (existing) return existing.querySelector("textarea").focus();
+  const editor = document.createElement("div");
+  editor.className = "message-edit";
+  const field = document.createElement("textarea");
+  field.value = text;
+  field.setAttribute("aria-label", "编辑消息");
+  const submit = messageButton(saveLabel, async () => {
+    submit.disabled = true;
+    try {
+      if (await save(field.value.trim())) editor.remove();
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  const cancel = messageButton("取消", () => editor.remove());
+  editor.append(field, cancel, submit);
+  row.append(editor);
+  field.focus();
+}
+
+function appendUser(text, images = [], thread = chatEl, sending = false) {
   const kind = injectionKind(text);
-  if (kind) {
+  if (kind && !sending) {
     appendInjection(text, kind, thread);
     return;
   }
@@ -1551,10 +1580,24 @@ function appendUser(text, images = [], thread = chatEl) {
   if (text) {
     const body = document.createElement("div");
     body.className = "msg__body";
-    body.textContent = text;
+    renderSkillText(body, text);
+    if (text.includes("/")) loadCommands().then(() => renderSkillText(body, text));
     box.append(body);
   }
+  if (thread === chatEl) {
+    const actions = document.createElement("div");
+    actions.className = "message-actions";
+    const status = document.createElement("span");
+    status.setAttribute("role", "status");
+    status.textContent = sending ? "发送中…" : "";
+    actions.append(status, messageButton("编辑重发", () => {
+      editMessage(box, text, "发送", value => submitMessage(value, images));
+    }), messageButton("重发", () => submitMessage(text, images)));
+    box.dataset.delivery = sending ? "sending" : "sent";
+    box.append(actions);
+  }
   appendChatBox(thread, box, true);
+  return box;
 }
 
 function appendMessageImages(box, images) {
@@ -1935,6 +1978,42 @@ function ensureTailEl(turn, stream) {
   return stream.tailEl;
 }
 
+// 只折叠超管同一条回复中重起一遍的汇报。保留完整原文，不跨工具或轮次合并。
+function foldRepeatedReport(body) {
+  const parts = [...body.children];
+  if (parts.length < 2 || parts.some(node => node.tagName !== "P")) return;
+  const paragraphs = parts.map(node => node.textContent.trim());
+  const prefix = paragraphs[0].slice(0, 6);
+  if (prefix.length < 6) return;
+  const split = paragraphs.findIndex((text, index) => index > 0 && text.startsWith(prefix));
+  if (split < 1) return;
+  const first = paragraphs.slice(0, split).join("");
+  const last = paragraphs.slice(split).join("");
+  if (first !== last) {
+    // 数量、步骤编号或关键状态改变时保留两段。近似复述要求开头和大部分词组相同。
+    const facts = text => {
+      const markers = text.match(/[a-z]+\d+|\d+(?:\.\d+)?%?|失败|未通过|取消|阻塞|撤回|回滚|不允许|已允许/gi) || [];
+      // 同一编号在末尾再次提及（如“还在等 s9”）不代表增加了任务。
+      return markers.filter((value, i) => !/^[a-z]/i.test(value) || markers.indexOf(value) === i).join(",");
+    };
+    if (first.length < 48 || facts(first) !== facts(last)) return;
+    const pairs = text => {
+      const clean = Array.from(text.replace(/[\s\p{P}]/gu, ""));
+      return new Set(clean.slice(1).map((char, i) => clean[i] + char));
+    };
+    const a = pairs(first);
+    const b = pairs(last);
+    const shared = [...a].filter(pair => b.has(pair)).length;
+    if (!shared || shared < 0.5 * Math.max(a.size, b.size)) return;
+  }
+  const details = document.createElement("details");
+  details.className = "previous-report";
+  const summary = document.createElement("summary");
+  summary.textContent = "查看相似的前一段汇报";
+  details.append(summary, ...parts.slice(0, split));
+  body.append(details);
+}
+
 function finishStream(turn) {
   const stream = turn.stream;
   if (!stream) return;
@@ -1946,6 +2025,7 @@ function finishStream(turn) {
   const done = stream.splitter.finish();
   if (turn.text && done.text.trim()) {
     turn.text.innerHTML = done.html;
+    if (modeSwitch.getAttribute("aria-checked") === "true") foldRepeatedReport(turn.text);
     setupFolds(turn.text);
   }
   turn.stream = null;
@@ -2059,6 +2139,10 @@ function buildTool(data) {
   summary.className = "tool__summary";
   const args = data.args !== undefined ? data.args : data.arguments;
   summary.textContent = toolSummary(toolName, args);
+  if (toolName === "skill" && args?.name) {
+    summary.textContent = args.name;
+    summary.classList.add("skill-tag");
+  }
   const state = document.createElement("span");
   state.className = "tool__state";
   state.textContent = toolStates.running[0];
@@ -2097,7 +2181,7 @@ function buildTool(data) {
     inText.hidden = true;
   }
   if (!summary.textContent) summary.hidden = true;
-  head.disabled = !inText.textContent;
+  head.disabled = !inText.textContent || toolName === "skill";
 
   head.addEventListener("click", () => {
     const open = box.dataset.open === "true";
@@ -2198,6 +2282,7 @@ function addAgentLink(box, text) {
 }
 
 function showToolOutput(entry, text) {
+  if (entry.box.dataset.tool === "skill" && entry.box.dataset.status !== "error") return;
   entry.outText.textContent = text;
   entry.head.disabled = entry.outText.hidden = entry.outLabel.hidden = false;
 }
@@ -2270,6 +2355,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
   let turn = null;
   let count = 0;
   let userTime;
+  let report = false;
 
   const beginTurn = () => {
     turn = createTurn(false, turns.length, thread);
@@ -2287,7 +2373,8 @@ function renderHistory(messages, thread = chatEl, running = false) {
   messages.forEach((row) => {
     if (!row || typeof row !== "object") return;
     if (row.role === "user") {
-      if (isAgentNotice(row)) return;
+      report = isAgentNotice(row);
+      if (report) return;
       userTime = row.timestamp;
       turn = null; // 下一条助手消息开新一轮
       appendUser(
@@ -2312,6 +2399,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
       if (text) {
         const made = newTextBlock(turn);
         made.innerHTML = markdown.render(text);
+        if (report) foldRepeatedReport(made);
         setupFolds(made);
       }
       if (calls.length > 0) {
@@ -2532,13 +2620,19 @@ try {
 let sessionStats = null;
 const statsState = createStatsPopover();
 const statsView = {
+  "context-meter": { heading: "", tip: "", rows: [] },
   performance: { heading: "", tip: "", rows: [] },
   usage: { heading: "", tip: "", rows: [] },
 };
 
 function fillStatsPopover(id) {
   const view = statsView[id];
-  byId("stats-title").textContent = view.heading;
+  const title = byId("stats-title");
+  const total = document.createElement("span");
+  total.textContent = view.total;
+  title.replaceChildren(view.heading, total);
+  if (view.icon) title.prepend(icon(view.icon));
+  byId("context-bar").hidden = id !== "context-meter" || !sessionStats.context_window;
   const list = byId("stats-details");
   list.replaceChildren();
   for (const [key, value] of view.rows) {
@@ -2575,13 +2669,11 @@ function placeStatsPopover() {
 function syncStatsPopover() {
   const openId = statsState.openId;
   const pop = byId("stats-popover");
-  for (const id of ["performance", "usage"]) {
+  for (const id of Object.keys(statsView)) {
     const button = byId(id);
     const open = openId === id;
     button.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) button.removeAttribute("data-tip");
-    else if (statsView[id].tip) button.dataset.tip = statsView[id].tip;
-    else button.removeAttribute("data-tip");
+    updateStatsTip(id);
   }
   if (!openId) {
     pop.hidden = true;
@@ -2595,6 +2687,13 @@ function syncStatsPopover() {
   placeStatsPopover();
 }
 
+function updateStatsTip(id) {
+  const button = byId(id);
+  const clipped = button.lastChild?.scrollWidth > button.lastChild?.clientWidth;
+  if (!statsState.isOpen(id) && (id === "context-meter" || clipped)) button.dataset.tip = statsView[id].tip;
+  else button.removeAttribute("data-tip");
+}
+
 function onStatsClick(id) {
   const next = statsState.toggle(id);
   if (next) fillStatsPopover(next);
@@ -2606,6 +2705,7 @@ function renderStats(stats) {
   const bar = byId("session-stats");
   if (!stats?.steps) {
     bar.hidden = true;
+    byId("context-meter").parentElement.hidden = true;
     if (statsState.openId) {
       statsState.close();
       syncStatsPopover();
@@ -2614,53 +2714,60 @@ function renderStats(stats) {
   }
   const speed = stats.tokens_per_second == null ? "" : stats.tokens_per_second.toFixed(1) + " tok/s";
   const prompt = stats.input + stats.cache_read + stats.cache_write;
-  const percent = prompt ? (stats.cache_read / prompt * 100).toFixed(1) + "%" : "";
+  const percent = cachePercent(stats.cache_read, prompt);
   const hit = percent && "缓存命中 " + percent;
-  const total = stats.total ? stats.total.toLocaleString() + " tokens" : "";
+  const total = stats.total ? compactTokens(stats.total) + " tokens" : "";
   const counts = stats.turns + " 轮 " + stats.steps + " 步";
-  let shown = false;
-  function pill(id, label, title, rows) {
+  function pill(id, glyph, label, title, value, rows) {
     const button = byId(id);
-    const view = statsView[id];
-    button.hidden = !label;
-    button.parentElement.hidden = !label;
-    view.heading = title;
-    view.rows = rows;
-    view.tip = label ? title + " · " + label : "";
-    if (!label) {
-      if (statsState.isOpen(id)) {
-        statsState.close();
-        syncStatsPopover();
-      }
-      return;
-    }
-    shown = true;
-    button.textContent = label;
-    if (!statsState.isOpen(id)) button.dataset.tip = view.tip;
+    const meter = id === "context-meter";
+    const interactive = meter || (detailedStats && rows.some(([, v]) => v !== "" && v != null));
+    button.hidden = button.parentElement.hidden = !label;
+    button.disabled = !interactive;
+    if (interactive) button.setAttribute("aria-haspopup", "dialog");
+    else button.removeAttribute("aria-haspopup");
+    if ((!interactive || !label) && statsState.isOpen(id)) statsState.close();
+    const tip = meter ? contextLabel(stats, true) : title + " · " + label;
+    Object.assign(statsView[id], { heading: title, tip, rows, total: value, icon: glyph });
+    const text = document.createElement("span");
+    text.textContent = label;
+    const mark = meter ? document.createElement("i") : icon(glyph);
+    mark.setAttribute("aria-hidden", "true");
+    button.replaceChildren(mark, text);
+    button.setAttribute("aria-label", tip);
   }
-  const seconds = (ms) => ms == null ? "" : (ms / 1000).toFixed(2) + " 秒";
+  const seconds = ms => ms == null ? "" : (ms / 1000).toFixed(2) + " 秒";
   const label = (left, right) => [detailedStats && left, right].filter(Boolean).join(" · ");
-  const performanceLabel = [label(counts, speed), contextLabel(stats, detailedStats)].filter(Boolean).join(" · ");
-  pill("performance", performanceLabel, "会话性能", [
-    ["最近输入（含缓存）", stats.context_tokens], ["上下文窗口", stats.context_window || null],
-    ["用户轮次", stats.turns], ["模型调用", stats.steps],
+  const used = stats.context_tokens;
+  const limit = stats.context_window;
+  const ratio = limit && used ? Math.min(100, 100 * used / limit) : 0;
+  const reading = !used ? "" : limit ? Math.round(ratio) + "%" : compactTokens(used);
+  byId("context-meter").style.setProperty("--used", ratio + "%");
+  byId("context-bar").style.setProperty("--used", ratio + "%");
+  pill("context-meter", null, reading, "上下文已用 " + (limit ? reading : ""),
+    used ? compactTokens(used) + (limit ? " / " + compactTokens(limit) : "") : "", [
+      ["最近输入（含缓存）", used], ["上下文窗口", limit || null],
+    ]);
+  pill("performance", "gauge", label(counts, speed), "会话性能", counts, [
     ["模型总耗时", seconds(stats.llm_ms || null)], ["工具累计耗时", seconds(stats.tool_ms || null)],
     ["平均首个输出耗时", seconds(stats.first_token_ms)], ["生成速度", speed],
   ]);
-  pill("usage", label(total, hit), "Token 用量", [
-    ["总用量", stats.total], ["输入（未缓存）", stats.input],
-    ["缓存读取", stats.cache_read], ["缓存写入", stats.cache_write || null],
-    ["输出", stats.output], ["缓存命中率", percent],
+  pill("usage", "database", label(total, hit), "Token 用量", stats.total?.toLocaleString(), [
+    ["缓存命中率", percent], ["输入（未缓存）", stats.input],
+    ["缓存读取", stats.cache_read], ["缓存写入", stats.cache_write || null], ["输出", stats.output],
   ]);
-  bar.hidden = !shown;
+  bar.hidden = byId("usage").hidden && byId("performance").hidden;
+  if (!statsState.openId && !byId("stats-popover").hidden) syncStatsPopover();
+  for (const id of Object.keys(statsView)) updateStatsTip(id);
   if (statsState.openId) {
     fillStatsPopover(statsState.openId);
     syncStatsPopover();
   }
 }
 
-for (const id of ["performance", "usage"]) {
+for (const id of Object.keys(statsView)) {
   byId(id).addEventListener("click", () => onStatsClick(id));
+  new ResizeObserver(() => updateStatsTip(id)).observe(byId(id));
 }
 
 document.addEventListener("pointerdown", (event) => {
@@ -2673,7 +2780,7 @@ document.addEventListener("pointerdown", (event) => {
   }
   const still = statsState.pointerDown({
     inPopover: byId("stats-popover").contains(target),
-    onTrigger: target instanceof Element && Boolean(target.closest("#performance, #usage")),
+    onTrigger: target instanceof Element && Boolean(target.closest("#performance, #usage, #context-meter")),
   });
   if (!still) syncStatsPopover();
 }, true);
@@ -2702,7 +2809,7 @@ async function postJson(path, payload, signal) {
     data = {};
   }
   if (!response.ok) {
-    throw new Error(data.error || "HTTP " + response.status);
+    throw Object.assign(new Error(data.error || "HTTP " + response.status), { status: response.status });
   }
   return data;
 }
@@ -2726,6 +2833,7 @@ async function getJson(path, options) {
 function autoGrow() {
   inputEl.style.height = "auto";
   inputEl.style.height = Math.min(inputEl.scrollHeight, 200) + "px";
+  syncSkillMirror();
 }
 
 /* 图片附件: 粘贴, 拖拽与文件选择三个入口都汇到 addImages. */
@@ -2808,7 +2916,13 @@ async function loadCommands() {
   if (!commandsPromise) {
     commandsPromise = fetch(apiUrl("/api/commands"))
       .then((response) => response.json())
-      .then((data) => (Array.isArray(data.commands) ? data.commands : []))
+      .then((data) => {
+        const entries = Array.isArray(data.commands) ? data.commands : [];
+        skillNames.clear();
+        for (const item of entries) if (item.kind === "skill") skillNames.add(item.name);
+        syncSkillMirror();
+        return entries;
+      })
       .catch(() => []);
   }
   return commandsPromise;
@@ -2907,6 +3021,7 @@ function applyEntry(entry) {
   if (start && !/\s/.test(value[start - 1])) insert = " " + insert;
   // 已有分隔空格时复用它，光标落在空格之后。
   const reuse = insert.endsWith(" ") && value[end] === " ";
+  if (entry.kind === "skill") skillNames.add(entry.name);
   inputEl.setRangeText(insert, start, reuse ? end + 1 : end, "end");
   autoGrow();
   hideMenu();
@@ -2931,53 +3046,101 @@ async function sendCurrent() {
     return;
   }
 
-  if (busy) {
-    if (images.length > 0) {
-      showToast("图片要等这一轮结束后再发", true);
-      inputEl.focus();
-      return;
-    }
-    appendUser(text);
-    inputEl.value = "";
-    autoGrow();
-    hideMenu();
-    const commandLike =
-      text === "/cmd" ||
-      text.startsWith("/cmd ") ||
-      text === "/help" ||
-      text === "/commands" ||
-      text === "/quit";
-    try {
-      if (commandLike) {
-        const data = await postJson("/api/chat", { text });
-        if (data.output) appendCommandOutput(data.output);
-      } else {
-        await postJson("/api/steer", { text });
-      }
-    } catch (error) {
-      showToast(error.message, true);
-    }
-    inputEl.focus();
-    return;
-  }
-
-  appendUser(text, images);
+  if (busy && images.length) return showToast("图片要等这一轮结束后再发", true);
   inputEl.value = "";
   autoGrow();
   clearAttachments();
-  setBusy(true);
-  try {
-    const payload = images.length > 0 ? { text, images } : { text };
-    const data = await postJson("/api/chat", { ...payload, interactive: true });
-    if (data.output !== undefined) {
-      if (data.output) appendCommandOutput(data.output);
-      setBusy(false);
-    }
-  } catch (error) {
-    showToast(error.message, true);
-    setBusy(false);
-  }
   inputEl.focus();
+  await submitMessage(text, images);
+}
+
+const queueBox = byId("queue");
+let queueVersion = 0;
+let queueItems = [];
+
+function renderQueue(items) {
+  queueVersion++;
+  queueItems = items;
+  queueBox.hidden = !items.length;
+  const old = new Map([...queueBox.children].map(row => [row.dataset.id, row]));
+  for (const [index, item] of items.entries()) {
+    let row = old.get(item.id);
+    old.delete(item.id);
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "queue-row";
+      row.dataset.id = item.id;
+      const body = document.createElement("span");
+      const change = async (action, text) => {
+        const seq = historySeq;
+        try {
+          const result = await postJson("/api/queue", { id: item.id, action, text }, AbortSignal.timeout(15000));
+          if (seq === historySeq) renderQueue(result.queued_messages);
+          return true;
+        } catch (error) {
+          showToast("排队操作未完成：" + error.message, true);
+          scheduleActivityRefresh(0);
+          return false;
+        }
+      };
+      row.append(body, messageButton("编辑", () =>
+        editMessage(row, row.dataset.text, "保存", value => change("edit", value))),
+        messageButton("插队", () => change("promote")),
+        messageButton("移除", () => change("remove")));
+    }
+    row.dataset.text = item.text;
+    row.children[2].disabled = index === 0;
+    renderSkillText(row.firstChild, "排队 " + (index + 1) + " · " + item.text);
+    if (queueBox.children[index] !== row) queueBox.insertBefore(row, queueBox.children[index] || null);
+  }
+  for (const row of old.values()) row.remove();
+}
+
+function delivery(box, state, text) {
+  box.dataset.delivery = state;
+  box.querySelector('[role="status"]').textContent = text;
+}
+
+async function submitMessage(text, images = []) {
+  if (agentView || (!text && !images.length)) return false;
+  if (busy && (images.length || /^\/plan(?:\s|$)/.test(text))) {
+    showToast("图片和规划命令请等本轮结束后再发", true);
+    return false;
+  }
+  const seq = historySeq;
+  const wasBusy = busy;
+  const steer = wasBusy && !/^\/(?:cmd(?:\s|$)|(?:help|commands|quit)$)/.test(text);
+  const box = appendUser(text, images, chatEl, true);
+  if (!wasBusy) setBusy(true);
+  const version = queueVersion;
+  try {
+    const payload = steer ? { text } : { text, interactive: true };
+    if (images.length) payload.images = images;
+    const data = await postJson(steer ? "/api/steer" : "/api/chat", payload, AbortSignal.timeout(15000));
+    if (data?.ok !== true) throw new Error("未收到发送确认");
+    if (seq !== historySeq) return true;
+    if (steer) {
+      box.remove();
+      if (data.queued_messages && version === queueVersion) renderQueue(data.queued_messages);
+      scheduleActivityRefresh(0);
+    } else {
+      delivery(box, "sent", "已发送");
+      if (data.output !== undefined) {
+        if (data.output) appendCommandOutput(data.output);
+        if (!wasBusy) setBusy(false);
+      }
+    }
+    return true;
+  } catch (error) {
+    if (seq !== historySeq) return false;
+    const message = error.status && error.status !== 504
+      ? "发送失败：" + error.message
+      : "发送未确认，请检查服务连接和会话记录后再重发";
+    delivery(box, "failed", message);
+    showToast(message, true);
+    if (!wasBusy && !current) setBusy(false);
+    return false;
+  }
 }
 
 async function abortTurn() {
@@ -4258,7 +4421,7 @@ const TASK_STATUS = {
   completed: ["已完成", "ok", "completed"],
 };
 
-const ACTIVITY_TAB_NAMES = ["subagents", "schedule", "tasks"];
+const ACTIVITY_TAB_NAMES = ["subagents", "schedule", "tasks", "timeline"];
 
 function activityText(value, fallback = "") {
   return typeof value === "string" ? value : fallback;
@@ -4608,131 +4771,103 @@ function taskStatusMeta(task) {
   return { status, label: meta[0], tone: meta[1], mark: meta[2] };
 }
 
-function taskStepText(index) {
-  return String(Math.max(1, index)).padStart(2, "0");
+const taskDetail = document.createElement("aside");
+taskDetail.className = "task-detail";
+taskDetail.id = "task-detail";
+taskDetail.hidden = true;
+taskDetail.tabIndex = 0;
+taskDetail.setAttribute("aria-label", "任务详情");
+document.body.append(taskDetail);
+let detailTimer;
+let detailAnchor;
+
+function hideTaskDetail() {
+  clearTimeout(detailTimer);
+  taskDetail.hidden = true;
+  detailAnchor = null;
 }
 
-function taskCard(
-  task,
-  { index = 1, root = false, showOwner = true } = {},
-) {
-  const info = taskStatusMeta(task);
-  const card = document.createElement("article");
-  card.className = "task-card";
-  card.dataset.status = info.status;
-  if (info.status === "in_progress") card.classList.add("is-active");
-  const mark = stateMark(info.mark);
-  mark.classList.add("task-card__mark");
+function leaveTaskDetail() {
+  clearTimeout(detailTimer);
+  detailTimer = setTimeout(hideTaskDetail, 180);
+}
+
+taskDetail.addEventListener("pointerenter", () => clearTimeout(detailTimer));
+taskDetail.addEventListener("pointerleave", leaveTaskDetail);
+taskDetail.addEventListener("focusin", () => clearTimeout(detailTimer));
+taskDetail.addEventListener("focusout", leaveTaskDetail);
+activityPanel.querySelector(".activity__body").addEventListener("scroll", hideTaskDetail);
+window.addEventListener("resize", hideTaskDetail);
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || taskDetail.hidden) return;
+  event.stopImmediatePropagation();
+  if (taskDetail.contains(document.activeElement)) detailAnchor?.focus({ preventScroll: true });
+  hideTaskDetail();
+}, true);
+
+function taskMarkdown(source) {
+  const wrap = document.createElement("div");
+  wrap.className = "msg--agent task-markdown";
   const body = document.createElement("div");
-  body.className = "task-card__body";
-  if (root) {
-    const eyebrow = document.createElement("div");
-    eyebrow.className = "task-card__eyebrow";
-    const role = document.createElement("span");
-    role.className = "task-card__role";
-    role.textContent = "目标";
-    const step = document.createElement("span");
-    step.className = "task-card__step";
-    step.textContent = taskStepText(index);
-    eyebrow.append(role, step);
-    body.append(eyebrow);
+  body.className = "text";
+  body.innerHTML = markdown.render(source);
+  wrap.append(body);
+  return wrap;
+}
+
+function showTaskDetail(task, anchor) {
+  clearTimeout(detailTimer);
+  if (anchor === detailAnchor) return;
+  detailAnchor = anchor;
+  const meta = document.createElement("small");
+  meta.textContent = [
+    "#" + task.id, taskStatusMeta(task).label, task.owner || task.queued_for || "未领取",
+    "P" + task.priority, "权重 " + task.weight, taskPercent(task.progress) + "%",
+    task.revision && "修订 " + task.revision,
+  ].filter(Boolean).join(" · ");
+  taskDetail.replaceChildren(meta, taskMarkdown(task.subject));
+  for (const [label, value] of [
+    ["说明", task.description], ["验收", task.acceptance], ["阻塞", task.blocked_reason],
+    ["结果", task.result], ["写域", task.write_scopes?.join("、")],
+    ["依赖", task.dependencies.map(dep =>
+      (dep.done ? "已完成 " : "等待 ") + "#" + dep.id + " " + (dep.subject || "关联任务已关闭")
+    ).join("\n\n")],
+  ]) {
+    if (!value) continue;
+    const heading = document.createElement("small");
+    heading.textContent = label;
+    taskDetail.append(heading, taskMarkdown(value));
   }
-  const head = document.createElement("div");
-  head.className = "task-card__head";
-  if (!root) {
-    const step = document.createElement("span");
-    step.className = "task-card__step";
-    step.textContent = taskStepText(index);
-    head.append(step);
-  }
+  taskDetail.hidden = false;
+  taskDetail.scrollTop = 0;
+  const rect = anchor.getBoundingClientRect();
+  const x = activityPanel.getBoundingClientRect().left - taskDetail.offsetWidth - 6;
+  taskDetail.style.left = Math.max(8, x) + "px";
+  const y = x >= 8 ? rect.top : rect.bottom + 6;
+  taskDetail.style.top = Math.max(8, Math.min(y, innerHeight - taskDetail.offsetHeight - 8)) + "px";
+}
+
+function taskCard(task) {
+  const card = document.createElement("button");
+  card.className = "task-card";
+  card.type = "button";
+  card.dataset.taskId = task.id;
   const title = document.createElement("span");
   title.className = "task-card__title";
-  const subject = activityText(task.subject, "未命名任务");
-  title.textContent = subject;
-  title.dataset.tip = subject;
-  const tag = document.createElement("span");
-  tag.className = "panel-row__tag task-card__tag";
-  if (info.tone && info.tone !== "none") tag.dataset.tone = info.tone;
-  tag.textContent = info.label;
-  head.append(title, tag);
-  body.append(head);
-  const description = activityText(task.description);
-  if (description) {
-    const p = document.createElement("p");
-    p.className = "task-card__desc";
-    p.textContent = description;
-    p.dataset.tip = description;
-    body.append(p);
-  }
-  const meta = document.createElement("div");
-  meta.className = "task-card__meta";
-  const priority = document.createElement("span");
-  priority.className = "task-priority";
-  priority.dataset.priority = String(task.priority);
-  priority.textContent = "P" + task.priority;
-  priority.dataset.tip = "优先级，P0 最高";
-  meta.append(priority);
-  if (task.weight !== 1) meta.append("权重 " + task.weight);
-  if (showOwner && (!task.children.length || task.owner)) {
-    const ownerText = activityText(task.owner || task.queued_for);
-    const owner = document.createElement("span");
-    owner.className = "task-card__owner";
-    if (!ownerText) owner.classList.add("is-unowned");
-    owner.textContent = ownerText || "未领取";
-    meta.append(owner);
-  }
-  const id = activityText(task.id);
-  if (id) {
-    const idEl = document.createElement("span");
-    idEl.className = "task-card__id";
-    idEl.textContent = "#" + id;
-    meta.append(idEl);
-  }
-  const revision = activityNumber(task.revision);
-  if (revision !== null && revision > 3) {
-    const rev = document.createElement("span");
-    rev.className = "task-card__rev";
-    rev.textContent = "修订 " + revision;
-    rev.dataset.tip = "任务记录修订 " + revision + " 次";
-    meta.append(rev);
-  }
-  const scopes = Array.isArray(task.write_scopes)
-    ? task.write_scopes.filter((scope) => typeof scope === "string" && scope)
-    : [];
-  if (scopes.length) {
-    const scope = document.createElement("span");
-    scope.className = "task-card__scope";
-    const text = "写域 " + scopes.join("、");
-    scope.textContent = text;
-    scope.dataset.tip = text;
-    meta.append(scope);
-  }
-  if (meta.childElementCount) body.append(meta);
-  for (const [label, text] of [
-    ["验收", task.acceptance], ["阻塞", task.blocked_reason], ["结果", task.result],
-  ]) {
-    if (!text) continue;
-    const line = document.createElement("p");
-    line.className = "task-note";
-    if (label === "阻塞") line.classList.add("is-blocked");
-    line.textContent = label + " · " + text;
-    body.append(line);
-  }
-  if (task.dependencies.length) {
-    const chips = document.createElement("div");
-    chips.className = "task-card__chips";
-    for (const dep of task.dependencies) {
-      const chip = document.createElement("span");
-      chip.className = "task-chip";
-      const waiting = task.status === "blocked" && !dep.done;
-      if (waiting) chip.classList.add("is-blocked");
-      chip.textContent = (waiting ? "等待 " : "依赖 ") + "#" + dep.id;
-      chip.dataset.tip = dep.subject || "关联任务已关闭";
-      chips.append(chip);
-    }
-    body.append(chips);
-  }
-  card.append(mark, body);
+  title.innerHTML = markdown.inline(activityText(task.subject, "未命名任务"));
+  for (const link of title.querySelectorAll("a")) link.replaceWith(link.textContent);
+  card.append(title);
+  card.setAttribute("aria-label", title.textContent + "，" + taskStatusMeta(task).label);
+  card.setAttribute("aria-controls", taskDetail.id);
+  const show = () => showTaskDetail(task, card);
+  card.addEventListener("pointerenter", e => { if (e.pointerType === "mouse") show(); });
+  card.addEventListener("pointerleave", leaveTaskDetail);
+  card.addEventListener("focus", () => { if (card.matches(":focus-visible")) show(); });
+  card.addEventListener("blur", leaveTaskDetail);
+  card.addEventListener("click", () => {
+    show();
+    taskDetail.focus({ preventScroll: true });
+  });
   return card;
 }
 
@@ -4759,7 +4894,7 @@ function taskPercent(fraction) {
   return fraction < 1 ? Math.min(99, Math.round(fraction * 100)) : 100;
 }
 
-function taskPlanBar(plan, data, lanes) {
+function taskPlanBar(plan, data) {
   const { steps, next, progress, roots } = plan;
   const count = status => steps.filter(step => step.status === status).length;
   const done = count("completed");
@@ -4774,7 +4909,7 @@ function taskPlanBar(plan, data, lanes) {
   heading.className = "task-tree-bar__heading";
   const eyebrow = document.createElement("span");
   eyebrow.className = "task-tree-bar__eyebrow";
-  eyebrow.textContent = "执行计划 · " + (lanes.length ? "分支 " + lanes.length : "目标 " + roots.length);
+  eyebrow.textContent = "执行计划 · " + "目标 " + roots.length;
   const note = document.createElement("span");
   note.className = "task-tree-bar__note";
   note.textContent = taskPercent(progress) + "% · 已完成 " + done + " / " + steps.length + " 步";
@@ -4820,12 +4955,6 @@ function taskPlanBar(plan, data, lanes) {
   stat("可执行", count("pending"), "none");
   stat("阻塞", blocked, "error");
   bar.append(head, meter, stats);
-  if (next) {
-    const focus = document.createElement("p");
-    focus.className = "plan-next";
-    focus.textContent = "下一步 · P" + next.priority + " " + next.subject;
-    bar.append(focus);
-  }
   if (data.can_plan && !closeTree.disabled) {
     const actions = document.createElement("div");
     actions.className = "plan-actions";
@@ -4841,68 +4970,33 @@ function taskPlanBar(plan, data, lanes) {
 const planDock = byId("plan-dock");
 planDock.addEventListener("click", () => {
   selectActivityTab("tasks");
-  openActivity();
-  activityTabButton("tasks").focus({ preventScroll: true });
+  openActivity({ focus: false });
+  const pane = activityPanes.tasks;
+  const card = [...pane.querySelectorAll(".task-card")].find(el => el.dataset.taskId === planDock.dataset.taskId);
+  if (!card) return;
+  for (let list = card.closest(".task-children"); list; list = list.parentElement.closest(".task-children")) {
+    if (list.hidden) list.parentElement.querySelector(".task-toggle").click();
+  }
+  pane.querySelector(".is-target")?.classList.remove("is-target");
+  card.classList.add("is-target");
+  card.focus({ preventScroll: true });
+  card.scrollIntoView({ block: "center", inline: "nearest" });
+  setTimeout(() => card.classList.remove("is-target"), 2200);
 });
 
 function renderPlanDock(plan) {
   planDock.hidden = !plan?.roots.length;
   if (planDock.hidden) return;
   const goal = plan.roots.length === 1 ? plan.roots[0].subject : plan.roots.length + " 个目标";
-  const label = plan.next && (plan.roots.length > 1 || plan.next !== plan.roots[0])
-    ? goal + " · 下一步 " + plan.next.subject
-    : goal;
-  byId("plan-goal").textContent = label;
+  const target = plan.next || plan.steps.find(step => step.status === "in_progress") || plan.roots[0];
+  planDock.dataset.taskId = target.id;
+  const label = plan.roots.length === 1 && target === plan.roots[0]
+    ? goal : goal + (plan.next ? " · 下一步 " : " · ") + target.subject;
+  const preview = document.createElement("span");
+  preview.innerHTML = markdown.inline(label);
+  byId("plan-goal").textContent = preview.textContent;
   byId("plan-progress").textContent = "计划 " + taskPercent(plan.progress) + "%";
-  planDock.dataset.tip = "查看任务树和时间线 · " + label;
-}
-
-function taskOwnerLanes(tasks) {
-  const lanes = new Map();
-  for (const task of tasks) {
-    const owner = activityText(task.owner || task.queued_for);
-    const key = owner || "\u0000";
-    if (!lanes.has(key)) lanes.set(key, { owner, tasks: [] });
-    lanes.get(key).tasks.push(task);
-  }
-  return [...lanes.values()];
-}
-
-function taskLane(lane) {
-  const tasks = lane.tasks;
-  const total = tasks.length;
-  const done = tasks.filter((task) => taskStatusMeta(task).status === "completed").length;
-  const running = tasks.some((task) => taskStatusMeta(task).status === "in_progress");
-  const section = document.createElement("section");
-  section.className = "task-lane";
-  section.dataset.state = running ? "active" : done === total ? "completed" : "pending";
-  section.dataset.owner = lane.owner || "";
-  const head = document.createElement("header");
-  head.className = "task-lane__head";
-  const fork = document.createElement("span");
-  fork.className = "task-lane__fork";
-  fork.setAttribute("aria-hidden", "true");
-  const name = document.createElement("span");
-  name.className = "task-lane__name";
-  name.textContent = lane.owner || "未领取";
-  name.dataset.tip = lane.owner || "未领取";
-  const meta = document.createElement("span");
-  meta.className = "task-lane__meta";
-  meta.textContent = total + " 步 · 完成 " + done + "/" + total;
-  head.append(fork, name, meta);
-  const steps = document.createElement("ol");
-  steps.className = "task-lane__steps";
-  tasks.forEach((task, index) => {
-    const info = taskStatusMeta(task);
-    const node = document.createElement("li");
-    node.className = "task-node task-node--lane";
-    node.dataset.status = info.status;
-    if (info.status === "in_progress") node.classList.add("task-node--active");
-    node.append(taskCard(task, { index: index + 1, showOwner: false }));
-    steps.append(node);
-  });
-  section.append(head, steps);
-  return section;
+  planDock.dataset.tip = "定位任务 · " + preview.textContent;
 }
 
 const TASK_OPS = {
@@ -4910,12 +5004,14 @@ const TASK_OPS = {
   reopen: "重开", reassign: "改派", delete: "关闭", block: "阻塞", unblock: "解除阻塞", update: "调整",
 };
 
-function taskHistory(history, expanded) {
-  const details = document.createElement("details");
+function renderTimeline(history) {
+  const pane = activityPanes.timeline;
+  if (!history.length) {
+    renderActivityPlaceholder("timeline", "clock", "暂无变更", "任务的变化会按时间显示在这里。");
+    return;
+  }
+  const details = document.createElement("div");
   details.className = "task-history";
-  details.open = expanded;
-  const summary = document.createElement("summary");
-  summary.textContent = "时间线 · 最近 " + history.length + " 条变更";
   const list = document.createElement("ol");
   for (const change of history) {
     const row = document.createElement("li");
@@ -4924,36 +5020,28 @@ function taskHistory(history, expanded) {
       activityDateTime(change.at), change.owner, "#" + change.id, "修订 " + change.revision,
     ].filter(Boolean).join(" · ");
     const title = document.createElement("span");
-    title.textContent = (TASK_OPS[change.op] || "更新") + " · " + change.subject;
+    title.innerHTML = markdown.inline((TASK_OPS[change.op] || "更新") + " · " + change.subject);
     row.append(meta, title);
     const note = change.blocked_reason || change.result;
-    if (note) {
-      const text = document.createElement("p");
-      text.textContent = note;
-      row.append(text);
-    }
+    if (note) row.append(taskMarkdown(note));
     list.append(row);
   }
-  details.append(summary, list);
-  return details;
+  details.append(list);
+  pane.replaceChildren(details);
 }
 
 function renderTasks(data) {
   const pane = activityPanes.tasks;
   const sameSession = pane.dataset.session === data.session_id;
-  const historyOpen = sameSession && !!pane.querySelector(".task-history[open]");
+  hideTaskDetail();
   const collapsed = new Set(sameSession
     ? [...pane.querySelectorAll(".task-children[hidden]")].map(list => list.dataset.parent)
     : []);
   pane.dataset.session = data.session_id || "";
   pane.replaceChildren();
   const plan = data.plan || buildTaskPlan(data.tasks);
-  const { roots, steps } = plan;
-  const lanes = roots.length > 1 && roots.length === steps.length && !roots.some(t => t.deps?.length)
-    ? taskOwnerLanes(roots)
-    : [];
-  if (roots.length) pane.append(taskPlanBar(plan, data, lanes));
-  if (data.task_history?.length) pane.append(taskHistory(data.task_history, historyOpen));
+  const { roots } = plan;
+  if (roots.length) pane.append(taskPlanBar(plan, data));
   if (!roots.length) {
     const empty = activityEmpty(
       "tree", "还没有任务",
@@ -4965,20 +5053,13 @@ function renderTasks(data) {
     pane.append(empty);
     return;
   }
-  if (lanes.length) {
-    const wrap = document.createElement("div");
-    wrap.className = "task-lanes";
-    lanes.forEach(lane => wrap.append(taskLane(lane)));
-    pane.append(wrap);
-    return;
-  }
   const buildNode = (task, root) => {
     const node = document.createElement("li");
     node.className = "task-node task-node--tree";
     node.dataset.status = task.status;
     if (task.status === "in_progress") node.classList.add("task-node--active");
     if (root) node.classList.add("task-node--root");
-    const card = taskCard(task, { index: task.index, root });
+    const card = taskCard(task);
     node.append(card);
     if (task.children.length) {
       node.classList.add("task-node--branch");
@@ -4991,14 +5072,14 @@ function renderTasks(data) {
       const toggle = document.createElement("button");
       toggle.type = "button";
       toggle.className = "task-toggle";
-      toggle.append(icon("chevron"), task.children.length + " 项 · " + taskPercent(task.progress) + "%");
+      toggle.append(icon("chevron"));
       toggle.setAttribute("aria-label", task.subject + " 的子任务，已完成 " + taskPercent(task.progress) + "%");
       toggle.setAttribute("aria-expanded", String(!list.hidden));
       toggle.addEventListener("click", () => {
         list.hidden = !list.hidden;
         toggle.setAttribute("aria-expanded", String(!list.hidden));
       });
-      card.querySelector(".task-card__meta").prepend(toggle);
+      node.prepend(toggle);
       node.append(list);
     }
     return node;
@@ -5026,7 +5107,7 @@ function updateActivityTriggers() {
       " 个定时任务，" +
       data.tasks.length +
       " 个任务"
-    : "会话概览：子代理、定时任务与任务树";
+    : "会话概览：子代理、定时任务、任务树与时间线";
   activityButton.dataset.tip = title;
   activityButton.setAttribute("aria-label", title);
   activityButton.setAttribute("aria-expanded", activityPanel.open ? "true" : "false");
@@ -5065,15 +5146,19 @@ function renderActivity() {
       renderSubagents(data);
       renderSchedule(data);
       renderTasks(data);
+      activityCounts.timeline.textContent = String(data.task_history.length);
+      renderTimeline(data.task_history);
     } else {
       const title = activityError ? "读取失败" : "正在读取…";
-      const bodyText = activityError || "子代理、定时任务与任务树会出现在这里。";
+      const bodyText = activityError || "子代理、定时任务、任务树与时间线会出现在这里。";
       renderActivityPlaceholder("subagents", "users", title, bodyText);
       renderActivityPlaceholder("schedule", "clock", title, bodyText);
       renderActivityPlaceholder("tasks", "tree", title, bodyText);
       activityCounts.subagents.textContent = "0";
       activityCounts.schedule.textContent = "0";
       activityCounts.tasks.textContent = "0";
+      activityCounts.timeline.textContent = "0";
+      renderActivityPlaceholder("timeline", "clock", title, bodyText);
     }
     if (body) body.scrollTop = scrollTop;
   }
@@ -5184,9 +5269,11 @@ async function refreshActivity() {
   activityRefresh.disabled = true;
   try {
     const seq = historySeq;
+    const version = queueVersion;
     const raw = await getJson("/api/overview");
     if (seq !== historySeq) return scheduleActivityRefresh(0);
     renderStats(raw.stats);
+    if (version === queueVersion) renderQueue(raw.queued_messages || []);
     const workspaceName = raw.workspace?.name || "工作区";
     byId("workspace-name").textContent = workspaceName;
     byId("workspace-switch").setAttribute("aria-label", "切换或添加工作区，当前 " + workspaceName);
@@ -5248,6 +5335,7 @@ function activityTabButton(name) {
 }
 
 function selectActivityTab(name) {
+  hideTaskDetail();
   const chosen = ACTIVITY_TAB_NAMES.includes(name) ? name : "subagents";
   activityTab = chosen;
   saveActivityTab(chosen);
@@ -5329,7 +5417,17 @@ function bindEvents() {
     }
   });
   onEvent("message_update", appendDelta);
+  onEvent("queue_returned", data => {
+    renderQueue(queueItems.filter(item => item.id !== data.id));
+    delivery(appendUser(data.text, [], chatEl, true), "failed", "本轮已结束，排队消息未送达");
+  });
   onEvent("message_end", (data) => {
+    if (data.role === "user" && data.message?.queue_id) {
+      renderQueue(queueItems.filter(item => item.id !== data.message.queue_id));
+      finishTurn();
+      const text = data.message.source_text || data.message.content;
+      delivery(appendUser(text, [], chatEl, true), "sent", "已发送");
+    }
     if (data.role === "assistant" && current) {
       finishStream(current);
       if (data.message?.stop_reason === "toolUse") foldStage(current);
@@ -5490,6 +5588,7 @@ activityPin.addEventListener("click", () => {
 activityClose.addEventListener("click", () => closeActivity(true));
 activityRefresh.addEventListener("click", () => refreshActivity());
 activityPanel.addEventListener("close", () => {
+  hideTaskDetail();
   activityButton.setAttribute("aria-expanded", "false");
   stopActivityPoll();
   if (activityPinned) {
@@ -5524,6 +5623,8 @@ document.addEventListener(
     if (!activityPanel.open || childDialog.open) return;
     const target = event.target;
     if (!(target instanceof Node)) return;
+    if (taskDetail.contains(target) || planDock.contains(target)) return;
+    if (!detailAnchor?.contains(target)) hideTaskDetail();
     if (activityPanel.contains(target) || activityButton.contains(target)) return;
     closeActivity();
   },
@@ -5656,6 +5757,7 @@ async function start() {
   }
   const seq = ++historySeq;
   loadSettingsSummary();
+  loadCommands();
   const cutoff = await loadHistory("", seq);
   initialised = true;
   connectEvents(cutoff);

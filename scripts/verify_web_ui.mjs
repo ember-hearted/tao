@@ -110,6 +110,119 @@ async function checkSlashMenu(cdp, checks) {
   pushCheck(checks, "取消后迟到的技能列表不重开菜单", result.cancelled);
 }
 
+async function checkReports(cdp, checks) {
+  const result = await evaluate(cdp, `(() => {
+    const before = modeSwitch.getAttribute("aria-checked");
+    const first = "s5 核验全部通过，包括 11 种错误参数均被拒绝，未确认的写操作全部被拒。我把 s8 的依赖补上 s9，避免它在接线前被派出去。";
+    const last = "s5 核验全部通过，11 种错误参数都被拒绝，未确认的写操作全部被拒。我把 s8 的依赖补上 s9，避免它提前被派出去。现在等待 s9 接线。";
+    try {
+      modeSwitch.setAttribute("aria-checked", "true");
+      resetChat();
+      const text = first + "\\n\\n" + last;
+      appendDelta({delta:text});
+      finishTurn();
+      const live = chatEl.querySelector(".previous-report");
+      const folded = live && !live.open && live.textContent.includes(first) && chatEl.innerText.includes(last);
+      resetChat();
+      const report = text => [
+        {role:"user", text:"source=subagent name=lead/test status=completed\\n\\n核验"},
+        {role:"assistant", text},
+      ];
+      renderHistory(report(text));
+      const history = Boolean(chatEl.querySelector(".previous-report"));
+      resetChat();
+      renderHistory(report(first + "\\n\\n" + last.replace("11", "12")));
+      const changed = !chatEl.querySelector(".previous-report");
+      return {folded, history, changed};
+    } finally {
+      modeSwitch.setAttribute("aria-checked", before);
+      resetChat();
+    }
+  })()`);
+  pushCheck(checks, "超管相似汇报在流式结束和回放时可展开，数字变化不折叠",
+    result.folded && result.history && result.changed, JSON.stringify(result));
+}
+
+async function checkMessageActions(cdp, checks) {
+  const result = await evaluate(cdp, `(async () => {
+    const original = window.fetch;
+    const draft = inputEl.value;
+    const wasBusy = busy;
+    const pause = () => new Promise(resolve => setTimeout(resolve, 20));
+    const sent = [];
+    const actions = [];
+    let items = [];
+    let offline = true;
+    window.fetch = async (path, options) => {
+      if (path === "/api/overview") return Response.json({queued_messages:items});
+      if (path === "/api/chat") {
+        if (offline) throw new TypeError("offline");
+        sent.push(JSON.parse(options.body));
+        return Response.json({ok:true, output:""});
+      }
+      if (path === "/api/steer") {
+        items.push({id:String(items.length), text:JSON.parse(options.body).text});
+        return Response.json({ok:true, queued_messages:items});
+      }
+      if (path === "/api/queue") {
+        const {id, text, action} = JSON.parse(options.body);
+        actions.push(action);
+        if (action === "promote") items.reverse();
+        if (action === "edit") items.find(x => x.id === id).text = text;
+        if (action === "remove") items = items.filter(x => x.id !== id);
+        return Response.json({ok:true, queued_messages:items});
+      }
+      return original(path, options);
+    };
+    try {
+      setBusy(false);
+      inputEl.value = "用 /skill:demo 测试";
+      autoGrow();
+      const chip = skillMirror.querySelector(".skill-tag")?.textContent;
+      await sendCurrent();
+      const failed = chatEl.querySelector('[data-delivery="failed"]');
+      const feedback = failed.querySelector('[role="status"]').textContent;
+      const tag = failed.querySelector(".skill-tag")?.textContent;
+      offline = false;
+      failed.querySelector("button").click();
+      failed.querySelector("textarea").value = "改后重发";
+      failed.querySelector(".message-edit button:last-child").click();
+      await pause();
+      failed.querySelector(".message-actions button:last-child").click();
+      await pause();
+      setBusy(true);
+      await submitMessage("甲");
+      await submitMessage("乙");
+      queueBox.lastChild.children[2].click();
+      await pause();
+      queueBox.firstChild.children[1].click();
+      queueBox.querySelector("textarea").value = "乙改";
+      queueBox.querySelector(".message-edit button:last-child").click();
+      await pause();
+      queueBox.lastChild.children[3].click();
+      await pause();
+      const queue = queueBox.innerText;
+      const tool = buildTool({name:"skill",args:{name:"demo"}});
+      settleTool(tool, {text:"技能内容"});
+      const toolHidden = tool.box.querySelector(".skill-tag")?.textContent === "demo" && !tool.box.textContent.includes("技能内容");
+      return {chip, tag, feedback, sent, queue, actions, toolHidden};
+    } finally {
+      window.fetch = original;
+      inputEl.value = draft;
+      autoGrow();
+      renderQueue([]);
+      setBusy(wasBusy);
+      resetChat();
+    }
+  })()`);
+  pushCheck(checks, "断网保留用户消息、显示未确认并支持编辑重发和原文重发",
+    result.feedback.includes("未确认") && result.sent.map(x => x.text).join() === "改后重发,用 /skill:demo 测试", JSON.stringify(result));
+  pushCheck(checks, "排队消息可编辑、插队和移除", result.queue.includes("乙改") &&
+    !result.queue.includes("甲") && result.actions.join() === "promote,edit,remove", JSON.stringify(result));
+  pushCheck(checks, "输入和消息区区分技能标签，成功工具隐藏正文",
+    result.chip === "/skill:demo" && result.tag === "demo" && result.toolHidden, JSON.stringify(result));
+}
+
 async function checkStats(cdp, checks) {
   const result = await evaluate(cdp, `(() => {
     const original = sessionStats;
@@ -120,6 +233,13 @@ async function checkStats(cdp, checks) {
     renderStats(sample);
     const bar = byId("session-stats");
     const detail = bar.innerText;
+    renderStats({...sample, total:25265});
+    const abbreviated = byId("usage").textContent;
+    renderStats(sample);
+    const meter = byId("context-meter");
+    meter.click();
+    const context = byId("stats-popover").innerText;
+    meter.click();
     const performance = byId("performance");
     const usageButton = byId("usage");
     const pop = byId("stats-popover");
@@ -146,7 +266,7 @@ async function checkStats(cdp, checks) {
     };
     performance.click();
     const toggled = pop.hidden === true && performance.getAttribute("aria-expanded") === "false"
-      && performance.hasAttribute("data-tip");
+      && !performance.hasAttribute("data-tip");
     usageButton.click();
     const usage = byId("stats-details").innerText;
     document.dispatchEvent(new KeyboardEvent("keydown", {
@@ -161,20 +281,21 @@ async function checkStats(cdp, checks) {
     const outside = pop.hidden === true && usageButton.getAttribute("aria-expanded") === "false";
     detailedStats = false;
     renderStats(sample);
-    const compact = bar.innerText;
+    const compact = bar.innerText + meter.innerText;
     renderStats(null);
     const hidden = bar.hidden;
     detailedStats = preference;
     renderStats(original);
-    return {detail, time: opened.text, usage, compact, hidden, opened, toggled, escaped, outside};
+    return {detail, context, abbreviated, time: opened.text, usage, compact, hidden, opened, toggled, escaped, outside};
   })()`);
   pushCheck(checks, "输入框下方显示轮次、速度、用量和缓存命中率",
-    ["2 轮 4 步", "上下文 50/200", "32.0 tok/s", "140 tokens", "70.0%"].every(s => result.detail.includes(s)), result.detail);
+    result.abbreviated.includes("25.3K") && ["2 轮 4 步", "32.0 tok/s", "140 tokens", "70%"].every(s => result.detail.includes(s)), result.detail);
   pushCheck(checks, "两个统计按钮分别展示计时与 token 明细",
-    ["最近输入（含缓存）", "上下文窗口", "2.50 秒", "1.25 秒", "0.50 秒"].every(s => result.time.includes(s)) &&
+    ["最近输入（含缓存）", "上下文窗口", "50 / 200"].every(s => result.context.includes(s)) &&
+    ["2.50 秒", "1.25 秒", "0.50 秒"].every(s => result.time.includes(s)) &&
     ["缓存读取", "70", "缓存写入", "10"].every(s => result.usage.includes(s)), JSON.stringify(result));
   pushCheck(checks, "简洁模式显示速度、上下文与命中率，空会话隐藏统计",
-    result.hidden && result.compact.includes("上下文 25.0%") && result.compact.includes("32.0 tok/s") && result.compact.includes("70.0%") &&
+    result.hidden && result.compact.includes("25%") && result.compact.includes("32.0 tok/s") && result.compact.includes("70%") &&
     !result.compact.includes("步") && !result.compact.includes("tokens"), result.compact);
   const opened = result.opened;
   pushCheck(checks, "性能与用量在触发器上方展开浮层，没有遮罩",
@@ -2025,7 +2146,7 @@ async function checkActivity(cdp, checks) {
   );
   await waitUntil(
     cdp,
-    `parseFloat(getComputedStyle(threadScroll).paddingRight) >= 364`,
+    `parseFloat(getComputedStyle(threadScroll).paddingRight) >= 448`,
     2000,
     "会话概览预留右侧空间",
   );
@@ -2039,6 +2160,7 @@ async function checkActivity(cdp, checks) {
       const contentRight = input.right - inset;
       return {
         panelWidth: activityPanel.offsetWidth,
+        sendFits: sendEl.getBoundingClientRect().right <= document.querySelector(".composer__inner").getBoundingClientRect().right,
         labelsFit: [...activityPanel.querySelectorAll(".activity-tab__label")].every(
           label => label.scrollWidth <= label.clientWidth
         ),
@@ -2052,7 +2174,7 @@ async function checkActivity(cdp, checks) {
   pushCheck(
     checks,
     "会话概览展开时缩小对话区，不遮挡会话内容",
-    reserved.panelWidth === 336 && reserved.labelsFit && reserved.padRight === 364 && reserved.gap >= 8,
+    reserved.panelWidth === 420 && reserved.sendFits && reserved.labelsFit && reserved.padRight === 448 && reserved.gap >= 8,
     JSON.stringify(reserved),
   );
   const opened = await evaluate(
@@ -2060,7 +2182,7 @@ async function checkActivity(cdp, checks) {
     `(() => ({
       open: activityPanel.open,
       title: byId("activity-title").textContent,
-      counts: ["subagents", "schedule", "tasks"].map((name) =>
+      counts: ["subagents", "schedule", "tasks", "timeline"].map((name) =>
         Number(byId("activity-count-" + name).textContent),
       ),
       labels: [...document.querySelectorAll(".activity-tab__label")].map((node) => node.textContent),
@@ -2073,10 +2195,10 @@ async function checkActivity(cdp, checks) {
   );
   pushCheck(
     checks,
-    "会话概览展示三个标签",
+    "会话概览展示四个标签",
     opened.title === "运行现场" &&
-      opened.labels.join("/") === "子代理/定时任务/任务树" &&
-      opened.counts.length === 3 &&
+      opened.labels.join("/") === "子代理/定时任务/任务树/时间线" &&
+      opened.counts.length === 4 &&
       opened.counts.every((value) => Number.isInteger(value) && value >= 0),
     JSON.stringify(opened),
   );
@@ -2085,7 +2207,7 @@ async function checkActivity(cdp, checks) {
     "会话概览打开时焦点进标签",
     opened.expanded === "true" &&
       opened.focusRole === "tab" &&
-      opened.selected.join(",") === "true,false,false",
+      opened.selected.join(",") === "true,false,false,false",
     JSON.stringify(opened),
   );
 
@@ -2495,96 +2617,53 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           disabled: activityPanes.tasks.querySelector(".task-tree-bar__close")?.disabled,
           perTaskClose: activityPanes.tasks.querySelectorAll(".panel-row__close").length,
           rows: activityPanes.tasks.querySelectorAll(".task-node").length,
-          rootRole: activityPanes.tasks.querySelector(".task-node--root .task-card__role")?.textContent,
-          deps: activityPanes.tasks.querySelector(".task-chip")?.textContent,
           childRows: activityPanes.tasks.querySelectorAll(".task-node--root .task-children > .task-node").length,
           meterNow: activityPanes.tasks.querySelector(".task-tree-bar__meter")?.getAttribute("aria-valuenow"),
           meterMax: activityPanes.tasks.querySelector(".task-tree-bar__meter")?.getAttribute("aria-valuemax"),
           branches: activityPanes.tasks.querySelector(".task-tree-bar__eyebrow")?.textContent,
         };
-        const tipTitle = activityPanes.tasks.querySelector(".task-card__title");
-        tipTitle.dispatchEvent(new PointerEvent("pointerover", { bubbles: true }));
-        const treeTip = {
-          hidden: byId("tip").hidden,
-          text: byId("tip").textContent,
-          native: activityPanes.tasks.querySelectorAll("[title]").length,
-        };
-        hideTip();
-        const flatTasks = [
-          {
-            id: "goal",
-            subject: "目标(第1步/共4步): 交付核心功能",
-            description: "先完成最关键的切片",
-            status: "completed",
-            owner: "lead/ui",
-            deps: [],
-            write_scopes: ["src/ui"],
-            revision: 3,
-          },
-          {
-            id: "verify",
-            subject: "目标(第2步/共4步): 独立验收",
-            description: "",
-            status: "completed",
-            owner: "lead/verify",
-            deps: [],
-            write_scopes: [],
-            revision: 3,
-          },
-          {
-            id: "rework",
-            subject: "继续第1步: 补齐契约",
-            description: "根据验收补齐缺失部分",
-            status: "in_progress",
-            owner: "lead/ui",
-            deps: [],
-            write_scopes: [],
-            revision: 2,
-          },
-        ];
-        renderTasks({ tasks: flatTasks, running: false });
-        const lanes = {
-          branches: activityPanes.tasks.querySelector(".task-tree-bar__eyebrow")?.textContent,
-          fill: activityPanes.tasks.querySelector(".task-tree-bar__fill")?.style.width,
-          items: [...activityPanes.tasks.querySelectorAll(".task-lane")].map((lane) => ({
-            owner: lane.querySelector(".task-lane__name")?.textContent,
-            state: lane.dataset.state,
-            meta: lane.querySelector(".task-lane__meta")?.textContent,
-            steps: [...lane.querySelectorAll(".task-node")].map((node) => ({
-              step: node.querySelector(".task-card__step")?.textContent,
-              title: node.querySelector(".task-card__title")?.textContent,
-              status: node.querySelector(".panel-row__tag")?.textContent,
-            })),
-          })),
-        };
+        activityPanes.tasks.querySelector('[data-task-id="task-2"]').click();
+        before.deps = taskDetail.textContent;
+        hideTaskDetail();
         const plan = normalizeActivity({
           ...fakeOverview,
           tasks: [
             {id:"feature", subject:"登录", weight:3, status:"in_progress"},
             {id:"api", subject:"接口", parent_id:"feature", status:"completed", weight:3, result:"联调通过"},
-            {id:"ui", subject:"表单", parent_id:"feature", status:"pending", priority:1, acceptance:"支持键盘"},
+            {id:"ui", subject:"表单", parent_id:"feature", status:"pending", priority:1, acceptance:"支持**键盘**"},
             {id:"ship", subject:"发布", status:"pending", priority:0, deps:["feature"]},
           ],
           task_history: [{op:"complete", id:"api", subject:"接口", result:"联调通过", at:new Date(now).toISOString(), revision:3}],
         });
-        renderTasks(plan);
+        activityData = plan;
+        renderActivity();
         renderPlanDock(plan.plan);
         const pane = activityPanes.tasks;
+        const card = id => pane.querySelector('[data-task-id="' + id + '"]');
         const planned = {
-          next: pane.querySelector(".plan-next")?.textContent,
           progress: pane.querySelector(".task-tree-bar__fill")?.style.width,
-          goal: pane.querySelector(".task-toggle")?.textContent,
+          goal: pane.querySelector(".task-toggle")?.getAttribute("aria-label"),
           children: pane.querySelectorAll(".task-children > li").length,
           rootCount: pane.querySelectorAll(".task-node--root").length,
-          notes: [...pane.querySelectorAll(".task-note")].map(n => n.textContent),
-          wait: pane.querySelector(".task-chip")?.textContent,
           dock: byId("plan-dock").innerText,
+          labels: [...pane.querySelectorAll(".task-card")].map(el => el.textContent),
+          line: getComputedStyle(card("ui").parentElement, "::after").borderBottomStyle,
         };
+        card("ship").click();
+        planned.wait = taskDetail.textContent;
+        card("ui").click();
+        planned.markdown = taskDetail.querySelector("strong")?.textContent;
+        card("api").click();
+        planned.result = taskDetail.textContent;
         pane.querySelector(".task-toggle").click();
-        pane.querySelector(".task-history summary").click();
         renderTasks(plan);
         planned.folded = pane.querySelector(".task-children").hidden;
-        planned.history = pane.querySelector(".task-history[open] li")?.textContent;
+        selectActivityTab("timeline");
+        planned.history = activityPanes.timeline.querySelector(".task-history li")?.textContent;
+        planned.separate = !pane.querySelector(".task-history") && !activityPanes.timeline.hidden;
+        planDock.click();
+        planned.jumped = !pane.hidden && !pane.querySelector(".task-children").hidden &&
+          document.activeElement === card("ui") && card("ui").classList.contains("is-target");
         const draft = inputEl.value;
         inputEl.value = "";
         pane.querySelector(".plan-actions button").click();
@@ -2612,7 +2691,7 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           toast: [...document.querySelectorAll("#toasts .toast")].map((node) => node.textContent),
           rows: activityPanes.tasks.querySelectorAll(".task-node").length,
         };
-        after.history = pane.querySelector(".task-history li")?.textContent;
+        after.history = activityPanes.timeline.querySelector(".task-history li")?.textContent;
         inputEl.value = "支持离线登录";
         pane.querySelector(".plan-action").click();
         after.create = inputEl.value;
@@ -2643,7 +2722,7 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           attachments = prevAttachments;
           autoGrow();
         }
-        return { closeCalls, groupLabels, scheduleNote, before, treeTip, lanes, planned, after };
+        return { closeCalls, groupLabels, scheduleNote, before, planned, after };
       } finally {
         window.fetch = originalFetch;
         if (activityPanel.open) activityPanel.close();
@@ -2670,9 +2749,8 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
   pushCheck(
     checks,
     "执行依赖独立于父子层级，保留两个根节点",
-    result.before.rootRole === "目标" &&
       result.before.childRows === 0 &&
-      result.before.deps === "依赖 #task-1" &&
+      result.before.deps.includes("#task-1") &&
       result.before.meterNow === "50" &&
       result.before.meterMax === "100" &&
       result.before.branches.includes("目标 2"),
@@ -2682,11 +2760,11 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
   pushCheck(checks, "多层加权进度只分配父任务的份额",
     plan.progress === "56%" && plan.goal.includes("75%") && plan.rootCount === 2 &&
     plan.children === 2 && plan.dock.includes("56%"), JSON.stringify(plan));
-  pushCheck(checks, "优先推荐可执行步骤，保留依赖、验收和结果",
-    plan.next === "下一步 · P1 表单" && plan.wait === "等待 #feature" &&
-    plan.notes.join().includes("键盘") && plan.notes.join().includes("联调通过"), JSON.stringify(plan));
-  pushCheck(checks, "刷新保留子树和时间线的开合状态",
-    plan.folded && plan.history?.includes("联调通过"), JSON.stringify(plan));
+  pushCheck(checks, "树节点只显示名称，连线区分父子，详情渲染 Markdown",
+    plan.labels.join(",") === "登录,接口,表单,发布" && plan.line === "solid" &&
+    plan.wait.includes("等待 #feature") && plan.markdown === "键盘" && plan.result.includes("联调通过"), JSON.stringify(plan));
+  pushCheck(checks, "刷新保留折叠，点击计划从独立时间线展开并定位下一步",
+    plan.dock.includes("表单") && plan.folded && plan.jumped && plan.separate && plan.history?.includes("联调通过"), JSON.stringify(plan));
   pushCheck(checks, "调整计划填入规划命令并保留用户草稿",
     plan.feedback.startsWith("/plan ") && plan.feedback.includes("加入无障碍测试"), plan.feedback);
   pushCheck(checks, "按计划执行填入普通消息",
@@ -2698,28 +2776,6 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
   pushCheck(checks, "规划命令自动留空格，忙碌或带图时保留草稿",
     result.after.command === "/plan " && result.after.busy === "/plan 保留草稿" &&
     result.after.images === result.after.busy, JSON.stringify(result.after));
-  pushCheck(
-    checks,
-    "任务树悬停使用自绘提示且无原生 title",
-    result.treeTip.hidden === false && result.treeTip.text === "任务一" && result.treeTip.native === 0,
-    JSON.stringify(result.treeTip),
-  );
-  pushCheck(
-    checks,
-    "无依赖任务按负责人分成并行演进分支",
-    result.lanes.branches.includes("分支 2") &&
-      result.lanes.fill === "67%" &&
-      result.lanes.items.length === 2 &&
-      result.lanes.items[0].owner === "lead/ui" &&
-      result.lanes.items[0].state === "active" &&
-      result.lanes.items[0].meta === "2 步 · 完成 1/2" &&
-      result.lanes.items[0].steps.map((item) => item.step).join(",") === "01,02" &&
-      result.lanes.items[0].steps[1].status === "进行中" &&
-      result.lanes.items[1].owner === "lead/verify" &&
-      result.lanes.items[1].state === "completed" &&
-      result.lanes.items[1].steps[0].status === "已完成",
-    JSON.stringify(result.lanes),
-  );
   pushCheck(
     checks,
     "完成任务树一次关闭整棵树",
@@ -2789,7 +2845,7 @@ async function checkTaskTooltip(cdp, checks) {
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: point.x, y: point.y });
   await sleep(80);
   const tip = await run(`(() => {
-    const tip = byId("tip");
+    const tip = byId("task-detail");
     const rect = tip.getBoundingClientRect();
     const style = getComputedStyle(tip);
     return {
@@ -2806,13 +2862,13 @@ async function checkTaskTooltip(cdp, checks) {
   pushCheck(
     checks,
     "任务树真实悬停立即显示视口内的自绘提示",
-    tip.visible && tip.inside && tip.text === "悬停提示测试任务" &&
+    tip.visible && tip.inside && tip.text.includes("悬停提示测试任务") && tip.text.includes("lead/ui") &&
       tip.native === 0 && tip.parent === "BODY",
     JSON.stringify(tip),
   );
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 20, y: 20 });
-  await sleep(80);
-  const hidden = await run(`byId("tip").hidden`);
+  await sleep(240);
+  const hidden = await run(`byId("task-detail").hidden`);
   pushCheck(checks, "移开鼠标后任务树提示收起", hidden === true, String(hidden));
   await run(`(() => {
     window.fetch = window.__tipFetch;
@@ -2871,6 +2927,8 @@ async function main() {
     await checkInlineAgents(cdp, checks);
     await checkMessageNav(cdp, checks);
     await checkLayout(cdp, checks);
+    await checkMessageActions(cdp, checks);
+    await checkReports(cdp, checks);
   } finally {
     await page.dispose();
   }
