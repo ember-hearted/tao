@@ -1,0 +1,193 @@
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from dataclasses import replace
+from io import StringIO
+from unittest.mock import patch
+
+from app.client import Client, ClientError, Row, Snapshot, Turn
+from app.tui import _Screen, run_tui
+
+IDLE = Snapshot(
+    session_id="existing",
+    cwd="/project",
+    model="demo",
+    running=False,
+    turn_id="",
+    messages=[],
+    draft="",
+    pending=None,
+    tasks=[],
+    error="",
+)
+
+
+class Service(Client):
+    def __init__(self, current: Snapshot = IDLE) -> None:
+        self.current = current
+        self.actions: list[tuple[str, ...]] = []
+
+    def snapshot(self, previous: Snapshot | None = None) -> Snapshot:
+        return self.current
+
+    def sessions(self) -> list[Row]:
+        return [{"id": "existing", "title": "之前的对话"}]
+
+    def new(self) -> Snapshot:
+        self.current = replace(IDLE, session_id="next")
+        return self.current
+
+    def load(self, session_id: str) -> Snapshot:
+        assert session_id == "existing"
+        self.current = IDLE
+        return self.current
+
+    def start(self, session_id: str, text: str) -> Turn:
+        if self.current.running:
+            raise ClientError("正在运行")
+        self.actions.append(("send", session_id, text))
+        self.current = replace(self.current, running=True, turn_id="turn", draft="正在回答")
+        return Turn(session_id, "turn", 1, None)
+
+    def cancel(self, session_id: str, turn_id: str) -> None:
+        self.actions.append(("cancel", session_id, turn_id))
+        self.current = replace(self.current, running=False)
+
+    def respond(
+        self, session_id: str, request_id: str, action: str, answer: str | None = None
+    ) -> None:
+        self.actions.append((action, session_id, request_id, answer or ""))
+        self.current = replace(self.current, pending=None)
+
+
+class Terminal(StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def run(service: Service, *chunks: str) -> str:
+    terminal = Terminal()
+    read = iter(chunks)
+
+    @contextmanager
+    def keyboard() -> Generator[Callable[[], str]]:
+        yield lambda: next(read)
+
+    with (
+        patch("app.tui.sys.stdin", terminal),
+        patch("app.tui.sys.stdout", terminal),
+        patch("app.tui._keyboard", keyboard),
+    ):
+        assert run_tui(service) == 0
+    output = terminal.getvalue()
+    assert output.startswith("\x1b[?1049h")
+    assert output.endswith("\x1b[?1049l")
+    return output
+
+
+def test_edit_chinese_paste_and_detach_leaves_turn_running() -> None:
+    service = Service()
+    output = run(
+        service,
+        "你!",
+        "\x1b[",
+        "D好",
+        "\x1b[F",
+        "\x1b[200~ 第一行\r\n",
+        "第二行\x1b[201~",
+        "\r",
+        "\x04",
+    )
+    assert service.actions == [("send", "existing", "你好! 第一行\n第二行")]
+    assert "正在回答" in output and service.current.running
+
+
+def test_cancel_and_change_active_session() -> None:
+    service = Service()
+    output = run(
+        service, "/new\r", "任务\r", "输入草稿\r", "\x03", "/sessions\r", "/load 1\r", "/quit\r"
+    )
+    assert "正在运行" in output and "之前的对话" in output
+    assert service.current.session_id == "existing"
+    assert service.actions == [("send", "next", "任务"), ("cancel", "next", "turn")]
+
+
+def test_approval_needs_explicit_answer_and_current_request() -> None:
+    service = Service(
+        replace(
+            IDLE,
+            running=True,
+            pending={
+                "request_id": "old",
+                "kind": "approval",
+                "tool": "write",
+                "arguments": {"path": "doc.md"},
+            },
+        )
+    )
+    output = run(service, "确认\r", "\x15", "/deny\r", "/allow\r", "\x04")
+    assert "待审批" in output and "doc.md" in output
+    assert service.actions == [("deny", "existing", "old", "")]
+    screen = _Screen(replace(IDLE, pending={"request_id": "a", "kind": "approval"}))
+    for key in "/allow":
+        screen.key(service, key, 10)
+    screen.update(replace(IDLE, pending={"request_id": "b", "kind": "approval"}))
+    screen.key(service, "\r", 10)
+    assert len(service.actions) == 1
+    for key in "/allow\r":
+        screen.key(service, key, 10)
+    assert service.actions[-1] == ("allow_once", "existing", "b", "")
+
+
+def test_answer_by_number_and_skip() -> None:
+    question: Row = {
+        "request_id": "q",
+        "kind": "question",
+        "question": "颜色",
+        "options": ["红", "蓝"],
+    }
+    service = Service(replace(IDLE, running=True, pending=question))
+    output = run(service, "3\r", "\x15", "2\r", "\x04")
+    assert "2. 蓝" in output and "请填写" in output
+    assert service.actions == [("answer", "existing", "q", "蓝")]
+    service.current = replace(service.current, pending=question)
+    run(service, "/skip\r", "\x04")
+    assert service.actions[-1] == ("skip", "existing", "q", "")
+
+
+def test_viewport_scroll_tasks_and_terminal_escape_filter() -> None:
+    snapshot = replace(
+        IDLE,
+        messages=[
+            {"role": "user", "text": "开始"},
+            {"role": "assistant", "text": "\x1b]52;c;bad\x07\n\x1b[2J\na\nb"},
+            {"role": "tool", "name": "read", "is_error": False},
+        ],
+        tasks=[
+            {"id": "goal"},
+            {"id": "a", "parent_id": "goal", "status": "completed"},
+            {"id": "b"},
+        ],
+    )
+    screen = _Screen(snapshot)
+    frame = screen.frame(50, 3)
+    assert "开始" not in frame and "任务 1/2" in frame and "read · 完成" in frame
+    screen.key(Service(), "page-up", 3)
+    frame = screen.frame(50, 3)
+    assert (
+        "开始" in frame
+        and "\x1b]52" not in frame
+        and "\x07" not in frame
+        and "\x1b[2J" not in frame
+    )
+    screen.key(Service(), "\x1b", 3)
+    screen.key(Service(), "你", 3)
+    assert re.search(r"\x1b\[7;5H$", screen.frame(50, 3))
+
+
+def test_noninteractive_rejected_before_network() -> None:
+    with patch("app.tui.sys.stdin", StringIO()), patch("app.tui.sys.stderr", StringIO()) as err:
+        assert run_tui(Client()) == 2
+        assert "交互式终端" in err.getvalue()

@@ -903,6 +903,7 @@ async function checkThinking(cdp, checks) {
       const send = (name, data) =>
         source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
       chatEl.replaceChildren();
+      send("client_prompt", { text: "终端发来的问题" });
       send("agent_start", {});
       send("message_start", { role: "assistant" });
       send("message_update", { thinking: "先想一下" });
@@ -918,6 +919,7 @@ async function checkThinking(cdp, checks) {
       const turn = chatEl.lastElementChild;
       const thinking = turn.querySelector(".thinking");
       return {
+        prompt: chatEl.firstElementChild.textContent.includes("终端发来的问题"),
         heads: turn.querySelectorAll(".msg__head").length,
         hidden: thinking.hidden,
         open: thinking.dataset.open,
@@ -930,6 +932,7 @@ async function checkThinking(cdp, checks) {
       };
     })()`,
   );
+  pushCheck(checks, "终端或 ACP 的问题显示在回复之前", setup.prompt, String(setup.prompt));
   pushCheck(checks, "一轮只有一个头像", setup.heads === 1, String(setup.heads));
   pushCheck(checks, "思考默认收成一行", setup.hidden === false && setup.open === "false", JSON.stringify(setup));
   pushCheck(checks, "预览行显示最新思考", setup.line === "先想一下", setup.line);
