@@ -373,7 +373,12 @@
           </noscript>
         </div>
 
-        <nav class="message-nav" id="message-nav" aria-label="我的消息" hidden><div class="message-nav__list"></div></nav>
+        <nav class="message-nav" id="message-nav" aria-label="我的消息" hidden>
+          <div class="message-nav__list"></div>
+          <div class="message-nav__preview" id="turn-preview" role="tooltip" hidden>
+            <strong></strong><div></div>
+          </div>
+        </nav>
 
         <footer class="composer">
           <div class="composer__inner">

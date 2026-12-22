@@ -170,6 +170,17 @@ class ReplTest(unittest.TestCase):
         self.assertIn("[tool] read\n", err)
         self.assertIn("[tool] read ok\n", err)
 
+    def test_compact_does_not_submit_a_turn(self) -> None:
+        stream = FauxStream([FauxStep(text="答复"), FauxStep(text="继续")])
+        code, out, _, _ = self.execute(
+            self.options(), ["/compact", "开始", "/compact", "下一步", "/quit"], stream
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("暂无可压缩的历史", out)
+        self.assertIn("已压缩历史上下文", out)
+        self.assertEqual(len(stream.requests), 2)
+        self.assertIn("(之前的对话摘要)", str(stream.requests[-1].messages))
+
     def test_help_lists_commands_without_running(self) -> None:
         code, out, err, prompts = self.execute(self.options(), ["/help", "/quit"], FauxStream([]))
         self.assertEqual(code, 0)

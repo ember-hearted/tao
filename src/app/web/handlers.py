@@ -84,6 +84,7 @@ type CommandKind = Literal["builtin", "extension", "skill"]
 HELP_TEXT = (
     "命令:\n"
     "  /plan <目标>         只规划或调整任务树, 本轮不执行\n"
+    "  /compact            立即压缩历史上下文\n"
     "  /help               显示这段帮助\n"
     "  /settings           打开设置面板; 改 provider/model/thinking\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
@@ -116,6 +117,7 @@ class CommandEntry:
 
 
 BUILTIN_COMMANDS: tuple[CommandEntry, ...] = (
+    CommandEntry(name="/compact", description="立即压缩历史上下文", kind="builtin"),
     CommandEntry(name="/help", description="显示帮助", kind="builtin"),
     CommandEntry(name="/settings", description="查看或改 provider/model/thinking", kind="builtin"),
     CommandEntry(name="/commands", description="列出命令与技能", kind="builtin"),
@@ -719,7 +721,7 @@ class WebApp:
         revision = f"{self._active.client_id}:{self.runtime.projection_leaf or ''}"
         messages = None
         if previous != revision:
-            messages = _history_messages(self.runtime.messages, self._legacy_skill_source)
+            messages = _history_messages(self.runtime.history_messages(), self._legacy_skill_source)
             for message in messages:
                 if isinstance(message, dict):
                     message.pop("images", None)
@@ -1288,7 +1290,7 @@ class WebApp:
         messages: list[JsonValue] = []
         if self.session_backend.exists(target):
             messages = _history_messages(
-                SessionStore(target, cwd=self.cwd, backend=self.session_backend).messages(),
+                SessionStore(target, cwd=self.cwd, backend=self.session_backend).history_messages(),
                 self._legacy_skill_source,
             )
         history: dict[str, JsonValue] = {
@@ -1426,6 +1428,13 @@ class WebApp:
         回 400, 不在适配器里静默换成一句占位文本.
         """
         message = text.strip()
+        if message.split(maxsplit=1)[:1] == ["/compact"]:
+            if images or message != "/compact":
+                raise WebRequestError(400, "用法: /compact, 不带参数或图片")
+            if self._active.busy or self._switching:
+                raise WebRequestError(409, "请在本轮结束后压缩上下文")
+            compressed = self.runtime.compact()
+            return {"ok": True, "output": "已压缩历史上下文" if compressed else "暂无可压缩的历史"}
         if message.split(maxsplit=1)[:1] == ["/plan"]:
             if images or message == "/plan":
                 raise WebRequestError(400, "用法: /plan <目标或调整要求>, 不带图片")
@@ -1606,6 +1615,8 @@ class WebApp:
             raise WebRequestError(400, str(error)) from error
 
     def _input_message(self, text: str, queue_id: str | None = None) -> UserMessage:
+        if text.split(maxsplit=1)[:1] == ["/compact"]:
+            raise WebRequestError(409, "请在本轮结束后压缩上下文")
         expanded = self._expand_skill(text)
         return UserMessage(
             content=expanded or text,

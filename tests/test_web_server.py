@@ -1275,6 +1275,10 @@ class ChatTest(ServerTest):
         server = self.start(self.runtime(stream, skills=(self.write_skill(),)))
         help_status, help_payload = self.post_json(server, "/api/chat", {"text": "/help"})
         self.assertEqual(help_status, 200)
+        self.assertIn("/compact", cast(str, help_payload["output"]))
+        result = self.post_json(server, "/api/chat", {"text": "/compact"})[1]
+        self.assertEqual(result["output"], "暂无可压缩的历史")
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "/compact 1"})[0], 400)
         self.assertIn("/skill:", cast(str, help_payload["output"]))
         self.assertIn("/<技能名>", cast(str, help_payload["output"]))
         commands = self.post_json(server, "/api/chat", {"text": "/commands"})[1]
@@ -3492,6 +3496,21 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(rows[2]["duration_ms"], 320)
         self.assertIs(rows[2]["stopped"], True)
         self.assertNotIn("details", rows[2])
+
+    def test_compact_preserves_web_history_and_does_not_run_model(self) -> None:
+        self.write_session(self.initial.name, "首问")
+        store = SessionStore(self.initial, cwd=str(self.root))
+        store.append_message(UserMessage(content="次问", timestamp=1))
+        server = self.start_with_sessions()
+        before = self.get_json(server, "/api/history")[1]["messages"]
+        status, response = self.post_json(server, "/api/chat", {"text": "/compact"})
+        self.assertEqual(status, 200)
+        self.assertEqual(response["output"], "已压缩历史上下文")
+        self.assertEqual(self.stream.requests, [])
+        self.assertIn(
+            "(之前的对话摘要)", str(SessionStore(self.initial, cwd=str(self.root)).messages())
+        )
+        self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], before)
 
     def test_history_without_path_uses_the_current_file(self) -> None:
         self.write_session(self.initial.name, "当前问题")

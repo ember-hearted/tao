@@ -276,6 +276,7 @@ class GeneralAgent(Runtime):
             extensions=registry,
             skills=skills,
             context_window=resolved_context,
+            window_size=profile.window_size,
             transform_context=prune_tool_results(context_window=lambda: self.context_window)
             if prune_tools
             else None,

@@ -18,8 +18,8 @@
 ## 不变量
 
 - `Agent` 只跑消息与循环, 不碰磁盘. `Runtime` 把循环接到磁盘
-- `GeneralAgent` 构造时接领域工具和通用工具, 合并扩展与技能. `context_window` 有值时按阈值压缩. 按 `AgentProfile.approvals` 审批
-- 领域 agent 只声明 `AgentProfile`. 业务面是 `system`、`tools`、`approvals`. 可选 `skills`、`extensions`、`subagents`、`team`、`schedule`、`im`、`mcp`、`jobs`
+- `GeneralAgent` 构造时接领域工具和通用工具, 合并扩展与技能. `context_window` 有值时按阈值自动压缩. `/compact` 手动压缩不受阈值限制. 按 `AgentProfile.approvals` 审批
+- 领域 agent 只声明 `AgentProfile`. 业务面是 `system`、`tools`、`approvals`. 可选 `skills`、`extensions`、`subagents`、`team`、`schedule`、`im`、`mcp`、`jobs`、`context_mode`、`window_size`
 - 外部文件提供 `build_profile()` 或 `profile = AgentProfile(...)`. 目录入口按 `agent.py`、`profile.py` 查找
 - 内置 `default` 在 `src/app/profiles/default.py`. 也可放 `cwd/.agents/agents/<名字>.py` 与 `~/.agents/agents/<名字>.py`
 - `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 为 `ask`、`allow`、`read-only`
@@ -75,7 +75,7 @@ just docs-sync-check
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
 - `scripts/check_docs.py` 拒绝 `README.md`、`docs/README.md`、`docs/plan.md`、`docs/providers.md` 里的 `\d+ passed` 和 `覆盖率 \d+%`
 
-当前门禁: 1225 passed, 5 skipped, 覆盖率 92.55% (15612 statements, 1163 miss). pyright 无错误. ruff 通过.
+当前门禁: 1233 passed, 5 skipped, 覆盖率 92.56% (15698 statements, 1168 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 

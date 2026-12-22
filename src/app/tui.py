@@ -18,7 +18,7 @@ from importlib import import_module
 
 from .client import Client, ClientError, Row, Snapshot
 
-_HELP = """会话   /new 新建   /sessions 列表   /load 编号或ID 切换
+_HELP = """会话   /new 新建   /sessions 列表   /load 编号或ID 切换   /compact 压缩历史
 配置   /settings model 供应商/模型   /settings thinking 档位
 执行   /cancel 中止本轮   /allow 仅允许本次   /deny 拒绝   /skip 跳过问题
 输入   ← → 移动   Ctrl+A/E 首尾   Ctrl+U 清空   Enter 发送
@@ -145,6 +145,7 @@ class _Screen:
             client.cancel(snapshot.session_id, snapshot.turn_id)
             return "已请求中止"
         if snapshot.pending and text.split(maxsplit=1)[0] not in (
+            "/compact",
             "/sessions",
             "/new",
             "/load",

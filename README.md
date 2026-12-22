@@ -58,6 +58,12 @@ just serve
 
 服务端口或工作区不同，可用 `tao tui --url http://127.0.0.1:9000 --workspace main`。`tao acp` 接受相同参数。详见[客户端与会话](docs/A8.md#客户端与会话)。
 
+## 上下文
+
+在网页、TUI 或 REPL 输入 `/compact` 可立即压缩早期对话。只有自动压缩检查模型窗口的用量阈值。原始消息保存在会话文件里，网页左侧的刻度仍可预览并跳转到早期问答。
+
+注册 Agent 时默认使用完整上下文。要只保留最近 6 轮原文并附上更早的摘要，可设置 `AgentProfile(name="reports", context_mode="sliding", window_size=6)`。当前提问计为一轮。详见[部署领域 Agent](docs/deployment.md)。
+
 ## 路径
 
 | 项 | 位置 |
