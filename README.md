@@ -62,7 +62,7 @@ just serve
 
 在网页、TUI 或 REPL 输入 `/compact` 可立即压缩早期对话。只有自动压缩检查模型窗口的用量阈值。原始消息保存在会话文件里，网页左侧的刻度仍可预览并跳转到早期问答。
 
-注册 Agent 时默认使用完整上下文。要只保留最近 6 轮原文并附上更早的摘要，可设置 `AgentProfile(name="reports", context_mode="sliding", window_size=6)`。当前提问计为一轮。详见[部署领域 Agent](docs/deployment.md)。
+注册 Agent 时默认使用完整上下文。要只保留最近 6 轮原文并附上更早的摘要，从 `agent.profile` 导入 `ContextMode`，设置 `AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_size=6)`。当前提问计为一轮。详见[部署领域 Agent](docs/deployment.md)。
 
 ## 路径
 
