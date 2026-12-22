@@ -48,6 +48,9 @@ _INPUT_LIMITS_KEYS = frozenset({"maxRequestBytes", "images"})
 _IMAGE_LIMITS_KEYS = frozenset({"resize", "maxPerMessage", "maxPerRequest"})
 _RESIZE_KEYS = frozenset({"maxWidth", "maxHeight", "maxBytes", "jpegQuality"})
 _THINKING_LEVELS = frozenset({"off", "low", "medium", "high"})
+_MODEL_COMPAT_DEFAULTS: dict[tuple[str, str], dict[str, object]] = {
+    ("tai-test", "deepseek-v4.1-flash-1017"): {"reasoning_field": "reasoning_content"},
+}
 _COMPAT_BOOL_KEYS = {
     "developerRole": "developer_role",
     "maxCompletionTokens": "max_completion_tokens",
@@ -316,7 +319,10 @@ def _parse_provider(
             if not isinstance(raw_id, str) or not raw_id.strip():
                 raise ProviderError(f"{entry_where}.id: 必填且必须是非空字符串")
             model_id = raw_id.strip()
-            model = _parse_model(entry, entry_where, provider_compat, ordered.get(model_id))
+            defaults = _MODEL_COMPAT_DEFAULTS.get((provider_id, model_id), {})
+            previous = ordered.get(model_id)
+            compat = provider_compat if previous else {**defaults, **provider_compat}
+            model = _parse_model(entry, entry_where, compat, previous)
             if model is None:
                 ordered.pop(model_id, None)
             else:
@@ -371,7 +377,10 @@ def _parse_compat(value: object, where: str) -> dict[str, object]:
     for json_key, field_name in _COMPAT_STRING_KEYS.items():
         if json_key in obj:
             raw = obj[json_key]
-            parsed[field_name] = None if raw is None else _string(raw, f"{where}.{json_key}")
+            value_text = None if raw is None else _string(raw, f"{where}.{json_key}")
+            if json_key == "reasoningField" and value_text in {"role", "content", "tool_calls"}:
+                raise ProviderError(f"{where}.{json_key}: 不能覆盖助手消息字段 {value_text}")
+            parsed[field_name] = value_text
     return parsed
 
 

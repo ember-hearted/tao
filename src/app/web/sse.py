@@ -1,18 +1,20 @@
 """SSE 的 HTTP 接线: 写流响应头, 重放事件缓冲, 等新事件, 心跳与断开清理.
 
-HTTP 路由只把 /api/events 交给 dispatch; 帧字节一律由线协议的 formatter 产出,
-路由层不认识具体线协议, 也不自己写 SSE 帧.
+业务事件由 formatter 编码。连接级心跳和游标重置不写入共享缓冲。
 """
 
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler
+from time import monotonic
 
 from .formats import WireFormat
 from .handlers import WebApp
 
 # SSE 空闲时等事件的秒数. 等满就写一行注释保活, 顺便检查服务是否要关.
 SSE_POLL_SECONDS = 0.5
+HEARTBEAT_SECONDS = 10.0
+_HEARTBEAT = b"event: heartbeat\ndata: {}\n\n"
 _KEEP_ALIVE = b": keep-alive\n\n"
 
 
@@ -32,20 +34,36 @@ def dispatch(
     handler.end_headers()
     handler.close_connection = True
     cursor = since
+    browser = wire_format.name == "tao/v1"
+    last_frame = monotonic()
     try:
         handler.wfile.flush()
         while True:
             pending = events.events_since(cursor)
+            if browser and (
+                (pending and pending[0].id != cursor + 1)
+                or (not pending and cursor > events.latest_id)
+            ):
+                # 重启或缓冲区已覆盖断点。浏览器重新取历史, 用新游标接住并发事件。
+                cursor = events.latest_id
+                handler.wfile.write(f"id: {cursor}\nevent: stream_reset\ndata: {{}}\n\n".encode())
+                handler.wfile.flush()
+                continue
             for event in pending:
                 assert event.id is not None, "缓冲里的事件都有 id"
                 handler.wfile.write(wire_format.frame(event))
                 cursor = event.id
             if pending:
+                last_frame = monotonic()
                 handler.wfile.flush()
             if events.closed:
                 return
             if not events.wait_for_events(cursor, SSE_POLL_SECONDS):
-                handler.wfile.write(_KEEP_ALIVE)
+                if browser and monotonic() - last_frame >= HEARTBEAT_SECONDS:
+                    handler.wfile.write(_HEARTBEAT)
+                    last_frame = monotonic()
+                else:
+                    handler.wfile.write(_KEEP_ALIVE)
                 handler.wfile.flush()
     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
         return

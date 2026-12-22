@@ -20,6 +20,7 @@ Thumbs.db
 
 # ---- 本地会话与运行产物 ----
 .tao/
+/temp/
 gui-sock-*
 .taste-skill/
 

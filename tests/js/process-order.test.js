@@ -218,6 +218,88 @@ test("keeps the latest step visible and folds older steps in output order", { ti
       first: "接着读取。", second: "思考二", latest: true, picker: false,
     });
 
+    const reconnect = await evaluate(page.cdp, `(() => {
+      const initial = source;
+      lastFrameAt = Date.now() - 31000;
+      source.dispatchEvent(new MessageEvent("heartbeat", { data: "{}", lastEventId: "41" }));
+      checkStream();
+      const alive = source === initial;
+      lastFrameAt = Date.now() - 31000;
+      checkStream();
+      const resumed = source !== initial && new URL(source.url).searchParams.get("since") === "41";
+      source.dispatchEvent(new MessageEvent("agent_start", { data: "{}", lastEventId: "42" }));
+      source.dispatchEvent(new MessageEvent("message_update", {
+        data: JSON.stringify({delta:"重连后的回答"}), lastEventId: "43"
+      }));
+      source.dispatchEvent(new MessageEvent("agent_end", { data: "{}", lastEventId: "44" }));
+      return { alive, resumed, rendered: chatEl.textContent.includes("重连后的回答") };
+    })()`);
+    assert.deepEqual(reconnect, { alive: true, resumed: true, rendered: true });
+
+    const sticky = await evaluate(page.cdp, `(() => {
+      resetChat();
+      renderHistory(Array.from({ length: 80 }, (_, i) => ({role:"assistant", text:"步骤 " + i})));
+      const group = chatEl.querySelector(".thinking__head");
+      group.click();
+      threadScroll.scrollTop = 950;
+      const top = threadScroll.getBoundingClientRect().top;
+      const head = chatEl.querySelector(".msg__head").getBoundingClientRect();
+      const toggle = group.getBoundingClientRect();
+      const hit = document.elementFromPoint(toggle.left + 10, toggle.top + 10);
+      const pinned = Math.abs(head.top - top) < 1 && head.bottom <= toggle.top && toggle.top - top < 60;
+      group.click();
+      return { pinned, clickable: group.contains(hit), collapsed: chatEl.querySelector(".thinking__wrap").hidden };
+    })()`);
+    assert.deepEqual(sticky, { pinned: true, clickable: true, collapsed: true });
+
+    const actions = await evaluate(page.cdp, `(async () => {
+      resetChat();
+      viewPath = "/sessions/test.jsonl";
+      const sent = [];
+      const oldPost = postJson;
+      const oldCopy = copyText;
+      postJson = async (url, payload) => {
+        if (url !== "/api/sessions/fork") return oldPost(url, payload);
+        sent.push([url, payload]);
+        throw new Error("模拟失败");
+      };
+      copyText = async text => { sent.push(text); return true; };
+      const text = "**正文**";
+      const clickBoth = async () => {
+        const buttons = chatEl.querySelectorAll(".turn__body .message-actions button");
+        buttons.forEach(button => button.click());
+        await Promise.resolve();
+      };
+      try {
+        renderHistory([{ role:"assistant", entry_id:"reply-1", text, thinking:"不复制思考" }]);
+        await clickBoth();
+        resetChat();
+        const send = (name, data) => source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
+        send("agent_start", {});
+        send("message_start", {role:"assistant"});
+        send("message_update", {delta:text});
+        send("message_end", {role:"assistant", entry_id:"reply-2", message:{content:[{type:"text", text}]}});
+        send("agent_end", {});
+        await clickBoth();
+        return sent;
+      } finally { postJson = oldPost; copyText = oldCopy; }
+    })()`);
+    assert.deepEqual(actions, [
+      "**正文**", ["/api/sessions/fork", {path:"/sessions/test.jsonl", entry_id:"reply-1"}],
+      "**正文**", ["/api/sessions/fork", {path:"/sessions/test.jsonl", entry_id:"reply-2"}],
+    ]);
+
+    const jobs = await evaluate(page.cdp, `(() => {
+      resetChat();
+      appendTool({id:"bg", name:"job_output", args:{wait:true, job_id:"abc123"}});
+      const entry = chatEl.querySelector(".tool");
+      const name = () => entry.querySelector(".tool__name").textContent;
+      const running = name();
+      finishTool({id:"bg", name:"job_output", status:"ok", text:"完成"});
+      return [running, name(), entry.querySelector(".tool__summary").textContent];
+    })()`);
+    assert.deepEqual(jobs, ["后台任务", "后台任务", "abc123 · 等待输出"]);
+
     const resumed = await evaluate(page.cdp, `(() => {
       resetChat();
       renderHistory([

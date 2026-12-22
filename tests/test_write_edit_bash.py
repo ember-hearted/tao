@@ -396,6 +396,18 @@ class BashTest(unittest.TestCase):
         self.assertTrue(any("1" in partial for partial in partials))
         self.assertIn("3", result_text(result))
 
+    def test_temp_dir_is_per_workspace_and_created_only_on_demand(self) -> None:
+        run_tool(BashTool(), str(self.root), command="true")
+        self.assertFalse((self.root / "temp").exists())
+        result = run_tool(
+            BashTool(),
+            str(self.root),
+            command='mkdir -p "$TAO_TEMP_DIR" && echo probe > "$TAO_TEMP_DIR/probe.py"',
+        )
+        self.assertFalse(result.is_error)
+        self.assertEqual((self.root / "temp" / "probe.py").read_text().strip(), "probe")
+        self.assertFalse((self.root / "probe.py").exists())
+
     def test_session_env_injected(self) -> None:
         context = ToolContext(
             cwd=str(self.root),

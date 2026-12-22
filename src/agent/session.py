@@ -85,11 +85,13 @@ class ContextView:
     messages 是交给模型的消息序列, 段补丁与工具增删已经折叠成首个 SystemMessage。
     summary 是分支上最近一条压缩摘要, 没有为 None。
     entries 是参与回放的原始条目, 含状态类条目。
+    message_ids 与 messages 一一对应, 合成的系统消息没有来源 id。
     """
 
     messages: list[Message]
     summary: str | None
     entries: list[SessionEntry]
+    message_ids: list[str | None] = field(default_factory=list[str | None])
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1072,12 +1074,15 @@ class SessionStore:
         branch = self.branch(leaf_id)
         return self._replay_context(self._context_entries(branch))
 
-    def history_messages(self, leaf_id: str | None = None) -> list[Message]:
+    def history(self, leaf_id: str | None = None) -> ContextView:
         """给会话导航回放完整分支, 保留编辑和隐藏操作, 不套用模型压缩检查点."""
         entries: list[SessionEntry] = [
             e for e in self.branch(leaf_id) if not isinstance(e, CompactionEntry)
         ]
-        return self._replay_context(entries).messages
+        return self._replay_context(entries)
+
+    def history_messages(self, leaf_id: str | None = None) -> list[Message]:
+        return self.history(leaf_id).messages
 
     def _replay_context(self, entries: list[SessionEntry]) -> ContextView:
         edits: dict[str, ContextEditEntry] = {}
@@ -1086,6 +1091,12 @@ class SessionStore:
                 edits[entry.target_id] = entry
         system = _SystemReplay()
         messages: list[Message] = []
+        message_ids: list[str | None] = []
+
+        def add(entry_id: str, message: Message) -> None:
+            messages.append(message)
+            message_ids.append(entry_id)
+
         summary: str | None = None
         compaction_seen = False
         for entry in entries:
@@ -1096,7 +1107,7 @@ class SessionStore:
                         continue
                     edited = _edited_message(entry.message, edits.get(entry.id))
                     if edited is not None:
-                        messages.append(edited)
+                        add(entry.id, edited)
                 case CompactionEntry():
                     if compaction_seen:
                         continue
@@ -1104,23 +1115,24 @@ class SessionStore:
                     summary = entry.summary
                     if entry.system_message is not None:
                         system.apply(entry.system_message)
-                    messages.append(build_summary_message(entry.summary))
+                    add(entry.id, build_summary_message(entry.summary))
                 case BranchSummaryEntry():
-                    messages.append(
-                        UserMessage(content=f"(分支摘要)\n{entry.summary}", timestamp=0)
-                    )
+                    add(entry.id, UserMessage(content=f"(分支摘要)\n{entry.summary}", timestamp=0))
                 case CustomMessageEntry():
                     edited = _edited_message(
                         UserMessage(content=entry.content, timestamp=0), edits.get(entry.id)
                     )
                     if edited is not None:
-                        messages.append(edited)
+                        add(entry.id, edited)
                 case _:
                     continue
         head = system.build()
         if head is not None:
             messages.insert(0, head)
-        return ContextView(messages=messages, summary=summary, entries=entries)
+            message_ids.insert(0, None)
+        return ContextView(
+            messages=messages, summary=summary, entries=entries, message_ids=message_ids
+        )
 
     def messages(self, leaf_id: str | None = None) -> list[Message]:
         return list(self.context(leaf_id).messages)
@@ -1190,7 +1202,8 @@ class SessionStore:
 
     def _new_session_path(self, tag: str) -> Path:
         suffix = self.path.suffix or ".jsonl"
-        return self.path.with_name(f"{self.path.stem}.{tag}-{new_session_id()}{suffix}")
+        stem = re.sub(r"\.fork-[a-f0-9]{32}$", "", self.path.stem)
+        return self.path.with_name(f"{stem}.{tag}-{new_session_id()}{suffix}")
 
     def _install(self, header: SessionHeader, entries: list[SessionEntry]) -> None:
         self._header = header
@@ -1200,12 +1213,23 @@ class SessionStore:
         self._events = events
         self.backend.install(self.path, header, events)
 
-    def fork(self, target_id: str, *, parent_session: SessionStore | None = None) -> SessionStore:
-        """从 target_id 派生一个新会话文件: 相同的历史前缀, 新叶子是 target_id。"""
+    def fork(
+        self,
+        target_id: str,
+        *,
+        parent_session: SessionStore | None = None,
+        preserve_edits: bool = False,
+    ) -> SessionStore:
+        """复制 target_id 及之前的分支。preserve_edits 保留其后对这段历史的编辑和隐藏。"""
         self._load()
         if self.get_entry(target_id) is None:
             raise SessionError(f"没有这条条目: {target_id}")
         chain = self.branch(target_id)
+        if preserve_edits:
+            included = {item.id for item in chain}
+            for entry in self.branch()[len(chain) :]:
+                if isinstance(entry, ContextEditEntry) and entry.target_id in included:
+                    chain.append(replace(entry, parent_id=chain[-1].id))
         path = parent_session.child_path() if parent_session else self._new_session_path("fork")
         store = SessionStore(path, cwd=self.cwd, backend=self.backend)
         header = SessionHeader(

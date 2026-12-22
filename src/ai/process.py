@@ -1,23 +1,85 @@
-"""一条命令一个进程组. 退出上下文时回收整组, 包括仍持有输出文件的后代."""
+"""运行时进程入口. 管道用于交互, 写日志的命令退出上下文时回收整个进程组."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import os
+import re
 import signal
 import subprocess
 import time
-from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from importlib import import_module
 from pathlib import Path
+from typing import overload
+
+from .providers.config import ProviderError, load_providers
 
 type Poll = Callable[[], int | None]
 
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def tool_environment() -> dict[str, str]:
+    """工具进程不继承宿主密钥。MCP 可由部署者单独提供所需的环境变量。"""
+    try:
+        key_names = {c.key_env.upper() for c in load_providers().values() if c.key_env}
+    except ProviderError:
+        # 配置损坏时无法识别自定义的密钥变量, 只透传启动程序需要的环境。
+        safe = {"PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "COMSPEC", "PATHEXT"}
+        return {name: value for name, value in os.environ.items() if name.upper() in safe}
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name.upper() not in key_names
+        and not re.search(
+            r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|^TAO_MODELS_FILE$|^BASH_(?:ENV|FUNC_)|^ENV$",
+            name,
+            re.I,
+        )
+    }
+
+
+@overload
+def spawn(
+    argv: Sequence[str], *, cwd: str | None = None, env: dict[str, str] | None = None
+) -> subprocess.Popen[bytes]: ...
+
+
+@overload
+def spawn(
+    argv: Sequence[str], *, cwd: str, env: dict[str, str], log: Path, grace: float
+) -> AbstractAsyncContextManager[Poll]: ...
+
+
+def spawn(
+    argv: Sequence[str],
+    *,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    log: Path | None = None,
+    grace: float = 3,
+) -> subprocess.Popen[bytes] | AbstractAsyncContextManager[Poll]:
+    if log is not None:
+        assert cwd is not None and env is not None
+        return _command_tree(list(argv), cwd, env, log, grace)
+    return subprocess.Popen(
+        argv,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+        creationflags=_NO_WINDOW,
+    )
+
+
 @asynccontextmanager
-async def command_tree(
+async def _command_tree(
     argv: list[str], cwd: str, env: dict[str, str], path: Path, grace: float
 ) -> AsyncGenerator[Poll]:
     if os.name == "nt":
@@ -77,7 +139,7 @@ async def _windows_tree(
                 None,
                 None,
                 True,
-                constants.CREATE_SUSPENDED | constants.CREATE_NO_WINDOW,
+                constants.CREATE_SUSPENDED | _NO_WINDOW,
                 env,
                 cwd,
                 startup,

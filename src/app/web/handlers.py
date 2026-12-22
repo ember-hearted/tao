@@ -64,6 +64,7 @@ from ..repl import (
     StreamFactory,
     _find_empty_session,
     _new_session_path,
+    _primary_sessions,
     _run_extension_command,
     _session_is_empty,
 )
@@ -379,13 +380,18 @@ def _history_message(message: Message) -> dict[str, JsonValue] | None:
 
 
 def _history_messages(
-    messages: Sequence[Message], legacy_source: Callable[[str], str] | None = None
+    messages: Sequence[Message],
+    legacy_source: Callable[[str], str] | None = None,
+    *,
+    entry_ids: Sequence[str | None] = (),
 ) -> list[JsonValue]:
     """投影消息序列转成按原顺序排列的线形状, 跳过系统消息."""
     rows: list[JsonValue] = []
-    for message in messages:
+    for index, message in enumerate(messages):
         row = _history_message(message)
         if row is not None:
+            if entry_ids and isinstance(message, AssistantMessage):
+                row["entry_id"] = entry_ids[index]
             if legacy_source and isinstance(message, UserMessage) and message.source_text is None:
                 text = row["text"]
                 if isinstance(text, str) and "\n\n" in text:
@@ -657,7 +663,7 @@ class WebApp:
         """按归档状态列出会话, 最近的在前。"""
         current_path = self._session_file()
         current = str(current_path) if current_path is not None else None
-        files = self.session_backend.files(archived=archived)
+        files = _primary_sessions(self.session_backend, archived=archived)
         rows: list[JsonValue] = []
         if (
             not archived
@@ -721,7 +727,10 @@ class WebApp:
         revision = f"{self._active.client_id}:{self.runtime.projection_leaf or ''}"
         messages = None
         if previous != revision:
-            messages = _history_messages(self.runtime.history_messages(), self._legacy_skill_source)
+            view = self.runtime.history()
+            messages = _history_messages(
+                view.messages, self._legacy_skill_source, entry_ids=view.message_ids
+            )
             for message in messages:
                 if isinstance(message, dict):
                     message.pop("images", None)
@@ -1020,6 +1029,37 @@ class WebApp:
         """切到 payload.path 指定的会话文件, 返回切换后的会话列表."""
         return self._submit(self._switch_session(payload, new=False))
 
+    def fork_session(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return self._submit(self._fork_session(payload))
+
+    async def _fork_session(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        source = self._session_path_from(payload)
+        if self._switching or source != self._session_file():
+            raise WebRequestError(409, "当前会话已切换, 请重新选择回复")
+        if self._session_builder is None:
+            raise WebRequestError(400, "当前服务不支持会话分支")
+        store = SessionStore(source, cwd=self.cwd, backend=self.session_backend)
+        view = store.history()
+        ident = payload.get("entry_id")
+        if not isinstance(ident, str) or ident not in view.message_ids:
+            raise WebRequestError(400, "请选择当前会话中的助手回复")
+        index = view.message_ids.index(ident)
+        reply = view.messages[index]
+        if not isinstance(reply, AssistantMessage):
+            raise WebRequestError(400, "只能从助手回复创建分支")
+        # 工具调用必须与所有结果一起进入新会话, 否则下一次请求会留下未配对的调用。
+        pending = {block.id for block in reply.content if isinstance(block, ToolCall)}
+        while pending:
+            index += 1
+            result = view.messages[index] if index < len(view.messages) else None
+            if not isinstance(result, ToolResultMessage) or result.tool_call_id not in pending:
+                raise WebRequestError(409, "工具结果不完整, 暂时无法从此处创建分支")
+            pending.remove(result.tool_call_id)
+        target = view.message_ids[index]
+        assert target is not None
+        fork = store.fork(target, preserve_edits=True)
+        return await self._switch_session({"path": str(fork.path)}, new=False)
+
     def new_session(self) -> dict[str, JsonValue]:
         """新建时间戳会话文件并切过去, 不删旧文件."""
         return self._submit(self._switch_session({}, new=True))
@@ -1129,7 +1169,7 @@ class WebApp:
         """关闭未归档空会话; 空会话是临时草稿, 切换会话时自动丢弃."""
         keep_path = None if keep is None else keep.resolve()
         backend = self.session_backend
-        for _mtime, _name, path, _size in backend.files(archived=False):
+        for _mtime, _name, path, _size in _primary_sessions(backend):
             resolved = path.resolve()
             if resolved == keep_path or self._busy_path(resolved):
                 continue
@@ -1289,9 +1329,11 @@ class WebApp:
             target = self._session_path_from({"path": raw_path}, allow_archived=True)
         messages: list[JsonValue] = []
         if self.session_backend.exists(target):
+            view = SessionStore(target, cwd=self.cwd, backend=self.session_backend).history()
             messages = _history_messages(
-                SessionStore(target, cwd=self.cwd, backend=self.session_backend).history_messages(),
+                view.messages,
                 self._legacy_skill_source,
+                entry_ids=view.message_ids,
             )
         history: dict[str, JsonValue] = {
             "path": str(target),

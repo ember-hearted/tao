@@ -11,12 +11,13 @@ import base64
 import contextlib
 import os
 import shutil
-import subprocess
 import sys
 import textwrap
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
+
+from ai.process import spawn
 
 _CANCEL_MARKERS = ("user canceled", "user cancelled", "-128")
 _UNAVAILABLE_MARKERS = (
@@ -158,30 +159,15 @@ def _which(name: str) -> str | None:
 
 def _default_runner(argv: Sequence[str]) -> CommandResult:
     try:
-        if os.name == "nt":
-            completed = subprocess.run(
-                list(argv),
-                check=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-        else:
-            completed = subprocess.run(
-                list(argv),
-                check=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+        with spawn(argv) as process:
+            stdout, stderr = process.communicate()
     except FileNotFoundError as error:
         raise FolderDialogError(f"找不到文件夹选择程序: {argv[0]}") from error
     except OSError as error:
         raise FolderDialogError(f"无法启动文件夹选择框: {error}") from error
-    return CommandResult(completed.returncode, completed.stdout or "", completed.stderr or "")
+    return CommandResult(
+        process.returncode, stdout.decode("utf-8", "replace"), stderr.decode("utf-8", "replace")
+    )
 
 
 def _windows_argv(executable: str) -> list[str]:

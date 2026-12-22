@@ -138,3 +138,32 @@ def test_cross_package_imports_use_public_names() -> None:
         for use in _private_cross_package_uses(package, path)
     ]
     assert not offenses, "跨包导入了私有名:\n" + "\n".join(offenses)
+
+
+def test_runtime_process_launches_use_shared_spawn() -> None:
+    forbidden = {
+        "Popen",
+        "create_subprocess_exec",
+        "create_subprocess_shell",
+        "CreateProcess",
+        "check_output",
+        "check_call",
+        "popen",
+        "posix_spawn",
+        "posix_spawnp",
+    }
+    offenses: list[str] = []
+    for path in (REPO_ROOT / "src").rglob("*.py"):
+        if path == PACKAGE_ROOTS["ai"] / "process.py":
+            continue
+        for node in ast.walk(_parse(path)):
+            if not isinstance(node, ast.Call):
+                continue
+            call = ast.unparse(node.func)
+            if call.rsplit(".", 1)[-1] in forbidden or call in (
+                "subprocess.run",
+                "subprocess.call",
+                "os.system",
+            ):
+                offenses.append(f"{_display(path)}:{node.lineno} {call}")
+    assert not offenses, offenses

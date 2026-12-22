@@ -1532,6 +1532,45 @@ class LoopTest(unittest.TestCase):
         self.assertLessEqual(ConcurrencyTool.max_active, 2)
         self.assertGreaterEqual(ConcurrencyTool.max_active, 2)
 
+    def test_parallel_reads_stop_at_each_sequential_call(self) -> None:
+        ConcurrencyTool.reset()
+        barrier = EchoTool()
+        barrier.name = "barrier"
+        barrier.execution_mode = "sequential"
+        calls = (
+            tool_call("a", "concurrency", delay=0.01),
+            tool_call("b", "concurrency", delay=0.01),
+            tool_call("c", "barrier"),
+            tool_call("d", "concurrency", delay=0.01),
+            tool_call("e", "concurrency", delay=0.01),
+        )
+        stream = FauxStream(
+            [FauxStep(tool_calls=calls, stop_reason="toolUse"), FauxStep(text="好了")]
+        )
+        agent = self.make_agent(
+            stream, tools={"concurrency": ConcurrencyTool(), "barrier": barrier}
+        )
+        events = asyncio.run(collect(agent.run("读写混合")))
+        self.assertEqual(ConcurrencyTool.max_active, 2)
+        timeline = [
+            (event.tool_call_id, event.type)
+            for event in events
+            if isinstance(event, (ToolExecutionStart, ToolExecutionEnd))
+        ]
+        self.assertEqual(
+            timeline[4:6], [("c", "tool_execution_start"), ("c", "tool_execution_end")]
+        )
+        for index in (0, 6):
+            self.assertTrue(
+                all(kind == "tool_execution_start" for _, kind in timeline[index : index + 2])
+            )
+        results = [
+            msg.tool_call_id
+            for msg in stream.requests[1].messages
+            if isinstance(msg, ToolResultMessage)
+        ]
+        self.assertEqual(results, ["a", "b", "c", "d", "e"])
+
     def test_sequential_execution_never_overlaps(self) -> None:
         ConcurrencyTool.reset()
         calls = (

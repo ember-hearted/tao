@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 import types
 from collections.abc import Callable, Sequence
@@ -326,42 +325,23 @@ def test_blank_selection_is_cancel() -> None:
     assert result == FolderPick(True, None)
 
 
-def test_default_runner_reads_command_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_run(
-        argv: Sequence[str],
-        **kwargs: object,
-    ) -> subprocess.CompletedProcess[str]:
-        assert kwargs["encoding"] == "utf-8"
-        assert kwargs["check"] is False
-        return subprocess.CompletedProcess(list(argv), 0, stdout="/tmp/项目\n", stderr="")
-
-    monkeypatch.setattr("app.web.folder_dialog.subprocess.run", fake_run)
-    result = pick_folder(
-        system="linux",
-        environ={"DISPLAY": ":1"},
-        which=lambda name: "/usr/bin/zenity" if name == "zenity" else None,
-        tk_picker=_no_tk,
+def test_default_runner_reads_command_output() -> None:
+    result = _default_runner(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write('/tmp/项目'.encode())"]
     )
-    assert result.path == "/tmp/项目"
+    assert result == CommandResult(0, "/tmp/项目", "")
 
 
-def test_default_runner_reports_a_missing_program(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_run(argv: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        del kwargs
-        raise FileNotFoundError(argv[0])
-
-    monkeypatch.setattr("app.web.folder_dialog.subprocess.run", fake_run)
+def test_default_runner_reports_a_missing_program() -> None:
     with pytest.raises(FolderDialogError, match="找不到"):
-        _default_runner(["/usr/bin/zenity"])
+        _default_runner(["tao-nonexistent-picker-for-test"])
 
 
-def test_default_runner_reports_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_run(argv: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        del argv, kwargs
-        raise OSError("boom")
-
-    monkeypatch.setattr("app.web.folder_dialog.subprocess.run", fake_run)
-    with pytest.raises(FolderDialogError, match="无法启动"):
+def test_default_runner_reports_oserror() -> None:
+    with (
+        mock.patch("app.web.folder_dialog.spawn", side_effect=OSError("boom")),
+        pytest.raises(FolderDialogError, match="无法启动"),
+    ):
         _default_runner(["/usr/bin/zenity"])
 
 

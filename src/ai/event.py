@@ -91,6 +91,7 @@ class MessageEnd:
 
     message: Message
     type: Literal["message_end"] = "message_end"
+    entry_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

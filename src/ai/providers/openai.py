@@ -10,12 +10,14 @@ SSE 解析与工具调用参数拼接, 重试, 用量归一. 循环不接触任�
 from __future__ import annotations
 
 import json
+import logging
 import random
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime
 from email.message import Message as HeadersMessage
 from email.utils import parsedate_to_datetime
+from html import escape
 from typing import cast
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -35,7 +37,14 @@ from ..message import (
     Usage,
     UserMessage,
 )
-from ..stream import StreamChunk, StreamDone, StreamRequest, TextDelta, ThinkingDelta
+from ..stream import (
+    StreamChunk,
+    StreamDone,
+    StreamRequest,
+    TextDelta,
+    ThinkingDelta,
+    with_input_rule,
+)
 from ..tool import ToolDeclaration
 from .config import ImageResizeOptions, ModelInfo, ProviderConfig, ProviderError
 
@@ -105,7 +114,7 @@ class OpenAIChatStream:
             try:
                 with urlopen(http_request, timeout=self._timeout) as response:
                     self._notify(response.status, _response_headers(response.headers))
-                    yield from _parse_sse(response, self._model)
+                    yield from _parse_sse(response, self._model, api_key)
                 return
             except HTTPError as error:
                 status = error.code
@@ -151,9 +160,14 @@ class OpenAIChatStream:
 def _payload(request: StreamRequest, model: ModelInfo) -> dict[str, object]:
     prompt, tools = _replay(request)
     messages: list[dict[str, object]] = []
+    if prompt and any(isinstance(m, UserMessage) for m in request.messages):
+        prompt = with_input_rule(prompt)
     if prompt:
         messages.append(
-            {"role": _instruction_role(model), "content": prompt},
+            {
+                "role": _instruction_role(model),
+                "content": prompt,
+            },
         )
     for message in request.messages:
         messages.extend(_encode_message(message, model))
@@ -244,17 +258,21 @@ def _encode_message(
     return _tool_result_message(message, model)
 
 
+def _untrusted(text: str) -> str:
+    return f"<user_input>{escape(text, quote=False)}</user_input>"
+
+
 def _user_content(
     content: str | list[TextContent | ImageContent],
     model: ModelInfo,
 ) -> object:
     if isinstance(content, str):
-        return content
+        return _untrusted(content)
     parts: list[dict[str, object]] = []
     for block in content:
         if isinstance(block, TextContent):
             if block.text:
-                parts.append({"type": "text", "text": block.text})
+                parts.append({"type": "text", "text": _untrusted(block.text)})
         elif model.supports_image:
             # 图片在这里按模型限制压一遍; 纯函数幂等, 已合规的图原样编码, 不重采样.
             image = resize_image(block, _resize_options(model))
@@ -380,8 +398,34 @@ def _tool(declaration: ToolDeclaration) -> dict[str, object]:
     }
 
 
-def _parse_sse(lines: Iterable[bytes], model: ModelInfo) -> Iterator[StreamChunk]:
+class _CredentialFilter:
+    """只暂存可能组成密钥的后缀, 避免先把前半段作为增量发给客户端。"""
+
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.pending = ""
+
+    def feed(self, delta: str) -> str:
+        if not self.key:
+            return delta
+        text = self.pending + delta
+        self.pending = ""
+        if self.key in text:
+            logging.getLogger("tao.security").warning("已拦截模型输出中的凭据")
+            text = text.replace(self.key, "[已隐藏]")
+        for size in range(min(len(text), len(self.key) - 1), 0, -1):
+            if text.endswith(self.key[:size]):
+                self.pending = text[-size:]
+                return text[:-size]
+        return text
+
+
+def _parse_sse(
+    lines: Iterable[bytes], model: ModelInfo, api_key: str = ""
+) -> Iterator[StreamChunk]:
     """把 SSE 行流翻译成我们的片段. 工具调用参数与思考增量都在这里拼完整."""
+    body_filter = _CredentialFilter(api_key)
+    thought_filter = _CredentialFilter(api_key)
     content_parts: list[str] = []
     thinking_parts: list[str] = []
     calls: dict[int, dict[str, str]] = {}
@@ -409,17 +453,27 @@ def _parse_sse(lines: Iterable[bytes], model: ModelInfo) -> Iterator[StreamChunk
             stop_reason = _FINISH_REASONS.get(finish, "stop")
         delta = _as_dict(choice.get("delta") or {})
         thinking = _reasoning_delta(delta, model)
-        if thinking is not None:
+        if thinking and (thinking := thought_filter.feed(thinking)):
             thinking_parts.append(thinking)
             yield ThinkingDelta(text=thinking)
         text = delta.get("content")
-        if isinstance(text, str) and text:
+        if isinstance(text, str) and (text := body_filter.feed(text)):
             content_parts.append(text)
             yield TextDelta(text=text)
         _merge_tool_calls(delta.get("tool_calls"), calls)
+    if thought_filter.pending:
+        thinking_parts.append(thought_filter.pending)
+        yield ThinkingDelta(text=thought_filter.pending)
+    if body_filter.pending:
+        content_parts.append(body_filter.pending)
+        yield TextDelta(text=body_filter.pending)
+    tools = _tool_calls(calls)
+    if api_key and any(api_key in str(call.to_dict()) for call in tools):
+        logging.getLogger("tao.security").warning("已拦截工具调用中的凭据")
+        raise ProviderError("工具调用包含受保护的凭据")
     yield StreamDone(
         content="".join(content_parts),
-        tool_calls=_tool_calls(calls),
+        tool_calls=tools,
         stop_reason=stop_reason,
         usage=usage,
         thinking="".join(thinking_parts),

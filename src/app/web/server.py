@@ -210,6 +210,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
     def _post_api(self, path: str, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         if path == "/api/sessions/open":
             return self.app.open_session(payload)
+        if path == "/api/sessions/fork":
+            return self.app.fork_session(payload)
         if path == "/api/sessions/new":
             return self.app.new_session()
         if path == "/api/sessions/rename":

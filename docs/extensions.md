@@ -152,7 +152,7 @@ def activate(api: ExtensionAPI) -> None:
 | `constrained_sampling: ConstrainedSampling \| None` | 约束采样配置, 不用时写 `None` |
 | `read_only: bool` | 是否只读 |
 | `category: "read" \| "write" \| "exec"` | 权限类别. `read` 要求 `read_only = True` |
-| `execution_mode: "sequential" \| "parallel"` | 同批调度的执行方式. 一批调用里只要有 `sequential` 工具就整批串行, 否则可以并行 |
+| `execution_mode: "sequential" \| "parallel"` | 同批调度的执行方式. 相邻的只读 `parallel` 调用可并行, 其余调用按顺序执行并隔开前后两组 |
 | `output_schema: JsonValue` | 成功结果的结构化 schema, 不声明时写 `None` |
 | `prompt_snippet: str \| None` | 工具段里的一行摘要. 省略或空白时用 `description` 首行 |
 | `prompt_guidelines: str \| None` | 规则段里的指引, 按行拆成条目 |
@@ -195,7 +195,7 @@ from agent.profile import AgentProfile
 profile = AgentProfile(name="hello", approvals={"hello": "allow"})
 ```
 
-也可以启动时加 `--approval allow`. 扩展自身不能给自己授权: `ExtensionAPI` 没有审批接口, 审批只来自 profile、启动参数或外壳设置. `before_tool_call` 在权限检查之后运行, 只能拦下已经放行的调用, 不能放行被拒绝的调用.
+也可以启动时加 `--approval allow`. Bash 另受[命令审批限制](internals/ask-user.md)。扩展自身不能给自己授权: `ExtensionAPI` 没有审批接口, 审批只来自 profile、启动参数或外壳设置. `before_tool_call` 在权限检查之后运行, 只能拦下已经放行的调用, 不能放行被拒绝的调用.
 
 ## 命令
 
@@ -423,7 +423,7 @@ def activate(api: ExtensionAPI) -> None:
 - `execute`、钩子处理器、命令处理器和快捷动作处理器都跑在事件循环里. 同步的磁盘、网络、CPU 密集或子进程调用会卡住整个会话, 用 `asyncio.to_thread` 包起来.
 - 长任务要响应取消. `ToolContext.signal` 和钩子的 `signal` 都是 `AbortHandle`: 读 `signal.aborted`, 或用 `signal.add_listener` 注册回调, 取消后尽快返回.
 - `GeneralAgent` 装配的会话通过 `JobManager` 执行工具, 期限默认 300 秒. 工具类上的 `timeout_seconds` 或 `~/.tao/settings.json` 的 `tools.<名字>.timeout` 可以覆盖期限. 声明 `supports_background = True` 的工具才会进入后台任务机制.
-- 内置 `bash` 工具把 `TAO_SESSION_ID`、`TAO_SESSION_PROVIDER`、`TAO_SESSION_MODEL`、`TAO_WORKSPACE` 注入子进程, 值来自 `ToolContext` 的 `session_id`、`provider`、`model`、`cwd`. 对应的会话字段为 `None` 时不注入该变量, `TAO_WORKSPACE` 总是取 `context.cwd`. 扩展自己的子进程工具不在这个注入逻辑里, 需要自己从 `ToolContext` 取值放进 `env`.
+- 内置 `bash` 工具把 `TAO_SESSION_ID`、`TAO_SESSION_PROVIDER`、`TAO_SESSION_MODEL`、`TAO_WORKSPACE` 注入子进程, 值来自 `ToolContext` 的 `session_id`、`provider`、`model`、`cwd`. 对应的会话字段为 `None` 时不注入该变量, `TAO_WORKSPACE` 总是取 `context.cwd`. `TAO_TEMP_DIR` 指向工作区下的 `temp` 目录. 扩展自己的子进程工具不在这个注入逻辑里, 需要自己从 `ToolContext` 取值放进 `env`.
 - 扩展工具与内置工具走同一套执行流程: 权限检查、工具钩子、期限控制和结果记录没有为扩展单开路径.
 - 扩展不能给自己授权. 审批只来自 profile、启动参数或外壳设置, `before_tool_call` 只能拦下已通过权限检查的调用.
 - `complete=True` 的提示段会替换整份默认提示, 确认需要后再用.

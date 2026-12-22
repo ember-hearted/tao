@@ -1332,6 +1332,31 @@ svg {
   gap: 10px;
 }
 
+.turn__process {
+  --head-height: 30px;
+  min-width: 0;
+}
+
+.turn__process:has(.thinking[data-open="true"]:not([hidden])) .msg__head,
+.thinking[data-open="true"] .thinking__head {
+  position: sticky;
+  z-index: 1;
+  background: var(--stage-bg);
+}
+
+.turn__process:has(.thinking[data-open="true"]:not([hidden])) .msg__head {
+  top: 0;
+  height: var(--head-height);
+}
+
+.thinking[data-open="true"] .thinking__head {
+  top: var(--head-height);
+}
+
+.thinking[data-open="false"]:not([hidden]) {
+  margin-top: 10px;
+}
+
 .msg__head {
   display: flex;
   min-width: 0;
@@ -2410,6 +2435,14 @@ svg {
   box-shadow: 0 0 0 1px var(--accent-border);
 }
 
+.turn__body > .message-actions {
+  margin-top: 6px;
+}
+
+.process-group > .message-actions {
+  margin-left: 24px;
+}
+
 .message-actions, .queue-row, .message-edit {
   display: flex;
   align-items: center;
@@ -3065,6 +3098,10 @@ svg {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+
+.model-card__replay {
+  grid-column: 1 / -1;
 }
 
 .model-card__field {
