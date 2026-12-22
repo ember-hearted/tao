@@ -7,7 +7,8 @@
 3. transform_context 先跑, 然后 to_llm 把消息转成供应商能吃的形状.
 4. 发请求, 文字与思考增量变成 message_update.
 5. 有工具调用就按 sequential / parallel 跑批: before_tool_call -> 执行 -> after_tool_call.
-6. finish_turn 决定继续还是结束. 没有决定时按老规则: 有工具结果或排队消息就再来一轮.
+6. finish_turn 决定继续还是结束. 没有决定时, 有工具结果或排队消息就再来一轮.
+7. 自然结束前, 非空的 final_prompt 触发一次无工具改写. 改写期间的插话恢复普通循环.
 
 事件顺序: agent_start -> (turn_start -> message_start -> message_update* ->
 message_end -> tool_execution_start -> tool_execution_update* -> tool_execution_end ->
@@ -244,6 +245,7 @@ class LoopConfig:
     now_ms: Callable[[], int]
     tools: Mapping[str, Tool]
     request_config: Callable[[], LoopConfig] | None = None
+    final_prompt: Callable[[], str] | None = None
     # 活的字段: 请求消息里没有 SystemMessage 时用它补一条前置提示.
     # 正常路径应把提示放进 messages, 但脚本与旧调用方仍依赖这个兜底.
     system: str = ""
@@ -394,6 +396,7 @@ async def _run_loop(
     yield AgentStart()
     turn = 0
     injected: list[Message] = []
+    final_request: list[Message] | None = None
     while True:
         if config.signal.aborted:
             # 准备下轮期间可能中止, 将还没有 message_end 的排队消息退回外壳。
@@ -423,7 +426,7 @@ async def _run_loop(
             config = current
 
         # prepare_request 看到的是追加之后的状态, 返回的字段覆盖这一次及其后的请求.
-        if config.prepare_request is not None:
+        if final_request is None and config.prepare_request is not None:
             request_state = RequestContext(messages=list(messages), tools=tools, model=model)
             update = cast(
                 RequestUpdate | None,
@@ -437,27 +440,45 @@ async def _run_loop(
                 if update.model is not None:
                     model = update.model
 
-        # 先换上下文, 再换成供应商能吃的消息.
-        request_messages = list(messages)
-        if config.transform_context is not None:
+        if final_request is None:
+            request_messages = list(messages)
+            if config.transform_context is not None:
+                request_messages = cast(
+                    list[Message],
+                    await _maybe_await(config.transform_context(request_messages, config.signal)),
+                )
             request_messages = cast(
                 list[Message],
-                await _maybe_await(config.transform_context(request_messages, config.signal)),
+                await _maybe_await((config.to_llm or _identity)(request_messages)),
             )
-        request_messages = cast(
-            list[Message],
-            await _maybe_await((config.to_llm or _identity)(request_messages)),
-        )
-        request_messages = _with_fallback_system(config, request_messages)
+            request_messages = _with_fallback_system(config, request_messages)
+            request_tools = tools
+        else:
+            request_messages = final_request
+            request_tools = None
 
         stream_state = _StreamState()
-        async for event in _stream_turn(config, request_messages, model, tools, stream_state):
+        async for event in _stream_turn(
+            config, request_messages, model, request_tools, stream_state
+        ):
             yield event
         assistant = stream_state.assistant
         if assistant is None:
             raise RuntimeError("流没有给出定稿的助手消息")
         messages.append(assistant)
         produced.append(assistant)
+
+        if final_request is not None:
+            yield TurnEnd(turn=turn, message=assistant, tool_results=[])
+            if config.signal.aborted:
+                break
+            injected = await _drain_steering(config, pending) or await _drain_follow_up(
+                config, pending
+            )
+            if not injected:
+                break
+            final_request = None
+            continue
 
         batch = _BatchState()
         if config.signal.aborted:
@@ -502,7 +523,17 @@ async def _run_loop(
             model = await _prepare_next_turn(config, assistant, batch, messages, produced, model)
             injected = await _drain_steering(config, pending)
             continue
-        break
+        if config.signal.aborted or calls or assistant.stop_reason != "stop":
+            break
+        if config.final_prompt is None:
+            break
+        text = "".join(block.text for block in assistant.content if isinstance(block, TextContent))
+        if not text.strip() or not (prompt := config.final_prompt().strip()):
+            break
+        final_request = [
+            SystemMessage(content=prompt, timestamp=config.now_ms()),
+            UserMessage(content=text, timestamp=config.now_ms()),
+        ]
 
     yield AgentEnd(messages=produced)
 
@@ -598,7 +629,7 @@ async def _stream_turn(
     config: LoopConfig,
     messages: list[Message],
     model: str,
-    tools: Mapping[str, Tool],
+    tools: Mapping[str, Tool] | None,
     state: _StreamState,
 ) -> AsyncIterator[AgentEvent]:
     """发一次请求, 把流翻译成事件, 把定稿消息放进 state.
@@ -619,7 +650,7 @@ async def _stream_turn(
             stream = resolved
     request = StreamRequest(
         messages=messages,
-        tools=tool_declarations(tools),
+        tools=tool_declarations(tools) if tools is not None else [],
         temperature=config.temperature,
         max_tokens=config.max_tokens,
         thinking_level=config.thinking_level,
@@ -674,7 +705,8 @@ async def _stream_turn(
                     content.append(ThinkingContent(thinking=chunk.thinking))
                 if chunk.content:
                     content.append(TextContent(text=chunk.content))
-                content.extend(chunk.tool_calls)
+                if tools is not None:
+                    content.extend(chunk.tool_calls)
                 completed = config.now_ms()
                 final = AssistantMessage(
                     content=content,

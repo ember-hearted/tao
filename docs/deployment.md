@@ -23,9 +23,17 @@ profile = AgentProfile(
 
 ### 选择上下文模式
 
-在上面的 `AgentProfile(...)` 中加入 `context_mode="sliding", window_size=6,`，模型就会收到更早的对话摘要和最近 6 轮原文。当前提问算一轮，同轮的工具调用及结果一起保留。摘要在本地生成，不额外调用模型。系统提示与最新项目规则独立保留。
+从 `agent.profile` 导入 `ContextMode`。注册时传入枚举成员，旧配置中的字符串 `"sliding"` 和 `"full"` 会触发 `ProfileError`。
 
-默认的 `context_mode="full"` 沿用当前分支的完整上下文，已有压缩检查点仍然生效。这个模式不填 `window_size`。滑窗模式必须填正整数，单位为用户轮数。模型的 `context_window` 以 token 计，仍用于自动压缩。详见 [A7](A7.md)。
+~~~python
+from agent.profile import AgentProfile, ContextMode
+
+profile = AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_size=6)
+~~~
+
+模型会收到更早的对话摘要和最近 6 轮原文。当前提问算一轮，同轮的工具调用及结果一起保留。摘要在本地生成，不额外调用模型。系统提示与最新项目规则独立保留。
+
+默认的 `ContextMode.FULL` 沿用当前分支的完整上下文，已有压缩检查点仍然生效。这个模式不填 `window_size`。滑窗模式必须填正整数，单位为用户轮数。模型的 `context_window` 以 token 计，仍用于自动压缩。详见 [A7](A7.md)。
 
 `--system` 覆盖业务提示。GeneralAgent 和应用默认 `ask`，未声明的工具需要确认。内置 default 显式允许 read、ls、grep、find 和 skill。REPL 和内置 Web 页面可以逐次确认。外部 API 客户端按[交互协议](internals/ask-user.md)显式启用。print、后台任务和未启用交互的请求会拒绝需确认的调用。按名 deny 始终生效。read-only 禁止写入和执行。不要把未加鉴权的 Web 服务直接暴露到公网。
 

@@ -62,7 +62,7 @@ just serve
 
 在网页、TUI 或 REPL 输入 `/compact` 可立即压缩早期对话。只有自动压缩检查模型窗口的用量阈值。原始消息保存在会话文件里，网页左侧的刻度仍可预览并跳转到早期问答。
 
-注册 Agent 时默认使用完整上下文。要只保留最近 6 轮原文并附上更早的摘要，可设置 `AgentProfile(name="reports", context_mode="sliding", window_size=6)`。当前提问计为一轮。详见[部署领域 Agent](docs/deployment.md)。
+注册 Agent 时默认使用完整上下文。要只保留最近 6 轮原文并附上更早的摘要，从 `agent.profile` 导入 `ContextMode`，设置 `AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_size=6)`。当前提问计为一轮。详见[部署领域 Agent](docs/deployment.md)。
 
 ## 路径
 
@@ -73,6 +73,8 @@ just serve
 | 扩展 / 流 | `--extension` 可重复, 或 `AgentProfile.extensions`. `~/.tao/extensions` 自动加载. SSE `ag-ui`, 网页 `tao/v1` |
 
 ## Web
+
+- 展开过程可按 `Step 1`、`Step 2` 回看之前的步骤。开启人话模式后，主代理在收尾时额外调用一次模型改写答复。扩展可用 [`QuickAction(at_loop_end=True)`](docs/extensions.md) 加入同一次改写。
 
 - 添加工作区可填绝对路径, 或点「选择文件夹」打开系统文件夹选择框. 「添加并打开」. 「新标签页」开第二个工作区, 各目录独立. 切换不停原任务. 重启「重新打开」. 仅本机可信目录. 见 [A8](docs/A8.md)
 - `/plan <目标>`: 本轮只查看、存计划、提问. 点击输入框上方的进度定位到任务树，悬停查看详情。会话概览中可单独查看时间线。 「调整计划」「按计划执行」先写入草稿. 见 [A10](docs/A10.md)

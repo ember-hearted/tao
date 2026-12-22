@@ -1771,6 +1771,7 @@ class WebApp:
                     "description": action.description,
                     "icon": action.icon,
                     "kind": action.kind,
+                    "at_loop_end": action.at_loop_end,
                     "active": active,
                 }
             )

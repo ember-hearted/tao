@@ -18,7 +18,7 @@ from agent.extensions import ExtensionRegistry
 from agent.general import ConfirmTool, GeneralAgent
 from agent.im import FileImAdapter, ImService
 from agent.permissions import Permissions
-from agent.profile import AgentProfile, ProfileError
+from agent.profile import AgentProfile, ContextMode, ProfileError, load_profile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
 from ai.message import JsonValue, Message, SystemMessage, TextContent, UserMessage
@@ -320,12 +320,25 @@ def test_domain_switches_relay_and_persistence(tmp_path: Path) -> None:
 
 
 def test_context_mode_validation() -> None:
-    assert AgentProfile(name="default").context_mode == "full"
+    assert AgentProfile(name="default").context_mode is ContextMode.FULL
+    assert AgentProfile(name="full", context_mode=ContextMode.FULL).window_size is None
     for invalid in (None, 0, -1, True):
         with pytest.raises(ProfileError, match="window_size"):
-            AgentProfile(name="bad", context_mode="sliding", window_size=invalid)
+            AgentProfile(name="bad", context_mode=ContextMode.SLIDING, window_size=invalid)
     with pytest.raises(ProfileError, match="window_size"):
         AgentProfile(name="bad", window_size=1)
+
+
+@pytest.mark.parametrize("mode", ["full", "sliding", "slidng"])
+def test_external_profile_rejects_string_context_mode(tmp_path: Path, mode: str) -> None:
+    path = tmp_path / "profile.py"
+    path.write_text(
+        "from agent.profile import AgentProfile\n"
+        f'profile = AgentProfile(name="example", context_mode={mode!r})\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ProfileError, match="context_mode"):
+        load_profile(path)
 
 
 def test_sliding_profile_preserves_tool_batch_and_full_history(tmp_path: Path) -> None:
@@ -339,7 +352,7 @@ def test_sliding_profile_preserves_tool_batch_and_full_history(tmp_path: Path) -
             FauxStep(text="继续"),
         ]
     )
-    profile = replace(_profile(), context_mode="sliding", window_size=1)
+    profile = replace(_profile(), context_mode=ContextMode.SLIDING, window_size=1)
     agent = _agent(tmp_path, profile, stream=stream)
     _run(agent, "旧问题\n详情")
     _run(agent, "用工具")

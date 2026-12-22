@@ -17,9 +17,9 @@ import itertools
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from pathlib import Path
 from types import ModuleType
-from typing import Literal
 
 from ai.tool import Tool
 
@@ -44,6 +44,13 @@ class ProfileError(ValueError):
     """领域 agent 声明或加载不合规."""
 
 
+class ContextMode(Enum):
+    """请求保留完整上下文, 或仅保留最近几轮原文和窗外摘要."""
+
+    FULL = auto()
+    SLIDING = auto()
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AgentProfile:
     """一个领域 agent 的全部业务声明.
@@ -62,7 +69,7 @@ class AgentProfile:
     approvals: Mapping[str, ToolApproval] = field(default_factory=_empty_approvals)
     skills: Sequence[str | Path] | None = None
     extensions: Sequence[str | Path] = ()
-    context_mode: Literal["full", "sliding"] = "full"
+    context_mode: ContextMode = ContextMode.FULL
     window_size: int | None = None  # 保留原文的用户轮数, 含当前轮.
     subagents: bool = True
     team: bool = True
@@ -74,13 +81,13 @@ class AgentProfile:
     def __post_init__(self) -> None:
         if not self.name.strip():
             raise ProfileError("AgentProfile.name 不能为空")
-        if self.context_mode not in ("full", "sliding"):
-            raise ProfileError("context_mode 只能是 full 或 sliding")
-        if self.context_mode == "sliding":
+        if type(self.context_mode) is not ContextMode:
+            raise ProfileError("context_mode 请使用 ContextMode.FULL 或 ContextMode.SLIDING")
+        if self.context_mode is ContextMode.SLIDING:
             if type(self.window_size) is not int or self.window_size <= 0:
-                raise ProfileError("sliding 模式必须提供正整数 window_size (用户轮数)")
+                raise ProfileError("ContextMode.SLIDING 必须提供正整数 window_size (用户轮数)")
         elif self.window_size is not None:
-            raise ProfileError("window_size 仅适用于 sliding 模式")
+            raise ProfileError("window_size 仅适用于 ContextMode.SLIDING")
         names = [tool.name for tool in self.tools]
         duplicates = sorted({name for name in names if names.count(name) > 1})
         if duplicates:
@@ -155,6 +162,7 @@ def load_profile(path: str | Path) -> AgentProfile:
 __all__ = (
     "TOOL_APPROVALS",
     "AgentProfile",
+    "ContextMode",
     "ProfileError",
     "ToolApproval",
     "load_profile",

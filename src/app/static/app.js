@@ -281,7 +281,7 @@ function syncMode(data) {
   briefSwitch.disabled = briefSaving || !briefAvailable;
   briefSwitch.setAttribute("aria-checked", String(data.brief === true));
   briefSwitch.dataset.tip = briefAvailable
-    ? "人话模式：少术语、先结论、短句配小图，只影响主代理回复"
+    ? "主代理完成任务后额外请求一次模型，用短句改写回答，先给结论，少用术语"
     : "当前代理不支持人话模式";
   syncQuickActions(data.quick_actions);
 }
@@ -412,7 +412,10 @@ function normalizeQuickActions(raw) {
     actions.push({
       id: item.id,
       label: item.label,
-      description: typeof item.description === "string" ? item.description : "",
+      description: [
+        typeof item.description === "string" ? item.description : "",
+        item.at_loop_end === true ? "主代理在收尾时统一改写回答" : "",
+      ].filter(Boolean).join(" · "),
       icon: typeof item.icon === "string" ? item.icon : "",
       kind: item.kind,
       active: item.active === true,
@@ -1748,14 +1751,18 @@ function archiveStep(turn) {
   turn.nextStep = false;
   if (!turn.body.childElementCount) return;
   finishStream(turn);
+  const step = turn.steps.childElementCount + 1;
   const group = document.createElement("div");
   group.className = "process-group";
-  group.append(...turn.body.children);
+  const label = document.createElement("span");
+  label.className = "process-group__step";
+  label.textContent = "Step " + step;
+  group.append(label, ...turn.body.children);
   turn.steps.append(group);
   turn.text = null;
   turn.reasoningSegment = null;
   turn.thinking.hidden = false;
-  turn.thinkingLine.textContent = "前 " + turn.steps.childElementCount + " 步";
+  turn.thinkingLine.textContent = "前 " + step + " 步";
   turn.thinkingMeta.textContent = turn.entries.length ? "工具 " + turn.entries.length + " 次" : "";
 }
 

@@ -1602,11 +1602,22 @@ svg {
 
 .thinking__steps {
   display: grid;
-  row-gap: 10px;
+  row-gap: 4px;
 }
 
 .process-group {
   min-width: 0;
+}
+
+.process-group__step {
+  display: block;
+  width: fit-content;
+  padding: 1px 6px;
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: 500 11px/16px var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .msg--agent .process-group > .text {
