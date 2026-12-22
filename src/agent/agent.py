@@ -99,6 +99,7 @@ class Agent:
         tool_execution: ToolExecutionMode = "parallel",
         max_parallel_tool_calls: int = 8,
         queue_mode: QueueMode = "all",
+        step_messages: Callable[[], list[Message]] | None = None,
         get_steering_messages: PullMessagesHook | None = None,
         get_follow_up_messages: PullMessagesHook | None = None,
         get_api_key: GetApiKeyHook | None = None,
@@ -117,6 +118,8 @@ class Agent:
         self._stream = stream
         self._provider = provider
         self._model = model
+        self._active_route = (provider, model)
+        self._step_messages = step_messages
         self._cwd = cwd
         self._now_ms = now_ms or _default_now_ms
         self._session_id = session_id
@@ -226,6 +229,9 @@ class Agent:
         self._model = model
         self.rate_limit_until = None
 
+    def set_thinking_level(self, level: str) -> None:
+        self._thinking_level = level
+
     def set_stream(self, stream: StreamFn) -> None:
         """换流函数. 只换下一条请求用的流; 消息、队列与运行状态都不动."""
         self._stream = stream
@@ -239,8 +245,7 @@ class Agent:
     ) -> AsyncIterator[AgentEvent]:
         """跑一次 run. 给了 user_text 就只往消息列表追加, 不落盘.
 
-        thinking_level 是 Runtime 的当前档位. None 表示沿用构造时的值; Runtime
-        每次 run 都显式传入, 所以构造之后换档位不需要给 Agent 加 setter.
+        thinking_level 为 None 时沿用当前档位。
         """
         if thinking_level is not None:
             self._thinking_level = thinking_level
@@ -275,7 +280,7 @@ class Agent:
                 if isinstance(error, ProviderError) and error.status is not None
                 else re.search(r"\bHTTP\s*429\b|\bTPM (?:limit|exceeded)\b", str(error), re.I)
             )
-            if limited:
+            if limited and self._active_route == (self._provider, self._model):
                 delay = error.retry_after if isinstance(error, ProviderError) else None
                 if not delay or delay < 0 or not math.isfinite(delay * 1000):
                     delay = 60
@@ -299,10 +304,16 @@ class Agent:
             if self._abort.aborted:
                 self._abort_handled = True
 
+    def _request_config(self) -> LoopConfig:
+        self._active_route = (self._provider, self._model)
+        if self._step_messages is not None:
+            self.messages.extend(self._step_messages())
+        return self._build_config()
+
     def _build_config(self) -> LoopConfig:
-        """把本臂的当前字段摊平成一次 run 的配置."""
         return LoopConfig(
             stream=self._stream,
+            request_config=self._request_config,
             provider=self._provider,
             model=self._model,
             cwd=self._cwd,
@@ -375,8 +386,8 @@ class Agent:
         """造一条定稿的失败助手消息. 已有历史保持原样, 不做回滚."""
         return AssistantMessage(
             content=[TextContent(text="")],
-            provider=self._provider,
-            model=self._model,
+            provider=self._active_route[0],
+            model=self._active_route[1],
             usage=Usage(),
             stop_reason="aborted" if self._abort.aborted else "error",
             timestamp=self._now_ms(),

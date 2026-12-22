@@ -391,11 +391,6 @@ def _change_model(
 def _handle_settings(
     text: str, runtime: Runtime, settings: _Settings, out: TextIO, err: TextIO
 ) -> None:
-    """执行 /settings. 运行中拒绝: 当前轮已经按旧设置发了请求, 中途改容易打架."""
-    if runtime.is_streaming:
-        err.write("运行中不能改设置; 等这一轮结束再试\n")
-        err.flush()
-        return
     body = text[len("/settings") :].strip()
     if not body:
         _write_settings(settings, runtime, out)

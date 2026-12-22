@@ -321,6 +321,8 @@ def _history_message(message: Message) -> dict[str, JsonValue] | None:
     """一条投影消息转成线形状. 系统消息不进历史, 返回 None."""
     match message:
         case UserMessage():
+            if message.settings_notice:
+                return None
             text = (
                 message.content
                 if isinstance(message.content, str)

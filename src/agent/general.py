@@ -307,6 +307,7 @@ class GeneralAgent(Runtime):
             )
         )
 
+        self._mode_changes: dict[str, str] = {}
         self._brief = False
         if session is not None:
             self._brief = next(
@@ -346,6 +347,8 @@ class GeneralAgent(Runtime):
                     False,
                 )
 
+        self._management = manager.management
+
     @property
     def management_available(self) -> bool:
         if not (self._profile.subagents and self._profile.team and self._session is not None):
@@ -372,7 +375,7 @@ class GeneralAgent(Runtime):
 
     @property
     def management(self) -> bool:
-        return self._subagent_manager.management
+        return self._management
 
     @property
     def brief(self) -> bool:
@@ -384,8 +387,6 @@ class GeneralAgent(Runtime):
 
     def set_quick_action_active(self, action_id: str, enabled: bool) -> None:
         """切换会话级快捷开关, 并把状态写进会话自定义条目."""
-        if self.is_streaming:
-            raise ValueError("请等待当前任务结束再切换快捷开关")
         registry = self.extensions
         action = None if registry is None else registry.quick_actions().get(action_id)
         if action is None or action.kind != "switch":
@@ -395,6 +396,7 @@ class GeneralAgent(Runtime):
         self._ensure_session_prompt()
         self._require_session().append_custom(_QUICK_PREFIX + action_id, enabled)
         self._quick_active[action_id] = enabled
+        self._mode_changed(_QUICK_PREFIX + action_id, f"快捷模式「{action.label}」", enabled)
 
     def _active_quick_prompts(self) -> list[str]:
         registry = self.extensions
@@ -410,29 +412,56 @@ class GeneralAgent(Runtime):
         if self._auto_context_window:
             self._context_window = _model_context_window(provider, model)
         super().set_model(provider, model)
-        self._subagent_manager.set_model(provider, model)
+        if not self.is_streaming:
+            self._subagent_manager.set_model(provider, model)
 
     def set_management(self, enabled: bool) -> None:
-        if self.is_streaming or self._subagent_manager.running:
-            raise ValueError("请等待当前任务结束再切换模式")
         if enabled and not self.management_available:
             raise ValueError("当前配置不允许超管模式派单")
         if enabled != self.management:
             self._ensure_session_prompt()
             self._require_session().append_custom(_MANAGEMENT, enabled)
-            self._subagent_manager.management = enabled
-            if enabled:
-                for handle in self._subagent_registry.list():
-                    if handle.descriptor.parent:
-                        handle.end()
+            self._management = enabled
+            self._mode_changed(_MANAGEMENT, "超管模式", enabled)
 
     def set_brief(self, enabled: bool) -> None:
-        if self.is_streaming:
-            raise ValueError("请等待当前任务结束再切换模式")
         if enabled != self._brief:
             self._ensure_session_prompt()
             self._require_session().append_custom(_BRIEF, enabled)
             self._brief = enabled
+            self._mode_changed(_BRIEF, "人话模式", enabled)
+
+    def _mode_changed(self, key: str, name: str, enabled: bool) -> None:
+        state = "开启" if enabled else "关闭"
+        text = f"{name}已{state}。"
+        if key == _MANAGEMENT:
+            if enabled:
+                text += "主代理不可直接使用 bash 等执行工具, 请用 dispatch_task 派单。"
+            else:
+                text += "已退出派单模式, 请按本次请求的工具列表和审批规则执行。"
+                if "bash" in self._tools:
+                    text += "列表中有 bash 时可直接调用。"
+        self._mode_changes[key] = text
+        if not self.is_streaming:
+            self._apply_modes()
+
+    def _apply_modes(self) -> list[Message]:
+        manager = self._subagent_manager
+        manager.set_model(self._provider, self._model)
+        if self.management != manager.management:
+            manager.management = self.management
+            if self.management:
+                for handle in self._subagent_registry.list():
+                    if handle.descriptor.parent and handle.run_status != "running":
+                        handle.end()
+        if not self._mode_changes:
+            return []
+        notice = self._settings_notice("\n".join(self._mode_changes.values()))
+        self._mode_changes.clear()
+        return [notice]
+
+    def _step_messages(self) -> list[Message]:
+        return [*super()._step_messages(), *self._apply_modes()]
 
     def task_actions(self, task: TeamTask) -> list[str]:
         if not self.can_plan:
@@ -470,7 +499,7 @@ class GeneralAgent(Runtime):
             self.subagent_manager.dispatch("retry", task_id=task_id)
 
     def _guard_plan(self, rows: list[dict[str, JsonValue]]) -> None:
-        if not self.management or self._planning:
+        if not self._subagent_manager.management or self._planning:
             return
         if self._resuming:
             raise ValueError("继续执行时不能修改计划")
@@ -507,23 +536,21 @@ class GeneralAgent(Runtime):
         ask = self._ask_user
         interactive = ask is not None and ask.interaction.enabled
         has_plan = self._team_board.enabled and self._team_board.active_count > 0
-        if not (self._planning or has_plan or lead or brief or quick_prompts or interactive):
-            return None
         prompts: list[str] = []
         tools: dict[str, Tool] | None = None
         sections = self._sections
         if self._planning:
             tools = {
                 name: tool
-                for name, tool in request.tools.items()
+                for name, tool in self._tools.items()
                 if name == "team_plan" or (tool.category == "read" and tool.read_only)
             }
             prompts.append(_PLAN_PROMPT)
         elif lead:
             tools = {self._dispatch.name: self._dispatch}
             for name in ("list_agents", "team_task_list", "team_plan"):
-                if name in request.tools:
-                    tools[name] = request.tools[name]
+                if name in self._tools:
+                    tools[name] = self._tools[name]
             prompts.append(_LEAD_PROMPT)
             if self._resuming:
                 tools.pop("team_plan", None)
@@ -535,7 +562,7 @@ class GeneralAgent(Runtime):
             )
         if interactive and ask is not None:
             if tools is None:
-                tools = dict(request.tools)
+                tools = dict(self._tools)
             tools[ask.name] = ask
         if tools is not None:
             sections = {
@@ -553,7 +580,9 @@ class GeneralAgent(Runtime):
             timestamp=self._now_ms(),
             sections=dict(sections),
         )
-        return RequestUpdate(messages=[system, *messages], tools=tools)
+        return RequestUpdate(
+            messages=[system, *messages], tools=self._tools if tools is None else tools
+        )
 
     def set_idle_results_hook(self, hook: Callable[[], None] | None) -> None:
         """设置空闲时收到子代理结果后的唤醒回调; 外壳用它开下一轮处理通知."""
@@ -605,6 +634,7 @@ class GeneralAgent(Runtime):
             self._planning = False
             self._resuming = False
             self._retries.clear()
+            self._apply_modes()
             self._subagent_manager.flush_idle_results()
 
     async def abort(self) -> None:

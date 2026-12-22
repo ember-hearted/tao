@@ -3,10 +3,9 @@
 import asyncio
 from pathlib import Path
 
-import pytest
-
 from agent.general import GeneralAgent
 from agent.session import SessionStore
+from ai.event import MessageUpdate
 from ai.message import Message, SystemMessage, ToolCall
 from ai.providers.faux import FauxStep, FauxStream
 from app.profiles.default import build_profile
@@ -102,13 +101,24 @@ def test_brief_applies_to_main_agent_only_and_composes_with_management(
     asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
-def test_brief_cannot_switch_while_streaming(tmp_path: Path) -> None:
+def test_brief_switch_while_streaming_survives_reopen(tmp_path: Path) -> None:
     async def scenario() -> None:
-        agent = lead(tmp_path, FauxStream([FauxStep(text="好")]))
-        with pytest.raises(ValueError):
-            async for _ in agent.run("开始"):
+        stream = FauxStream([FauxStep(text="好")])
+        agent = lead(tmp_path, stream)
+        async for event in agent.run("开始"):
+            if isinstance(event, MessageUpdate):
                 agent.set_brief(True)
-        assert not agent.brief
+        assert agent.brief
+        assert len(stream.requests) == 1
+        assert "人话模式" not in system_text(stream.requests[0].messages)
         await agent.close()
+        next_stream = FauxStream([FauxStep(text="接续")])
+        reopened = lead(tmp_path, next_stream)
+        async for _ in reopened.run("继续"):
+            pass
+        messages = next_stream.requests[0].messages
+        assert "人话模式" in system_text(messages)
+        assert str(messages).count("人话模式已开启") == 1
+        await reopened.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))

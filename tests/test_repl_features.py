@@ -659,7 +659,7 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertIn("provider: faux\nmodel: faux-1\n", out)
         self.assertEqual(len(stream.requests), 1)
 
-    def test_settings_is_refused_while_a_turn_is_running(self) -> None:
+    def test_settings_apply_to_next_request_while_a_turn_is_running(self) -> None:
         call = ToolCall(id="c1", name="slow", arguments={})
         stream = FauxStream(
             [
@@ -673,10 +673,10 @@ class ReplFeaturesTest(unittest.TestCase):
             stream,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(out, "想一下\n跑完了\n")
-        self.assertEqual(len(stream.requests), 2)
-        self.assertEqual(stream.requests[1].thinking_level, "low")
-        self.assertIn("运行中不能改设置", err)
+        self.assertIn("thinking: high", out)
+        self.assertIn("跑完了", out)
+        self.assertEqual([r.thinking_level for r in stream.requests], ["low", "high"])
+        self.assertNotIn("运行中不能改设置", err)
 
     def test_settings_restores_thinking_from_the_session(self) -> None:
         path = self.root / "settings.jsonl"
