@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,7 +14,7 @@ from agent.session import SessionStore
 from ai.event import AgentEvent
 from ai.message import AssistantMessage, SystemMessage, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamFn
+from ai.stream import StreamChunk, StreamFn, StreamRequest
 
 
 async def collect(events: AsyncIterator[AgentEvent]) -> list[AgentEvent]:
@@ -201,6 +201,35 @@ class RuntimeRequestHeaderTest(unittest.TestCase):
             payload = headers(store)[-1].to_dict()
             self.assertNotIn("api_key", payload)
             self.assertNotIn("key_env", payload)
+
+    def test_failed_rewrite_logs_system_before_provider_call_without_credentials(self) -> None:
+        first = FauxStream([FauxStep(text="原答复")])
+        secret = "test-key-for-rewrite"
+        snapshots: list[str] = []
+
+        def stream(request: StreamRequest) -> Iterator[StreamChunk]:
+            if first.requests:
+                snapshots.append(path.read_text(encoding="utf-8"))
+                raise RuntimeError("改写失败")
+            return first(request)
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "session.jsonl"
+            runtime = Runtime(
+                provider="faux",
+                model="faux-1",
+                cwd=tmp,
+                stream=stream,
+                session=SessionStore(path, cwd=tmp),
+                get_api_key=lambda _: secret,
+                final_prompt=lambda: "只输出改写正文",
+            )
+            asyncio.run(collect(runtime.run("问题")))
+            self.assertIn("改写失败", str(runtime.error_message))
+            self.assertEqual(len(snapshots), 1)
+            self.assertIn("只输出改写正文", snapshots[0].splitlines()[-1])
+            self.assertNotIn(secret, path.read_text(encoding="utf-8"))
+            self.assertNotIn("只输出改写正文", str(runtime.messages))
 
     def test_header_is_log_only_and_does_not_move_leaf(self) -> None:
         with TemporaryDirectory() as tmp:
