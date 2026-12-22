@@ -234,7 +234,7 @@ class AfterToolCallResult:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LoopConfig:
-    """一次 run 的固定配置. 循环不读全局, 也不读环境变量."""
+    """单次模型请求及其工具批共享的配置快照。"""
 
     stream: StreamFn
     provider: str
@@ -243,6 +243,7 @@ class LoopConfig:
     signal: AbortHandle
     now_ms: Callable[[], int]
     tools: Mapping[str, Tool]
+    request_config: Callable[[], LoopConfig] | None = None
     # 活的字段: 请求消息里没有 SystemMessage 时用它补一条前置提示.
     # 正常路径应把提示放进 messages, 但脚本与旧调用方仍依赖这个兜底.
     system: str = ""
@@ -414,6 +415,12 @@ async def _run_loop(
                     yield MessageStart(message=item)
                     yield MessageEnd(message=item)
             injected = []
+
+        if config.request_config is not None:
+            current = config.request_config()
+            if (config.provider, config.model) != (current.provider, current.model):
+                model = current.model
+            config = current
 
         # prepare_request 看到的是追加之后的状态, 返回的字段覆盖这一次及其后的请求.
         if config.prepare_request is not None:

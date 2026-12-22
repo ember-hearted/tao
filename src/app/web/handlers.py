@@ -1,6 +1,6 @@
 """Web 会话业务面: Runtime 驱动, 命令与会话接口, 历史投影, 一轮对话.
 
-每个工作区独立持有一个 WebApp: 一个 Runtime, 一个后台事件循环线程与一个事件缓冲.
+每个工作区独立持有一个 WebApp: 同一事件循环调度各会话, 仅选中会话向网页转发事件.
 HTTP 线程只调它的公开方法, 不直接碰 Runtime; SSE 连接从它的事件缓冲按 id 读.
 ServeOptions 是 serve 子命令的输入; WebApp 的构造选项仍是关键字参数.
 """
@@ -91,7 +91,7 @@ HELP_TEXT = (
     "  /<技能名> [要求]    可在消息中途插入技能, 保留完整原文\n"
     "  /skill:<技能名> [要求]\n"
     "                      同上; 未知技能名会报错\n"
-    "运行中再发一条是插话 (steering); 设置只在一轮结束后可改.\n"
+    "运行中可以切换会话。模型和思考档位变更从下一次请求生效。\n"
 )
 
 
@@ -102,9 +102,17 @@ class CommandEntry:
     name: str
     description: str
     kind: CommandKind
+    argument_hint: str = ""
 
     def to_dict(self) -> dict[str, JsonValue]:
-        return {"name": self.name, "description": self.description, "kind": self.kind}
+        row: dict[str, JsonValue] = {
+            "name": self.name,
+            "description": self.description,
+            "kind": self.kind,
+        }
+        if self.argument_hint:
+            row["argument_hint"] = self.argument_hint
+        return row
 
 
 BUILTIN_COMMANDS: tuple[CommandEntry, ...] = (
@@ -174,6 +182,7 @@ class SessionSwitch:
     thinking: str | None
     skills: SkillCatalog | None
     approval: ApprovalMode = "ask"
+    interaction: WebInteraction = field(default_factory=WebInteraction)
 
 
 # 按 (provider, model, thinking, skills, path) 重建一个 Runtime; 由 run_web 提供.
@@ -313,6 +322,8 @@ def _history_message(message: Message) -> dict[str, JsonValue] | None:
     """一条投影消息转成线形状. 系统消息不进历史, 返回 None."""
     match message:
         case UserMessage():
+            if message.settings_notice:
+                return None
             text = (
                 message.content
                 if isinstance(message.content, str)
@@ -420,8 +431,58 @@ class _Run:
     cancelled: bool = False
 
 
+class _SessionEvents(EventBuffer):
+    foreground: EventRelay | None = None
+
+    def publish(self, event: WireEvent) -> WireEvent:
+        assigned = super().publish(event)
+        if self.foreground is not None:
+            self.foreground.publish(event)
+        return assigned
+
+
+@dataclass(slots=True)
+class _Session:
+    runtime: Runtime
+    path: str | None
+    provider: str
+    model: str
+    interaction: WebInteraction
+    events: _SessionEvents
+    client_id: str = field(init=False)
+    latest: _Run | None = None
+    turn: asyncio.Task[None] | None = None
+    wake_pending: bool = False
+    pending_approval: ApprovalMode | None = None
+    approval_waiter: asyncio.Task[None] | None = None
+
+    def __post_init__(self) -> None:
+        self.client_id = (
+            self.runtime.session_id or session_id_from_path(self.path or "") or uuid4().hex
+        )
+
+    @property
+    def busy(self) -> bool:
+        return self.pending_approval is not None or self.executing
+
+    @property
+    def executing(self) -> bool:
+        return (
+            self.turn is not None
+            or self.wake_pending
+            or (
+                isinstance(self.runtime, GeneralAgent)
+                and bool(self.runtime.subagent_manager.running or self.runtime.jobs.running)
+            )
+        )
+
+    def pending(self) -> dict[str, JsonValue] | None:
+        pending = self.interaction.pending
+        return pending.payload() if pending and not pending.answer.done() else None
+
+
 class WebApp:
-    """一次 Web 会话的进程内状态: Runtime, 事件循环线程与事件缓冲.
+    """一个工作区的前台会话、后台任务、事件循环与网页事件流。
 
     事件循环线程是 Runtime 的唯一驱动者. HTTP 线程通过 _submit 投递协程并
     等结果, 通过 EventBuffer 按 id 读事件; 两边不共享可变的运行状态.
@@ -447,17 +508,22 @@ class WebApp:
         interaction: WebInteraction | None = None,
     ) -> None:
         self.workspace_builder: Callable[[Path, Path], WebApp] | None = None
-        self.runtime = runtime
-        self.provider = provider
-        self.model = model
         self.cwd = cwd
-        # 当前会话文件; None 表示这个 WebApp 不知道会话落点, 只用于测试装配.
-        self.session_path = session_path
         self.session_backend = session_backend or JsonlBackend()
         self.events: EventRelay = relay if relay is not None else EventBuffer(buffer_size)
-        if isinstance(runtime, GeneralAgent):
-            runtime.relay = self.events
-            runtime.set_idle_results_hook(self._request_wake)
+        self._buffer_size = buffer_size
+        self._background: dict[Path, _Session] = {}
+        self._completed: deque[tuple[str, _Run, _SessionEvents]] = deque(maxlen=8)
+        self._active = _Session(
+            runtime,
+            session_path,
+            provider,
+            model,
+            interaction or WebInteraction(),
+            _SessionEvents(buffer_size),
+        )
+        self._active.events.foreground = self.events
+        self._bind(self._active)
         self._encoder = RelayEncoder()
         # 静态页仍在 app 包下, 这里只存路径; 移动 static 属于另一条改动.
         self.static_dir = (
@@ -469,23 +535,38 @@ class WebApp:
         self._default_approval: ApprovalMode = runtime.approval_mode
         self._approval_locked = approval_locked or session_builder is None
         self._services = services
-        self._interaction = interaction or WebInteraction()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
-        self._turn: asyncio.Task[None] | None = None
-        self._runs: deque[_Run] = deque(maxlen=8)
-        self._client_id = self._session_key()
-        self._running = False
         self._switching = False
-        self._wake_pending = False
         self._closed = False
         self._start_loop()
         if services is not None and self._loop is not None:
             asyncio.run_coroutine_threadsafe(services.start(), self._loop).result(timeout=5.0)
 
     @property
+    def runtime(self) -> Runtime:
+        return self._active.runtime
+
+    @property
+    def session_path(self) -> str | None:
+        return self._active.path
+
+    @property
+    def provider(self) -> str:
+        return self._active.provider
+
+    @property
+    def model(self) -> str:
+        return self._active.model
+
+    @property
     def running(self) -> bool:
-        return self._running
+        return self._active.turn is not None
+
+    def _bind(self, session: _Session) -> None:
+        if isinstance(session.runtime, GeneralAgent):
+            session.runtime.relay = session.events
+            session.runtime.set_idle_results_hook(lambda: self._request_wake(session))
 
     # ---- 生命周期 ----
 
@@ -516,16 +597,12 @@ class WebApp:
             return
         self._closed = True
         loop, thread = self._loop, self._thread
-        if isinstance(self.runtime, GeneralAgent):
-            self.runtime.set_idle_results_hook(None)
         if loop is None or thread is None:
             self.events.close()
             return
         if loop.is_running():
-            loop.call_soon_threadsafe(self._interaction.stop)
-        if isinstance(self.runtime, GeneralAgent) and loop.is_running():
             with contextlib.suppress(Exception):
-                asyncio.run_coroutine_threadsafe(self.runtime.close(), loop).result(timeout=5.0)
+                asyncio.run_coroutine_threadsafe(self._close_sessions(), loop).result(timeout=5.0)
         self.events.close()
         services = self._services
         self._services = None
@@ -533,18 +610,27 @@ class WebApp:
             with contextlib.suppress(Exception):
                 asyncio.run_coroutine_threadsafe(services.stop(), loop).result(timeout=5.0)
 
-        def stop() -> None:
-            task = self._turn
-            if task is not None and not task.done():
-                task.cancel()
-            loop.stop()
-
         # 循环已经停了时这里会报 RuntimeError, 线程剩下的只是退出.
         with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(stop)
+            loop.call_soon_threadsafe(loop.stop)
         thread.join(timeout=5.0)
         self._loop = None
         self._thread = None
+
+    async def _close_sessions(self) -> None:
+        for session in (self._active, *self._background.values()):
+            session.events.foreground = None
+            session.interaction.stop()
+            if session.turn:
+                session.turn.cancel()
+                await asyncio.gather(session.turn, return_exceptions=True)
+            await self._retire(session)
+
+    async def _retire(self, session: _Session) -> None:
+        if isinstance(session.runtime, GeneralAgent):
+            session.runtime.set_idle_results_hook(None)
+            await session.runtime.close()
+        session.events.close()
 
     def _submit(self, coroutine: Coroutine[object, object, _T]) -> _T:
         """把协程投到事件循环线程并等结果. 关闭或超时报明确的 HTTP 错误."""
@@ -607,6 +693,15 @@ class WebApp:
                     "current": current_path is not None and path == current_path,
                 }
             )
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            path = Path(str(row["path"]))
+            session = self._active if row["current"] else self._background.get(path)
+            if session and session.busy:
+                row["running"] = True
+                if session.pending():
+                    row["waiting"] = True
         return {"current": current, "sessions": rows}
 
     def overview(self) -> dict[str, JsonValue]:
@@ -619,13 +714,9 @@ class WebApp:
     def client_request(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._client_request(payload))
 
-    def _pending_payload(self) -> dict[str, JsonValue] | None:
-        pending = self._interaction.pending
-        return pending.payload() if pending and not pending.answer.done() else None
-
     def _client_snapshot(self, previous: JsonValue = None) -> dict[str, JsonValue]:
-        run = self._runs[-1] if self._runs else None
-        revision = f"{self._client_id}:{self.runtime.projection_leaf or ''}"
+        run = self._active.latest
+        revision = f"{self._active.client_id}:{self.runtime.projection_leaf or ''}"
         messages = None
         if previous != revision:
             messages = _history_messages(self.runtime.messages, self._legacy_skill_source)
@@ -636,23 +727,23 @@ class WebApp:
         if isinstance(self.runtime, GeneralAgent):
             tasks.extend(t.to_payload() for t in self.runtime.team_board.list())
         return {
-            "session_id": self._client_id,
+            "session_id": self._active.client_id,
             "model": self.model,
             "cwd": str(Path(self.cwd).resolve()),
-            "running": self._running,
+            "running": self.running,
             "turn_id": run.id if run else "",
             "revision": revision,
             "messages": messages,
             "tasks": tasks,
             "error": run.error if run else "",
-            "draft": self.events.draft().get("text", "") if self._running else "",
-            "pending": self._pending_payload(),
+            "draft": self._active.events.draft().get("text", "") if self.running else "",
+            "pending": self._active.pending(),
         }
 
     def _client_sessions(self) -> dict[str, dict[str, JsonValue]]:
         result: dict[str, dict[str, JsonValue]] = {}
         for row in cast(list[dict[str, JsonValue]], self.sessions()["sessions"]):
-            ident = self._client_id if row["current"] else row["id"]
+            ident = self._active.client_id if row["current"] else row["id"]
             if isinstance(ident, str) and (row["current"] or ident not in result):
                 result[ident] = row
         return result
@@ -670,7 +761,7 @@ class WebApp:
                 ]
             }
         if method == "new" or method == "load":
-            if method == "load" and ident == self._client_id:
+            if method == "load" and ident == self._active.client_id:
                 return self._client_snapshot()
             if method == "new":
                 await self._switch_session({}, new=True, keep_empty=True)
@@ -680,44 +771,59 @@ class WebApp:
                     raise WebRequestError(404, "找不到此工作区的会话")
                 await self._switch_session({"path": row["path"]}, new=False, keep_empty=True)
             return self._client_snapshot()
-        if ident != self._client_id:
-            raise WebRequestError(409, "会话已切换, 请重新加载")
+        if method == "events":
+            for owner, completed, buffer in reversed(self._completed):
+                if owner == ident and completed.id == payload.get("turn_id"):
+                    return self._client_events(buffer, completed, payload.get("cursor"), None)
+        session = self._active
+        if ident != session.client_id:
+            detached = next(
+                (item for item in self._background.values() if item.client_id == ident), None
+            )
+            if method not in ("events", "respond", "cancel") or not detached:
+                raise WebRequestError(409, "会话已切换, 请重新加载")
+            session = detached
         if method == "respond":
             await self._respond(
                 {
                     **{k: v for k, v in payload.items() if k != "method"},
-                    "session_id": self.runtime.session_id,
-                }
+                    "session_id": session.runtime.session_id,
+                },
+                session,
             )
             return {"ok": True}
         if method == "start":
             text = payload.get("text")
             if not isinstance(text, str) or not text.strip():
                 raise WebRequestError(400, "需要消息文本")
-            if self._running:
+            if self.running and text.split(maxsplit=1)[0] != "/settings":
                 raise WebRequestError(409, "已有运行中的轮次")
             result = await self._chat(text, (), True)
             if "output" in result:
                 return {"turn_id": "", "cursor": self.events.latest_id, "output": result["output"]}
-            self._publish(WireEvent(type="client_prompt", data={"text": text.strip()}))
-            current = self._runs[-1]
+            self._active.events.publish(
+                WireEvent(type="client_prompt", data={"text": text.strip()})
+            )
+            current = session.latest
+            assert current is not None
             return {"turn_id": current.id, "cursor": current.start}
-        run = next((r for r in self._runs if r.id == payload.get("turn_id")), None)
-        if run is None:
+        run = session.latest
+        if run is None or run.id != payload.get("turn_id"):
             raise WebRequestError(409, "轮次已失效, 请重新加载")
         if method == "cancel":
-            if run is not self._runs[-1]:
-                raise WebRequestError(409, "该轮次已结束")
             if run.end is None:
-                await self._abort()
+                await self._abort(session)
             return {"ok": True}
         if method != "events":
             raise WebRequestError(400, "未知客户端操作")
-        return self._client_events(run, payload.get("cursor"))
+        return self._client_events(session.events, run, payload.get("cursor"), session.pending())
 
-    def _client_events(self, run: _Run, cursor: JsonValue) -> dict[str, JsonValue]:
+    @staticmethod
+    def _client_events(
+        events: EventBuffer, run: _Run, cursor: JsonValue, pending: dict[str, JsonValue] | None
+    ) -> dict[str, JsonValue]:
         done = run.end is not None
-        last = run.end if run.end is not None else self.events.latest_id
+        last = run.end if run.end is not None else events.latest_id
         if (
             isinstance(cursor, bool)
             or not isinstance(cursor, int)
@@ -725,7 +831,7 @@ class WebApp:
         ):
             raise WebRequestError(400, "无效的轮次游标")
         rows: list[JsonValue] = []
-        for event in self.events.events_since(cursor):
+        for event in events.events_since(cursor):
             if event.id is None or event.id > last:
                 break
             if event.id != cursor + 1:
@@ -741,16 +847,11 @@ class WebApp:
         return {
             "cursor": cursor,
             "events": rows,
-            "pending": None if done else self._pending_payload(),
+            "pending": None if done else pending,
             "done": done,
             "cancelled": run.cancelled,
             "error": "" if run.cancelled else run.error,
         }
-
-    def _session_key(self) -> str:
-        return (
-            self.runtime.session_id or session_id_from_path(self.session_path or "") or uuid4().hex
-        )
 
     def _session_file(self) -> Path | None:
         if self.session_path is None:
@@ -833,14 +934,14 @@ class WebApp:
         workspace = Path(self.cwd).resolve()
         return {
             "stats": session_stats(self.runtime.branch_messages(), self.runtime.context_window),
-            "pending_interaction": self._pending_payload(),
+            "pending_interaction": self._active.pending(),
             "workspace": {
                 "name": workspace.name or str(workspace),
                 "path": str(workspace),
             },
             "profile": profile,
             "session_id": session_id,
-            "running": self._running,
+            "running": self.running,
             "jobs": self.runtime.jobs.listing() if isinstance(self.runtime, GeneralAgent) else [],
             "subagents": subagents,
             "schedule": scheduled,
@@ -899,7 +1000,7 @@ class WebApp:
         return self._submit(self._close_tasks())
 
     async def _close_tasks(self) -> dict[str, JsonValue]:
-        if self._running:
+        if self.running:
             raise WebRequestError(409, "运行中不能关闭任务树; 等这一轮结束再试")
         if not isinstance(self.runtime, GeneralAgent):
             raise WebRequestError(400, "当前会话没有任务板")
@@ -945,11 +1046,10 @@ class WebApp:
             raise WebRequestError(409, f"已经有同名会话: {target.name}")
         if self.session_backend.exists(target) and not _same_file(source, target):
             raise WebRequestError(409, f"已经有同名会话: {target.name}")
-        if is_current:
-            if self._running:
-                raise WebRequestError(409, "运行中不能重命名当前会话; 等这一轮结束再试")
-            if self._session_builder is None:
-                raise WebRequestError(400, "没有可用的会话装配器, 不能重命名当前会话")
+        if self._busy_path(source):
+            raise WebRequestError(409, "运行中不能重命名会话; 等这一轮结束再试")
+        if is_current and self._session_builder is None:
+            raise WebRequestError(400, "没有可用的会话装配器, 不能重命名当前会话")
         try:
             self.session_backend.rename(source, target)
         except OSError as error:
@@ -957,7 +1057,7 @@ class WebApp:
         if not is_current:
             return self.sessions()
         try:
-            runtime = self._rebuilt_runtime(
+            runtime = self._build_session(
                 str(target), failure="重命名后重开会话失败", approval=self.runtime.approval_mode
             )
         except WebRequestError as error:
@@ -966,7 +1066,7 @@ class WebApp:
             except OSError as rollback:
                 raise WebRequestError(500, f"{error}; 回滚文件名失败: {rollback}") from error
             raise
-        await self._replace_runtime(runtime, str(target))
+        await self._activate(runtime)
         self._publish(
             WireEvent(type="session_changed", data={"path": str(target), "name": target.name})
         )
@@ -985,14 +1085,14 @@ class WebApp:
         if backend.is_archived(source) == archived:
             return self.sessions()
         is_current = source == self._session_file()
-        if archived and is_current and self._running:
-            raise WebRequestError(409, "运行中不能归档当前会话; 等这一轮结束再试")
+        if archived and self._busy_path(source):
+            raise WebRequestError(409, "运行中不能归档会话; 等这一轮结束再试")
         if archived and _session_is_empty(source, backend, self.cwd):
             raise WebRequestError(400, "空会话无需归档; 切换到其他会话时会自动关闭")
         replacement = None
         if archived and is_current:
             reused = _find_empty_session(backend, exclude=source)
-            if reused is not None:
+            if reused is not None and not self._busy_path(reused):
                 with contextlib.suppress(OSError):
                     backend.discard(reused)
                 target = str(reused)
@@ -1003,20 +1103,20 @@ class WebApp:
                     avoid=source,
                     backend=backend,
                 )
-            replacement = (target, self._rebuilt_runtime(target, failure="切换会话失败"))
+            replacement = (target, self._build_session(target, failure="切换会话失败"))
         try:
             if not backend.exists(source):
                 backend.touch(source)
             backend.set_archived(source, archived)
         except OSError as error:
-            if replacement and isinstance(replacement[1], GeneralAgent):
-                await replacement[1].close()
+            if replacement:
+                await self._retire(replacement[1])
             raise WebRequestError(400, f"更新归档状态失败: {error}") from error
         if replacement is not None:
             target, runtime = replacement
             with contextlib.suppress(OSError):
                 backend.touch(Path(target))
-            await self._replace_runtime(runtime, target)
+            await self._activate(runtime)
             self._discard_empty_sessions(keep=Path(target))
             self._publish(
                 WireEvent(type="session_changed", data={"path": target, "name": Path(target).name})
@@ -1029,78 +1129,90 @@ class WebApp:
         backend = self.session_backend
         for _mtime, _name, path, _size in backend.files(archived=False):
             resolved = path.resolve()
-            if keep_path is not None and resolved == keep_path:
+            if resolved == keep_path or self._busy_path(resolved):
                 continue
             if _session_is_empty(resolved, backend, self.cwd):
                 with contextlib.suppress(OSError):
                     backend.discard(resolved)
 
-    async def _replace_runtime(self, runtime: Runtime, path: str) -> None:
-        if self._switching:
-            raise WebRequestError(409, "会话正在切换")
-        previous = self.runtime
-        if isinstance(previous, GeneralAgent) and previous is not runtime:
-            previous.set_idle_results_hook(None)
-            self._switching = True
-            try:
-                await previous.close()
-            finally:
-                self._switching = False
-        self.runtime = runtime
-        self.session_path = path
-        self._client_id = self._session_key()
-        self._runs.clear()
-        if isinstance(runtime, GeneralAgent):
-            runtime.set_idle_results_hook(self._request_wake)
+    async def _activate(self, target: _Session) -> None:
+        previous = self._active
+        current = self._session_file()
+        previous.events.foreground = None
+        self._active = target
+        target.events.foreground = self.events
+        retired = [state for state in self._background.values() if not state.busy]
+        self._background = {path: state for path, state in self._background.items() if state.busy}
+        if previous.busy and current is not None:
+            self._background[current] = previous
+        else:
+            retired.append(previous)
+        self._switching = True
+        try:
+            for state in retired:
+                await self._retire(state)
+        finally:
+            self._switching = False
 
-    def _rebuilt_runtime(
-        self, path: str, *, failure: str, approval: ApprovalMode | None = None
-    ) -> Runtime:
-        """按 (provider, model, thinking, skills) 在 path 上重开 Runtime."""
+    def _build_session(
+        self,
+        path: str,
+        *,
+        failure: str,
+        approval: ApprovalMode | None = None,
+        source: _Session | None = None,
+    ) -> _Session:
+        origin = source or self._active
         builder = self._session_builder
         if builder is None:
             raise WebRequestError(400, "没有可用的会话装配器, 不能切换会话")
         switch = SessionSwitch(
             path=path,
-            provider=self.provider,
-            model=self.model,
-            thinking=self.runtime.thinking_level,
-            skills=self.runtime.skills,
+            provider=origin.provider,
+            model=origin.model,
+            thinking=origin.runtime.thinking_level,
+            skills=origin.runtime.skills,
             approval=approval or self._default_approval,
         )
         try:
             runtime = builder(switch)
-            if isinstance(runtime, GeneralAgent):
-                runtime.relay = self.events
-            return runtime
-        except Exception as error:  # 装配器是外部实现, 失败只报一行
+        except Exception as error:
             raise WebRequestError(400, f"{failure}: {error}") from error
+        session = _Session(
+            runtime,
+            path,
+            origin.provider,
+            origin.model,
+            switch.interaction,
+            _SessionEvents(self._buffer_size),
+        )
+        self._bind(session)
+        return session
+
+    def _busy_path(self, path: Path) -> bool:
+        session = self._active if path == self._session_file() else self._background.get(path)
+        return session is not None and session.busy
 
     async def _switch_session(
         self, payload: dict[str, JsonValue], *, new: bool, keep_empty: bool = False
     ) -> dict[str, JsonValue]:
-        """空闲时换掉 Runtime 与当前会话文件, 并发布 session_changed.
-
-        新 Runtime 沿用当前 provider/model/thinking 与已加载的技能目录; 工具开关
-        与扩展目录来自 run_web 装配时的选项, 由 session_builder 负责.
-        """
-        if self._running or self._switching:
-            raise WebRequestError(409, "运行中不能切换会话; 等这一轮结束再试")
-        if isinstance(self.runtime, GeneralAgent) and self.runtime.subagent_manager.running:
-            raise WebRequestError(409, "子代理正在运行, 请等待任务完成")
+        if self._switching or (self._active.busy and self.session_path is None):
+            raise WebRequestError(409, "当前会话无法切换")
         if new:
             current = self._session_file()
             reused = None
             if not keep_empty:
-                if current is not None and _session_is_empty(
-                    current, self.session_backend, self.cwd
+                if (
+                    current is not None
+                    and not self._active.busy
+                    and _session_is_empty(current, self.session_backend, self.cwd)
                 ):
                     reused = current
                 else:
                     reused = _find_empty_session(self.session_backend, exclude=current)
             target = (
                 str(reused)
-                if reused
+                if reused and not self._busy_path(reused)
                 else _new_session_path(
                     self._sessions_dir,
                     datetime.now().strftime(_STAMP_FORMAT),
@@ -1113,8 +1225,13 @@ class WebApp:
                 self.session_backend.discard(Path(target))
         else:
             target = str(self._session_path_from(payload))
-        runtime = self._rebuilt_runtime(target, failure="切换会话失败")
-        await self._replace_runtime(runtime, target)
+            if Path(target) == self._session_file():
+                return self.sessions()
+        cached = self._background.pop(Path(target).resolve(), None)
+        if new and cached is not None:
+            await self._retire(cached)
+            cached = None
+        await self._activate(cached or self._build_session(target, failure="切换会话失败"))
         if new:
             self.session_backend.touch(Path(target))
         if not keep_empty:
@@ -1180,9 +1297,10 @@ class WebApp:
             "last_event_id": self.events.latest_id,
         }
         history["tool_labels"] = dict(self.runtime.tool_labels)
-        if self._running and target == self._session_file():
+        session = self._active if target == self._session_file() else self._background.get(target)
+        if session and session.turn:
             history["running"] = True
-            if draft := self.events.draft():
+            if draft := session.events.draft():
                 history["draft"] = dict(draft)
         return history
 
@@ -1210,11 +1328,16 @@ class WebApp:
         reserved = self._command_names()
         catalog = self.runtime.skills
         if catalog is not None:
-            for skill in catalog.skills:
+            for skill in catalog.user_skills.values():
                 prefix = "/skill:" if skill.name in reserved else "/"
                 shown = prefix + skill.name
                 entries.append(
-                    CommandEntry(name=shown, description=skill.description, kind="skill")
+                    CommandEntry(
+                        name=shown,
+                        description=skill.description or skill.when_to_use,
+                        kind="skill",
+                        argument_hint=skill.argument_hint,
+                    )
                 )
         return entries
 
@@ -1235,9 +1358,7 @@ class WebApp:
             return HELP_TEXT
         if text == "/commands":
             return self._commands_output()
-        if text == "/quit":
-            return "关闭页面即可结束会话"
-        return self._settings_output()
+        return "关闭页面即可结束会话"
 
     def _command_names(self) -> set[str]:
         """内置斜杠名加上扩展命令名. 技能不占用这些名字."""
@@ -1260,11 +1381,11 @@ class WebApp:
                 seen.add(name)
                 rest = rest[len(skill.body) + 2 :]
                 with contextlib.suppress(WebRequestError):
-                    if self._expand_skill(rest) == text:
+                    if self._expand_skill(rest, legacy=True) == text:
                         return rest
         return text
 
-    def _expand_skill(self, text: str) -> str | None:
+    def _expand_skill(self, text: str, *, legacy: bool = False) -> str | None:
         """只扫描用户原文。按首次出现顺序添加技能正文, 保留完整请求。"""
         if "/" not in text and not text.startswith("skill:"):
             return None
@@ -1278,11 +1399,13 @@ class WebApp:
                 continue
             if not name:
                 raise WebRequestError(400, "用法: /skill:<名字>")
-            skill = catalog.by_name.get(name) if catalog else None
+            skill = (
+                (catalog.by_name if legacy else catalog.user_skills).get(name) if catalog else None
+            )
             if skill is not None:
                 bodies[name] = skill.body
             elif explicit:
-                available = ", ".join(sorted(catalog.by_name)) if catalog else ""
+                available = ", ".join(sorted(catalog.user_skills)) if catalog else ""
                 hint = f"; 可用 {available}" if available else ""
                 raise WebRequestError(404, f"未知技能: {name}{hint}")
         return "\n\n".join([*bodies.values(), text]) if bodies else None
@@ -1323,11 +1446,23 @@ class WebApp:
                 )
             self._start_turn(_turn_content(message, images), interactive)
             return {"ok": True}
-        if (
-            message in ("/help", "/commands", "/quit")
-            or message == "/settings"
-            or message.startswith("/settings ")
-        ):
+        if message.split(maxsplit=1)[:1] == ["/settings"]:
+            parts = message.split(maxsplit=2)
+            if len(parts) > 1:
+                match parts:
+                    case [_, "thinking", level]:
+                        await self._update_settings({"thinking": level})
+                    case [_, "model", target] if "/" in target:
+                        provider, model = target.split("/", 1)
+                        await self._update_settings({"provider": provider, "model": model})
+                    case _:
+                        raise WebRequestError(
+                            400,
+                            "用法: /settings thinking <档位> 或 /settings model <供应商>/<模型>",
+                        )
+                self._publish(WireEvent(type="settings_changed", data={}))
+            return {"ok": True, "output": self._settings_output()}
+        if message in ("/help", "/commands", "/quit"):
             return {"ok": True, "output": self._builtin_output(message)}
         if message == "/cmd" or message.startswith("/cmd "):
             return {"ok": True, "output": await self._run_command(message)}
@@ -1341,7 +1476,7 @@ class WebApp:
 
     async def _resume_task(self) -> str | None:
         agent = self.runtime
-        if not isinstance(agent, GeneralAgent) or not agent.management or self._running:
+        if not isinstance(agent, GeneralAgent) or not agent.management or self.running:
             return None
         manager = agent.subagent_manager
         remaining = manager.cooldown_until - int(time.time() * 1000)
@@ -1369,61 +1504,79 @@ class WebApp:
         await _run_extension_command(self.runtime, text, out, err)
         return (out.getvalue() + err.getvalue()).strip()
 
-    def _request_wake(self) -> None:
+    def _request_wake(self, session: _Session) -> None:
         """空闲时收到超管模式子代理结果: 排一轮新运行处理通知, 不阻塞子代理收尾."""
-        if self._closed or self._wake_pending:
+        if self._closed or session.wake_pending or session.events.closed:
             return
         loop = self._loop
         if loop is None or not loop.is_running():
             return
-        self._wake_pending = True
+        session.wake_pending = True
         with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(self._start_wake)
+            loop.call_soon_threadsafe(self._start_wake, session)
 
-    def _start_wake(self) -> None:
-        self._wake_pending = False
-        if self._closed or self._running or self._switching:
+    def _start_wake(self, session: _Session) -> None:
+        session.wake_pending = False
+        if self._closed or session.turn or session.events.closed or session.pending_approval:
             return
-        self._start_turn(None, False)
+        self._start_turn(None, False, session)
 
     def _start_turn(
-        self, prompt: str | list[TextContent | ImageContent] | UserMessage | None, interactive: bool
+        self,
+        prompt: str | list[TextContent | ImageContent] | UserMessage | None,
+        interactive: bool,
+        session: _Session | None = None,
     ) -> None:
-        if self._switching:
+        if session is None and self._switching:
             raise WebRequestError(409, "会话正在切换")
-        if self._running:
+        session = session or self._active
+        if session.turn:
             raise WebRequestError(409, "已有运行中的轮次; 用 /api/steer 插话")
-        self._running = True
-        self._interaction.enabled = interactive
-        self._runs.append(_Run(self.events.latest_id))
-        self._turn = asyncio.create_task(self._drive(prompt))
+        if session.pending_approval:
+            raise WebRequestError(409, "审批模式切换中, 请等待后台任务结束")
+        session.interaction.enabled = interactive
+        session.latest = _Run(session.events.latest_id)
+        session.turn = asyncio.create_task(self._drive(session, prompt))
 
     async def _drive(
-        self, prompt: str | list[TextContent | ImageContent] | UserMessage | None
+        self, session: _Session, prompt: str | list[TextContent | ImageContent] | UserMessage | None
     ) -> None:
-        """跑一轮并逐条发布线事件. 每次发布让出一次事件循环, 好让插话与中止落地."""
-        run = self._runs[-1]
+        run = session.latest
+        assert run is not None
+        runtime = session.runtime
+        events = session.events
         try:
-            async for event in self.runtime.run(prompt):
-                if not isinstance(self.runtime, GeneralAgent):
-                    self._publish(self._encoder.encode(event, self.runtime.session_id))
+            async for event in runtime.run(prompt):
+                if not isinstance(runtime, GeneralAgent):
+                    events.publish(self._encoder.encode(event, runtime.session_id))
                 await asyncio.sleep(0)
-        except Exception as error:  # 外壳兜底: 单轮异常不能让 Web 线程静默死掉
+        except Exception as error:
             run.error = str(error)
         finally:
-            self._interaction.stop()
-            # 终止或失败时把尚未消费的消息退还给发送者, 避免落入下一轮。
-            for queued in self._queued_messages():
-                if isinstance(queued, dict):
-                    self._update_queue(queued["id"], "remove", None)
-                    self._publish(WireEvent(type="queue_returned", data=queued))
-            self._running = False
-            self._turn = None
-            run.cancelled = self.runtime.aborted
-            run.error = run.error or self.runtime.error_message or ""
+            session.interaction.stop()
+            for item in list(runtime.pending.steering):
+                if isinstance(item, UserMessage) and item.queue_id:
+                    runtime.pending.steering.remove(item)
+                    events.publish(
+                        WireEvent(
+                            type="queue_returned",
+                            data={
+                                "id": item.queue_id,
+                                "text": item.source_text or str(item.content),
+                            },
+                        )
+                    )
+            session.turn = None
+            run.cancelled = runtime.aborted
+            run.error = run.error or runtime.error_message or ""
             if run.error:
-                self._publish(WireEvent(type="run_error", data={"message": run.error}))
-            run.end = self.events.latest_id
+                events.publish(WireEvent(type="run_error", data={"message": run.error}))
+            run.end = events.latest_id
+            self._completed.append((session.client_id, run, events))
+            if not self._closed and session.pending_approval:
+                await self._finish_approval(session)
+            if session is not self._active:
+                self._publish(WireEvent(type="sessions_updated", data={}))
 
     def _publish(self, event: WireEvent) -> None:
         if not self._closed:
@@ -1435,12 +1588,15 @@ class WebApp:
         self._submit(self._respond(payload))
         return {"ok": True}
 
-    async def _respond(self, payload: dict[str, JsonValue]) -> None:
-        pending = self._interaction.pending
+    async def _respond(
+        self, payload: dict[str, JsonValue], session: _Session | None = None
+    ) -> None:
+        session = session or self._active
+        pending = session.interaction.pending
         if (
             pending is None
             or pending.answer.done()
-            or payload.get("session_id") != self.runtime.session_id
+            or payload.get("session_id") != session.runtime.session_id
             or payload.get("request_id") != pending.id
         ):
             raise WebRequestError(409, "请求已结束或会话已切换")
@@ -1471,7 +1627,7 @@ class WebApp:
     async def _steer(self, text: str) -> dict[str, JsonValue]:
         if text.split(maxsplit=1)[:1] == ["/plan"]:
             raise WebRequestError(409, "请等当前轮次结束再规划")
-        if not self._running:
+        if not self.running:
             raise WebRequestError(409, "当前没有运行中的轮次")
         item = self._input_message(text, uuid4().hex)
         self.runtime.pending.steering.append(item)
@@ -1508,18 +1664,19 @@ class WebApp:
         self._submit(self._abort())
         return {"ok": True}
 
-    async def _abort(self) -> None:
+    async def _abort(self, session: _Session | None = None) -> None:
+        session = session or self._active
         if (
-            not self._running
-            and isinstance(self.runtime, GeneralAgent)
-            and self.runtime.jobs.running
+            not session.turn
+            and isinstance(session.runtime, GeneralAgent)
+            and session.runtime.jobs.running
         ):
-            await self.runtime.jobs.cancel_all()
+            await session.runtime.jobs.cancel_all()
             return
-        if not self._running:
+        if not session.turn:
             raise WebRequestError(409, "当前没有运行中的轮次")
-        self._interaction.stop()
-        await self.runtime.abort()
+        session.interaction.stop()
+        await session.runtime.abort()
 
     # ---- 设置 ----
 
@@ -1537,8 +1694,6 @@ class WebApp:
         return self._submit(self._update_models(payload))
 
     async def _update_models(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        if self._running:
-            raise WebRequestError(409, "运行中不能改模型配置; 等这一轮结束再试")
         try:
             data = save_models_config(
                 payload,
@@ -1574,6 +1729,7 @@ class WebApp:
             "format": self.default_format.name,
             "formats": list(format_names()),
             "approval": self.runtime.approval_mode,
+            "pending_approval": self._active.pending_approval,
             "default_approval": self._default_approval,
             "approval_locked": self._approval_locked,
             "tool_labels": dict(self.runtime.tool_labels),
@@ -1612,11 +1768,46 @@ class WebApp:
     def update_settings(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._update_settings(payload))
 
+    async def _finish_approval(self, session: _Session) -> None:
+        if session.executing:
+            if session.approval_waiter is None:
+                session.approval_waiter = asyncio.create_task(self._wait_for_idle(session))
+            return
+        if session.pending_approval is None:
+            return
+        try:
+            await self._apply_approval(session, session.pending_approval)
+        except WebRequestError as error:
+            session.events.publish(WireEvent(type="run_error", data={"message": str(error)}))
+
+    async def _wait_for_idle(self, session: _Session) -> None:
+        try:
+            while not self._closed and session.pending_approval and session.executing:
+                await asyncio.sleep(0.2)
+            if not self._closed and session.pending_approval:
+                await self._finish_approval(session)
+        finally:
+            session.approval_waiter = None
+
+    async def _apply_approval(self, session: _Session, mode: ApprovalMode) -> None:
+        if session.path is None:
+            raise WebRequestError(400, "未绑定会话文件")
+        fresh = self._build_session(
+            session.path, failure="切换审批模式失败", approval=mode, source=session
+        )
+        previous = session.runtime
+        session.runtime = fresh.runtime
+        session.interaction = fresh.interaction
+        session.pending_approval = None
+        self._bind(session)
+        session.events.publish(WireEvent(type="settings_changed", data={}))
+        if isinstance(previous, GeneralAgent):
+            previous.set_idle_results_hook(None)
+            await previous.close()
+
     async def _update_settings(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         if not payload:
             return self.settings()
-        if self._running:
-            raise WebRequestError(409, "运行中不能改设置; 等这一轮结束再试")
         if "approval" in payload or "default_approval" in payload:
             if self._approval_locked:
                 raise WebRequestError(403, "审批模式已由启动配置锁定")
@@ -1629,15 +1820,14 @@ class WebApp:
                 if len(payload) != 1 or self.session_path is None:
                     raise WebRequestError(400, "当前会话审批模式需要单独提交")
                 if mode == self.runtime.approval_mode:
+                    self._active.pending_approval = None
                     return self.settings()
-                if isinstance(self.runtime, GeneralAgent) and (
-                    self.runtime.subagent_manager.running or self.runtime.jobs.running
-                ):
-                    raise WebRequestError(409, "请等待子代理和后台任务结束再切换审批模式")
-                runtime = self._rebuilt_runtime(
-                    self.session_path, failure="切换审批模式失败", approval=mode
-                )
-                await self._replace_runtime(runtime, self.session_path)
+                if self._active.executing:
+                    self._active.pending_approval = mode
+                    if not self.running:
+                        await self._finish_approval(self._active)
+                else:
+                    await self._apply_approval(self._active, mode)
                 return self.settings()
         else:
             default = self._default_approval
@@ -1702,7 +1892,7 @@ class WebApp:
         if target is not None and stream is not None:
             self.runtime.set_model(*target)
             self.runtime.set_stream(stream)
-            self.provider, self.model = target
+            self._active.provider, self._active.model = target
         if level is not None:
             self.runtime.set_thinking_level(level)
         return self.settings()
@@ -1714,15 +1904,19 @@ class WebApp:
         return self._submit(self._run_quick_action(payload))
 
     async def _run_quick_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        if self._running:
-            raise WebRequestError(409, "运行中不能使用快捷动作; 等这一轮结束再试")
         if set(payload) - {"id", "enabled"}:
             raise WebRequestError(400, "快捷动作只接受 id 与可选的 enabled")
         raw_id = payload.get("id")
         if not isinstance(raw_id, str) or not raw_id.strip():
             raise WebRequestError(400, "id 必须是非空字符串")
         action_id = raw_id.strip()
-        runtime = self.runtime
+        session = self._active
+        runtime = session.runtime
+
+        def require_current() -> None:
+            if self._active is not session or session.runtime is not runtime:
+                raise WebRequestError(409, "会话已切换, 快捷动作已失效")
+
         registry = runtime.extensions
         action = None if registry is None else registry.quick_actions().get(action_id)
         if action is None or registry is None:
@@ -1746,6 +1940,7 @@ class WebApp:
         ctx: QuickActionContext | None = None
 
         async def run_command(name: str, args: str) -> str | None:
+            require_current()
             command = registry.commands().get(name)
             if command is None:
                 raise ValueError(f"未知命令: {name}")
@@ -1755,6 +1950,7 @@ class WebApp:
             return outcome if isinstance(outcome, str) else None
 
         async def set_model(provider: str, model: str) -> None:
+            require_current()
             target_provider, target_model = provider.strip(), model.strip()
             if not target_provider or not target_model:
                 raise ValueError("provider 与 model 必须是非空字符串")
@@ -1762,7 +1958,7 @@ class WebApp:
             if stream is not None:
                 runtime.set_model(target_provider, target_model)
                 runtime.set_stream(stream)
-                self.provider, self.model = target_provider, target_model
+                session.provider, session.model = target_provider, target_model
                 if ctx is not None:
                     ctx.provider, ctx.model = target_provider, target_model
 
@@ -1796,6 +1992,7 @@ class WebApp:
             if raw_result is not None and not isinstance(raw_result, str):
                 raise WebRequestError(400, f"快捷动作 {action.id} 返回值必须是字符串或 None")
             output = raw_result
+        require_current()
         if action.kind == "switch":
             assert general is not None
             try:

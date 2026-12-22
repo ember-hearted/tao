@@ -24,7 +24,7 @@
 - 内置 `default` 在 `src/app/profiles/default.py`. 也可放 `cwd/.agents/agents/<名字>.py` 与 `~/.agents/agents/<名字>.py`
 - `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 为 `ask`、`allow`、`read-only`
 - `read-only` 只留 `category == "read"`. 按工具名 `deny` 直接拒绝. `ask` 无确认通道则拒绝
-- `tao`、`tui`、`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个当前会话。见 `docs/A8.md`
+- `tao`、`tui`、`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个前台会话。切换不会中止后台会话，每个运行中的会话独立维护审批和事件。见 `docs/A8.md`
 - `run` 与 `serve` 有流工厂时调用 `AgentHost.start`. `print` 构造宿主但不启动. `GET /api/overview` 刷新工作区名、用量和会话概览
 - 一轮最多 4 张图, 单张 5MB, png、jpeg、gif、webp, 请求体 32MB. 常量 `MAX_IMAGES`、`MAX_REQUEST_BYTES` 在 `src/app/web/server.py`
 - 技能文件 `.agents/skills/<名字>/SKILL.md`. 默认根 `~/.agents/skills` 与 `cwd/.agents/skills` (`src/agent/skills/catalog.py` 的 `default_skill_roots`)
@@ -75,7 +75,7 @@ just docs-sync-check
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
 - `scripts/check_docs.py` 拒绝 `README.md`、`docs/README.md`、`docs/plan.md`、`docs/providers.md` 里的 `\d+ passed` 和 `覆盖率 \d+%`
 
-当前门禁: 1210 passed, 5 skipped, 覆盖率 92.46% (15378 statements, 1159 miss). pyright 无错误. ruff 通过.
+当前门禁: 1225 passed, 5 skipped, 覆盖率 92.55% (15612 statements, 1163 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 

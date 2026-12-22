@@ -289,7 +289,7 @@ def activate(api: ExtensionAPI) -> None:
 | `await ctx.set_model(provider, model)` | 切换当前会话的供应商与模型. 走 Web 的流工厂验证, 失败保留原模型 |
 | `ctx.send_message(text)` | 把一条文本排到本次动作之后, 由前端按普通用户消息提交. 文本会去掉首尾空白, 空文本抛异常 |
 
-`switch` 的状态按会话保存为自定义条目 `tao.quick.<id>`, 重开会话或切换回来时恢复; 开启且 `prompt` 非空时, 提示只追加到主代理请求快照的系统提示, 不改工具、权限或已存消息. `button` 没有保存的状态. 状态在 `handler` 成功返回后写入; `handler` 抛异常时状态不变. 快捷动作只在空闲时执行, 运行中点击会被 Web 拒绝并返回 409; 所有快捷按钮在运行中禁用.
+`switch` 的状态按会话保存为自定义条目 `tao.quick.<id>`, 重开会话或切换回来时恢复; 开启且 `prompt` 非空时, 提示只追加到主代理请求快照的系统提示, 不改工具、权限或已存消息. `button` 没有保存的状态. 状态在 `handler` 成功返回后写入; `handler` 抛异常时状态不变. 运行中也能触发快捷动作。开关状态改变时，模型会在下一次请求中收到变更提醒。若异步处理器执行期间切换会话，原处理器不能再修改新会话的模型或开关。
 
 Web 接口是 `POST /api/quick-actions`, 请求体为 `{"id": "<id>"}`. 对 `switch` 可以加 `"enabled": true|false` 指定目标状态, 不加则翻转当前状态. 返回 `{"ok": true, "output": ..., "send": [...], "settings": ...}`, 其中 `settings.quick_actions` 列出当前动作的 id、label、description、icon、kind 与 active. 处理器异常返回 400 和错误文本, 不会让服务退出.
 

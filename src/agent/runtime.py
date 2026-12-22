@@ -385,6 +385,10 @@ class Runtime:
         history = _project_messages(session.events(), session.leaf) if session is not None else []
         # 上一条项目上下文提醒的指纹. 重开会话时直接沿用, 首个 run 只有变化才注入.
         self._project_context_hash = _last_project_context_hash(history)
+        self._last_route = next(
+            ((m.provider, m.model) for m in reversed(history) if isinstance(m, AssistantMessage)),
+            None,
+        )
         # 请求头原因: 已有事件是重开会话, 否则是会话首条请求; 每次写后转 series.
         self._header_reason: HeaderReason = (
             "resume" if session is not None and session.events() else "initial"
@@ -457,6 +461,7 @@ class Runtime:
             tool_execution=self._tool_execution,
             max_parallel_tool_calls=self._max_parallel_tool_calls,
             queue_mode=self._queue_mode,
+            step_messages=self._step_messages,
             get_steering_messages=self._get_steering_messages,
             get_follow_up_messages=self._get_follow_up_messages,
             get_api_key=self._get_api_key,
@@ -632,8 +637,29 @@ class Runtime:
         if level == self._thinking_level:
             return
         self._thinking_level = level
+        self._agent.set_thinking_level(level)
         if self._session is not None:
             self._session.append_thinking_level_change(level)
+
+    def _settings_notice(self, text: str) -> UserMessage:
+        notice = UserMessage(
+            settings_notice=True,
+            content=f'<system-reminder kind="settings-change">\n{text}\n</system-reminder>',
+            timestamp=self._now_ms(),
+        )
+        self._persist(notice)
+        return notice
+
+    def _step_messages(self) -> list[Message]:
+        previous = self._last_route
+        route = (self._provider, self._model)
+        self._last_route = route
+        if previous is None or previous == route:
+            return []
+        old, new = previous[1], route[1]
+        if previous[0] != route[0]:
+            old, new = "/".join(previous), "/".join(route)
+        return [self._settings_notice(f"模型已切换。此前的回复由 {old} 生成, 现在由 {new} 接续。")]
 
     def _request_header(self, reason: HeaderReason) -> RequestHeader:
         """按当前生效参数组装一条请求头快照, 不含密钥。"""

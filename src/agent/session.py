@@ -798,7 +798,13 @@ class SessionStore:
         assert self._entries is not None
         return all(
             isinstance(entry, (ModelChangeEntry, ThinkingLevelChangeEntry, UsageEntry, CustomEntry))
-            or (isinstance(entry, MessageEntry) and isinstance(entry.message, SystemMessage))
+            or (
+                isinstance(entry, MessageEntry)
+                and (
+                    isinstance(entry.message, SystemMessage)
+                    or (isinstance(entry.message, UserMessage) and entry.message.settings_notice)
+                )
+            )
             for entry in self._entries
         )
 

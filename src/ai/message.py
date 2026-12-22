@@ -167,11 +167,13 @@ class UserMessage:
     role: Literal["user"] = "user"
     source_text: str | None = None
     queue_id: str | None = None
+    settings_notice: bool = False
 
     def to_dict(self) -> dict[str, JsonValue]:
         return {
             "role": self.role,
             **({"source_text": self.source_text} if self.source_text is not None else {}),
+            **({"settings_notice": True} if self.settings_notice else {}),
             **({"queue_id": self.queue_id} if self.queue_id else {}),
             "content": self.content
             if isinstance(self.content, str)
@@ -184,6 +186,7 @@ class UserMessage:
         return cls(
             source_text=_optional_str(data, "source_text", lineno),
             queue_id=_optional_str(data, "queue_id", lineno),
+            settings_notice=_bool_or(data, "settings_notice", False, lineno),
             content=_user_content_from_dict(data.get("content"), lineno),
             timestamp=_expect_int(data, "timestamp", lineno),
         )

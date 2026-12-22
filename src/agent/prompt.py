@@ -217,23 +217,14 @@ def rules_section(tools: Sequence[ToolLike], *, extra: Sequence[str] = ()) -> st
 
 
 def skills_section(catalog: SkillCatalog | None) -> str:
-    """技能段: 每个技能一行名字与描述摘要. 空目录仍是空段.
-
-    disable-model-invocation 的技能不出现在清单里, 但仍能用 skill 工具按名字加载.
-    """
-    if catalog is None:
-        return ""
-    visible = [skill for skill in catalog.skills if not skill.disable_model_invocation]
-    if not visible:
+    if catalog is None or not catalog.model_skills:
         return ""
     lines: list[str] = []
-    for skill in visible:
-        description = skill.description.strip()
-        first = description.splitlines()[0] if description else ""
-        if first:
-            lines.append(f"- {skill.name}: {first}")
-        else:
-            lines.append(f"- {skill.name}")
+    for skill in catalog.model_skills.values():
+        description = skill.description.strip().partition("\n")[0]
+        trigger = " ".join(skill.when_to_use.splitlines())
+        summary = " ".join(filter(None, (description, trigger)))
+        lines.append(f"- {skill.name}: {summary}" if summary else f"- {skill.name}")
     return "\n".join(("<skills>", _SKILLS_HINT, *lines, "</skills>"))
 
 
@@ -255,7 +246,7 @@ def forced_skills_section(
         if skill is not None and skill.name not in chosen:
             chosen.add(skill.name)
             selected.append(skill)
-    for skill in catalog.skills:
+    for skill in catalog.model_skills.values():
         if skill.force_skills and skill.name not in chosen:
             chosen.add(skill.name)
             selected.append(skill)

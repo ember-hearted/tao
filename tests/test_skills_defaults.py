@@ -23,8 +23,16 @@ from unittest import mock
 
 from agent.runtime import Runtime
 from agent.skills import SkillCatalog, load_skills
-from ai.message import JsonValue, SystemMessage, TextContent, ToolCall, ToolResultMessage
+from ai.message import (
+    JsonValue,
+    SystemMessage,
+    TextContent,
+    ToolCall,
+    ToolResultMessage,
+    UserMessage,
+)
 from ai.providers.faux import FauxStep, FauxStream
+from app.client import Client, ClientError
 from app.main import main
 from app.print_mode import PrintOptions, run_print
 from app.repl import ReplOptions, run_repl
@@ -370,6 +378,47 @@ class EmptyRootsTest(SkillsDefaultsCase):
 
 class ServeCommandsTest(SkillsDefaultsCase):
     """/api/commands 把默认技能列成 /<名字>, 工具名不进这个表."""
+
+    def test_command_hints_and_user_invocation_policy_match_actual_model_input(self) -> None:
+        root = self.cwd / ".agents" / "skills"
+        root.mkdir(parents=True)
+        (root / "manual.md").write_text(
+            "---\ndescription: 手动技能\nargument-hint: '[目标]'\n"
+            "disable-model-invocation: true\n---\n手动正文",
+            encoding="utf-8",
+        )
+        (root / "auto.md").write_text(
+            "---\ndescription: 自动技能\nuser-invocable: false\n---\n自动正文",
+            encoding="utf-8",
+        )
+        stream = FauxStream([FauxStep(text="好")])
+        runtime = Runtime(
+            provider="faux", model="faux-1", cwd=str(self.cwd), stream=stream, skills=[root]
+        )
+        server = self.start_http(runtime)
+        entries = [e for e in self.command_entries(server) if e["kind"] == "skill"]
+        self.assertEqual(
+            entries,
+            [
+                {
+                    "name": "/manual",
+                    "kind": "skill",
+                    "description": "手动技能",
+                    "argument_hint": "[目标]",
+                }
+            ],
+        )
+        client = Client(server.url)
+        session = client.snapshot().session_id
+        with self.assertRaisesRegex(ClientError, "未知技能: auto.*可用 manual"):
+            client.start(session, "/skill:auto")
+        text = "检查 /manual 目标 /auto"
+        turn = client.start(session, text)
+        self.assertEqual(list(client.events(turn))[-1].type, "done")
+        self.assertEqual(len(stream.requests), 1)
+        user = [m for m in stream.requests[0].messages if isinstance(m, UserMessage)][-1]
+        self.assertEqual(user.content, f"手动正文\n\n{text}")
+        self.assertEqual(client.snapshot().messages[0]["text"], text)
 
     def test_api_commands_lists_the_default_skill_but_no_tools(self) -> None:
         self.project_skills()

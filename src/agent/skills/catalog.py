@@ -6,15 +6,17 @@
   其直属 .md 文件当技能, 同时继续进入子目录找 SKILL.md.
 - .gitignore 规则跳过被忽略的目录与文件, 规则逐层叠加, 支持 ! 取反.
 - 同名技能由后加载的覆盖先加载的 (项目级覆盖用户级), 覆盖记录进 errors.
-- frontmatter 只认每行 key: value 与 | / > 多行值; 不支持列表与嵌套结构.
 """
 
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
+from types import MappingProxyType
 
 SKILL_FILENAME = "SKILL.md"
 BARE_SKILL_SUFFIX = ".md"
@@ -28,6 +30,12 @@ _FRONTMATTER_FENCE = "---"
 _SKILL_NAME_PATTERN = re.compile(r"^[a-z0-9-]+$")
 _BLOCK_INDICATORS = frozenset({"|", ">", "|-", ">-", "|+", ">+"})
 _TRUE_VALUES = frozenset({"true", "yes", "on", "1"})
+_FALSE_VALUES = frozenset({"false", "no", "off", "0"})
+_LEGACY_INVOCATION_KEYS = {
+    "disableModelInvocation": "disable-model-invocation",
+    "modelInvocable": "disable-model-invocation",
+    "userInvocable": "user-invocable",
+}
 
 
 class SkillParseError(ValueError):
@@ -42,18 +50,32 @@ class Skill:
     description: str
     body: str
     path: Path
+    when_to_use: str = ""
+    argument_hint: str = ""
+    license: str = ""
+    compatibility: str = ""
+    metadata: Mapping[str, str] = field(default_factory=dict[str, str], hash=False)
+    user_invocable: bool = True
     disable_model_invocation: bool = False
     allowed_tools: tuple[str, ...] = ()
     force_skills: bool = False
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(frozen=True, kw_only=True)
 class SkillCatalog:
     """一次加载的结果. by_name 存胜出的技能, errors 存失败与覆盖记录."""
 
     skills: tuple[Skill, ...]
     by_name: Mapping[str, Skill]
     errors: tuple[str, ...]
+
+    @cached_property
+    def user_skills(self) -> Mapping[str, Skill]:
+        return MappingProxyType({s.name: s for s in self.skills if s.user_invocable})
+
+    @cached_property
+    def model_skills(self) -> Mapping[str, Skill]:
+        return MappingProxyType({s.name: s for s in self.skills if not s.disable_model_invocation})
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +97,7 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
 
     没有 frontmatter 时字段为空, 正文是全文. 开头是 --- 但没有闭合行,
     或某行不是 key: value 时抛 SkillParseError, 由加载器收进 errors.
-    key 的值可以是单行文本, 也可以是以 | 或 > 开头的多行文本.
+    metadata 映射和 allowed-tools 列表在这里保留原始文本, 由加载器转换成对应类型.
     """
     normalized = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
@@ -103,11 +125,17 @@ def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
         key, separator, value = stripped.partition(":")
         if not separator or not key.strip():
             raise SkillParseError(f"frontmatter 第 {index + 1} 行: 应为 key: value")
-        key = key.strip()
+        key = _unquote(key.strip())
+        if key in fields:
+            raise SkillParseError(f"frontmatter 第 {index + 1} 行: 重复字段 {key}")
+        if key in _LEGACY_INVOCATION_KEYS:
+            raise SkillParseError(f"不支持 {key}, 请使用 {_LEGACY_INVOCATION_KEYS[key]}")
         value = value.strip()
-        if value in _BLOCK_INDICATORS:
-            block_lines, index = _collect_block(lines, index + 1, close)
-            fields[key] = _render_block(block_lines, folded=value[0] == ">")
+        if value in _BLOCK_INDICATORS or (not value and key in {"metadata", "allowed-tools"}):
+            block_lines, index = _collect_block(
+                lines, index + 1, close, sequence=key == "allowed-tools" and not value
+            )
+            fields[key] = _render_block(block_lines, folded=value.startswith(">"))
             continue
         fields[key] = _unquote(value)
         index += 1
@@ -158,13 +186,14 @@ def _unquote(value: str) -> str:
     return value
 
 
-def _collect_block(lines: list[str], start: int, close: int) -> tuple[list[str], int]:
-    """读一个块值的缩进行. 遇到顶格行或 frontmatter 闭合行就停."""
+def _collect_block(
+    lines: list[str], start: int, close: int, *, sequence: bool
+) -> tuple[list[str], int]:
     block: list[str] = []
     index = start
     while index < close:
         raw = lines[index]
-        if raw.strip() and not raw[:1].isspace():
+        if raw.strip() and not raw[:1].isspace() and not (sequence and raw.startswith("- ")):
             break
         block.append(raw)
         index += 1
@@ -198,21 +227,57 @@ def _dedent_block(raw_lines: list[str]) -> list[str]:
     return [line[indent:] if line.strip() else "" for line in raw_lines]
 
 
-def _parse_bool(value: str) -> bool:
-    return value.strip().lower() in _TRUE_VALUES
+def _parse_bool(fields: Mapping[str, str], key: str, default: bool) -> bool:
+    if key not in fields:
+        return default
+    value = _unquote(fields[key].partition(" #")[0].strip()).lower()
+    if value in _TRUE_VALUES:
+        return True
+    if value in _FALSE_VALUES:
+        return False
+    raise SkillParseError(f"{key} 需要布尔值")
+
+
+def _parse_metadata(value: str) -> Mapping[str, str]:
+    metadata: dict[str, str] = {}
+    if value.startswith("{"):
+        if not value.endswith("}"):
+            raise SkillParseError("metadata 缺少闭合的 }")
+        lexer = shlex.shlex(value[1:-1], posix=True)
+        lexer.whitespace = ","
+        lexer.whitespace_split = True
+        try:
+            lines = [entry.strip() for entry in lexer]
+        except ValueError as error:
+            raise SkillParseError("metadata 的引号未闭合") from error
+    else:
+        lines = value.splitlines()
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        raw_key, sep, raw_value = line.partition(":")
+        key = _unquote(raw_key.strip())
+        if line[:1].isspace() or not sep or not key or key in metadata:
+            raise SkillParseError("metadata 只支持一层不重名的 key: value")
+        metadata[key] = _unquote(raw_value.strip())
+    return MappingProxyType(metadata)
 
 
 def _parse_tool_list(value: str) -> tuple[str, ...]:
-    """allowed-tools 的两种写法: a, b 与 [a, b]. 去引号去空白."""
     text = value.strip()
+    if "\n" in text or text.startswith("- "):
+        tools: list[str] = []
+        for line in text.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            if not line.startswith("- "):
+                raise SkillParseError("allowed-tools 列表项应以 - 开头")
+            tools.append(_unquote(line[2:].strip()))
+        return tuple(tools)
     if text.startswith("[") and text.endswith("]"):
         text = text[1:-1]
-    tools: list[str] = []
-    for item in text.split(","):
-        name = item.strip().strip("'\"")
-        if name:
-            tools.append(name)
-    return tuple(tools)
+    entries = re.findall(r""""[^"]+"|'[^']+'|[^\s,()]+(?:\([^()]*\))?""", text)
+    return tuple(_unquote(item) for item in entries)
 
 
 def _validate_name(name: str) -> str | None:
@@ -376,6 +441,11 @@ def _read_skill(path: Path) -> tuple[Skill | None, str | None]:
 
     try:
         fields, body = parse_frontmatter(text)
+        user_invocable = _parse_bool(fields, "user-invocable", True)
+        disable_model = _parse_bool(fields, "disable-model-invocation", False)
+        force_skills = _parse_bool(fields, "force-skills", False)
+        metadata = _parse_metadata(fields.get("metadata", ""))
+        allowed_tools = _parse_tool_list(fields.get("allowed-tools", ""))
     except SkillParseError as error:
         return None, f"{path}: {error}"
 
@@ -393,9 +463,15 @@ def _read_skill(path: Path) -> tuple[Skill | None, str | None]:
             description=description,
             body=body,
             path=path,
-            disable_model_invocation=_parse_bool(fields.get("disable-model-invocation", "")),
-            allowed_tools=_parse_tool_list(fields.get("allowed-tools", "")),
-            force_skills=_parse_bool(fields.get("force-skills", "")),
+            when_to_use=fields.get("whenToUse", ""),
+            argument_hint=fields.get("argument-hint", ""),
+            license=fields.get("license", ""),
+            compatibility=fields.get("compatibility", ""),
+            metadata=metadata,
+            user_invocable=user_invocable,
+            disable_model_invocation=disable_model,
+            allowed_tools=allowed_tools,
+            force_skills=force_skills,
         ),
         None,
     )

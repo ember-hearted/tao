@@ -272,13 +272,13 @@ let modeDrag = null;
 
 function syncMode(data) {
   modeAvailable = data.management_available === true;
-  modeSwitch.disabled = busy || modeSaving || !modeAvailable;
+  modeSwitch.disabled = modeSaving || !modeAvailable;
   modeSwitch.setAttribute("aria-checked", String(data.management === true));
   modeSwitch.dataset.tip = modeAvailable
     ? "主代理对齐需求、拆分任务，子代理执行并回报"
     : "当前代理未启用子代理、任务板或派单权限";
   briefAvailable = data.brief_available === true;
-  briefSwitch.disabled = busy || briefSaving || !briefAvailable;
+  briefSwitch.disabled = briefSaving || !briefAvailable;
   briefSwitch.setAttribute("aria-checked", String(data.brief === true));
   briefSwitch.dataset.tip = briefAvailable
     ? "人话模式：少术语、先结论、短句配小图，只影响主代理回复"
@@ -302,7 +302,7 @@ async function changeMode(button, field, enabled) {
     if (isBrief) briefSaving = false;
     else modeSaving = false;
     button.disabled =
-      busy || (isBrief ? briefSaving || !briefAvailable : modeSaving || !modeAvailable);
+      isBrief ? briefSaving || !briefAvailable : modeSaving || !modeAvailable;
     if (!button.disabled && document.activeElement === document.body) {
       button.focus({ preventScroll: true });
     }
@@ -430,7 +430,7 @@ function quickActionsSignature(actions) {
 }
 
 function syncQuickActionDisabled() {
-  const blocked = busy || quickSaving;
+  const blocked = quickSaving;
   for (const { button } of quickButtons.values()) {
     button.disabled = blocked;
   }
@@ -507,7 +507,7 @@ async function sendQuickText(text) {
 }
 
 async function runQuickAction(id, enabled) {
-  if (quickSaving || busy || agentView) return;
+  if (quickSaving || agentView) return;
   const seq = historySeq;
   quickSaving = true;
   syncQuickActionDisabled();
@@ -650,11 +650,10 @@ byId("child-close").addEventListener("click", () => childDialog.close());
 function setBusy(value) {
   busy = value;
   if (!value) renderInteraction(null);
-  if (value) closeModelMenu();
-  modeSwitch.disabled = value || modeSaving || !modeAvailable;
-  briefSwitch.disabled = value || briefSaving || !briefAvailable;
+  modeSwitch.disabled = modeSaving || !modeAvailable;
+  briefSwitch.disabled = briefSaving || !briefAvailable;
   syncQuickActionDisabled();
-  approvalPicker.disabled = value || approvalSaving || approvalLocked;
+  approvalPicker.disabled = approvalSaving || approvalLocked;
   sendEl.classList.toggle("is-stop", value);
   sendEl.setAttribute("aria-label", value ? "停止本轮" : "发送消息");
   sendEl.dataset.tip = value ? "停止本轮" : "发送消息";
@@ -928,6 +927,8 @@ function sessionTitleText(row) {
 }
 
 function sessionMetaText(row, date) {
+  if (row.waiting) return "待确认";
+  if (row.running) return "运行中";
   const size = row.empty === true ? "空会话" : sizeLabel(row.bytes);
   if (parseStamp(row.name)) return size;
   return `${dateLabel(date)} ${timeLabel(date)} · ${size}`;
@@ -1255,6 +1256,7 @@ function showSession(path) {
   closeModelMenu();
   scheduleActivityRefresh(0);
   const next = typeof path === "string" ? path : "";
+  setBusy(false);
   viewPath = next;
   currentPath = next;
   historySeq += 1;
@@ -1270,7 +1272,16 @@ function showSession(path) {
   renderPlanDock(null);
   renderQueue([]);
   if (!next) return;
-  loadHistory(next, historySeq);
+  const pending = [];
+  loadingEvents = pending;
+  loadHistory(next, historySeq).then(cutoff => {
+    if (pending !== loadingEvents) return;
+    loadingEvents = null;
+    historyCutoff = cutoff;
+    for (const { id, apply } of pending) {
+      if (!id || id > cutoff) apply();
+    }
+  });
 }
 
 function afterSwitch(data) {
@@ -1629,36 +1640,6 @@ function appendMessageImages(box, images) {
   }
 }
 
-// 过程组按输出顺序排在 .thinking__steps 里。简洁模式把工具正文留在组内，
-// 外层过程栏默认收起，最终回复留在栏外。标准模式把工具卡片放回正文原位。
-const processTurns = new WeakMap();
-let compactProcess = true;
-try {
-  compactProcess = localStorage.getItem("tao.processView") !== "standard";
-} catch {
-  // 禁用本地存储时仍可在本页切换。
-}
-
-function positionTools(turn) {
-  for (const group of turn.groups) {
-    if (compactProcess) group.anchor.append(group.body);
-    else group.box.append(group.body);
-    group.box.hidden = compactProcess;
-  }
-  refreshProcess(turn);
-}
-
-function setProcessView(value) {
-  compactProcess = value !== "standard";
-  try {
-    localStorage.setItem("tao.processView", value);
-  } catch {
-    // 仅本次生效。
-  }
-  for (const box of mainEl.querySelectorAll(".turn")) positionTools(processTurns.get(box));
-}
-
-// 思考默认收成一行, 展开与收起完全由用户控制, 展开状态按会话与轮次记忆.
 const THINKING_KEY = "tao.thinking";
 
 function thinkingStore() {
@@ -1701,83 +1682,61 @@ function elapsed(ms) {
   return ms < 1000 ? Math.round(ms) + " 毫秒" : (ms / 1000).toFixed(1) + " 秒";
 }
 
-function refreshProcess(turn) {
-  const running = turn.thinking.dataset.state === "running";
-  const active = running && turn.entries.findLast(entry => entry.box.dataset.status === "running");
+function archiveStep(turn) {
+  turn.nextStep = false;
+  if (!turn.body.childElementCount) return;
+  finishStream(turn);
+  const group = document.createElement("div");
+  group.className = "process-group";
+  group.append(...turn.body.children);
+  turn.steps.append(group);
+  turn.text = null;
+  turn.reasoningSegment = null;
+  turn.thinking.hidden = false;
+  turn.thinkingLine.textContent = "前 " + turn.steps.childElementCount + " 步";
+  turn.thinkingMeta.textContent = turn.entries.length ? "工具 " + turn.entries.length + " 次" : "";
+}
+
+function finishProcess(turn) {
+  turn.thinking.dataset.state = "done";
   const last = turn.entries.at(-1);
   const stopped = turn.stopped || last?.box.dataset.status === "stopped";
   const failed = turn.failed || last?.box.dataset.status === "error";
-  const preview = turn.preview || (running ? "思考中…" : "思考完成");
-  turn.thinking.hidden = !turn.preview && !(compactProcess && turn.groups.length);
-  let line = preview;
-  if (compactProcess && active) line = active.name.textContent + " · 执行中";
-  else if (!running && (stopped || failed)) {
-    line = (last?.name.textContent || "本轮") + (stopped ? " · 已停止" : " · 失败");
-  } else if (!turn.preview && !last && turn.groups.length) {
-    line = "阶段回复";
-  } else if (!turn.preview && last) {
-    line = running ? "整理结果…" : last.name.textContent + " · " + last.state.textContent;
-  }
-  turn.thinkingLine.textContent = line;
-  if (running) return;
   const state = stopped ? "aborted" : failed ? "failed" : "completed";
-  if (turn.mark.dataset.state !== state) {
-    const mark = stateMark(state);
-    turn.mark.replaceWith(mark);
-    turn.mark = mark;
-  }
+  turn.mark.replaceWith(stateMark(state));
   const parts = [elapsed(turn.duration)];
   if (turn.entries.length) parts.push("工具 " + turn.entries.length + " 次");
   turn.thinkingMeta.textContent = parts.filter(Boolean).join(" · ");
-}
-
-function ensureStepGroup(turn) {
-  if (turn.stepGroup && turn.stepGroup.isConnected) return turn.stepGroup;
-  const group = document.createElement("div");
-  group.className = "process-group";
-  turn.steps.append(group);
-  turn.stepGroup = group;
-  return group;
+  if (turn.thinking.hidden && (turn.reasoningSegment || turn.entries.length)) {
+    turn.box.querySelector(".msg__head").append(turn.thinkingMeta);
+  }
 }
 
 function createReasoningSegment(turn) {
   const details = document.createElement("details");
   details.className = "thinking__reasoning";
-  details.open = false;
   const summary = document.createElement("summary");
-  summary.append(icon("chevron"), "思考过程");
+  const line = document.createElement("span");
+  line.className = "thinking__line";
+  summary.append(icon("chevron"), line);
   const pre = document.createElement("pre");
   pre.className = "thinking__body";
   const content = document.createTextNode("");
   pre.append(content);
   details.append(summary, pre);
-  const step = ensureStepGroup(turn);
-  // 这一步已经有工具或阶段说明时，新的思考另起一组，避免再并回前面的步骤。
-  if (step.childElementCount > 0) {
-    turn.stepGroup = null;
-    ensureStepGroup(turn).append(details);
-  } else {
-    step.append(details);
-  }
-  return { details, content };
+  turn.body.append(details);
+  return { line, content };
 }
 
 function appendThinking(turn, value) {
-  if (!value) return;
-  // 思考到来之前的正文已经不是最终回复，先按当时的位置收进当前过程组。
   if (turn.text) {
-    foldStage(turn);
+    finishStream(turn);
+    turn.text = null;
     turn.reasoningSegment = null;
   }
-  let segment = turn.reasoningSegment;
-  if (!segment) {
-    segment = createReasoningSegment(turn);
-    turn.reasoningSegment = segment;
-  }
+  const segment = turn.reasoningSegment ??= createReasoningSegment(turn);
   segment.content.appendData(value);
-  turn.tail = segment.content.data.slice(-240);
-  turn.preview = latestThinkingLine(turn.tail) || turn.preview;
-  refreshProcess(turn);
+  segment.line.textContent = latestThinkingLine(segment.content.data.slice(-240)) || "思考中…";
 }
 
 function createTurn(streaming = true, index = null, thread = chatEl) {
@@ -1819,8 +1778,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   thinkingHead.setAttribute("aria-expanded", thinking.dataset.open);
   const mark = stateMark(streaming ? "running" : "completed");
   const line = document.createElement("span");
-  line.className = "thinking__line";
-  line.textContent = "思考中…";
+  line.className = "thinking__label";
   const meta = document.createElement("span");
   meta.className = "thinking__meta";
   const chev = icon("chevron");
@@ -1842,21 +1800,17 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     thinking,
     thinkingLine: line,
     thinkingMeta: meta,
-    tail: "",
     body,
-    group: null,
-    groups: [],
+    nextStep: false,
     text: null,
     stream: null,
     index: key,
     steps,
     mark,
-    preview: "",
     entries: [],
     startedAt: streaming ? Date.now() : null,
     duration: null,
     reasoningSegment: null,
-    stepGroup: null,
   };
 
   thinkingHead.addEventListener("click", () => {
@@ -1867,7 +1821,6 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     saveThinkingOpen(turn, !open);
   });
 
-  processTurns.set(box, turn);
   box.append(head, thinking, body);
   appendChatBox(thread, box);
   return turn;
@@ -1884,7 +1837,6 @@ function newTextBlock(turn) {
   turn.body.appendChild(text);
   turn.text = text;
   turn.stream = null;
-  turn.group = null;
   return text;
 }
 
@@ -2032,7 +1984,9 @@ function finishStream(turn) {
 }
 
 function appendDelta(data) {
+  if (!data.thinking && !data.delta) return;
   const turn = ensureTurn();
+  if (turn.nextStep) archiveStep(turn);
   if (data.thinking) appendThinking(turn, data.thinking);
   if (data.delta) appendText(turn, data.delta);
   scrollToEnd();
@@ -2193,64 +2147,14 @@ function buildTool(data) {
   return { box, head, name, summary, state, time, mark, inText, outText, outLabel };
 }
 
-function foldStage(turn) {
-  if (!turn.text) return;
-  finishStream(turn);
-  const group = ensureToolGroup(turn);
-  group.body.append(turn.text);
-  turn.text = null;
-}
-
-function ensureToolGroup(turn) {
-  const step = ensureStepGroup(turn);
-  const current = turn.group;
-  if (current && current.step === step && current.anchor === step.lastElementChild) return current;
-  const box = document.createElement("details");
-  box.className = "tool-group";
-  box.open = true;
-  const head = document.createElement("summary");
-  head.className = "tool-group__head";
-  const count = document.createElement("span");
-  count.className = "tool-group__count";
-  count.textContent = "阶段回复";
-  head.append(icon("chevron"), count);
-  const body = document.createElement("div");
-  body.className = "tool-group__body";
-  box.append(head, body);
-  const anchor = document.createElement("div");
-  anchor.className = "process-anchor";
-  step.append(anchor);
-  turn.body.appendChild(box);
-  if (compactProcess) {
-    anchor.append(body);
-    box.hidden = true;
-  } else {
-    box.append(body);
-  }
-  turn.reasoningSegment = null;
-  turn.group = { box, body, count, counts: new Map(), total: 0, anchor, step };
-  turn.groups.push(turn.group);
-  return turn.group;
-}
-
-function addToolCount(group, name) {
-  const label = toolDisplayName(name);
-  group.total += 1;
-  group.counts.set(label, (group.counts.get(label) || 0) + 1);
-  const parts = [...group.counts.entries()]
-    .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]))
-    .map(([tool, count]) => `${tool} ${count}`)
-    .join(" · ");
-  group.count.textContent = `工具 ${group.total} 次 · ${parts}`;
-}
-
 function appendToolTo(turn, data, { track = true } = {}) {
-  foldStage(turn);
-  const group = ensureToolGroup(turn);
+  if (turn.nextStep) archiveStep(turn);
+  finishStream(turn);
+  turn.text = null;
+  turn.reasoningSegment = null;
   const entry = buildTool(data);
   turn.entries.push(entry);
-  group.body.appendChild(entry.box);
-  addToolCount(group, data.name || "tool");
+  turn.body.append(entry.box);
   if (track && data.id) toolLines.set(data.id, entry);
   return entry;
 }
@@ -2259,7 +2163,6 @@ function appendTool(data) {
   if (data.id && toolLines.has(data.id)) return toolLines.get(data.id);
   const turn = ensureTurn();
   const entry = appendToolTo(turn, data);
-  refreshProcess(turn);
   scrollToEnd();
   return entry;
 }
@@ -2308,7 +2211,6 @@ function finishTool(data) {
     entry.name.dataset.tip = data.name;
   }
   settleTool(entry, data);
-  if (current) refreshProcess(current);
   if (data.id) toolLines.delete(data.id);
   scrollToEnd();
 }
@@ -2318,17 +2220,13 @@ function finishTurn(failed = false) {
   finishStream(current);
   current.failed ||= failed;
   current.duration = Date.now() - current.startedAt;
-  current.thinking.dataset.state = "done";
   for (const entry of current.entries) {
     if (entry.box.dataset.status === "running") {
       settleTool(entry, { status: failed ? "error" : "stopped" });
     }
   }
   toolLines.clear();
-  refreshProcess(current);
-  current.groups.forEach((group) => {
-    group.box.open = false;
-  });
+  finishProcess(current);
   current.box.dataset.streaming = "false";
   if (!current.body.childElementCount && current.thinking.hidden) {
     current.box.remove();
@@ -2392,8 +2290,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
       if (!turn && (text || thinking || calls.length > 0)) beginTurn();
       if (!turn) return;
       markTime(turn, row);
-      foldStage(turn);
-      turn.reasoningSegment = null;
+      if (thinking || text || calls.length) archiveStep(turn);
       if (row.stopped) turn.stopped = true;
       if (thinking) appendThinking(turn, thinking);
       if (text) {
@@ -2443,15 +2340,11 @@ function renderHistory(messages, thread = chatEl, running = false) {
       made.mark.replaceWith(mark);
       made.mark = mark;
       made.startedAt = made.firstAt ?? Date.now();
-      made.reasoningSegment = null;
+      made.nextStep = true;
       if (thread === chatEl) current = made;
     } else {
-      made.thinking.dataset.state = "done";
+      finishProcess(made);
     }
-    refreshProcess(made);
-    made.groups.forEach((group) => {
-      group.box.open = false;
-    });
     made.box.dataset.streaming = String(made === live);
   });
 
@@ -2489,6 +2382,9 @@ async function loadHistory(path, seq) {
   }
 }
 
+let loadingEvents = null;
+let historyCutoff = 0;
+
 function onEvent(name, handler) {
   source.addEventListener(name, (event) => {
     let data = {};
@@ -2497,7 +2393,13 @@ function onEvent(name, handler) {
     } catch {
       data = {};
     }
-    handler(data);
+    const id = Number(event.lastEventId);
+    if (id && id <= historyCutoff) return;
+    if (loadingEvents && name !== "session_changed") {
+      loadingEvents.push({ id, apply: () => handler(data) });
+    } else {
+      handler(data);
+    }
   });
 }
 
@@ -2956,7 +2858,7 @@ function renderMenu(entries) {
 
     const description = document.createElement("span");
     description.className = "slash-description";
-    description.textContent = entry.description || "";
+    description.textContent = [entry.argument_hint, entry.description].filter(Boolean).join(" · ");
 
     row.append(name, kind, description);
     row.addEventListener("mousedown", event => event.preventDefault());
@@ -3589,22 +3491,18 @@ const approvalOptions = [
   { value: "read-only", label: "只读", title: "不允许写文件和执行命令" },
   { value: "allow", label: "自动允许", title: "允许执行命令和修改文件，仍遵守工具单独限制" },
 ];
-const PROCESS_VIEW_OPTIONS = [
-  { value: "compact", label: "简洁 · 合并为一行" },
-  { value: "standard", label: "标准 · 分组展示工具" },
-];
 let approvalLocked = true;
 let approvalSaving = false;
 let currentApproval = "ask";
 
 function syncApproval(data) {
   toolLabels = data.tool_labels || {};
-  currentApproval = data.approval;
+  currentApproval = data.pending_approval || data.approval;
   approvalLocked = data.approval_locked;
   fillApproval(approvalOptions, currentApproval);
-  approvalPicker.disabled = busy || approvalLocked || approvalSaving;
-  approvalPicker.dataset.mode = currentApproval;
-  approvalPicker.dataset.tip = approvalLocked ? "启动配置已锁定审批模式" :
+  approvalPicker.disabled = approvalLocked || approvalSaving;
+  approvalPicker.dataset.mode = data.approval;
+  approvalPicker.dataset.tip = data.pending_approval ? "本轮和后台任务结束后切换审批模式" : approvalLocked ? "启动配置已锁定审批模式" :
     approvalOptions.find(item => item.value === currentApproval)?.title || "当前会话审批模式";
 }
 
@@ -3617,6 +3515,7 @@ approvalPicker.addEventListener("change", async () => {
     if (seq !== historySeq) return;
     syncApproval(data);
     syncMode(data);
+    if (data.pending_approval) showToast("本轮沿用原审批模式，新设置在本轮和后台任务结束后生效");
     scheduleActivityRefresh(0);
   } catch (error) {
     if (seq === historySeq) {
@@ -3625,7 +3524,7 @@ approvalPicker.addEventListener("change", async () => {
     }
   } finally {
     approvalSaving = false;
-    approvalPicker.disabled = busy || approvalLocked;
+    approvalPicker.disabled = approvalLocked;
   }
 });
 
@@ -3633,7 +3532,6 @@ const fillProviders = createPicker(providerEl);
 const fillModels = createPicker(modelEl);
 const fillThinking = createPicker(thinkingEl);
 const fillStatsView = createPicker(byId("stats-view"));
-const fillProcessView = createPicker(byId("process-view"));
 const fillFormats = createPicker(byId("sse-format"));
 
 function modelOptionLabel(model) {
@@ -3688,7 +3586,6 @@ async function openSettings(tab = "general") {
       { value: "compact", label: "简洁" },
       { value: "detailed", label: "详细" },
     ], detailedStats ? "detailed" : "compact");
-    fillProcessView(PROCESS_VIEW_OPTIONS, compactProcess ? "compact" : "standard");
     fillDefaultApproval(approvalOptions, data.default_approval);
     defaultApproval.disabled = data.approval_locked;
     defaultApproval.dataset.initial = data.default_approval;
@@ -3726,7 +3623,7 @@ async function openSettings(tab = "general") {
     selectSettingsTab(tab);
     if (!settingsPanel.open) settingsPanel.showModal();
     if (settingsTab === "models") providerEl.focus();
-    else byId("process-view").focus();
+    else byId("stats-view").focus();
   } catch (error) {
     showToast(error.message, true);
   }
@@ -3893,7 +3790,6 @@ async function saveSettings() {
     }
     const data = await postJson("/api/settings", payload);
     updateModelChip(data);
-    setProcessView(byId("process-view").value);
     detailedStats = byId("stats-view").value === "detailed";
     try {
       localStorage.setItem("tao.statsView", byId("stats-view").value);
@@ -5460,12 +5356,7 @@ function bindEvents() {
     loadSessions();
   });
   onEvent("message_start", (data) => {
-    if (data.role === "assistant") {
-      ensureTurn();
-      foldStage(current);
-      current.reasoningSegment = null;
-      refreshProcess(current);
-    }
+    if (data.role === "assistant") ensureTurn().nextStep = true;
   });
   onEvent("message_update", appendDelta);
   onEvent("queue_returned", data => {
@@ -5481,10 +5372,8 @@ function bindEvents() {
     }
     if (data.role === "assistant" && current) {
       finishStream(current);
-      if (data.message?.stop_reason === "toolUse") foldStage(current);
       if (data.message?.stop_reason === "aborted") current.stopped = true;
       if (data.message?.stop_reason === "error") current.failed = true;
-      refreshProcess(current);
     }
   });
   onEvent("tool_start", appendTool);
@@ -5499,13 +5388,16 @@ function bindEvents() {
   onEvent("agent_end", () => {
     finishTurn();
     setBusy(false);
-    if (!modeAvailable) loadSettingsSummary();
+    loadSettingsSummary();
+    loadSessions();
   });
   onEvent("run_error", (data) => {
     finishTurn(true);
     showToast(data.message || "运行失败", true);
     setBusy(false);
   });
+  onEvent("sessions_updated", loadSessions);
+  onEvent("settings_changed", loadSettingsSummary);
   onEvent("session_changed", (data) => {
     const next = typeof data.path === "string" ? data.path : "";
     if (next && next !== viewPath) {
