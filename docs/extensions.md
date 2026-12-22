@@ -273,7 +273,8 @@ def activate(api: ExtensionAPI) -> None:
 | `description: str` | 悬停提示, 默认空串. 为空时不显示提示 |
 | `icon: str \| None` | 可选短文本或符号, 显示在文字前 |
 | `kind: "button" \| "switch"` | `button` 点击触发一次; `switch` 是会话级开关. 默认 `button` |
-| `prompt: str` | 只有 `switch` 可设置. 开关开启时追加到主代理系统提示, 默认空串 |
+| `prompt: str` | 只有 `switch` 可设置。开关开启时按配置的时机生效，默认空串 |
+| `at_loop_end: bool` | 默认 `False`，提示用于主代理普通请求。设为 `True` 后只在收尾时改写答复，要求 `kind="switch"` 且 `prompt` 非空 |
 | `handler` | 点击或切换时调用, 同步或异步均可. 返回文本时作为输出显示在对话区, 返回 `None` 时不输出 |
 
 `handler` 收到 `QuickActionContext`:
@@ -289,9 +290,11 @@ def activate(api: ExtensionAPI) -> None:
 | `await ctx.set_model(provider, model)` | 切换当前会话的供应商与模型. 走 Web 的流工厂验证, 失败保留原模型 |
 | `ctx.send_message(text)` | 把一条文本排到本次动作之后, 由前端按普通用户消息提交. 文本会去掉首尾空白, 空文本抛异常 |
 
-`switch` 的状态按会话保存为自定义条目 `tao.quick.<id>`, 重开会话或切换回来时恢复; 开启且 `prompt` 非空时, 提示只追加到主代理请求快照的系统提示, 不改工具、权限或已存消息. `button` 没有保存的状态. 状态在 `handler` 成功返回后写入; `handler` 抛异常时状态不变. 运行中也能触发快捷动作。开关状态改变时，模型会在下一次请求中收到变更提醒。若异步处理器执行期间切换会话，原处理器不能再修改新会话的模型或开关。
+`switch` 的状态按会话保存为自定义条目 `tao.quick.<id>`, 重开会话或切换回来时恢复; 提示仅作用于主代理。 `button` 没有保存的状态. 状态在 `handler` 成功返回后写入; `handler` 抛异常时状态不变. 运行中也能触发快捷动作。开关状态改变时，模型会在下一次请求中收到变更提醒。若异步处理器执行期间切换会话，原处理器不能再修改新会话的模型或开关。
 
-Web 接口是 `POST /api/quick-actions`, 请求体为 `{"id": "<id>"}`. 对 `switch` 可以加 `"enabled": true|false` 指定目标状态, 不加则翻转当前状态. 返回 `{"ok": true, "output": ..., "send": [...], "settings": ...}`, 其中 `settings.quick_actions` 列出当前动作的 id、label、description、icon、kind 与 active. 处理器异常返回 400 和错误文本, 不会让服务退出.
+工具调用、插话和后续消息处理完后，主代理读取当前开启的收尾开关。人话模式排在最前，其他开关按注册顺序合并。只要有一项启用且答复正常完成，就额外请求模型一次。请求只包含改写要求和上一条答复正文，不提供工具。该步骤不触发点击处理器，也不会递归改写。常规开关提示仍作用于普通请求。
+
+Web 接口是 `POST /api/quick-actions`, 请求体为 `{"id": "<id>"}`. 对 `switch` 可以加 `"enabled": true|false` 指定目标状态, 不加则翻转当前状态. 返回 `{"ok": true, "output": ..., "send": [...], "settings": ...}`, 其中 `settings.quick_actions` 列出当前动作的 id、label、description、icon、kind、at_loop_end 与 active. 处理器异常返回 400 和错误文本, 不会让服务退出.
 
 ```python
 from agent.extensions import ExtensionAPI, QuickAction, RegisteredCommand
@@ -328,13 +331,19 @@ def activate(api: ExtensionAPI) -> None:
     api.register_quick_action(QuickAction(id="fast-model", label="换模型", handler=fast_model))
     api.register_quick_action(QuickAction(id="summarize", label="总结进展", handler=summarize))
     api.register_quick_action(
-        QuickAction(id="terse", label="精简", kind="switch", prompt="回答只给一句话.")
+        QuickAction(
+            id="terse",
+            label="精简",
+            kind="switch",
+            prompt="用一句话概括主要结论。",
+            at_loop_end=True,
+        )
     )
 ```
 
 ## 钩子
 
-`api.on(hook, handler)` 把处理器挂到七个循环钩子之一. 处理器可以同步也可以异步, 返回 awaitable 时循环会 await. 扩展处理器排在调用方自带的钩子之后: 先跑 `GeneralAgent` 的 `prepare_request` (超管模式、人话模式与开启的快捷开关提示) 和 `transform_context` (旧工具结果裁剪), 再按扩展加载顺序跑各扩展的处理器. 同一扩展内按 `api.on` 调用顺序执行.
+`api.on(hook, handler)` 把处理器挂到七个循环钩子之一. 处理器可以同步也可以异步, 返回 awaitable 时循环会 await. 扩展处理器排在调用方自带的钩子之后: 先跑 `GeneralAgent` 的 `prepare_request` (超管模式与常规快捷开关提示) 和 `transform_context` (旧工具结果裁剪), 再按扩展加载顺序跑各扩展的处理器. 同一扩展内按 `api.on` 调用顺序执行.
 
 七个钩子的签名定义在 `src/agent/loop.py`:
 

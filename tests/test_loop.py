@@ -526,6 +526,121 @@ class LoopTest(unittest.TestCase):
         self.assertIn("preamble", first.sections or {})
         self.assertEqual([declaration.name for declaration in first.tools_added or []], ["echo"])
 
+    def test_final_prompt_runs_after_tools_follow_up_and_continuation(self) -> None:
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=(tool_call("a", text="a"),), stop_reason="toolUse"),
+                FauxStep(text="中间答复"),
+                FauxStep(text="继续"),
+                FauxStep(thinking="思考", text="原文"),
+                FauxStep(text="改写"),
+            ]
+        )
+
+        def finish(turn: TurnContext, signal: AbortHandle) -> TurnDecision | None:
+            return "continue" if turn.message.content == [TextContent(text="继续")] else None
+
+        pending = PendingMessages()
+        pending.follow_up.append("追问")
+        messages: list[Message] = [UserMessage(content="问题", timestamp=1)]
+        config = replace(
+            self.make_config(stream, tools={"echo": EchoTool()}),
+            finish_turn=finish,
+            final_prompt=lambda: "改写提示",
+        )
+        events = list(run_loop_sync(config=config, messages=messages, pending=pending))
+        self.assertEqual(user_texts(stream.requests[2]), ["问题", "追问"])
+        self.assertTrue(all(r.tools for r in stream.requests[:-1]))
+        final = stream.requests[-1]
+        self.assertEqual([m.role for m in final.messages], ["system", "user"])
+        self.assertEqual([m.content for m in final.messages], ["改写提示", "原文"])
+        self.assertEqual(final.tools, [])
+        self.assertEqual(
+            [m.content for m in messages if isinstance(m, UserMessage)], ["问题", "追问"]
+        )
+        self.assertEqual([e.turn for e in events if isinstance(e, TurnEnd)], [1, 2, 3, 4, 5])
+        self.assertEqual(types_of(events).count("agent_end"), 1)
+        end = events[-1]
+        assert isinstance(end, AgentEnd)
+        self.assertEqual(end.messages[-1].content, [TextContent(text="改写")])
+
+    def test_final_request_never_runs_tools_or_repeats_itself(self) -> None:
+        stream = FauxStream(
+            [
+                FauxStep(text="原文"),
+                FauxStep(text="改写", tool_calls=(tool_call("unexpected"),), stop_reason="toolUse"),
+            ]
+        )
+        config = replace(
+            self.make_config(stream, tools={"echo": EchoTool()}), final_prompt=lambda: "改写提示"
+        )
+        messages: list[Message] = []
+        events = list(run_loop_sync(config=config, messages=messages, pending=PendingMessages()))
+        self.assertNotIn("tool_execution_start", types_of(events))
+        self.assertEqual(len(stream.requests), 2)
+        self.assertEqual(messages[-1].content, [TextContent(text="改写")])
+
+    def test_final_prompt_skips_incomplete_or_forced_end(self) -> None:
+        for step in (
+            FauxStep(text="部分", stop_reason="length"),
+            FauxStep(text="失败", stop_reason="error"),
+            FauxStep(text="中断", stop_reason="aborted"),
+            FauxStep(thinking="思考"),
+            FauxStep(text="   "),
+        ):
+            stream = FauxStream([step])
+            config = replace(self.make_config(stream), final_prompt=lambda: "改写")
+            list(run_loop_sync(config=config, messages=[], pending=PendingMessages()))
+            self.assertEqual(len(stream.requests), 1)
+
+        def force_end(_turn: TurnContext, _signal: AbortHandle) -> TurnDecision:
+            return "end"
+
+        stream = FauxStream([FauxStep(text="结束")])
+        config = replace(
+            self.make_config(stream), final_prompt=lambda: "改写", finish_turn=force_end
+        )
+        list(run_loop_sync(config=config, messages=[], pending=PendingMessages()))
+        self.assertEqual(len(stream.requests), 1)
+
+    def test_steering_during_final_request_restores_normal_tools(self) -> None:
+        stream = FauxStream([FauxStep(text=s) for s in ("原文", "简", "新答复", "新改写")])
+        config = replace(
+            self.make_config(stream, tools={"echo": EchoTool()}), final_prompt=lambda: "改写提示"
+        )
+        pending = PendingMessages()
+        messages: list[Message] = []
+
+        async def scenario() -> None:
+            async for event in run_loop(config=config, messages=messages, pending=pending):
+                if isinstance(event, MessageUpdate) and event.delta == "简":
+                    pending.steering.append("新问题")
+
+        asyncio.run(scenario())
+        self.assertEqual([bool(r.tools) for r in stream.requests], [True, False, True, False])
+        self.assertEqual(user_texts(stream.requests[2]), ["新问题"])
+        self.assertEqual(user_texts(stream.requests[3]), ["新答复"])
+
+    def test_abort_during_final_request_leaves_pending_messages(self) -> None:
+        stream = FauxStream([FauxStep(text="原文"), FauxStep(text="改写")])
+        signal = ManualAbort()
+        config = replace(self.make_config(stream), signal=signal, final_prompt=lambda: "改写提示")
+        pending = PendingMessages()
+        messages: list[Message] = []
+
+        async def scenario() -> None:
+            async for event in run_loop(config=config, messages=messages, pending=pending):
+                if isinstance(event, MessageUpdate) and event.delta == "改":
+                    pending.follow_up.append("后续")
+                    signal.abort()
+
+        asyncio.run(scenario())
+        last = messages[-1]
+        assert isinstance(last, AssistantMessage)
+        self.assertEqual(last.stop_reason, "aborted")
+        self.assertEqual(last.content, [TextContent(text="改")])
+        self.assertEqual(pending.drain_follow_up(), ["后续"])
+
     def test_first_thinking_delta_starts_decode_timing(self) -> None:
         agent = self.make_agent(FauxStream([FauxStep(thinking="想", text="你好")]))
         events = asyncio.run(collect(agent.run("在吗")))

@@ -138,8 +138,8 @@ class QuickAction:
     """扩展注册在输入框上方快捷槽里的一项.
 
     kind="button" 是点击触发一次的按钮; kind="switch" 是会话级开关, 状态按
-    会话保存, 开启时非空的 prompt 会追加到主代理系统提示. handler 在点击或
-    切换时调用, 返回文本作为输出显示.
+    会话保存. prompt 默认作用于主代理普通请求, at_loop_end=True 时只用于
+    收尾改写. handler 在点击或切换时调用, 返回文本作为输出显示.
     """
 
     id: str
@@ -148,6 +148,7 @@ class QuickAction:
     icon: str | None = None
     kind: QuickActionKind = "button"
     prompt: str = ""
+    at_loop_end: bool = False
     handler: QuickActionHandler | None = None
 
     def __post_init__(self) -> None:
@@ -159,6 +160,10 @@ class QuickAction:
             raise ValueError(f"未知快捷动作类型: {self.kind!r}")
         if self.prompt and self.kind != "switch":
             raise ValueError("只有 switch 快捷动作可以设置 prompt")
+        if type(self.at_loop_end) is not bool:
+            raise ValueError("at_loop_end 必须是布尔值")
+        if self.at_loop_end and (self.kind != "switch" or not self.prompt.strip()):
+            raise ValueError("at_loop_end 需要带非空 prompt 的 switch 快捷动作")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

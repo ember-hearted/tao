@@ -99,6 +99,10 @@ def test_quick_action_validation_rejects_bad_shapes() -> None:
         QuickAction(id="ok", label=" ")
     with pytest.raises(ValueError):
         QuickAction(id="ok", label="好", prompt="只给开关")
+    with pytest.raises(ValueError, match="at_loop_end"):
+        QuickAction(id="btn", label="按钮", at_loop_end=True)
+    with pytest.raises(ValueError, match="at_loop_end"):
+        QuickAction(id="empty", label="空白", kind="switch", prompt=" ", at_loop_end=True)
     with pytest.raises(ValueError):
         QuickAction(id="ok", label="好", kind="other")  # type: ignore[arg-type]
 
@@ -170,6 +174,57 @@ def test_quick_switch_prompt_is_session_scoped_and_restored(tmp_path: Path) -> N
         await fresh.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_multiple_final_switches_share_one_rewrite_in_registration_order(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        directory = write_extension(
+            tmp_path,
+            QUICK_SOURCE
+            + """
+    for name in ("first", "second", "off"):
+        api.register_quick_action(QuickAction(
+            id=name, label=name, kind="switch", at_loop_end=True, prompt="format-" + name
+        ))
+""",
+        )
+        stream = FauxStream(
+            [
+                FauxStep(text="草稿", thinking="内部信息"),
+                FauxStep(text="收尾"),
+                FauxStep(text="下一轮"),
+            ]
+        )
+        agent = agent_with(tmp_path, stream, directory)
+        for name in ("second", "terse", "first"):
+            agent.set_quick_action_active(name, True)
+        agent.set_brief(True)
+        async for _ in agent.run("原问题"):
+            pass
+        regular, rewrite = stream.requests
+        assert "回答只给一句话." in system_text(regular.messages)
+        assert "format-" not in str(regular.messages)
+        prompt = system_text(rewrite.messages)
+        assert (
+            prompt.index("人话模式") < prompt.index("format-first") < prompt.index("format-second")
+        )
+        assert "format-off" not in prompt and "回答只给一句话." not in prompt
+        assert [m.role for m in rewrite.messages] == ["system", "user"]
+        assert rewrite.messages[1].content == "草稿"
+        assert not rewrite.tools
+        assert not agent.error_message
+        assert "format-" not in str(agent.messages)
+        agent.set_brief(False)
+        for name in ("first", "second"):
+            agent.set_quick_action_active(name, False)
+        async for _ in agent.run("继续"):
+            pass
+        assert len(stream.requests) == 3
+        assert "format-" not in str(stream.requests[-1].messages)
+        assert not agent.error_message
+        await agent.close()
+
+    asyncio.run(scenario())
 
 
 class _Client:
@@ -244,6 +299,7 @@ def test_web_quick_actions_run_buttons_switch_model_and_report_errors(
             "description": "短答",
             "icon": None,
             "kind": "switch",
+            "at_loop_end": False,
             "active": False,
         }
 

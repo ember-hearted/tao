@@ -99,6 +99,7 @@ class Agent:
         tool_execution: ToolExecutionMode = "parallel",
         max_parallel_tool_calls: int = 8,
         queue_mode: QueueMode = "all",
+        final_prompt: Callable[[], str] | None = None,
         step_messages: Callable[[], list[Message]] | None = None,
         get_steering_messages: PullMessagesHook | None = None,
         get_follow_up_messages: PullMessagesHook | None = None,
@@ -119,6 +120,7 @@ class Agent:
         self._provider = provider
         self._model = model
         self._active_route = (provider, model)
+        self._final_prompt = final_prompt
         self._step_messages = step_messages
         self._cwd = cwd
         self._now_ms = now_ms or _default_now_ms
@@ -334,6 +336,7 @@ class Agent:
             prepare_request=self._prepare_request,
             prepare_next_turn=self._prepare_next_turn,
             finish_turn=self._finish_turn,
+            final_prompt=self._final_prompt,
             before_tool_call=self._before_tool_call,
             after_tool_call=self._after_tool_call,
             get_steering_messages=self._get_steering_messages,
