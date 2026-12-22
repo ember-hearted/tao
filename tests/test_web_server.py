@@ -473,7 +473,6 @@ class StaticTest(ServerTest):
             b'id="thinking" role="combobox"',
             b'id="sse-format" role="combobox"',
             b'id="default-approval" role="combobox"',
-            b'id="process-view" role="combobox"',
             b'id="models-settings-button"',
             b'href="#i-gear"',
             b'id="settings-button"',
@@ -494,6 +493,7 @@ class StaticTest(ServerTest):
             b'id="models-add-provider"',
         ):
             self.assertIn(marker, body)
+        self.assertNotIn(b'id="process-view"', body)
         self.assertNotIn(b'id="models-panel"', body)
         self.assertNotIn(b'id="models-provider"', body)
         self.assertNotIn(b'id="models-list"', body)

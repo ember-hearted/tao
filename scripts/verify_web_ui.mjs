@@ -5,7 +5,7 @@
  *
  * 主要检查:
  *   1. markdown 渲染: 粗体包代码不再漏 **, 软换行并成一段.
- *   2. 过程栏: 思考与步骤合并展示，折叠、切换、耗时与中止回放。
+ *   2. 过程栏: 每段思考预览一行，保留最新一步，按发生顺序回放。
  *   3. 会话行: hover 出重命名和归档按钮, 改名、归档、预览与恢复走真实接口.
  *   4. 设置和模型配置: 鼠标与键盘只能展开页面内的选项列表.
  *
@@ -411,7 +411,8 @@ async function checkPickers(cdp, checks) {
     for (const type of ["keyDown", "keyUp"]) await cdp.send("Input.dispatchKeyEvent", { type, key });
   }
   await run("openSettings()");
-  const generalIds = ["process-view", "stats-view", "default-approval", "sse-format"];
+  pushCheck(checks, "常规设置不再切换过程显示方式", await run('!byId("process-view")'));
+  const generalIds = ["stats-view", "default-approval", "sse-format"];
   for (const id of [...generalIds, "provider", "model", "thinking"]) {
     await run(`selectSettingsTab(${JSON.stringify(generalIds.includes(id) ? "general" : "models")})`);
     if (id === "default-approval" && await run(`byId("${id}").disabled`)) continue;
@@ -849,7 +850,7 @@ async function checkHistory(cdp, checks) {
           .map((turn) => turn.querySelector(".thinking__meta"))
           .filter(Boolean)
           .map((node) => node.textContent),
-        groups: [...document.querySelectorAll("#chat .tool-group")].map((group) => group.open),
+        groups: [...document.querySelectorAll("#chat .thinking__reasoning")].map((group) => group.open),
         summaries: [...document.querySelectorAll("#chat .tool__summary")].map((node) => node.textContent),
       };
     })()`,
@@ -859,7 +860,7 @@ async function checkHistory(cdp, checks) {
     return;
   }
   pushCheck(checks, "历史每个用户轮一个头像", state.heads.every((count) => count === 1), JSON.stringify(state.heads));
-  pushCheck(checks, "历史每轮最多一块思考", state.thinking.every((count) => count <= 1), JSON.stringify(state.thinking));
+  pushCheck(checks, "历史每轮最多一个过程栏", state.thinking.every((count) => count <= 1), JSON.stringify(state.thinking));
   pushCheck(
     checks,
     "历史思考是单行预览",
@@ -872,7 +873,7 @@ async function checkHistory(cdp, checks) {
     state.metas.some(text => text.includes("秒") && text.includes("工具")),
     JSON.stringify(state.metas.slice(0, 3)),
   );
-  pushCheck(checks, "历史过程组默认折叠", state.groups.every((open) => open === false), JSON.stringify(state.groups));
+  pushCheck(checks, "历史每段思考默认收起", state.groups.every((open) => open === false), JSON.stringify(state.groups));
   pushCheck(
     checks,
     "历史工具摘要来自参数",
@@ -893,7 +894,7 @@ async function checkHistory(cdp, checks) {
     cdp,
     `document.querySelector("#chat .turn .thinking")?.dataset.open`,
   );
-  pushCheck(checks, "思考展开状态在重载后恢复", restored === "true", String(restored));
+  pushCheck(checks, "过程栏展开状态在重载后恢复", restored === "true", String(restored));
 }
 
 async function checkThinking(cdp, checks) {
@@ -922,9 +923,8 @@ async function checkThinking(cdp, checks) {
         prompt: chatEl.firstElementChild.textContent.includes("终端发来的问题"),
         heads: turn.querySelectorAll(".msg__head").length,
         hidden: thinking.hidden,
-        open: thinking.dataset.open,
-        state: thinking.dataset.state,
-        line: thinking.querySelector(".thinking__line").textContent,
+        open: turn.querySelector(".thinking__reasoning").open,
+        line: turn.querySelector(".thinking__line").innerText,
         meta: thinking.querySelector(".thinking__meta").textContent,
         html: turn.querySelector(".text").innerHTML,
         blocks: turn.querySelectorAll(".text .block").length,
@@ -934,7 +934,7 @@ async function checkThinking(cdp, checks) {
   );
   pushCheck(checks, "终端或 ACP 的问题显示在回复之前", setup.prompt, String(setup.prompt));
   pushCheck(checks, "一轮只有一个头像", setup.heads === 1, String(setup.heads));
-  pushCheck(checks, "思考默认收成一行", setup.hidden === false && setup.open === "false", JSON.stringify(setup));
+  pushCheck(checks, "思考默认收成一行", setup.hidden && !setup.open, JSON.stringify(setup));
   pushCheck(checks, "预览行显示最新思考", setup.line === "先想一下", setup.line);
   pushCheck(checks, "运行中不显示最终统计", setup.meta === "", setup.meta);
   pushCheck(
@@ -948,24 +948,16 @@ async function checkThinking(cdp, checks) {
   const opened = await evaluate(
     cdp,
     `(() => {
-      const thinking = chatEl.lastElementChild.querySelector(".thinking");
-      thinking.querySelector(".thinking__head").click();
-      const reasoning = thinking.querySelector(".thinking__reasoning");
-      return {
-        open: thinking.dataset.open,
-        aria: thinking.querySelector(".thinking__head").getAttribute("aria-expanded"),
-        reasoningOpen: reasoning.open,
-        reasoningVisible: reasoning.querySelector(".thinking__body").checkVisibility(),
-      };
+      const reasoning = chatEl.lastElementChild.querySelector(".thinking__reasoning");
+      const body = reasoning.querySelector(".thinking__body");
+      const toggle = reasoning.querySelector("summary");
+      toggle.click();
+      const expanded = reasoning.open && body.checkVisibility();
+      toggle.click();
+      return { expanded, collapsed: !reasoning.open && !body.checkVisibility() };
     })()`,
   );
-  pushCheck(checks, "思考可手动展开", opened.open === "true" && opened.aria === "true", JSON.stringify(opened));
-  pushCheck(
-    checks,
-    "展开思考后思考过程默认折叠",
-    opened.reasoningOpen === false && opened.reasoningVisible === false,
-    JSON.stringify(opened),
-  );
+  pushCheck(checks, "思考可直接展开再收起", opened.expanded && opened.collapsed, JSON.stringify(opened));
 
   await evaluate(
     cdp,
@@ -991,10 +983,10 @@ async function checkThinking(cdp, checks) {
       const thinking = turn.querySelector(".thinking");
       return {
         html: turn.querySelector(".text").innerHTML,
-        open: thinking.dataset.open,
-        thinkingText: [...thinking.querySelectorAll(".thinking__body")].map((node) => node.textContent),
+        latest: turn.querySelector(".turn__body .thinking__line").innerText,
+        thinkingText: [...turn.querySelectorAll(".thinking__body")].map((node) => node.textContent),
         thinkingOrder: (() => {
-          const rows = [...thinking.querySelectorAll(".thinking__reasoning")];
+          const rows = [...turn.querySelectorAll(".thinking__reasoning")];
           const tool = thinking.querySelector(".tool");
           if (rows.length < 2 || !tool) return false;
           const after = Node.DOCUMENT_POSITION_FOLLOWING;
@@ -1012,7 +1004,7 @@ async function checkThinking(cdp, checks) {
     formatted.html.includes("<strong><code>read</code></strong>") && !formatted.html.includes("**"),
     formatted.html,
   );
-  pushCheck(checks, "展开后消息结束也不收起", formatted.open === "true", formatted.open);
+  pushCheck(checks, "最新一步的思考留在正文", formatted.latest === "第二轮", formatted.latest);
   pushCheck(
     checks,
     "同一轮多段思考按输出顺序分开，工具夹在两段之间",
@@ -1028,9 +1020,9 @@ async function checkThinking(cdp, checks) {
     `(() => {
       source.dispatchEvent(new MessageEvent("agent_end", { data: JSON.stringify({}) }));
       const turns = document.querySelectorAll("#chat .turn");
-      const groups = document.querySelectorAll("#chat .tool-group");
-      const group = groups[0];
+      const groups = document.querySelectorAll("#chat .process-group");
       const thinking = turns[0].querySelector(".thinking");
+      if (thinking.dataset.open !== "true") thinking.querySelector(".thinking__head").click();
       const tool = thinking.querySelector(".tool");
       const reasoning = thinking.querySelector(".thinking__reasoning");
       const reasoningBody = reasoning.querySelector(".thinking__body");
@@ -1041,12 +1033,12 @@ async function checkThinking(cdp, checks) {
         turns: turns.length,
         groups: groups.length,
         stage: thinking.querySelector(".text")?.textContent,
-        answer: turns[0].querySelector(".turn__body").innerText.trim(),
+        answer: turns[0].querySelector(".turn__body > .text").innerText.trim(),
         tools: thinking.querySelectorAll(".tool").length,
         nested: nested && nestedOpen,
         duration: tool.querySelector(".tool__time").textContent,
-        groupOpen: !group.hidden,
-        count: group.querySelector(".tool-group__count").textContent,
+        allTools: turns[0].querySelectorAll(".tool").length,
+        count: thinking.querySelector(".thinking__label").textContent,
         summary: tool.querySelector(".tool__summary").textContent,
         state: tool.querySelector(".tool__state").textContent,
         heads: turns[0].querySelectorAll(".msg__head").length,
@@ -1059,7 +1051,7 @@ async function checkThinking(cdp, checks) {
     })()`,
   );
   pushCheck(checks, "一轮结束后仍只有一个头像", grouped.heads === 1 && grouped.turns === 1, JSON.stringify(grouped));
-  pushCheck(checks, "一轮只有一块思考", grouped.thinkingBlocks === 1, String(grouped.thinkingBlocks));
+  pushCheck(checks, "一轮只有一个过程栏", grouped.thinkingBlocks === 1, String(grouped.thinkingBlocks));
   pushCheck(
     checks,
     "结束后显示耗时与工具数",
@@ -1067,14 +1059,14 @@ async function checkThinking(cdp, checks) {
     grouped.meta,
   );
   pushCheck(checks, "展开状态写进存储", (grouped.stored || "").includes('#0":true'), String(grouped.stored));
-  pushCheck(checks, "工具收进同一过程栏，不在正文重复", grouped.groups === 1 && grouped.tools === 1 && grouped.groupOpen === false, JSON.stringify(grouped));
+  pushCheck(checks, "工具收进同一过程栏，不在正文重复", grouped.groups === 1 && grouped.tools === 1 && grouped.allTools === 1, JSON.stringify(grouped));
   pushCheck(
     checks,
-    "流式阶段回复跟随工具折叠，仅最终回复留在正文",
+    "流式阶段回复跟随工具折叠，最新回复留在正文",
     grouped.stage?.trim() === "read 只读" && grouped.answer === "完成",
     JSON.stringify(grouped),
   );
-  pushCheck(checks, "过程组显示工具计数", grouped.count.includes("1 次"), grouped.count);
+  pushCheck(checks, "过程栏显示已收起的步数", grouped.count === "前 1 步", grouped.count);
   pushCheck(checks, "工具摘要取调用参数", grouped.summary === "a.txt", grouped.summary);
   pushCheck(checks, "工具完成状态与执行耗时", grouped.state === "已完成" && grouped.duration === "320 毫秒", grouped.duration);
   pushCheck(checks, "独立折叠思考不影响步骤", grouped.nested);
@@ -1216,27 +1208,22 @@ async function checkProcess(cdp, checks) {
     if (!step.offsetHeight) header.click();
     const history = !chatEl.textContent.includes("内部结果") && !chatEl.querySelector(".command-output") &&
       chatEl.querySelectorAll(".turn").length === 1 && chatEl.innerText.includes("实际回答");
-    const compact = sameWidth(header) && sameWidth(step) && header.innerText.includes("最后一句。") &&
+    const aligned = sameWidth(header) && sameWidth(step) && chatEl.querySelector(".thinking__line").innerText === "最后一句。" &&
       header.innerText.includes("工具 1 次") && step.innerText.includes("320 毫秒");
     const divider = getComputedStyle(header.closest(".thinking")).borderBottomWidth === "1px";
     const noDividers = () => [...chatEl.querySelectorAll(
-      ".thinking__steps, .process-group, .tool-group__head, .tool, .tool__body, .tool__out"
+      ".thinking__steps, .process-group, .tool, .tool__body, .tool__out"
     )].every(node => {
       const style = getComputedStyle(node);
       return style.borderTopWidth === "0px" && style.borderBottomWidth === "0px";
     });
     step.querySelector(".tool__head").click();
     const details = step.querySelector(".tool__body");
-    const compactDetails = details.offsetHeight > 0 && noDividers();
-    setProcessView("standard");
-    const standard = sameWidth(header) && sameWidth(chatEl.querySelector(".tool-group")) && !!step.closest(".turn__body");
-    const cleanSteps = compactDetails && details.offsetHeight > 0 && noDividers();
-    const standardAnswer = !chatEl.innerText.includes("检查第一份") && chatEl.innerText.includes("实际回答");
-    setProcessView("compact");
+    const cleanSteps = details.offsetHeight > 0 && noDividers();
     const stage = chatEl.innerText.indexOf("检查第一份");
     const ordered = stage >= 0 && stage < chatEl.innerText.indexOf("320 毫秒");
     header.click();
-    const folded = standardAnswer && ordered && !chatEl.innerText.includes("检查第一份") &&
+    const folded = ordered && !chatEl.innerText.includes("检查第一份") &&
       chatEl.innerText.includes("实际回答");
     const collapsed = !step.offsetHeight && !chatEl.querySelector(".thinking__body").offsetHeight;
     resetChat();
@@ -1253,25 +1240,25 @@ async function checkProcess(cdp, checks) {
     resetChat();
     appendTool({id:"a",name:"read",args:{path:"a.txt"}});
     appendTool({id:"b",name:"grep",args:{pattern:"b"}});
-    const line = chatEl.querySelector(".thinking__line");
-    const running = line.innerText.includes("搜索文件内容 · 执行中") && !!chatEl.querySelector(".thinking__head .state-mark__spinner");
+    const tools = [...chatEl.querySelectorAll(".turn__body .tool")];
+    const running = tools.length === 2 && tools.every(tool =>
+      tool.checkVisibility() && tool.querySelector(".state-mark__spinner"));
     finishTool({id:"b",status:"error",text:"没有结果",duration_ms:23});
-    const parallel = line.innerText.includes("读取 · 执行中");
+    const parallel = tools[0]?.dataset.status === "running" && tools[1]?.dataset.status === "error";
     finishTool({id:"a",status:"error",stopped:true,duration_ms:90});
     finishTurn();
     const status = [...chatEl.querySelectorAll(".tool__state")].map(el => el.textContent).join();
     const stopped = !chatEl.querySelector(".state-mark__spinner") && status === "已停止,失败";
     const cleanTools = noDividers();
     resetChat();
-    return {history, compact, standard, collapsed, running, parallel, stopped, divider, folded, stages,
+    return {history, aligned, collapsed, running, parallel, stopped, divider, folded, stages,
       cleanSteps: cleanSteps && cleanTools};
   })()`);
   pushCheck(checks, "内部子代理回传不渲染为命令输出或打断回复", result.history);
-  pushCheck(checks, "简洁过程栏与步骤同正文宽，回放耗时和最后一句", result.compact);
+  pushCheck(checks, "过程栏与步骤同正文宽，回放耗时和最后一句", result.aligned);
   pushCheck(checks, "思考区与正文之间有分隔线", result.divider);
-  pushCheck(checks, "简洁与标准模式下过程步骤及工具详情无内部横线", result.cleanSteps);
-  pushCheck(checks, "标准模式原位恢复工具卡片，宽度随正文", result.standard);
-  pushCheck(checks, "历史阶段回复随工具按序展开，简洁与标准分组折叠后仅剩最终回复", result.folded);
+  pushCheck(checks, "过程步骤及工具详情无内部横线", result.cleanSteps);
+  pushCheck(checks, "历史阶段回复随工具按序展开，折叠后仍显示最终回复", result.folded);
   pushCheck(checks, "无思考和工具时仍可展开先前的阶段回复", result.stages);
   pushCheck(checks, "收起一行同时隐藏思考与工具", result.collapsed);
   pushCheck(checks, "无思考也显示当前工具，跟随并发完成顺序", result.running && result.parallel);
@@ -2504,7 +2491,7 @@ async function checkToolNames(cdp, checks) {
     `(() => ({
       names: [...chatEl.querySelectorAll(".tool__name")].map((node) => node.textContent),
       tips: [...chatEl.querySelectorAll(".tool__name")].map((node) => node.dataset.tip),
-      group: chatEl.querySelector(".tool-group__count").textContent,
+      visible: [...chatEl.querySelectorAll(".turn__body .tool")].filter(el => el.checkVisibility()).length,
       labels: [...chatEl.querySelectorAll(".tool__label")].map((node) => node.textContent),
     }))()`,
   );
@@ -2514,16 +2501,7 @@ async function checkToolNames(cdp, checks) {
     state.names.join(",") === "读取,搜索文件内容,创建定时任务,创建团队任务,工具调用",
     JSON.stringify(state.names),
   );
-  pushCheck(
-    checks,
-    "工具分组计数也用中文",
-    state.group.includes("工具 5 次") &&
-      state.group.includes("读取 1") &&
-      state.group.includes("搜索文件内容 1") &&
-      state.group.includes("创建定时任务 1") &&
-      state.group.includes("创建团队任务 1"),
-    state.group,
-  );
+  pushCheck(checks, "并发工具在过程栏外按顺序可见", state.visible === 5, String(state.visible));
   pushCheck(
     checks,
     "未知工具保留中文兜底与原始名悬停提示",

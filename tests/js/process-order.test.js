@@ -86,7 +86,6 @@ const READ_TURN = `(() => {
 function sendStream() {
   return `(() => {
     resetChat();
-    setProcessView("compact");
     const send = (name, data) =>
       source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
     send("agent_start", {});
@@ -114,7 +113,6 @@ function sendStream() {
 function sendHistory() {
   return `(() => {
     resetChat();
-    setProcessView("compact");
     renderHistory([
       { role: "user", text: "问题" },
       {
@@ -140,7 +138,8 @@ function assertOrder(snapshot, label) {
   assert.deepEqual(
     snapshot.groups,
     [
-      ["cot:思考一", "tool:read", "text:阶段说明"],
+      ["cot:思考一", "tool:read"],
+      ["text:阶段说明"],
       ["cot:思考二", "tool:grep"],
     ],
     label,
@@ -155,7 +154,7 @@ function assertOrder(snapshot, label) {
   assert.equal(snapshot.groupsInsideFold, true, label);
 }
 
-test("compact process keeps output order for streaming and history", { timeout: 60000 }, async () => {
+test("keeps the latest step visible and folds older steps in output order", { timeout: 60000 }, async () => {
   const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
@@ -174,34 +173,90 @@ test("compact process keeps output order for streaming and history", { timeout: 
     const history = await evaluate(page.cdp, READ_TURN);
     assertOrder(history, "history");
 
-    const standard = await evaluate(
+    const latest = await evaluate(
       page.cdp,
       `(() => {
-        setProcessView("standard");
-        const turn = document.querySelector("#chat .turn");
-        const thinking = turn.querySelector(".thinking");
-        const tools = [...turn.querySelectorAll(".tool")];
+        resetChat();
+        const send = (name, data) =>
+          source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
+        send("agent_start", {});
+        send("message_start", { role: "assistant" });
+        send("message_update", { thinking: "先查文件。接着读取。" });
+        send("message_end", { role: "assistant", message: { stop_reason: "toolUse" } });
+        send("tool_start", { id: "first", name: "read", args: { path: "a.txt" } });
+        const box = chatEl.querySelector(".turn");
+        const fold = box.querySelector(".thinking");
+        const read = box.querySelector(".tool");
+        const preview = box.querySelector(".thinking__reasoning summary");
+        const visible = fold.hidden && preview.checkVisibility() && read.checkVisibility();
+        send("tool_end", { id: "first", status: "ok", text: "file" });
+        send("message_start", { role: "assistant" });
+        const waiting = preview.checkVisibility() && read.checkVisibility();
+        send("message_update", { thinking: "思考二" });
+        send("message_end", { role: "assistant", message: { stop_reason: "toolUse" } });
+        send("tool_start", { id: "second", name: "grep", args: { pattern: "x" } });
+        send("tool_end", { id: "second", status: "ok", text: "result" });
+        send("agent_end", {});
+        const body = box.querySelector(".turn__body");
+        const tool = body.querySelector(".tool");
+        const line = body.querySelector(".thinking__reasoning summary");
+        const folded = !preview.checkVisibility() && !read.checkVisibility();
+        fold.querySelector(".thinking__head").click();
+        const expanded = preview.checkVisibility() && read.checkVisibility();
+        fold.querySelector(".thinking__head").click();
         return {
-          toolsInBody: tools.length === 2 && tools.every((node) => turn.querySelector(".turn__body").contains(node)),
-          toolsOutsideFold: tools.every((node) => !thinking.contains(node)),
-          reasoningInFold: [...thinking.querySelectorAll(".thinking__body")].map((node) => node.textContent),
-          answer: [...turn.querySelectorAll(".turn__body > .text")].map((node) => node.textContent.trim()),
+          visible, waiting, folded, expanded,
+          first: preview.textContent.trim(),
+          second: line.textContent.trim(),
+          latest: line.checkVisibility() && tool.checkVisibility() && tool.dataset.tool === "grep",
+          picker: !!document.getElementById("process-view"),
         };
       })()`,
     );
-    assert.equal(standard.toolsInBody, true);
-    assert.equal(standard.toolsOutsideFold, true);
-    assert.deepEqual(standard.reasoningInFold, ["思考一", "思考二"]);
-    assert.deepEqual(standard.answer, ["最终回答"]);
+    assert.deepEqual(latest, {
+      visible: true, waiting: true, folded: true, expanded: true,
+      first: "接着读取。", second: "思考二", latest: true, picker: false,
+    });
 
-    await evaluate(page.cdp, `setProcessView("compact")`);
-    assertOrder(await evaluate(page.cdp, READ_TURN), "compact again");
+    const resumed = await evaluate(page.cdp, `(() => {
+      resetChat();
+      renderHistory([
+        { role: "assistant", thinking: "开头", tool_calls: [{id:"t",name:"read"}] },
+        { role: "tool", tool_call_id: "t", name: "read", text: "file" },
+        { role: "assistant", thinking: "最后", tool_calls: [{id:"g",name:"grep"}] },
+      ], chatEl, true);
+      const visible = chatEl.querySelector(".turn__body .tool").checkVisibility();
+      finishTool({id: "g", status: "ok", text: "result"});
+      const ended = chatEl.querySelector(".turn__body .tool").dataset.status;
+      appendDelta({thinking:"新思考"});
+      finishTurn();
+      return { visible, ended,
+        steps: [...chatEl.querySelectorAll(".thinking .tool")].map(el => el.dataset.tool),
+        last: chatEl.querySelector(".turn__body summary").textContent,
+      };
+    })()`);
+    assert.deepEqual(resumed, {visible: true, ended: "ok", steps: ["read", "grep"], last: "新思考"});
+
+    const narrow = await evaluate(page.cdp, `(() => {
+      resetChat();
+      const raw = "第一段。\\n" + "长文本".repeat(100);
+      renderHistory([{ role: "assistant", thinking: raw, text: "结论" }]);
+      const body = chatEl.querySelector(".turn__body");
+      body.style.width = "240px";
+      const line = body.querySelector(".thinking__line");
+      const clipped = line.checkVisibility() && line.scrollWidth > line.clientWidth
+        && line.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(line).lineHeight))
+        && body.scrollWidth <= body.clientWidth;
+      body.querySelector("summary").click();
+      const full = body.querySelector(".thinking__body");
+      return { clipped, expanded: full.checkVisibility() && full.textContent === raw };
+    })()`);
+    assert.deepEqual(narrow, { clipped: true, expanded: true });
 
     const sameMessage = await evaluate(
       page.cdp,
       `(() => {
         resetChat();
-        setProcessView("compact");
         renderHistory([
           { role: "user", text: "问" },
           {
