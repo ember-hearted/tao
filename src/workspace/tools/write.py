@@ -22,6 +22,7 @@ from ai.tool import (
 )
 
 from . import file_lock
+from .access import DENIED, FileAccess
 from .file_io import atomic_write, run_file_operation
 from .paths import resolve_to_cwd
 
@@ -34,7 +35,7 @@ class WriteTool:
     label = "write"
     description = (
         "写文件. 文件不存在就创建, 存在就整体覆盖, 父目录自动创建. "
-        "只用于新文件或整篇重写, 局部修改请用 edit."
+        "只用于新文件或整篇重写, 局部修改请用 edit. 探索脚本设 temporary=true, 自动写到 ./temp/ 下."
     )
     prompt_snippet: str | None = "创建或整篇覆盖文件"
     prompt_guidelines: str | None = "write 只用于新文件或整篇重写.\n父目录会自动创建."
@@ -54,6 +55,7 @@ class WriteTool:
         properties={
             "path": {"type": "string", "description": "要写的文件路径, 相对或绝对"},
             "content": {"type": "string", "description": "写入文件的完整内容"},
+            "temporary": {"type": "boolean", "description": "探索文件设为 true, path 相对 ./temp/"},
         },
         required=("path", "content"),
         additional_properties=False,
@@ -80,7 +82,21 @@ class WriteTool:
             raise RuntimeError("path must be a non-empty string")
         if not isinstance(content, str):
             raise RuntimeError("content must be a string")
+        access = FileAccess(context.cwd)
+        temporary = params.get("temporary", False)
+        if not isinstance(temporary, bool):
+            return make_result("temporary 必须是布尔值", is_error=True)
+        if temporary:
+            relative = Path(raw_path)
+            if relative.anchor or ".." in relative.parts:
+                return make_result("探索文件需使用相对路径", is_error=True)
+            if relative.parts[:1] != ("temp",):
+                raw_path = str(Path("temp") / relative)
         absolute = resolve_to_cwd(raw_path, context.cwd)
+        if temporary and not Path(absolute).resolve().is_relative_to(access.root / "temp"):
+            return make_result(DENIED, is_error=True)
+        if not access.allows(absolute, direct=True):
+            return make_result(DENIED, is_error=True)
         signal = context.signal
         if getattr(signal, "aborted", False):
             raise RuntimeError("Operation aborted")

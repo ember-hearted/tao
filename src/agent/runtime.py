@@ -74,6 +74,7 @@ from .projection import (
     SurfaceState,
 )
 from .prompt import (
+    FILE_TOOL_ORDER,
     PROJECT_CONTEXT_NONE_HASH,
     PromptSection,
     PromptState,
@@ -88,7 +89,7 @@ from .prompt import (
     render_system_messages,
     tools_section,
 )
-from .session import SessionError, SessionStore
+from .session import ContextView, SessionError, SessionStore
 from .skills import SkillCatalog, load_skills
 from .skills.tool import SkillTool
 
@@ -292,7 +293,7 @@ class Runtime:
         model: str,
         system: str = "",
         tools: Mapping[str, Tool] | None = None,
-        tool_order: Sequence[str] = (),
+        tool_order: Sequence[str] = FILE_TOOL_ORDER,
         extensions: ExtensionRegistry | Sequence[str | Path] | None = None,
         skills: SkillCatalog | Sequence[str | Path] | None = None,
         cwd: str = ".",
@@ -559,9 +560,14 @@ class Runtime:
         """当前上下文消息. 每次读都从事件流重新投影, 没有第二份消息列表."""
         return _project_messages(self._event_source(), self.projection_leaf)
 
+    def history(self) -> ContextView:
+        if self._session:
+            return self._session.history()
+        return ContextView(messages=self.messages, summary=None, entries=[])
+
     def history_messages(self) -> list[Message]:
         """面向用户的会话历史, 不受请求滑窗与磁盘压缩影响."""
-        return self._session.history_messages() if self._session else self.messages
+        return self.history().messages
 
     def branch_messages(self) -> list[Message]:
         """当前分支上的原始消息, 包含已被上下文压缩的记录。"""
@@ -866,6 +872,8 @@ class Runtime:
         async for event in self._agent.run(None, thinking_level=self._thinking_level):
             if isinstance(event, MessageEnd):
                 self._persist(event.message)
+                if self._session is not None and isinstance(event.message, AssistantMessage):
+                    event = replace(event, entry_id=self._session.leaf)
             yield event
 
     def _require_session(self) -> SessionStore:

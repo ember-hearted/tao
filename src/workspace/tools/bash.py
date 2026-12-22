@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from ai.message import JsonValue
+from ai.process import spawn, tool_environment
 from ai.tool import (
     ConstrainedSampling,
     JsonSchemaObject,
@@ -22,7 +23,6 @@ from ai.tool import (
     make_result,
 )
 
-from .process_tree import command_tree
 from .truncate import (
     DEFAULT_MAX_BYTES,
     truncate_tail,
@@ -69,7 +69,7 @@ def _tail(path: Path) -> tuple[str, bool]:
 
 def _session_env(context: ToolContext) -> dict[str, str]:
     """按 ToolContext 的会话字段注入环境. 字段为 None 时不注入."""
-    env = os.environ.copy()
+    env = tool_environment()
     for name in _SESSION_ENV_NAMES:
         env.pop(name, None)
     if context.session_id is not None:
@@ -79,6 +79,7 @@ def _session_env(context: ToolContext) -> dict[str, str]:
     if context.model is not None:
         env["TAO_SESSION_MODEL"] = context.model
     env["TAO_WORKSPACE"] = context.cwd
+    env["TAO_TEMP_DIR"] = str(Path(context.cwd).absolute() / "temp")
     return env
 
 
@@ -90,13 +91,14 @@ class BashTool:
     manages_timeout = True
     label = "bash"
     description = (
+        "用于构建、测试等命令。读文件、查找、搜索、列目录优先用已提供的专用工具。"
         "在当前工作目录执行一条 bash 命令. 返回 stdout 与 stderr 的合并结果. "
         "输出截断到最后 2000 行或 50KB, 先到者截断, 完整输出会存到临时文件. "
         "timeout 指定执行期限(秒). 长命令可能返回 job_id, 用 job_output 查询, 不要重跑."
     )
-    prompt_snippet: str | None = "执行 bash 命令 (ls、grep、find 等)"
+    prompt_snippet: str | None = "执行构建、测试等专用工具无法完成的命令"
     prompt_guidelines: str | None = (
-        "一次只跑一条命令, 输出是 stdout 与 stderr 的合并.\n会话信息在 TAO_* 环境变量里."
+        "一次只跑一条命令, 输出是 stdout 与 stderr 的合并.\n临时目录 $TAO_TEMP_DIR, 按需创建。"
     )
     constrained_sampling: ConstrainedSampling | None = None
     read_only = False
@@ -190,8 +192,12 @@ class BashTool:
             last_size = 0
             last_update = started - _UPDATE_INTERVAL_SECONDS
             reason = ""
-            async with command_tree(
-                [shell, "-lc", command], cwd, _session_env(context), path, self.kill_grace_period
+            async with spawn(
+                [shell, "--noprofile", "--norc", "-c", command],
+                cwd=cwd,
+                env=_session_env(context),
+                log=path,
+                grace=self.kill_grace_period,
             ) as poll:
                 while (exit_code := poll()) is None:
                     now = time.monotonic()

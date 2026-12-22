@@ -25,6 +25,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 from typing import Literal, cast
 
 from ai.event import (
@@ -801,21 +802,24 @@ async def _run_tools(
             yield MessageEnd(message=message)
             batch.messages.append(message)
         return
-    sequential = config.tool_execution == "sequential" or _has_sequential_tool(tools, calls)
-    if sequential:
-        async for event in _run_sequential(config, calls, tools, messages, model, batch):
-            yield event
-        return
-    async for event in _run_parallel(config, calls, tools, messages, model, batch):
-        yield event
 
-
-def _has_sequential_tool(tools: Mapping[str, Tool], calls: list[ToolCall]) -> bool:
-    for call in calls:
+    def parallel(call: ToolCall) -> bool:
         tool = tools.get(call.name)
-        if tool is not None and tool.execution_mode == "sequential":
-            return True
-    return False
+        return (
+            config.tool_execution == "parallel"
+            and tool is not None
+            and tool.read_only
+            and tool.execution_mode == "parallel"
+        )
+
+    # 串行调用隔开前后的只读组。每组完成后才能启动下一组。
+    terminate = bool(calls)
+    for concurrent, group in groupby(calls, parallel):
+        run = _run_parallel if concurrent else _run_sequential
+        async for event in run(config, list(group), tools, messages, model, batch):
+            yield event
+        terminate = terminate and batch.terminate
+    batch.terminate = terminate
 
 
 async def _run_sequential(
@@ -911,7 +915,7 @@ async def _run_parallel(
             break
         getter: asyncio.Task[_ToolEvent] = asyncio.create_task(queue.get())
         done, _ = await asyncio.wait(
-            [*(task for _, task in tasks), getter],
+            [*(task for _, task in tasks if not task.done()), getter],
             return_when=asyncio.FIRST_COMPLETED,
         )
         if getter in done:
@@ -978,7 +982,8 @@ async def _prepare_tool_call(
     if tool is None:
         return _Finalized(call=call, result=_error_result(f"没有名为 {call.name} 的工具"))
     reviewing = (
-        config.permissions.confirm is not None and config.permissions.policy_for(call.name) == "ask"
+        config.permissions.confirm is not None
+        and config.permissions.policy_for(call.name, call.arguments) == "ask"
     )
     snapshot = deepcopy(call.arguments) if reviewing else None
     try:

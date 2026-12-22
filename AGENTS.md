@@ -31,7 +31,7 @@
 - `.tao/skills` 不是默认根, 用 `--skills`. 工作区在本仓库时, `src/agent/prompt.py` 才读本文件并附 docs 段
 - 会话 `~/.tao/sessions`. 任务 `<cwd>/.tao/schedule.json`. IM `<cwd>/.tao/im`
 - 模型 `src/ai/providers/models.json`. 覆盖 `~/.tao/models.json` (`TAO_MODELS_FILE`)
-- bash 注入 `TAO_SESSION_ID`、`TAO_SESSION_PROVIDER`、`TAO_SESSION_MODEL`、`TAO_WORKSPACE`
+- bash 注入 `TAO_SESSION_ID`、`TAO_SESSION_PROVIDER`、`TAO_SESSION_MODEL`、`TAO_WORKSPACE`、`TAO_TEMP_DIR`。运行时子进程统一由 `ai.process.spawn` 启动。脚本和复杂命令即使在 `allow` 下也要单次确认
 
 ## 场景
 
@@ -75,7 +75,7 @@ just docs-sync-check
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
 - `scripts/check_docs.py` 拒绝 `README.md`、`docs/README.md`、`docs/plan.md`、`docs/providers.md` 里的 `\d+ passed` 和 `覆盖率 \d+%`
 
-当前门禁: 1244 passed, 5 skipped, 覆盖率 92.59% (15746 statements, 1166 miss). pyright 无错误. ruff 通过.
+当前门禁: 1266 passed, 5 skipped, 覆盖率 92.59% (16010 statements, 1186 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 

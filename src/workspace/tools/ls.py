@@ -29,6 +29,7 @@ from ai.tool import (
     make_result,
 )
 
+from .access import DENIED, FileAccess
 from .file_io import run_file_operation
 from .ignore import WalkAborted, check_abort
 from .paths import path_exists, resolve_to_cwd
@@ -60,6 +61,7 @@ class LsTool:
     timeout_seconds = 15.0
     label = "ls"
     description = (
+        "列目录优先用 ls, 替代 shell ls 或 dir。"
         "列出目录内容. 按名字排序, 目录名带结尾斜杠, 包含点文件. "
         f"输出最多 {DEFAULT_LIMIT} 条或 {DEFAULT_MAX_BYTES // 1024}KB, 先到者截断."
     )
@@ -114,6 +116,9 @@ class LsTool:
         effective_limit = max(1, DEFAULT_LIMIT if limit is None else limit)
         text = raw_path if isinstance(raw_path, str) else ""
         directory = resolve_to_cwd(text or ".", context.cwd)
+        access = FileAccess(context.cwd)
+        if not access.allows(directory, direct=True):
+            return make_result(DENIED, is_error=True)
         signal = context.signal
         if getattr(signal, "aborted", False):
             return _error("Operation aborted")
@@ -132,11 +137,14 @@ class LsTool:
         except OSError as error:
             return _error(f"Cannot read directory: {error.strerror or error}")
 
+        directory = os.path.realpath(directory)
         names.sort(key=str.lower)
         results: list[str] = []
         entry_limit_reached = False
         try:
             for name in names:
+                if not access.allows(os.path.join(directory, name)):
+                    continue
                 if len(results) >= effective_limit:
                     entry_limit_reached = True
                     break

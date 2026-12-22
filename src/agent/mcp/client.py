@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import subprocess
 import threading
 from collections.abc import Mapping, Sequence
@@ -24,6 +23,7 @@ from dataclasses import dataclass
 from typing import Literal, cast
 
 from ai.message import ImageContent, JsonValue, TextContent, ToolResultContent
+from ai.process import spawn, tool_environment
 from ai.tool import (
     ConstrainedSampling,
     JsonSchemaObject,
@@ -217,19 +217,11 @@ class McpClient(McpSession):
         self._server_info: ServerInfo | None = None
         self._protocol_version: str | None = None
         self._instructions: str | None = None
-        environment = os.environ.copy()
+        environment = tool_environment()
         if env is not None:
             environment.update(env)
         try:
-            process = subprocess.Popen(
-                [command, *args],
-                cwd=cwd,
-                env=environment,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-            )
+            process = spawn([command, *args], cwd=cwd, env=environment)
         except OSError as error:
             raise McpError(f"无法启动 MCP 服务器 {command}: {error}") from error
         self._process: subprocess.Popen[bytes] = process

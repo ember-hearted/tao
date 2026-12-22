@@ -1,9 +1,9 @@
 """Web 模型配置接口: 读合并后的模型表, 把编辑结果写回用户级 models.json.
 
 只编辑每个模型在界面上给出的几项: id, name, contextWindow, maxTokens, input,
-thinkingLevelMap 是否启用. 供应商可改 baseUrl/apiKey, 也可新增 OpenAI 兼容供应商
-和删除用户自定义供应商; 未暴露的 compat 以及模型的 cost、inputLimits 等字段保留
-原值. 密钥只写不回显. 删除内置模型写 {"id": ..., "disabled": true} 标记; 删除
+thinkingLevelMap 是否启用和 compat.reasoningField. 供应商可改 baseUrl/apiKey, 新增或删除
+自定义供应商. 未暴露的 compat、cost、inputLimits 等字段保留原值.
+密钥只写不回显. 删除内置模型写 {"id": ..., "disabled": true} 标记; 删除
 用户新增的模型直接去掉条目.
 """
 
@@ -26,7 +26,9 @@ from ai.providers.config import (
     user_models_path,
 )
 
-_MODEL_FIELDS = frozenset({"id", "name", "context_window", "max_output", "input", "reasoning"})
+_MODEL_FIELDS = frozenset(
+    {"id", "name", "context_window", "max_output", "input", "reasoning", "reasoning_field"}
+)
 # 只读字段由 catalog 返回; 前端把 catalog 原样回传时忽略它们.
 _PROVIDER_FIELDS = frozenset(
     {
@@ -55,6 +57,8 @@ class _ModelEdit:
     max_output: int
     inputs: tuple[InputModality, ...]
     reasoning: bool
+    reasoning_field: str | None
+    reasoning_field_given: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +91,7 @@ def catalog() -> dict[str, JsonValue]:
                 "max_output": model.max_output,
                 "input": list(model.input),
                 "reasoning": model.reasoning_efforts is not None,
+                "reasoning_field": model.compat.reasoning_field,
             }
             for model in config.models
         ]
@@ -199,8 +204,13 @@ def save(
             previous = user_models.get(model_edit.id)
             if previous is not None and previous.get("disabled") is True:
                 previous = None
-            changed = base is None or (
-                model_edit.name != base.name
+            replay_changed = model_edit.reasoning_field_given and (
+                base is None or model_edit.reasoning_field != base.compat.reasoning_field
+            )
+            changed = (
+                base is None
+                or replay_changed
+                or model_edit.name != base.name
                 or model_edit.context_window != base.context_window
                 or model_edit.max_output != base.max_output
                 or model_edit.inputs != base.input
@@ -217,6 +227,9 @@ def save(
             entry_for_model["contextWindow"] = model_edit.context_window
             entry_for_model["maxTokens"] = model_edit.max_output
             entry_for_model["input"] = list(model_edit.inputs)
+            if replay_changed:
+                compat = _object(entry_for_model.get("compat", {}), f"{where}.models.compat")
+                entry_for_model["compat"] = {**compat, "reasoningField": model_edit.reasoning_field}
             if not model_edit.reasoning:
                 entry_for_model["thinkingLevelMap"] = None
             elif base is None or base.reasoning_efforts is None:
@@ -331,6 +344,8 @@ def _parse_model_edit(raw: object, where: str) -> _ModelEdit:
     reasoning = obj.get("reasoning")
     if not isinstance(reasoning, bool):
         raise ProviderError(f"{where}.reasoning: 必须是 true 或 false")
+    replay = obj.get("reasoning_field")
+    replay_field = None if replay is None else _non_empty_string(replay, f"{where}.reasoning_field")
     return _ModelEdit(
         id=raw_id.strip(),
         name=name,
@@ -338,6 +353,8 @@ def _parse_model_edit(raw: object, where: str) -> _ModelEdit:
         max_output=_positive_int(obj.get("max_output"), f"{where}.max_output"),
         inputs=tuple(inputs),
         reasoning=reasoning,
+        reasoning_field=replay_field,
+        reasoning_field_given="reasoning_field" in obj,
     )
 
 

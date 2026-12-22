@@ -73,7 +73,11 @@ class TaoTranslator:
             case MessageEnd():
                 return WireEvent(
                     type="message_end",
-                    data={"role": event.message.role, "message": event.message.to_dict()},
+                    data={
+                        "role": event.message.role,
+                        "message": event.message.to_dict(),
+                        **({"entry_id": event.entry_id} if event.entry_id else {}),
+                    },
                 )
             case ToolExecutionStart():
                 return WireEvent(

@@ -68,7 +68,7 @@ def _repo_docs_section(cwd: str) -> str:
 _FIXED_RULES = ("回答保持简洁", "处理文件时说清路径")
 # 有 bash 或 PowerShell 但没有专门的文件工具时, 让它兼做文件操作.
 _BASH_FILE_RULE = "用 bash 做 ls、rg、find 这类文件操作"
-_FILE_TOOLS = frozenset({"grep", "find", "ls"})
+FILE_TOOL_ORDER = ("read", "find", "grep", "ls")
 
 # 技能清单前的引导句: 清单只有摘要, 正文要用 skill 工具按名字取.
 _SKILLS_HINT = "任务与某个技能的描述相符时, 用 skill 工具按名字加载它."
@@ -178,6 +178,16 @@ def tools_section(tools: Sequence[ToolLike]) -> str:
     if not tools:
         return ""
     lines = [f"- {tool.name}: {_tool_snippet(tool)}" for tool in tools]
+    names = {tool.name for tool in tools}
+    file_tools = "、".join(name for name in FILE_TOOL_ORDER if name in names)
+    if file_tools:
+        lines.append(
+            f"文件操作优先用 {file_tools}。独立的只读查询在同一步发出多个工具调用并行执行。"
+            "有依赖时等上一步返回再调用。"
+        )
+    lines.append(
+        "探索脚本、探测输出等临时文件只放在工作区 ./temp/ 下, 按需创建目录, 不写到项目根目录。"
+    )
     return "\n".join(("<tools>", *lines, "", "还可能有别的工具随会话出现.", "</tools>"))
 
 
@@ -198,7 +208,7 @@ def rules_section(tools: Sequence[ToolLike], *, extra: Sequence[str] = ()) -> st
         rules.append(normalized)
 
     names = {tool.name for tool in tools}
-    if ("bash" in names or "powershell" in names) and not (names & _FILE_TOOLS):
+    if ("bash" in names or "powershell" in names) and not names.intersection(FILE_TOOL_ORDER):
         add(_BASH_FILE_RULE)
     for tool in tools:
         guidelines = getattr(tool, "prompt_guidelines", None)
@@ -284,7 +294,7 @@ def _project_context_files(
     files: list[Path] = []
     for candidate_dir in (directory, *directory.parents):
         candidate = candidate_dir / filename
-        if candidate.is_file():
+        if candidate.is_file() and not candidate.is_symlink() and candidate.stat().st_nlink == 1:
             files.append(candidate)
     files.reverse()
     if global_path is not None and global_path.is_file():
@@ -472,6 +482,7 @@ __all__ = (
     "DEFAULT_DOCS",
     "DEFAULT_PREAMBLE",
     "DEFAULT_SECTION_ORDERS",
+    "FILE_TOOL_ORDER",
     "GLOBAL_CONTEXT_DIR",
     "PROJECT_CONTEXT_FILE",
     "PROJECT_CONTEXT_KIND",

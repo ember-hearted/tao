@@ -31,12 +31,12 @@ def build_profile() -> AgentProfile:
         },
         tools=(
             ReadTool(),
-            BashTool(),
+            FindTool(),
+            GrepTool(),
+            LsTool(),
             EditTool(),
             WriteTool(),
-            GrepTool(),
-            FindTool(),
-            LsTool(),
+            BashTool(),
         ),
     )
 

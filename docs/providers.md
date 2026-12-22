@@ -4,6 +4,12 @@
 
 加载时先读内置表, 再按供应商 id 覆盖, 模型按 id 覆盖, 未写的字段沿用旧值.
 
+## 思考回放字段
+
+在「设置 → 模型」中找到目标模型的「思考回放字段」。若端点支持在历史助手消息中接收独立思考，填入 `reasoning_content`。保存后，模型条目的对应配置为 `"compat": {"reasoningField": "reasoning_content"}`。正文保留在 `content`。该字段独立于思考档位和流式响应字段。
+
+已有的 `tai-test/deepseek-v4.1-flash-1017` 条目缺省使用 `reasoning_content`。显式配置优先。清空并保存会写入 `null`，恢复将思考合入正文的兼容行为。不要把该字段设为 `role`、`content` 或 `tool_calls`。
+
 ## 密钥
 
 例如只覆盖内置供应商的密钥, 在用户文件中写入 (替换示例值, 不要加 `Bearer ` 前缀):

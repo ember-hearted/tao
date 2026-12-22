@@ -24,6 +24,7 @@ from typing import ClassVar, Literal, cast
 from unittest import mock
 from urllib.parse import quote
 
+from agent.agents import AgentDescriptor, descriptor_event
 from agent.general import GeneralAgent
 from agent.permissions import Permissions
 from agent.profile import AgentProfile
@@ -2381,12 +2382,44 @@ class ModelsConfigTest(ServerTest):
                     }
                 ]
             },
+            *[
+                {"providers": [{"id": "tai-test", "models": [{**model, "reasoning_field": field}]}]}
+                for field in ("role", "content", "tool_calls", " ", True)
+            ],
             {"providers": "nope"},
         ]
         for payload in cases:
             status, _ = self.post_json(server, "/api/models", payload)
             self.assertEqual(status, 400, payload)
         self.assertEqual(self.models_file.read_text(encoding="utf-8"), before)
+
+    def test_reasoning_replay_field_edits_preserve_other_compat_and_effort(self) -> None:
+        model_id = "deepseek-v4.1-flash-1017"
+        self.write_models(
+            {"tai-test": {"models": [{"id": model_id, "compat": {"streamUsage": False}}]}}
+        )
+        server = self.start(self.runtime(FauxStream([])))
+        tai = self.provider_from(self.catalog_providers(server), "tai-test")
+        models = self.models_from(tai)
+        target = next(model for model in models if model["id"] == model_id)
+        self.assertEqual(target["reasoning_field"], "reasoning_content")
+        self.assertTrue(all(m["reasoning_field"] is None for m in models if m != target))
+        payload = {"providers": [tai]}
+        for field in ("reasoning", None, "reasoning_content"):
+            target["reasoning_field"] = field
+            status, _ = self.post_json(server, "/api/models", payload)
+            self.assertEqual(status, 200)
+            saved = find_model(find_provider("tai-test"), model_id)
+            self.assertEqual(saved.compat.reasoning_field, field)
+            self.assertFalse(saved.compat.stream_usage)
+            self.assertIsNotNone(saved.reasoning_efforts)
+
+        del target["reasoning_field"]
+        self.assertEqual(self.post_json(server, "/api/models", payload)[0], 200)
+        self.assertEqual(
+            find_model(find_provider("tai-test"), model_id).compat.reasoning_field,
+            "reasoning_content",
+        )
 
     def test_reasoning_toggle_sets_default_map_and_custom_map_is_preserved(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -2523,6 +2556,26 @@ class EventsTest(ServerTest):
         events = second.snapshot()
         self.assertGreater(cast(int, events[0]["id"]), middle)
         self.assertEqual(text_deltas(events), "第二答")
+
+    def test_idle_heartbeat_does_not_consume_ids_and_chat_still_streams(self) -> None:
+        server = self.start(self.runtime(FauxStream([FauxStep(text="静置后的回答")])))
+        with mock.patch("app.web.sse.HEARTBEAT_SECONDS", 0.1, create=True):
+            events = EventStream(server)
+            self.addCleanup(events.close)
+            self.assertEqual(events.wait("heartbeat", timeout=2)["id"], 0)
+            self.post_json(server, "/api/chat", {"text": "继续"})
+            events.wait("agent_end")
+            self.assertEqual(text_deltas(events.snapshot()), "静置后的回答")
+            self.assertEqual(events.wait("agent_start")["id"], 1)
+
+    def test_restart_resets_stale_browser_cursor(self) -> None:
+        server = self.start(self.runtime(FauxStream([FauxStep(text="新回答")])))
+        events = EventStream(server, headers={"Last-Event-ID": "999"})
+        self.addCleanup(events.close)
+        events.wait("stream_reset", timeout=2)
+        self.post_json(server, "/api/chat", {"text": "继续"})
+        events.wait("agent_end")
+        self.assertEqual(text_deltas(events.snapshot()), "新回答")
 
     def test_comments_keep_the_stream_alive(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -2693,6 +2746,31 @@ class PlanWebTest(SessionTestCase):
 class SessionsTest(SessionTestCase):
     """会话列表, 切换与新建."""
 
+    def test_legacy_agent_fork_hidden_but_user_fork_listed(self) -> None:
+        parent = SessionStore(self.initial, cwd=str(self.root))
+        leaf = parent.append_message(UserMessage(content="主会话", timestamp=0))
+        child = parent.fork(leaf.id)
+        branch = parent.fork(leaf.id)
+        parent.append_event(
+            descriptor_event(
+                AgentDescriptor(
+                    name="lead/worker",
+                    parent="lead",
+                    provider="faux",
+                    model="faux-1",
+                    cwd=str(self.root),
+                    preset=None,
+                    session_path=str(child.path),
+                ),
+                "fork",
+            )
+        )
+        server = self.start_with_sessions()
+        _, payload = self.get_json(server, "/api/sessions")
+        rows = cast(list[dict[str, JsonValue]], payload["sessions"])
+        self.assertEqual({str(row["name"]) for row in rows}, {branch.path.name, self.initial.name})
+        self.assertEqual(child.messages(), branch.messages())
+
     def test_sessions_lists_the_current_file_and_others(self) -> None:
         self.write_session("20261211-110000.jsonl", "旧")
         self.write_session("20261211-120000.jsonl", "新")
@@ -2800,6 +2878,84 @@ class SessionsTest(SessionTestCase):
         self.assertEqual(status, 200)
         self.assertIsNone(payload["current"])
         self.assertEqual(payload["sessions"], [])
+
+    def test_fork_uses_the_same_reply_id_in_stream_and_history(self) -> None:
+        server = self.start_with_sessions(
+            stream=FauxStream(
+                [FauxStep(text="同一答案"), FauxStep(text="同一答案"), FauxStep(text="新分支")]
+            )
+        )
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "第一问"})[0], 200)
+        events.wait("agent_end")
+        reply = event_data(events.wait("message_end"))["entry_id"]
+        again = EventStream(
+            server, path=f"/api/events?format=tao/v1&since={events.wait('agent_end')['id']}"
+        )
+        self.addCleanup(again.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "第二问"})[0], 200)
+        again.wait("agent_end")
+        source = self.initial.read_bytes()
+        history = self.get_json(server, "/api/history")[1]
+        rows = cast(list[dict[str, JsonValue]], history["messages"])
+        self.assertEqual(rows[1]["entry_id"], reply)
+        self.assertNotEqual(rows[3]["entry_id"], reply)
+        request = {"path": history["path"], "entry_id": reply}
+        status, fork = self.post_json(server, "/api/sessions/fork", request)
+        self.assertEqual(status, 200, fork)
+        self.assertNotEqual(fork["current"], history["path"])
+        self.assertEqual(event_data(events.wait("session_changed"))["path"], fork["current"])
+        self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], rows[:2])
+        self.assertEqual(self.post_json(server, "/api/sessions/fork", request)[0], 409)
+        resumed = EventStream(
+            server, path=f"/api/events?format=tao/v1&since={events.wait('session_changed')['id']}"
+        )
+        self.addCleanup(resumed.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "从这里继续"})[0], 200)
+        resumed.wait("agent_end")
+        self.assertNotIn("第二问", str(self.stream.requests[-1].messages))
+        self.assertIn("第一问", str(self.stream.requests[-1].messages))
+        self.assertEqual(self.initial.read_bytes(), source)
+
+    def test_fork_requires_a_visible_reply_and_all_its_tool_results(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        user = store.append_message(UserMessage(content="问题", timestamp=1))
+        reply = store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="检查中"), ToolCall(id="a", name="read", arguments={})],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="toolUse",
+                timestamp=2,
+            )
+        )
+        server = self.start_with_sessions()
+        request = {"path": str(self.initial), "entry_id": reply.id}
+        for invalid in (user.id, "", "missing"):
+            status, _ = self.post_json(
+                server, "/api/sessions/fork", {**request, "entry_id": invalid}
+            )
+            self.assertEqual(status, 400)
+        self.assertEqual(self.post_json(server, "/api/sessions/fork", request)[0], 409)
+        self.assertEqual(list(self.sessions_dir.glob("*.jsonl")), [self.initial])
+        store.append_message(
+            ToolResultMessage(
+                tool_call_id="a",
+                tool_name="read",
+                content=[TextContent(text="文件")],
+                is_error=False,
+                timestamp=3,
+            )
+        )
+        store.append_message(UserMessage(content="后续", timestamp=4))
+        store.append_context_edit(user.id, {"content": "已编辑的问题"})
+        self.assertEqual(self.post_json(server, "/api/sessions/fork", request)[0], 200)
+        rows = cast(
+            list[dict[str, JsonValue]], self.get_json(server, "/api/history")[1]["messages"]
+        )
+        self.assertEqual([row["text"] for row in rows], ["已编辑的问题", "检查中", "文件"])
 
     def test_open_switches_history_and_emits_session_changed(self) -> None:
         other = self.write_session("20261211-110000.jsonl", "旧问题")
@@ -3376,7 +3532,7 @@ class HistoryTest(SessionTestCase):
         store = SessionStore(str(self.initial), cwd=str(self.root))
         store.append_message(SystemMessage(content="提示", timestamp=0))
         store.append_message(UserMessage(content="问题", timestamp=1))
-        store.append_message(
+        reply = store.append_message(
             AssistantMessage(
                 content=[
                     ThinkingContent(thinking="想一下"),
@@ -3414,6 +3570,7 @@ class HistoryTest(SessionTestCase):
             {
                 "role": "assistant",
                 "text": "回答",
+                "entry_id": reply.id,
                 "thinking": "想一下",
                 "tool_calls": [{"id": "call-1", "name": "read", "arguments": {"path": "a.txt"}}],
                 "timestamp": 2,

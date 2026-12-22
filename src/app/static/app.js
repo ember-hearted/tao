@@ -129,6 +129,8 @@ let menuTarget = null;
 let menuIndex = 0;
 let menuEntries = [];
 let source = null;
+let streamCursor = 0;
+let lastFrameAt = 0;
 let settingsProviders = [];
 let settingsTab = "general";
 let modelsDraft = [];
@@ -1313,7 +1315,7 @@ function resetChat() {
   threadScroll.scrollTop = 0;
 }
 
-function showSession(path) {
+function showSession(path, { reloadCurrent = false } = {}) {
   if (agentView) switchAgent("lead");
   activityData = null;
   hideMenu();
@@ -1336,7 +1338,7 @@ function showSession(path) {
   renderStats(null);
   renderPlanDock(null);
   renderQueue([]);
-  if (!next) return;
+  if (!next && !reloadCurrent) return;
   const pending = [];
   loadingEvents = pending;
   loadHistory(next, historySeq).then(cutoff => {
@@ -1616,6 +1618,34 @@ function messageButton(label, action) {
   return button;
 }
 
+function appendReplyActions(turn, text, entryId) {
+  if (!text.trim()) return;
+  const actions = document.createElement("div");
+  actions.className = "message-actions";
+  actions.append(messageButton("复制", async () => {
+    const ok = await copyText(text);
+    showToast(ok ? "已复制回复" : "复制失败", !ok);
+  }));
+  if (entryId && viewPath && turn.box.parentElement === chatEl) {
+    const path = viewPath;
+    const fork = messageButton("从此处分支", async () => {
+      fork.disabled = true;
+      try {
+        const data = await postJson("/api/sessions/fork", { path, entry_id: entryId });
+        afterSwitch(data);
+        inputEl.focus();
+        showToast("已切换到新分支");
+      } catch (error) {
+        showToast(error.message, true);
+      } finally {
+        fork.disabled = false;
+      }
+    });
+    actions.append(fork);
+  }
+  turn.body.append(actions);
+}
+
 function editMessage(row, text, saveLabel, save) {
   const existing = row.querySelector(".message-edit");
   if (existing) return existing.querySelector("textarea").focus();
@@ -1882,15 +1912,20 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     reasoningSegment: null,
   };
 
+  const process = document.createElement("div");
+  process.className = "turn__process";
+  process.append(head, thinking);
   thinkingHead.addEventListener("click", () => {
     const open = thinking.dataset.open === "true";
+    const pinned = open && process.getBoundingClientRect().top < threadScroll.getBoundingClientRect().top;
     thinking.dataset.open = String(!open);
     wrap.hidden = open;
     thinkingHead.setAttribute("aria-expanded", String(!open));
     saveThinkingOpen(turn, !open);
+    if (pinned) process.scrollIntoView({ block: "start" });
   });
 
-  box.append(head, thinking, body);
+  box.append(process, body);
   appendChatBox(thread, box);
   return turn;
 }
@@ -2078,6 +2113,9 @@ function toolSummary(name, args) {
     text = first("path", "file_path", "description");
   } else if (name === "bash") {
     text = first("command", "description");
+  } else if (name === "job_output" || name === "job_kill") {
+    const action = name === "job_kill" ? "终止" : value.wait ? "等待输出" : "读取输出";
+    text = [value.job_id, action].filter(Boolean).join(" · ");
   } else if (name === "dispatch_task") {
     text = [value.name, value.task].filter(Boolean).join(" · ");
   } else if (name === "grep" || name === "find") {
@@ -2095,6 +2133,9 @@ const TOOL_DISPLAY_NAMES = {
   write: "写入",
   edit: "编辑",
   bash: "运行命令",
+  job_list: "后台任务列表",
+  job_output: "后台任务",
+  job_kill: "后台任务",
   ls: "查看目录",
   grep: "搜索文件内容",
   find: "查找文件",
@@ -2367,6 +2408,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
         made.innerHTML = markdown.render(text);
         if (report) foldRepeatedReport(made);
         setupFolds(made);
+        appendReplyActions(turn, text, row.entry_id);
       }
       if (calls.length > 0) {
         calls.forEach((call) => {
@@ -2463,6 +2505,8 @@ function onEvent(name, handler) {
       data = {};
     }
     const id = Number(event.lastEventId);
+    lastFrameAt = Date.now();
+    if (id) streamCursor = id;
     if (id && id <= historyCutoff) return;
     if (loadingEvents && name !== "session_changed") {
       loadingEvents.push({ id, apply: () => handler(data) });
@@ -3454,6 +3498,7 @@ function normalizeProviders(catalog) {
             ? model.input.filter((value) => value === "text" || value === "image")
             : ["text"],
           reasoning: model.reasoning === true,
+          reasoning_field: model.reasoning_field ?? null,
         })),
     });
   }
@@ -3578,7 +3623,7 @@ const fillDefaultApproval = createPicker(defaultApproval);
 const approvalOptions = [
   { value: "ask", label: "按需审批", title: "Web 暂无确认通道，需要审批的工具会被拒绝" },
   { value: "read-only", label: "只读", title: "不允许写文件和执行命令" },
-  { value: "allow", label: "自动允许", title: "允许执行命令和修改文件，仍遵守工具单独限制" },
+  { value: "allow", label: "自动允许", title: "允许修改工作区文件，脚本和复杂命令仍需单次确认" },
 ];
 let approvalLocked = true;
 let approvalSaving = false;
@@ -3813,6 +3858,7 @@ function collectModelsPayload() {
         max_output: maxOutput,
         input: model.input,
         reasoning: !!model.reasoning,
+        reasoning_field: model.reasoning_field,
       });
     }
     const entry = { id: providerId, base_url: baseUrl, models };
@@ -3943,6 +3989,7 @@ function cloneModelsProviders(providers, current) {
       max_output: model.max_output,
       input: [...model.input],
       reasoning: !!model.reasoning,
+      reasoning_field: model.reasoning_field,
       collapsed: true,
       context_text: null,
       max_text: null,
@@ -4091,6 +4138,20 @@ function modelCard(provider, model, index) {
     modelField("上下文窗口", contextInput),
     modelField("最大输出 token 数", maxInput),
   );
+
+  const replayInput = textInput(
+    "model-card__reasoning-field",
+    model.reasoning_field,
+    "思考回放字段",
+  );
+  replayInput.placeholder = "例如 reasoning_content，留空将思考合入正文";
+  replayInput.addEventListener("input", () => {
+    model.reasoning_field = replayInput.value.trim() || null;
+    modelsDirty = true;
+  });
+  const replayField = modelField("思考回放字段", replayInput);
+  replayField.classList.add("model-card__replay");
+  row.append(replayField);
 
   const inputsField = document.createElement("div");
   inputsField.className = "model-card__field";
@@ -5418,9 +5479,30 @@ function closeActivity(force = false) {
 
 /* ---------- 接线 ---------- */
 
+function checkStream() {
+  if (document.hidden || !source || Date.now() - lastFrameAt < 30000) return;
+  source.close();
+  connected = false;
+  setConnection("offline");
+  connectEvents(streamCursor);
+}
+
 function connectEvents(since) {
+  streamCursor = since;
+  lastFrameAt = Date.now();
   source = new EventSource(apiUrl("/api/events?since=" + since + "&format=tao%2Fv1"));
+  source.addEventListener("heartbeat", event => {
+    lastFrameAt = Date.now();
+    if (event.lastEventId) streamCursor = Number(event.lastEventId);
+  });
+  source.addEventListener("stream_reset", event => {
+    lastFrameAt = Date.now();
+    historyCutoff = streamCursor = Number(event.lastEventId);
+    showSession("", { reloadCurrent: true });
+    loadSessions();
+  });
   source.onopen = () => {
+    lastFrameAt = Date.now();
     connected = true;
     scheduleActivityRefresh(0);
     setConnection(busy ? "busy" : "idle");
@@ -5461,6 +5543,11 @@ function bindEvents() {
     }
     if (data.role === "assistant" && current) {
       finishStream(current);
+      const text = data.message?.content
+        ?.filter(block => block.type === "text")
+        .map(block => block.text)
+        .join("");
+      if (text) appendReplyActions(current, text, data.entry_id);
       if (data.message?.stop_reason === "aborted") current.stopped = true;
       if (data.message?.stop_reason === "error") current.failed = true;
     }
@@ -5793,6 +5880,7 @@ async function start() {
   const cutoff = await loadHistory("", seq);
   initialised = true;
   connectEvents(cutoff);
+  window.setInterval(checkStream, 5000);
   loadSessions();
   refreshActivity();
   if (activityPinned) openActivity({ focus: false });
@@ -5803,6 +5891,7 @@ async function start() {
     if (connected && !document.hidden && !activityPanel.open) refreshActivity();
   }, 12000);
   document.addEventListener("visibilitychange", () => {
+    checkStream();
     if (!document.hidden) refreshActivity();
   });
 }

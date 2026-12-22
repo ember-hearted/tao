@@ -40,7 +40,7 @@ from .entry import Event
 from .extensions import ExtensionRegistry
 from .loop import ThreadedStream
 from .runtime import Runtime
-from .session import SessionStore, new_session_id
+from .session import SessionStore
 from .skills import SkillCatalog
 
 if TYPE_CHECKING:
@@ -325,7 +325,7 @@ class AgentRegistry:
             skills=skills,
             permissions=permissions,
         )
-        child_session = self._child_session(parent_session, name, mode, resolved_cwd)
+        child_session = self._child_session(parent_session, mode, resolved_cwd)
         descriptor = AgentDescriptor(
             name=full_name,
             parent=parent,
@@ -369,17 +369,16 @@ class AgentRegistry:
     def _child_session(
         self,
         parent_session: SessionStore,
-        name: str,
         mode: SpawnMode,
         cwd: str,
     ) -> SessionStore:
         if mode == "spawn":
             return SessionStore(
-                _child_path(parent_session.path, name), cwd=cwd, backend=parent_session.backend
+                parent_session.child_path(), cwd=cwd, backend=parent_session.backend
             )
         if parent_session.leaf is None:
             raise AgentRegistryError(f"父会话 {parent_session.path} 没有可复制的叶子")
-        return parent_session.fork(parent_session.leaf)
+        return parent_session.fork(parent_session.leaf, parent_session=parent_session)
 
     def _require_handle(self, name: str) -> AgentHandle:
         handle = self.get(name)
@@ -1054,12 +1053,6 @@ def descriptors_from_events(events: Sequence[Event]) -> list[AgentDescriptor]:
                 f"subagent/descriptor seq {event.seq} 描述符解码失败: {error}"
             ) from error
     return descriptors
-
-
-def _child_path(parent_path: Path, name: str) -> Path:
-    """派生新会话文件路径: 与父文件同目录, 文件名带子代理短名与完整会话 id."""
-    suffix = parent_path.suffix or ".jsonl"
-    return parent_path.with_name(f"{parent_path.stem}.{name}-{new_session_id()}{suffix}")
 
 
 def _first_str(primary: str | None, secondary: str | None, fallback: str) -> str:

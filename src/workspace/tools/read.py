@@ -32,6 +32,7 @@ from ai.tool import (
     make_result,
 )
 
+from .access import DENIED, FileAccess
 from .file_io import run_file_operation
 from .paths import resolve_read_path
 from .truncate import (
@@ -294,6 +295,7 @@ class ReadTool:
     timeout_seconds = 15.0
     label = "read"
     description = (
+        "读文件优先用 read, 替代 cat、head、sed。"
         "读文件内容. 支持文本与图片(jpg, png, gif, webp, bmp), 图片作为附件发送. "
         f"文本最多返回 {DEFAULT_MAX_LINES} 行或 {DEFAULT_MAX_BYTES // 1024}KB, 先到者截断. "
         "大文件用 offset/limit, 需要整篇时按提示的 offset 继续."
@@ -361,6 +363,9 @@ class ReadTool:
 
         started = time.monotonic()
         absolute = resolve_read_path(raw_path, context.cwd)
+        access = FileAccess(context.cwd)
+        if not access.allows(absolute, direct=True):
+            return make_result(DENIED, is_error=True)
         try:
             self.operations.access(absolute)
         except OSError as error:

@@ -589,6 +589,30 @@ def test_startup_with_no_available_models_returns_two(
     assert "models.json 里没有可用的模型" in capsys.readouterr().err
 
 
+def test_tai_replay_default_is_scoped_to_the_existing_model_and_respects_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_id = "deepseek-v4.1-flash-1017"
+    monkeypatch.setattr(provider_config, "BUILTIN_MODELS_FILE", BUILTIN_MODELS_FILE)
+    path = tmp_path / "models.json"
+    models = [{"id": model_id}]
+    _write_models(
+        path,
+        {"tai-test": {"models": models}, "other": _minimal_provider(models=models)},
+    )
+    providers = load_providers(path)
+    tai = providers["tai-test"]
+    assert find_model(tai, model_id).compat.reasoning_field == "reasoning_content"
+    assert find_model(providers["other"], model_id).compat.reasoning_field is None
+
+    for field in ("reasoning", None):
+        tai_entry = {"models": models, "compat": {"reasoningField": field}}
+        _write_models(path, {"tai-test": tai_entry})
+        assert (
+            find_model(load_providers(path)["tai-test"], model_id).compat.reasoning_field == field
+        )
+
+
 def test_repository_models_json_default_startup_resolves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

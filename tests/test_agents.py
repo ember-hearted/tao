@@ -282,6 +282,7 @@ class AgentSessionIsolationTest(AgentTestCase):
         self.assertEqual(user_texts(alpha.runtime.messages), ["问A"])
         self.assertEqual(user_texts(beta.runtime.messages), ["问B"])
         self.assertEqual(self.lead.runtime.messages, [])
+        self.assertEqual(store_of(alpha).path.parent, store_of(self.lead).path.parent / "children")
         self.assertEqual(store_of(alpha).path.parent, store_of(beta).path.parent)
         self.assertNotEqual(store_of(alpha).path, store_of(beta).path)
         alpha_header = store_of(alpha).header
@@ -300,7 +301,7 @@ class AgentSessionIsolationTest(AgentTestCase):
 
         child = self.spawn("branch", mode="fork")
         child_store = store_of(child)
-        self.assertNotEqual(child_store.path, parent.path)
+        self.assertEqual(child_store.path.parent, parent.path.parent / "children")
         self.assertEqual(child_store.messages(), prefix)
         self.assertEqual(child.runtime.messages, prefix)
         self.assertEqual(child_store.leaf, parent.leaf)

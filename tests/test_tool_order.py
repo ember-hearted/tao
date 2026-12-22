@@ -21,6 +21,7 @@ from ai.event import AgentEvent
 from ai.message import Message, SystemMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.tool import Tool
+from app.profiles.default import build_profile
 from workspace.tools.bash import BashTool
 from workspace.tools.edit import EditTool
 from workspace.tools.read import ReadTool
@@ -95,6 +96,27 @@ class ToolOrderTest(unittest.TestCase):
             tool_order=tool_order,
             session=session,
         )
+
+    def test_default_request_prioritizes_dedicated_tools_and_batches_reads(self) -> None:
+        stream = FauxStream([FauxStep(text="答")])
+        agent = Runtime(
+            stream=stream,
+            provider="faux",
+            model="faux-1",
+            cwd=self.root,
+            tools={t.name: t for t in build_profile().tools},
+        )
+        asyncio.run(collect(agent.run("看看项目")))
+
+        request = stream.requests[0]
+        expected = ["read", "find", "grep", "ls"]
+        self.assertEqual([tool.name for tool in request.tools[:4]], expected)
+        self.assertTrue(all("优先" in tool.description for tool in request.tools[:4]))
+        section = tools_section(request.messages)
+        assert_section_order(self, section, [*expected, "bash"])
+        self.assertIn("并行", section)
+        self.assertIn("./temp/", section)
+        self.assertNotIn("执行 bash 命令 (ls、grep、find 等)", section)
 
     def test_explicit_order_then_remaining_by_name(self) -> None:
         stream = FauxStream([FauxStep(text="答")])

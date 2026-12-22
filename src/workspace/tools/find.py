@@ -35,6 +35,7 @@ from ai.tool import (
     make_result,
 )
 
+from .access import DENIED, FileAccess
 from .file_io import run_file_operation
 from .ignore import WalkAborted, compile_glob, iter_files
 from .paths import resolve_to_cwd
@@ -84,6 +85,7 @@ class FindTool:
     timeout_seconds = 30.0
     label = "find"
     description = (
+        "按文件名或路径查找优先用 find, 替代 shell 扫盘。"
         "按 glob 模式找文件. 含 / 的模式相对搜索目录匹配整条相对路径, "
         "不含 / 的模式按名字在任意深度匹配. 尊重 .gitignore, 结果给相对当前目录的路径. "
         f"最多返回 {DEFAULT_LIMIT} 条或 {DEFAULT_MAX_BYTES // 1024}KB, 先到者截断."
@@ -149,6 +151,9 @@ class FindTool:
         effective_limit = max(1, DEFAULT_LIMIT if limit is None else limit)
         text = raw_path if isinstance(raw_path, str) else ""
         search_path = resolve_to_cwd(text or ".", context.cwd)
+        access = FileAccess(context.cwd)
+        if not access.allows(search_path, direct=True):
+            return make_result(DENIED, is_error=True)
         signal = context.signal
         if getattr(signal, "aborted", False):
             return _error("Operation aborted")
@@ -166,7 +171,7 @@ class FindTool:
         found: list[str] = []
         result_limit_reached = False
         try:
-            for absolute in iter_files(search_path, signal=signal):
+            for absolute in iter_files(search_path, signal=signal, access=access):
                 relative = relative_display_path(absolute, search_path)
                 if matcher.match(relative) is None:
                     continue

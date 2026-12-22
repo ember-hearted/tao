@@ -172,6 +172,7 @@ def read_staged_paths(root: Path = REPO_ROOT) -> list[str]:
             ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR"],
             cwd=root,
             capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             check=False,
             text=True,
             encoding="utf-8",
