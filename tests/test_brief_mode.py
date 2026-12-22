@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 
 from agent.general import GeneralAgent
+from agent.projection import RequestHeader
 from agent.session import SessionStore
 from ai.event import MessageUpdate
 from ai.message import Message, SystemMessage, ToolCall
@@ -65,6 +66,53 @@ def test_brief_rewrites_only_the_last_answer_when_enabled(tmp_path: Path) -> Non
         await cold.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_rewrite_system_is_logged_once_before_answer_and_never_replayed(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        path = tmp_path / "lead.jsonl"
+        stream = FauxStream([FauxStep(text="原稿", thinking="推理内容"), FauxStep(text="改")])
+        agent = lead(tmp_path, stream)
+        agent.set_brief(True)
+        saw_rewrite = False
+        async for event in agent.run("问题"):
+            if isinstance(event, MessageUpdate) and event.delta == "改":
+                saw_rewrite = True
+                assert SessionStore(path, cwd=str(tmp_path)).events()[-1].type == "request/header"
+        assert saw_rewrite and not agent.error_message
+        await agent.close()
+
+        store = SessionStore(path, cwd=str(tmp_path))
+        events = store.events()
+        headers = [e for e in events if e.type == "request/header"]
+        normal, final = headers
+        assert "system_message" not in normal.payload
+        assert final.payload["phase"] == "final_rewrite"
+        assert final.payload["tools"] == []
+        assert final.payload["system_message"] == stream.requests[-1].messages[0].to_dict()
+        assert "原稿" not in str(final.payload) and "推理内容" not in str(final.payload)
+        assert RequestHeader.from_dict(final.payload).to_dict() == final.payload
+        assert [e.type for e in events[-3:]] == [
+            "assistant/message",
+            "request/header",
+            "assistant/message",
+        ]
+        assert events[-1].parent_id == events[-3].id == final.parent_id
+        assert "先给结论" not in str(store.history_messages())
+        assert "先给结论" not in str(store.messages())
+        assert "先给结论" not in str(agent.relay.events_since(0))
+
+        next_stream = FauxStream([FauxStep(text="继续")])
+        reopened = lead(tmp_path, next_stream)
+        reopened.set_brief(False)
+        async for _ in reopened.run("下一轮"):
+            pass
+        assert len(next_stream.requests) == 1
+        assert "先给结论" not in str(next_stream.requests[0].messages)
+        assert "先给结论" not in reopened.prompt_text
+        await reopened.close()
+
+    asyncio.run(scenario())
 
 
 def test_brief_applies_to_main_agent_only_and_composes_with_management(

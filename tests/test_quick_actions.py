@@ -214,6 +214,11 @@ def test_multiple_final_switches_share_one_rewrite_in_registration_order(tmp_pat
         assert not rewrite.tools
         assert not agent.error_message
         assert "format-" not in str(agent.messages)
+        events = SessionStore(tmp_path / "lead.jsonl", cwd=str(tmp_path)).events()
+        snapshots = [
+            e.payload["system_message"] for e in events if e.payload.get("phase") == "final_rewrite"
+        ]
+        assert snapshots == [rewrite.messages[0].to_dict()]
         agent.set_brief(False)
         for name in ("first", "second"):
             agent.set_quick_action_active(name, False)
