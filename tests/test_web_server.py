@@ -1750,13 +1750,13 @@ class SettingsTest(ServerTest):
         self.assertEqual(status, 400)
         self.assertIn("流工厂", cast(str, payload["error"]))
 
-    def test_settings_are_rejected_while_running(self) -> None:
+    def test_settings_are_applied_while_running(self) -> None:
         runtime, _ = self.slow_runtime(delay=0.2, answer="不该出现")
         server = self.start(runtime, stream_factory=self.factory)
         self.post_json(server, "/api/chat", {"text": "问"})
         status, payload = self.post_json(server, "/api/settings", {"thinking": "high"})
-        self.assertEqual(status, 409)
-        self.assertIn("运行中", cast(str, payload["error"]))
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["thinking"], "high")
         self.post_json(server, "/api/abort")
 
     def test_brief_requires_general_agent(self) -> None:
@@ -2471,15 +2471,15 @@ class ModelsConfigTest(ServerTest):
         self.assertEqual(status, 200)
         self.assertEqual(calls, [("tai-test", "deepseek-v4.1-flash-1017")])
 
-    def test_save_is_rejected_while_running(self) -> None:
+    def test_validate_models_while_running(self) -> None:
         runtime, _ = self.slow_runtime(delay=0.2, answer="不该出现")
         server = self.start(runtime)
         self.post_json(server, "/api/chat", {"text": "问"})
 
         status, payload = self.post_json(server, "/api/models", {"providers": []})
 
-        self.assertEqual(status, 409)
-        self.assertIn("运行中", cast(str, payload["error"]))
+        self.assertEqual(status, 200, payload)
+        self.assertIn("providers", payload)
         self.post_json(server, "/api/abort")
 
 
@@ -2889,7 +2889,7 @@ class SessionsTest(SessionTestCase):
             sorted([self.initial.name, Path(created).name]),
         )
 
-    def test_open_and_new_are_conflicts_while_a_turn_runs(self) -> None:
+    def test_open_and_new_leave_a_running_turn_in_the_background(self) -> None:
         server = self.start_with_sessions()
         runtime = server.app.runtime
 
@@ -2902,9 +2902,10 @@ class SessionsTest(SessionTestCase):
         with mock.patch.object(runtime, "run", slow_run):
             self.assertEqual(self.post_json(server, "/api/chat", {"text": "问"})[0], 200)
             status, payload = self.post_json(server, "/api/sessions/open", {"path": str(other)})
-            self.assertEqual(status, 409)
-            self.assertIn("运行中", cast(str, payload["error"]))
-            self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 409)
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["current"], str(other))
+            self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+            self.assertFalse(server.app.running)
         # 等这一轮收尾, 免得清理临时目录时后台线程还在跑.
         time.sleep(0.5)
 

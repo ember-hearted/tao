@@ -500,7 +500,7 @@ def _build_web_app(
         return _build_runtime(
             switched,
             new_stream,
-            interaction=interaction,
+            interaction=target.interaction,
             stream_factory=factory,
             schedule=host.schedule,
             im=host.im,

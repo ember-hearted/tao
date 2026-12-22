@@ -272,13 +272,13 @@ let modeDrag = null;
 
 function syncMode(data) {
   modeAvailable = data.management_available === true;
-  modeSwitch.disabled = busy || modeSaving || !modeAvailable;
+  modeSwitch.disabled = modeSaving || !modeAvailable;
   modeSwitch.setAttribute("aria-checked", String(data.management === true));
   modeSwitch.dataset.tip = modeAvailable
     ? "主代理对齐需求、拆分任务，子代理执行并回报"
     : "当前代理未启用子代理、任务板或派单权限";
   briefAvailable = data.brief_available === true;
-  briefSwitch.disabled = busy || briefSaving || !briefAvailable;
+  briefSwitch.disabled = briefSaving || !briefAvailable;
   briefSwitch.setAttribute("aria-checked", String(data.brief === true));
   briefSwitch.dataset.tip = briefAvailable
     ? "人话模式：少术语、先结论、短句配小图，只影响主代理回复"
@@ -302,7 +302,7 @@ async function changeMode(button, field, enabled) {
     if (isBrief) briefSaving = false;
     else modeSaving = false;
     button.disabled =
-      busy || (isBrief ? briefSaving || !briefAvailable : modeSaving || !modeAvailable);
+      isBrief ? briefSaving || !briefAvailable : modeSaving || !modeAvailable;
     if (!button.disabled && document.activeElement === document.body) {
       button.focus({ preventScroll: true });
     }
@@ -430,7 +430,7 @@ function quickActionsSignature(actions) {
 }
 
 function syncQuickActionDisabled() {
-  const blocked = busy || quickSaving;
+  const blocked = quickSaving;
   for (const { button } of quickButtons.values()) {
     button.disabled = blocked;
   }
@@ -507,7 +507,7 @@ async function sendQuickText(text) {
 }
 
 async function runQuickAction(id, enabled) {
-  if (quickSaving || busy || agentView) return;
+  if (quickSaving || agentView) return;
   const seq = historySeq;
   quickSaving = true;
   syncQuickActionDisabled();
@@ -650,11 +650,10 @@ byId("child-close").addEventListener("click", () => childDialog.close());
 function setBusy(value) {
   busy = value;
   if (!value) renderInteraction(null);
-  if (value) closeModelMenu();
-  modeSwitch.disabled = value || modeSaving || !modeAvailable;
-  briefSwitch.disabled = value || briefSaving || !briefAvailable;
+  modeSwitch.disabled = modeSaving || !modeAvailable;
+  briefSwitch.disabled = briefSaving || !briefAvailable;
   syncQuickActionDisabled();
-  approvalPicker.disabled = value || approvalSaving || approvalLocked;
+  approvalPicker.disabled = approvalSaving || approvalLocked;
   sendEl.classList.toggle("is-stop", value);
   sendEl.setAttribute("aria-label", value ? "停止本轮" : "发送消息");
   sendEl.dataset.tip = value ? "停止本轮" : "发送消息";
@@ -928,6 +927,8 @@ function sessionTitleText(row) {
 }
 
 function sessionMetaText(row, date) {
+  if (row.waiting) return "待确认";
+  if (row.running) return "运行中";
   const size = row.empty === true ? "空会话" : sizeLabel(row.bytes);
   if (parseStamp(row.name)) return size;
   return `${dateLabel(date)} ${timeLabel(date)} · ${size}`;
@@ -1255,6 +1256,7 @@ function showSession(path) {
   closeModelMenu();
   scheduleActivityRefresh(0);
   const next = typeof path === "string" ? path : "";
+  setBusy(false);
   viewPath = next;
   currentPath = next;
   historySeq += 1;
@@ -1270,7 +1272,16 @@ function showSession(path) {
   renderPlanDock(null);
   renderQueue([]);
   if (!next) return;
-  loadHistory(next, historySeq);
+  const pending = [];
+  loadingEvents = pending;
+  loadHistory(next, historySeq).then(cutoff => {
+    if (pending !== loadingEvents) return;
+    loadingEvents = null;
+    historyCutoff = cutoff;
+    for (const { id, apply } of pending) {
+      if (!id || id > cutoff) apply();
+    }
+  });
 }
 
 function afterSwitch(data) {
@@ -2371,6 +2382,9 @@ async function loadHistory(path, seq) {
   }
 }
 
+let loadingEvents = null;
+let historyCutoff = 0;
+
 function onEvent(name, handler) {
   source.addEventListener(name, (event) => {
     let data = {};
@@ -2379,7 +2393,13 @@ function onEvent(name, handler) {
     } catch {
       data = {};
     }
-    handler(data);
+    const id = Number(event.lastEventId);
+    if (id && id <= historyCutoff) return;
+    if (loadingEvents && name !== "session_changed") {
+      loadingEvents.push({ id, apply: () => handler(data) });
+    } else {
+      handler(data);
+    }
   });
 }
 
@@ -3477,12 +3497,12 @@ let currentApproval = "ask";
 
 function syncApproval(data) {
   toolLabels = data.tool_labels || {};
-  currentApproval = data.approval;
+  currentApproval = data.pending_approval || data.approval;
   approvalLocked = data.approval_locked;
   fillApproval(approvalOptions, currentApproval);
-  approvalPicker.disabled = busy || approvalLocked || approvalSaving;
-  approvalPicker.dataset.mode = currentApproval;
-  approvalPicker.dataset.tip = approvalLocked ? "启动配置已锁定审批模式" :
+  approvalPicker.disabled = approvalLocked || approvalSaving;
+  approvalPicker.dataset.mode = data.approval;
+  approvalPicker.dataset.tip = data.pending_approval ? "本轮和后台任务结束后切换审批模式" : approvalLocked ? "启动配置已锁定审批模式" :
     approvalOptions.find(item => item.value === currentApproval)?.title || "当前会话审批模式";
 }
 
@@ -3495,6 +3515,7 @@ approvalPicker.addEventListener("change", async () => {
     if (seq !== historySeq) return;
     syncApproval(data);
     syncMode(data);
+    if (data.pending_approval) showToast("本轮沿用原审批模式，新设置在本轮和后台任务结束后生效");
     scheduleActivityRefresh(0);
   } catch (error) {
     if (seq === historySeq) {
@@ -3503,7 +3524,7 @@ approvalPicker.addEventListener("change", async () => {
     }
   } finally {
     approvalSaving = false;
-    approvalPicker.disabled = busy || approvalLocked;
+    approvalPicker.disabled = approvalLocked;
   }
 });
 
@@ -5367,13 +5388,16 @@ function bindEvents() {
   onEvent("agent_end", () => {
     finishTurn();
     setBusy(false);
-    if (!modeAvailable) loadSettingsSummary();
+    loadSettingsSummary();
+    loadSessions();
   });
   onEvent("run_error", (data) => {
     finishTurn(true);
     showToast(data.message || "运行失败", true);
     setBusy(false);
   });
+  onEvent("sessions_updated", loadSessions);
+  onEvent("settings_changed", loadSettingsSummary);
   onEvent("session_changed", (data) => {
     const next = typeof data.path === "string" ? data.path : "";
     if (next && next !== viewPath) {
