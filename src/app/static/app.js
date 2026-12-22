@@ -705,6 +705,57 @@ function setupMessageNav() {
   let messages = [];
   let active = null;
   let jumpedTo = null;
+  const preview = byId("turn-preview");
+  let previewed = null;
+
+  function hidePreview() {
+    previewed?.removeAttribute("aria-describedby");
+    previewed = null;
+    preview.hidden = true;
+  }
+
+  function showPreview(index) {
+    const button = list.children[index];
+    if (!button) return;
+    hidePreview();
+    previewed = button;
+    button.setAttribute("aria-describedby", preview.id);
+    preview.firstElementChild.textContent = button.textContent;
+    // 从当前气泡读取最后一段可见回答，流式更新不用重建刻度。
+    let answer = "";
+    for (let row = messages[index].nextElementSibling; row && row !== messages[index + 1]; row = row.nextElementSibling) {
+      for (const block of row.querySelectorAll(":scope > .turn__body > .text")) {
+        if (block.textContent.trim()) answer = block.textContent;
+      }
+    }
+    preview.lastElementChild.textContent = answer.trim().replace(/\s+/g, " ").slice(0, 280);
+    preview.hidden = false;
+    const center = button.offsetTop + button.offsetHeight / 2 - list.scrollTop;
+    const top = (threadScroll.clientHeight - list.clientHeight) / -2 + 8;
+    const limit = list.clientHeight - top - preview.offsetHeight;
+    preview.style.top = Math.max(top, Math.min(center - preview.offsetHeight / 2, limit)) + "px";
+  }
+
+  function syncFades() {
+    list.classList.toggle("fade-top", list.scrollTop > 1);
+    list.classList.toggle("fade-bottom", list.scrollTop + list.clientHeight < list.scrollHeight - 1);
+  }
+
+  list.addEventListener("scroll", () => {
+    syncFades();
+    if (previewed && !previewed.matches(":focus-visible")) hidePreview();
+  }, { passive: true });
+  list.addEventListener("pointerleave", hidePreview);
+  list.addEventListener("focusout", hidePreview);
+
+  function followActive() {
+    if (!active || nav.matches(":hover, :has(:focus-visible)")) return;
+    const center = active.offsetTop + active.offsetHeight / 2;
+    const position = center - list.scrollTop;
+    if (position < 24 || position > list.clientHeight - 24) {
+      list.scrollTop = center - list.clientHeight / 2;
+    }
+  }
 
   function select(index) {
     const button = list.children[index];
@@ -714,9 +765,7 @@ function setupMessageNav() {
     active = button;
     active.tabIndex = 0;
     active.setAttribute("aria-current", "location");
-    if (!nav.matches(":hover, :has(:focus-visible)")) {
-      list.scrollTop = active.offsetTop - (list.clientHeight - active.offsetHeight) / 2;
-    }
+    followActive();
   }
 
   function syncPosition() {
@@ -738,6 +787,7 @@ function setupMessageNav() {
   }
 
   function jump(index) {
+    hidePreview();
     const message = messages[index];
     threadScroll.scrollTop = message.offsetTop - 20;
     // 末尾数条消息可能共用同一个滚动终点，保留用户点选的那条。
@@ -750,6 +800,7 @@ function setupMessageNav() {
   }
 
   function rebuild() {
+    hidePreview();
     const thread = agentView ? agentChat : chatEl;
     messages = [...thread.querySelectorAll(":scope > .msg--user")];
     active = null;
@@ -763,12 +814,19 @@ function setupMessageNav() {
       button.tabIndex = -1;
       button.setAttribute("aria-label", `第 ${index + 1} 条：${summary}`);
       const label = document.createElement("span");
+      label.hidden = true;
       label.textContent = summary;
+      button.dataset.index = index;
+      button.addEventListener("pointermove", () => {
+        if (previewed !== button) showPreview(index);
+      });
+      button.addEventListener("focus", () => showPreview(index));
       button.append(label);
       button.addEventListener("click", () => jump(index));
       return button;
     }));
     syncPosition();
+    syncFades();
   }
 
   // 只看顶层用户气泡，历史回填与实时消息共用顺序，流式文本更新不重建导航。
@@ -780,6 +838,7 @@ function setupMessageNav() {
   observer.observe(chatEl, { childList: true });
   observer.observe(agentChat, { childList: true });
   nav.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hidePreview();
     const target = {
       ArrowUp: event.target.previousElementSibling,
       ArrowDown: event.target.nextElementSibling,
@@ -788,11 +847,14 @@ function setupMessageNav() {
     }[event.key];
     if (target instanceof HTMLButtonElement) {
       event.preventDefault();
-      target.focus();
+      target.focus({ preventScroll: true });
+      list.scrollTop = target.offsetTop - (list.clientHeight - target.offsetHeight) / 2;
+      showPreview(Number(target.dataset.index));
     }
   });
   threadScroll.addEventListener("scroll", syncPosition, { passive: true });
-  const resize = new ResizeObserver(syncPosition);
+  const resize = new ResizeObserver(() => { syncPosition(); followActive(); syncFades(); });
+  resize.observe(list);
   resize.observe(chatEl);
   resize.observe(agentChat);
   resize.observe(threadScroll);
@@ -2935,6 +2997,26 @@ async function sendCurrent() {
   const text = inputEl.value.trim();
   const images = attachments.map(({ data, mime_type }) => ({ data, mime_type }));
   if (!text && images.length === 0) return;
+  if (/^\/compact(?:\s|$)/.test(text)) {
+    hideMenu();
+    if (busy || images.length || text !== "/compact") {
+      showToast("请在本轮结束后单独发送 /compact", true);
+      return;
+    }
+    const seq = historySeq;
+    try {
+      const data = await postJson("/api/chat", { text });
+      if (seq !== historySeq) return;
+      if (inputEl.value.trim() === text) {
+        inputEl.value = "";
+        autoGrow();
+      }
+      showToast(data.output);
+    } catch (error) {
+      if (seq === historySeq) showToast(error.message, true);
+    }
+    return;
+  }
   if (/^\/plan(?:\s|$)/.test(text) && (busy || images.length || text === "/plan")) {
     showToast(busy ? "等本轮结束后再规划" : images.length ? "规划命令只支持文字" : "请在 /plan 后写下目标", true);
     inputEl.focus();

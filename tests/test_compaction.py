@@ -25,9 +25,11 @@ from agent.compaction import (
     llm_summarizer,
     plan_compaction,
     should_compact,
+    sliding_context,
 )
 from agent.entry import CompactionEntry
 from agent.projection import SurfaceEntry
+from agent.prompt import project_context_reminder
 from agent.runtime import Runtime as Agent
 from agent.runtime import _memory_compaction_span
 from agent.session import SessionStore
@@ -157,14 +159,99 @@ class SessionCompactionTest(unittest.TestCase):
         self.assertEqual(messages[0].content, "(之前的对话摘要)\n前面聊了 m1 m2")
         self.assertEqual([messages[1].content, messages[2].content], ["m3", "m4"])
 
+    def test_manual_compaction_ignores_threshold_and_keeps_history(self) -> None:
+        for capacity in (None, 1_000_000):
+            with self.subTest(capacity=capacity):
+                path = self.root / f"{capacity}.jsonl"
+                session = SessionStore(path, cwd=str(self.root))
+                stream = FauxStream([FauxStep(text=f"a{i}") for i in range(3)])
+                runtime = Agent(
+                    stream=stream,
+                    provider="faux",
+                    model="faux-1",
+                    cwd=str(self.root),
+                    session=session,
+                    context_window=capacity,
+                )
+                self.assertFalse(runtime.compact())
+                for i in range(3):
+                    asyncio.run(collect(runtime.run(f"q{i}")))
+                    self.assertFalse(runtime.maybe_compact())
+                    if i:
+                        self.assertTrue(runtime.compact())
+                reopened = SessionStore(path, cwd=str(self.root))
+                messages = reopened.messages()
+                self.assertIsInstance(messages[0], SystemMessage)
+                self.assertEqual(
+                    messages[1].content, "(之前的对话摘要)\n用户: q0\n助手: a0\n用户: q1\n助手: a1"
+                )
+                self.assertEqual(messages[2].content, "q2")
+                self.assertIsInstance(messages[3], AssistantMessage)
+                self.assertEqual(len(reopened.history_messages()), 7)
+                self.assertEqual(len(stream.requests), 3)
+
+    def test_single_turn_compact_memory_preserves_system(self) -> None:
+        runtime = Agent(
+            stream=FauxStream([FauxStep(text="答")]),
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+        )
+        asyncio.run(collect(runtime.run("问题\n详细内容")))
+        self.assertTrue(runtime.compact())
+        self.assertIsInstance(runtime.messages[0], SystemMessage)
+        self.assertEqual(runtime.messages[1].content, "(之前的对话摘要)\n用户: 问题")
+        self.assertIsInstance(runtime.messages[2], AssistantMessage)
+        self.assertFalse(runtime.compact())
+
+    def test_window_keeps_project_and_excludes_notices_from_turn_count(self) -> None:
+        project = UserMessage(content=project_context_reminder("规则", "b" * 64), timestamp=1)
+        prompts: list[Message] = [
+            UserMessage(content=f"{i}" + "X" * 128, timestamp=i) for i in range(70)
+        ]
+        recent: list[Message] = [
+            UserMessage(content="保留", timestamp=101),
+            UserMessage(content="变更", settings_notice=True, timestamp=102),
+            UserMessage(content="[后台任务 job1 done] 用 job_output 读取结果。", timestamp=102),
+            UserMessage(content="source=subagent name=lead/a status=completed", timestamp=103),
+            UserMessage(content=[ImageContent(data="AQ==", mime_type="image/png")], timestamp=104),
+        ]
+        view = sliding_context([project, *prompts, *recent], 2)
+        self.assertEqual(view[1:], [project, *recent])
+        self.assertLessEqual(len(view[0].content), 4110)
+        self.assertIn("用户: 0", str(view[0].content))
+        self.assertIn("用户: 69", str(view[0].content))
+
+    def test_window_reopens_without_persisting_temporary_summary(self) -> None:
+        session = self.store()
+        session.append_message(UserMessage(content="目标\n" + "x" * 100_000, timestamp=1))
+        session.append_message(long_assistant("完成"))
+        stream = FauxStream([FauxStep(text="收到")])
+        runtime = Agent(
+            stream=stream,
+            provider="faux",
+            model="faux-1",
+            session=self.store(),
+            window_size=1,
+            context_window=10_000,
+            cwd=str(self.root),
+        )
+        asyncio.run(collect(runtime.run("现在")))
+        request = stream.requests[0].messages
+        self.assertIn("用户: 目标", str(request[-2].content))
+        self.assertNotIn("xxxx", str(request[-2].content).splitlines()[1])
+        self.assertEqual(request[-1].content, "现在")
+        self.assertFalse(any(isinstance(e, CompactionEntry) for e in self.store().entries()))
+        self.assertIn("x" * 100_000, str(self.store().messages()))
+
     def test_plan_compaction_boundaries(self) -> None:
         ids = ["m1", "m2", "m3", "m4"]
         self.assertIsNone(plan_compaction([], 0, False))
         self.assertIsNone(plan_compaction(ids, 0, False))
         self.assertIsNone(plan_compaction(ids, 4, False))
         self.assertEqual(plan_compaction(ids, 2, False), (2, "m3"))
-        self.assertEqual(plan_compaction(ids, 2, True), (3, "m4"))
-        self.assertIsNone(plan_compaction(ids, 1, True))
+        self.assertEqual(plan_compaction(ids, 2, True), (3, "m3"))
+        self.assertEqual(plan_compaction(ids, 1, True), (4, "m4"))
 
     def test_runtime_snapshot_uses_compacted_projection(self) -> None:
         session = self.store()

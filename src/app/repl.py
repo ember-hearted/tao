@@ -98,6 +98,7 @@ def _write_banner(out: TextIO) -> None:
 
 _HELP = (
     "命令:\n"
+    "  /compact            立即压缩历史上下文\n"
     "  /help               显示这段帮助\n"
     "  /settings           显示当前 provider/model/thinking\n"
     "  /settings thinking <off|low|medium|high>\n"
@@ -412,6 +413,14 @@ async def _dispatch(
     """内建命令与扩展命令的分派; text 表示这不是命令, 该跑一轮."""
     if text in _QUIT:
         return "quit"
+    if text.split(maxsplit=1)[:1] == ["/compact"]:
+        if text != "/compact":
+            err.write("用法: /compact\n")
+            err.flush()
+        else:
+            out.write("已压缩历史上下文\n" if runtime.compact() else "暂无可压缩的历史\n")
+            out.flush()
+        return "handled"
     if text == "/help":
         out.write(_HELP)
         out.flush()

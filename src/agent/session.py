@@ -1070,7 +1070,16 @@ class SessionStore:
     def context(self, leaf_id: str | None = None) -> ContextView:
         """沿叶子到根的链回放, 得到下一次请求的消息序列。"""
         branch = self.branch(leaf_id)
-        entries = self._context_entries(branch)
+        return self._replay_context(self._context_entries(branch))
+
+    def history_messages(self, leaf_id: str | None = None) -> list[Message]:
+        """给会话导航回放完整分支, 保留编辑和隐藏操作, 不套用模型压缩检查点."""
+        entries: list[SessionEntry] = [
+            e for e in self.branch(leaf_id) if not isinstance(e, CompactionEntry)
+        ]
+        return self._replay_context(entries).messages
+
+    def _replay_context(self, entries: list[SessionEntry]) -> ContextView:
         edits: dict[str, ContextEditEntry] = {}
         for entry in entries:
             if isinstance(entry, ContextEditEntry):

@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
+
+import pytest
 
 from agent.extensions import ExtensionRegistry
 from agent.general import ConfirmTool, GeneralAgent
 from agent.im import FileImAdapter, ImService
 from agent.permissions import Permissions
-from agent.profile import AgentProfile
+from agent.profile import AgentProfile, ProfileError
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
 from ai.message import JsonValue, Message, SystemMessage, TextContent, UserMessage
@@ -314,6 +317,41 @@ def test_domain_switches_relay_and_persistence(tmp_path: Path) -> None:
     assert relay.draft() == {}
     [(_, _, path, _)] = backend.files()
     assert "saved" in _all_text(SessionStore(path, cwd=str(tmp_path), backend=backend).messages())
+
+
+def test_context_mode_validation() -> None:
+    assert AgentProfile(name="default").context_mode == "full"
+    for invalid in (None, 0, -1, True):
+        with pytest.raises(ProfileError, match="window_size"):
+            AgentProfile(name="bad", context_mode="sliding", window_size=invalid)
+    with pytest.raises(ProfileError, match="window_size"):
+        AgentProfile(name="bad", window_size=1)
+
+
+def test_sliding_profile_preserves_tool_batch_and_full_history(tmp_path: Path) -> None:
+    stream = FauxStream(
+        [
+            FauxStep(text="旧答复\n不在摘要里", thinking="不要带入"),
+            FauxStep(
+                tool_calls=(_tool_call("call-1", "echo", {"text": "hi"}),), stop_reason="toolUse"
+            ),
+            FauxStep(text="完成"),
+            FauxStep(text="继续"),
+        ]
+    )
+    profile = replace(_profile(), context_mode="sliding", window_size=1)
+    agent = _agent(tmp_path, profile, stream=stream)
+    _run(agent, "旧问题\n详情")
+    _run(agent, "用工具")
+    second = stream.requests[2].messages
+    assert [m.role for m in second[-4:]] == ["user", "user", "assistant", "toolResult"]
+    assert second[-4].content == "(之前的对话摘要)\n用户: 旧问题\n助手: 旧答复"
+    assert second[-3].content == "用工具"
+    assert "ECHO:hi" in _all_text(second)
+    _run(agent, "后续")
+    assert "工具 echo 成功" in str(stream.requests[-1].messages[-2].content)
+    assert "不在摘要里" in _all_text(agent.messages)
+    assert "不在摘要里" not in _all_text(stream.requests[-1].messages)
 
 
 def test_general_agent_enables_compaction_from_model_config(tmp_path: Path) -> None:

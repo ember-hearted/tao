@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -47,7 +47,7 @@ from ai.message import (
 )
 from ai.providers.config import ProviderError, find_model, find_provider
 from ai.stream import StreamFn, tool_declarations
-from ai.tool import Tool, ToolDeclaration
+from ai.tool import AbortHandle, Tool, ToolDeclaration
 
 from .compaction import (
     DEFAULT_KEEP_RATIO,
@@ -56,8 +56,10 @@ from .compaction import (
     build_summary_message,
     default_summarizer,
     keep_start_index,
+    manual_start_index,
     plan_compaction,
     should_compact,
+    sliding_context,
     tokens_before,
 )
 from .entry import CompactionEntry, Event, MessageEntry, Replace
@@ -299,6 +301,7 @@ class Runtime:
         session_id: str | None = None,
         permissions: Permissions | None = None,
         context_window: int | None = None,
+        window_size: int | None = None,
         compact_threshold: float = DEFAULT_THRESHOLD,
         keep_ratio: float = DEFAULT_KEEP_RATIO,
         summarize: Callable[[list[Message]], str | SummaryOutcome] | None = None,
@@ -346,6 +349,9 @@ class Runtime:
             thinking_level = session.last_thinking_level()
         self._thinking_level = thinking_level
         self._permissions = permissions or Permissions(mode="read-only")
+        if window_size is not None and (type(window_size) is not int or window_size <= 0):
+            raise ValueError("window_size 必须是正整数")
+        self._window_size = window_size
         self._context_window = context_window
         self._compact_threshold = compact_threshold
         self._keep_ratio = keep_ratio
@@ -470,7 +476,9 @@ class Runtime:
             max_tokens=self._max_tokens,
             thinking_level=self._thinking_level,
             to_llm=self._hooks.to_llm,
-            transform_context=self._hooks.transform_context,
+            transform_context=self._windowed_transform
+            if window_size
+            else self._hooks.transform_context,
             prepare_request=self._hooks.prepare_request,
             prepare_next_turn=self._hooks.prepare_next_turn,
             finish_turn=self._hooks.finish_turn,
@@ -547,6 +555,10 @@ class Runtime:
     def messages(self) -> list[Message]:
         """当前上下文消息. 每次读都从事件流重新投影, 没有第二份消息列表."""
         return _project_messages(self._event_source(), self.projection_leaf)
+
+    def history_messages(self) -> list[Message]:
+        """面向用户的会话历史, 不受请求滑窗与磁盘压缩影响."""
+        return self._session.history_messages() if self._session else self.messages
 
     def branch_messages(self) -> list[Message]:
         """当前分支上的原始消息, 包含已被上下文压缩的记录。"""
@@ -759,13 +771,32 @@ class Runtime:
         """条目 id 到最新标签的映射."""
         return self._require_session().labels()
 
+    def _request_context(self, messages: list[Message]) -> list[Message]:
+        return sliding_context(messages, self._window_size) if self._window_size else messages
+
+    def _windowed_transform(
+        self, messages: list[Message], signal: AbortHandle
+    ) -> list[Message] | Awaitable[list[Message]]:
+        window = self._request_context(messages)
+        hook = self._hooks.transform_context
+        return hook(window, signal) if hook else window
+
+    def compact(self) -> bool:
+        """主动压缩不依赖模型容量或自动阈值. 没有可安全折叠的历史时返回 False."""
+        return self._compact(None)
+
     def maybe_compact(self) -> bool:
         """上下文超过阈值就把前段折成摘要. 返回是否压了."""
-        if self._context_window is None:
+        return self._auto_compact(self._request_context(self.messages))
+
+    def _auto_compact(self, messages: list[Message]) -> bool:
+        if self._context_window is None or not should_compact(
+            messages, self._context_window, self._compact_threshold
+        ):
             return False
-        if not should_compact(self.messages, self._context_window, self._compact_threshold):
-            return False
-        keep_tokens = int(self._context_window * self._keep_ratio)
+        return self._compact(int(self._context_window * self._keep_ratio))
+
+    def _compact(self, keep_tokens: int | None) -> bool:
         if self._session is not None:
             compacted = self._compact_session(keep_tokens)
         else:
@@ -811,12 +842,15 @@ class Runtime:
                 if isinstance(user_text, UserMessage)
                 else UserMessage(content=user_text, timestamp=self._now_ms())
             )
-        self.maybe_compact()
+        # 每轮先折叠一次窗外历史. 工具循环只需处理窗口内新增的插话.
+        snapshot = self._request_context(self.messages)
+        if self._auto_compact(snapshot):
+            snapshot = self._request_context(self.messages)
         # 每条请求前落一条请求头事件; 之后的连续请求都记 series.
         self._persist_header(self._header_reason)
         self._header_reason = "series"
         # 传投影后的 list 快照: Agent 内部追加只改快照, 不改 Runtime 的权威状态.
-        self._agent.messages = self.messages
+        self._agent.messages = snapshot
         self._sync_session_id()
         async for event in self._agent.run(None, thinking_level=self._thinking_level):
             if isinstance(event, MessageEnd):
@@ -837,25 +871,35 @@ class Runtime:
         )
         return outcome.text, details
 
-    def _compact_memory(self, keep_tokens: int) -> bool:
+    def _compact_memory(self, keep_tokens: int | None) -> bool:
         state = _surface_state(self._memory_events, None)
         messages = _SURFACE.messages(state)
-        start = keep_start_index(messages, keep_tokens)
         header = (
             1 if any(isinstance(entry.message, SystemMessage) for entry in state.entries) else 0
+        )
+        start = (
+            header + manual_start_index(messages[header:])
+            if keep_tokens is None
+            else keep_start_index(messages, keep_tokens)
         )
         # 不能只把系统头折成摘要: 那会让摘要取代系统提示, 丢掉身份与规则.
         if start <= header or start >= len(messages):
             return False
-        summary, _ = self._summarize(messages[:start])
+        summary, _ = self._summarize(messages[header:start])
         start_seq, end_seq = _memory_compaction_span(state.entries, start)
+        if keep_tokens is None and header:
+            start_seq = next(
+                entry.start_seq
+                for entry in state.entries
+                if not isinstance(entry.message, SystemMessage)
+            )
         self._append_memory(
             build_summary_message(summary),
             surface_op=Replace(start_seq=start_seq, end_seq=end_seq),
         )
         return True
 
-    def _compact_session(self, keep_tokens: int) -> bool:
+    def _compact_session(self, keep_tokens: int | None) -> bool:
         if self._session is None:
             return False
         view = self._session.context()
@@ -870,7 +914,13 @@ class Runtime:
         if view.summary is not None:
             projection.append(build_summary_message(view.summary))
         projection.extend(entry.message for entry in message_entries)
-        start = keep_start_index(projection, keep_tokens)
+        start = (
+            manual_start_index(projection)
+            if keep_tokens is None
+            else keep_start_index(projection, keep_tokens)
+        )
+        while 0 < start < len(projection) and isinstance(projection[start], ToolResultMessage):
+            start -= 1
         keep_messages = len(projection) - start
         plan = plan_compaction(
             [entry.id for entry in message_entries],

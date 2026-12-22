@@ -1514,7 +1514,7 @@ async function checkInlineAgents(cdp, checks) {
       const child = !byId("agent-picker") && byId("agent-name").textContent === agents[1].name &&
         document.activeElement === backToLead && !childDialog.open && !agentChat.hidden && chatEl.hidden && composerEl.hidden &&
         agentChat.querySelector("strong")?.textContent === "分支回复" && !agentChat.innerText.includes("过期任务") &&
-        byId("message-nav").textContent === "子任务";
+        byId("message-nav").firstElementChild.textContent === "子任务";
       appendCommandOutput("主代理新结果");
       backToLead.click();
       const lead = !chatEl.hidden && agentChat.hidden && !composerEl.hidden &&
@@ -1960,41 +1960,16 @@ async function checkMessageNav(cdp, checks) {
     return {x: r.right - 5, y: r.top + r.height / 2};
   })()`);
   await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...pos });
-  const preview = await run(`${list}.children[1].firstElementChild.offsetWidth > 0`);
-  pushCheck(checks, "悬停短横线展开消息摘要", preview);
-  const hovered = await run(`(() => {
-    const navEl = ${nav};
-    const btn = ${list}.children[1];
-    const label = btn.firstElementChild.getBoundingClientRect();
-    const box = navEl.getBoundingClientRect();
-    return {
-      labelWidth: label.width,
-      labelLeft: label.left,
-      labelRight: label.right,
-      railLeft: box.left,
-      firstColumn: parseFloat(getComputedStyle(btn).gridTemplateColumns),
-      chatLeft: chatEl.getBoundingClientRect().left,
-    };
+  const preview = await run(`(() => {
+    const card = byId("turn-preview");
+    const rail = ${nav}.getBoundingClientRect();
+    const rect = card.getBoundingClientRect();
+    return !card.hidden && card.firstElementChild.textContent === "第二问" &&
+      card.lastElementChild.textContent.startsWith("回答段落") &&
+      rect.width === 300 && rect.height <= 100 && rect.left > rail.right &&
+      rail.width === 28 && rail.height === 30;
   })()`);
-  pushCheck(
-    checks,
-    "悬停展开的消息列表宽度为 200px",
-    preview && Math.abs(hovered.labelWidth - 200) < 1,
-    JSON.stringify(hovered),
-  );
-  pushCheck(
-    checks,
-    "展开列表不遮挡左侧短横线，也不在列表内重复显示短横线",
-    hovered.labelLeft >= hovered.railLeft + rest.railWidth - 0.5 &&
-      Math.abs(hovered.firstColumn - rest.railWidth) < 0.5,
-    JSON.stringify({ rest, hovered }),
-  );
-  pushCheck(
-    checks,
-    "对话区为消息列表预留空间不被遮挡",
-    hovered.labelRight <= hovered.chatLeft,
-    JSON.stringify(hovered),
-  );
+  pushCheck(checks, "悬停单个刻度预览对应问题与回答，刻度不移动", preview);
   for (const type of ["mousePressed", "mouseReleased"]) {
     await cdp.send("Input.dispatchMouseEvent", { type, ...pos, button: "left", clickCount: 1 });
   }
@@ -2008,13 +1983,28 @@ async function checkMessageNav(cdp, checks) {
   await run("scrollBottom.click()");
   await waitUntil(cdp, current + ' === "第三问"', 2000, "回到底部更新导航");
   pushCheck(checks, "滚动时消息导航跟随阅读位置", true);
-  await run('resetChat(); for (let i = 1; i <= 40; i++) appendUser("提问" + i)');
+  await run('resetChat(); for (let i = 1; i <= 80; i++) appendUser("提问" + i)');
   const long = await run(`(() => {
     const rail = ${list};
     const last = rail.lastElementChild.getBoundingClientRect();
     return rail.scrollHeight > rail.clientHeight && last.bottom <= rail.getBoundingClientRect().bottom + 1;
   })()`);
   pushCheck(checks, "长对话导航限高并跟到最新消息", long);
+  const keys = await run(`(() => {
+    const rail = ${list};
+    const card = byId("turn-preview");
+    rail.lastElementChild.focus();
+    const key = value => document.activeElement.dispatchEvent(
+      new KeyboardEvent("keydown", {key: value, bubbles: true})
+    );
+    key("Home");
+    key("ArrowDown");
+    const shown = !card.hidden && card.firstElementChild.textContent === "提问2" &&
+      document.activeElement === rail.children[1] && rail.scrollTop === 0;
+    key("Escape");
+    return shown && card.hidden;
+  })()`);
+  pushCheck(checks, "键盘沿刻度预览，Esc 关闭", keys);
   await run("resetChat()");
   pushCheck(checks, "切换到空会话清除消息导航", await run(`${nav}.hidden && !${list}.childElementCount`));
 }
@@ -2073,7 +2063,7 @@ async function checkLayout(cdp, checks) {
   pushCheck(
     checks,
     "桌面端为消息导航预留左侧空间且左右对称",
-    initial.reserve >= 236 && initial.paddingRight === initial.reserve && initial.symmetric && initial.aligned,
+    initial.reserve === 48 && initial.paddingRight === initial.reserve && initial.symmetric && initial.aligned,
     JSON.stringify(initial),
   );
   const visibleHandles = () => run(`[...document.querySelectorAll(".width-handle")]

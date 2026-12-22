@@ -19,6 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
+from typing import Literal
 
 from ai.tool import Tool
 
@@ -61,6 +62,8 @@ class AgentProfile:
     approvals: Mapping[str, ToolApproval] = field(default_factory=_empty_approvals)
     skills: Sequence[str | Path] | None = None
     extensions: Sequence[str | Path] = ()
+    context_mode: Literal["full", "sliding"] = "full"
+    window_size: int | None = None  # 保留原文的用户轮数, 含当前轮.
     subagents: bool = True
     team: bool = True
     schedule: bool = True
@@ -71,6 +74,13 @@ class AgentProfile:
     def __post_init__(self) -> None:
         if not self.name.strip():
             raise ProfileError("AgentProfile.name 不能为空")
+        if self.context_mode not in ("full", "sliding"):
+            raise ProfileError("context_mode 只能是 full 或 sliding")
+        if self.context_mode == "sliding":
+            if type(self.window_size) is not int or self.window_size <= 0:
+                raise ProfileError("sliding 模式必须提供正整数 window_size (用户轮数)")
+        elif self.window_size is not None:
+            raise ProfileError("window_size 仅适用于 sliding 模式")
         names = [tool.name for tool in self.tools]
         duplicates = sorted({name for name in names if names.count(name) > 1})
         if duplicates:

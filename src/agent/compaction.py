@@ -23,6 +23,8 @@ from ai.message import (
 from ai.stream import StreamFn, StreamRequest, TextDelta
 from ai.tool import AbortHandle
 
+from .prompt import project_context_hash
+
 # 粗算: 四个字符一个 token. 不做分词, 只用来判断"该压了".
 CHARS_PER_TOKEN = 4
 # 一张图片的粗算字符数. 与 pi 的 ESTIMATED_IMAGE_CHARS 一致, 否则图片在
@@ -57,12 +59,12 @@ def _first_line(content: str | Sequence[object]) -> str:
         for block in content:
             if isinstance(block, TextContent):
                 pieces.append(block.text)
-            elif isinstance(block, ThinkingContent):
-                pieces.append(block.thinking)
+                if len(block.text) >= 120:
+                    break
         text = "".join(pieces)
     if not text:
         return ""
-    return text.splitlines()[0][:120]
+    return text[:120].splitlines()[0]
 
 
 def _message_chars(message: Message) -> int:
@@ -118,20 +120,77 @@ def plan_compaction(
 ) -> tuple[int, str] | None:
     """纯函数: 决定压缩切分点.
 
-    返回 (保留的前缀条数, first_kept_entry_id); 没有可压缩前缀时返回 None.
-    边界与旧 compact 一致: keep<=0、keep>=总数、summary 占一条.
+    返回 (待压缩的前缀条数, first_kept_entry_id); 没有可压缩前缀时返回 None.
+    已有摘要属于待压缩前缀, 原文至少压缩一条、保留一条.
     """
     total = len(message_entry_ids)
     projection_count = total + (1 if has_summary else 0)
-    if keep_messages <= 0 or keep_messages >= projection_count:
-        return None
-    summary_offset = 1 if has_summary else 0
-    keep_entries = keep_messages - summary_offset
-    if keep_entries <= 0 or keep_entries >= total:
+    if keep_messages <= 0 or keep_messages >= total:
         return None
     start = projection_count - keep_messages
-    first_kept = message_entry_ids[total - keep_entries]
+    first_kept = message_entry_ids[total - keep_messages]
     return start, first_kept
+
+
+def _is_summary(message: Message) -> bool:
+    return (
+        isinstance(message, UserMessage)
+        and message.timestamp == 0
+        and isinstance(message.content, str)
+        and message.content.startswith(("(之前的对话摘要)\n", "(分支摘要)\n"))
+    )
+
+
+def _user_turn(message: Message) -> bool:
+    if not isinstance(message, UserMessage) or message.settings_notice or _is_summary(message):
+        return False
+    return not isinstance(message.content, str) or not message.content.startswith(
+        ("<system-reminder", "source=subagent ", "[后台任务 ")
+    )
+
+
+def manual_start_index(messages: list[Message]) -> int:
+    """优先保留最后一轮. 只有一轮时保留最终答复, 不拆开工具调用与结果."""
+    turns = [i for i, message in enumerate(messages) if _user_turn(message)]
+    if len(turns) >= 2:
+        return turns[-1]
+    if turns and isinstance(messages[-1], AssistantMessage):
+        return len(messages) - 1
+    return 0
+
+
+def bounded_summary(text: str) -> str:
+    """长历史保留开头的目标和最近的进展."""
+    if len(text) <= 4096:
+        return text
+    return text[:1024] + "\n…\n" + text[-3069:]
+
+
+def sliding_context(messages: list[Message], window_size: int) -> list[Message]:
+    """请求级滑窗. 工具与通知跟随所属用户轮, 系统头与最新项目规则独立保留."""
+    turns = [i for i, message in enumerate(messages) if _user_turn(message)]
+    if len(turns) <= window_size:
+        return messages
+    start = turns[-window_size]
+    head: list[Message] = []
+    outside: list[Message] = []
+    project: UserMessage | None = None
+    for index, message in enumerate(messages):
+        if isinstance(message, SystemMessage):
+            if index < start:
+                head.append(message)
+        elif (
+            isinstance(message, UserMessage)
+            and isinstance(message.content, str)
+            and project_context_hash(message.content) is not None
+        ):
+            project = message if index < start else None
+        elif index < start:
+            outside.append(message)
+    head.append(build_summary_message(default_summarizer(outside)))
+    if project is not None:
+        head.append(project)
+    return head + messages[start:]
 
 
 def default_summarizer(messages: list[Message]) -> str:
@@ -139,7 +198,10 @@ def default_summarizer(messages: list[Message]) -> str:
     lines: list[str] = []
     for message in messages:
         if isinstance(message, UserMessage):
-            lines.append(f"用户: {_first_line(message.content)}")
+            if _is_summary(message):
+                lines.append(str(message.content).partition("\n")[2])
+            else:
+                lines.append(f"用户: {_first_line(message.source_text or message.content)}")
         elif isinstance(message, AssistantMessage):
             first = _first_line(message.content)
             calls = ", ".join(
@@ -153,7 +215,7 @@ def default_summarizer(messages: list[Message]) -> str:
             lines.append(f"工具 {message.tool_name} {state}: {first}")
         else:
             lines.append(f"系统: {_first_line(message.content)}")
-    return "\n".join(lines)
+    return bounded_summary("\n".join(lines))
 
 
 @dataclass(frozen=True)
@@ -220,12 +282,15 @@ __all__ = (
     "DEFAULT_THRESHOLD",
     "Summarizer",
     "SummaryOutcome",
+    "bounded_summary",
     "build_summary_message",
     "default_summarizer",
     "estimate_tokens",
     "keep_start_index",
     "llm_summarizer",
+    "manual_start_index",
     "plan_compaction",
     "should_compact",
+    "sliding_context",
     "tokens_before",
 )
