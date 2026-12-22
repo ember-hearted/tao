@@ -470,6 +470,7 @@ class Runtime:
             queue_mode=self._queue_mode,
             step_messages=self._step_messages,
             final_prompt=final_prompt,
+            on_final_request=self._record_final_request,
             get_steering_messages=self._get_steering_messages,
             get_follow_up_messages=self._get_follow_up_messages,
             get_api_key=self._get_api_key,
@@ -675,27 +676,35 @@ class Runtime:
             old, new = "/".join(previous), "/".join(route)
         return [self._settings_notice(f"模型已切换。此前的回复由 {old} 生成, 现在由 {new} 接续。")]
 
-    def _request_header(self, reason: HeaderReason) -> RequestHeader:
-        """按当前生效参数组装一条请求头快照, 不含密钥。"""
-        return RequestHeader(
-            provider=self._provider,
-            model=self._model,
-            tools=tuple(sorted(self._tools)),
+    def _record_final_request(self, provider: str, model: str, system: SystemMessage) -> None:
+        self._persist_header("series", route=(provider, model), system_message=system)
+
+    def _persist_header(
+        self,
+        reason: HeaderReason,
+        *,
+        route: tuple[str, str] | None = None,
+        system_message: SystemMessage | None = None,
+    ) -> None:
+        """请求头只进日志. 收尾指令不能作为 system/message 参与后续回放."""
+        provider, model = route or (self._provider, self._model)
+        header = RequestHeader(
+            provider=provider,
+            model=model,
+            tools=() if system_message is not None else tuple(sorted(self._tools)),
+            system_message=system_message,
             reason=reason,
             temperature=self._temperature,
             max_tokens=self._max_tokens,
             thinking_level=self._thinking_level,
             context_window=self._context_window,
-            adapter=_adapter_defaults(self._provider, self._model),
+            adapter=_adapter_defaults(provider, model),
         )
-
-    def _persist_header(self, reason: HeaderReason) -> None:
-        """把请求头写成 log-only 事件: 不移动叶子, 不进条目树。"""
         event = Event(
             type="request/header",
             seq=None,
             at="",
-            payload=self._request_header(reason).to_dict(),
+            payload=header.to_dict(),
             id="",
             parent_id=None,
         )

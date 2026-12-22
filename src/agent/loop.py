@@ -246,6 +246,7 @@ class LoopConfig:
     tools: Mapping[str, Tool]
     request_config: Callable[[], LoopConfig] | None = None
     final_prompt: Callable[[], str] | None = None
+    on_final_request: Callable[[str, str, SystemMessage], None] | None = None
     # 活的字段: 请求消息里没有 SystemMessage 时用它补一条前置提示.
     # 正常路径应把提示放进 messages, 但脚本与旧调用方仍依赖这个兜底.
     system: str = ""
@@ -670,6 +671,10 @@ async def _stream_turn(
     yield MessageStart(message=partial)
     text = ""
     thinking = ""
+    if tools is None and config.on_final_request is not None:
+        system = request.messages[0]
+        assert isinstance(system, SystemMessage)
+        config.on_final_request(config.provider, model, system)
     chunks = iter(stream(request))
     while True:
         # 在取下一片之前查中止: 消费者刚在上一片的事件里按了停止, 这里立即收尾.
