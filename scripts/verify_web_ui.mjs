@@ -1032,6 +1032,8 @@ async function checkThinking(cdp, checks) {
       return {
         turns: turns.length,
         groups: groups.length,
+        labels: [...thinking.querySelectorAll(".process-group__step")].map(node => node.innerText),
+        labeledAnswer: !!turns[0].querySelector(".turn__body .process-group__step"),
         stage: thinking.querySelector(".text")?.textContent,
         answer: turns[0].querySelector(".turn__body > .text").innerText.trim(),
         tools: thinking.querySelectorAll(".tool").length,
@@ -1067,6 +1069,8 @@ async function checkThinking(cdp, checks) {
     JSON.stringify(grouped),
   );
   pushCheck(checks, "过程栏显示已收起的步数", grouped.count === "前 1 步", grouped.count);
+  pushCheck(checks, "流式过程只为已归档的步骤标号",
+    grouped.labels.join() === "Step 1" && !grouped.labeledAnswer, JSON.stringify(grouped.labels));
   pushCheck(checks, "工具摘要取调用参数", grouped.summary === "a.txt", grouped.summary);
   pushCheck(checks, "工具完成状态与执行耗时", grouped.state === "已完成" && grouped.duration === "320 毫秒", grouped.duration);
   pushCheck(checks, "独立折叠思考不影响步骤", grouped.nested);
@@ -1231,12 +1235,22 @@ async function checkProcess(cdp, checks) {
       {role:"assistant", text:"第一阶段"},
       {role:"assistant", text:"第二阶段"},
       {role:"assistant", text:"最终回答"},
+      {role:"user", text:"下一问"},
+      {role:"assistant", text:"准备回答"},
+      {role:"assistant", text:"下一答"},
     ]);
     const toggle = chatEl.querySelector(".thinking__head");
     if (toggle.getAttribute("aria-expanded") === "true") toggle.click();
-    const onlyAnswer = chatEl.innerText.includes("最终回答") && !/第[一二]阶段/.test(chatEl.innerText);
+    const onlyAnswer = chatEl.innerText.includes("最终回答") &&
+      !/第[一二]阶段|Step /.test(toggle.closest(".turn").innerText);
     toggle.click();
     const stages = onlyAnswer && chatEl.innerText.includes("第一阶段") && chatEl.innerText.includes("第二阶段");
+    const nextToggle = chatEl.querySelectorAll(".thinking__head")[1];
+    if (nextToggle.getAttribute("aria-expanded") !== "true") nextToggle.click();
+    const labels = [...chatEl.querySelectorAll(".process-group__step")];
+    const numbered = labels.map(node => node.innerText).join() === "Step 1,Step 2,Step 1" &&
+      labels.every(node => node.checkVisibility() &&
+        node.getBoundingClientRect().bottom <= node.nextElementSibling.getBoundingClientRect().top);
     resetChat();
     appendTool({id:"a",name:"read",args:{path:"a.txt"}});
     appendTool({id:"b",name:"grep",args:{pattern:"b"}});
@@ -1251,7 +1265,7 @@ async function checkProcess(cdp, checks) {
     const stopped = !chatEl.querySelector(".state-mark__spinner") && status === "已停止,失败";
     const cleanTools = noDividers();
     resetChat();
-    return {history, aligned, collapsed, running, parallel, stopped, divider, folded, stages,
+    return {history, aligned, collapsed, running, parallel, stopped, divider, folded, stages, numbered,
       cleanSteps: cleanSteps && cleanTools};
   })()`);
   pushCheck(checks, "内部子代理回传不渲染为命令输出或打断回复", result.history);
@@ -1260,6 +1274,7 @@ async function checkProcess(cdp, checks) {
   pushCheck(checks, "过程步骤及工具详情无内部横线", result.cleanSteps);
   pushCheck(checks, "历史阶段回复随工具按序展开，折叠后仍显示最终回复", result.folded);
   pushCheck(checks, "无思考和工具时仍可展开先前的阶段回复", result.stages);
+  pushCheck(checks, "历史步骤按顺序标号，下一轮从 Step 1 开始", result.numbered);
   pushCheck(checks, "收起一行同时隐藏思考与工具", result.collapsed);
   pushCheck(checks, "无思考也显示当前工具，跟随并发完成顺序", result.running && result.parallel);
   pushCheck(checks, "已停止和失败分别显示并停止转圈", result.stopped);

@@ -1748,14 +1748,18 @@ function archiveStep(turn) {
   turn.nextStep = false;
   if (!turn.body.childElementCount) return;
   finishStream(turn);
+  const step = turn.steps.childElementCount + 1;
   const group = document.createElement("div");
   group.className = "process-group";
-  group.append(...turn.body.children);
+  const label = document.createElement("span");
+  label.className = "process-group__step";
+  label.textContent = "Step " + step;
+  group.append(label, ...turn.body.children);
   turn.steps.append(group);
   turn.text = null;
   turn.reasoningSegment = null;
   turn.thinking.hidden = false;
-  turn.thinkingLine.textContent = "前 " + turn.steps.childElementCount + " 步";
+  turn.thinkingLine.textContent = "前 " + step + " 步";
   turn.thinkingMeta.textContent = turn.entries.length ? "工具 " + turn.entries.length + " 次" : "";
 }
 
