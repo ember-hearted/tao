@@ -102,9 +102,17 @@ class CommandEntry:
     name: str
     description: str
     kind: CommandKind
+    argument_hint: str = ""
 
     def to_dict(self) -> dict[str, JsonValue]:
-        return {"name": self.name, "description": self.description, "kind": self.kind}
+        row: dict[str, JsonValue] = {
+            "name": self.name,
+            "description": self.description,
+            "kind": self.kind,
+        }
+        if self.argument_hint:
+            row["argument_hint"] = self.argument_hint
+        return row
 
 
 BUILTIN_COMMANDS: tuple[CommandEntry, ...] = (
@@ -1210,11 +1218,16 @@ class WebApp:
         reserved = self._command_names()
         catalog = self.runtime.skills
         if catalog is not None:
-            for skill in catalog.skills:
+            for skill in catalog.user_skills.values():
                 prefix = "/skill:" if skill.name in reserved else "/"
                 shown = prefix + skill.name
                 entries.append(
-                    CommandEntry(name=shown, description=skill.description, kind="skill")
+                    CommandEntry(
+                        name=shown,
+                        description=skill.description or skill.when_to_use,
+                        kind="skill",
+                        argument_hint=skill.argument_hint,
+                    )
                 )
         return entries
 
@@ -1260,11 +1273,11 @@ class WebApp:
                 seen.add(name)
                 rest = rest[len(skill.body) + 2 :]
                 with contextlib.suppress(WebRequestError):
-                    if self._expand_skill(rest) == text:
+                    if self._expand_skill(rest, legacy=True) == text:
                         return rest
         return text
 
-    def _expand_skill(self, text: str) -> str | None:
+    def _expand_skill(self, text: str, *, legacy: bool = False) -> str | None:
         """只扫描用户原文。按首次出现顺序添加技能正文, 保留完整请求。"""
         if "/" not in text and not text.startswith("skill:"):
             return None
@@ -1278,11 +1291,13 @@ class WebApp:
                 continue
             if not name:
                 raise WebRequestError(400, "用法: /skill:<名字>")
-            skill = catalog.by_name.get(name) if catalog else None
+            skill = (
+                (catalog.by_name if legacy else catalog.user_skills).get(name) if catalog else None
+            )
             if skill is not None:
                 bodies[name] = skill.body
             elif explicit:
-                available = ", ".join(sorted(catalog.by_name)) if catalog else ""
+                available = ", ".join(sorted(catalog.user_skills)) if catalog else ""
                 hint = f"; 可用 {available}" if available else ""
                 raise WebRequestError(404, f"未知技能: {name}{hint}")
         return "\n\n".join([*bodies.values(), text]) if bodies else None

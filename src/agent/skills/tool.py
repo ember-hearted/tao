@@ -68,9 +68,9 @@ class SkillTool:
         if not isinstance(raw_name, str) or not raw_name.strip():
             return _text_result("name 必须是非空字符串", is_error=True)
         name = raw_name.strip()
-        skill = self.catalog.by_name.get(name)
+        skill = self.catalog.model_skills.get(name)
         if skill is None:
-            available = ", ".join(sorted(self.catalog.by_name)) or "(无)"
+            available = ", ".join(sorted(self.catalog.model_skills)) or "(无)"
             return _text_result(f"未知技能: {name}. 可用技能: {available}", is_error=True)
         return _text_result(skill.body)
 

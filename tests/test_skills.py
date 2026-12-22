@@ -305,25 +305,143 @@ class FrontmatterFieldsTest(unittest.TestCase):
         skill = load_skills([self.root]).by_name["inline"]
         self.assertEqual(skill.allowed_tools, ("read", "grep"))
 
-    def test_disable_model_invocation_hides_skill_from_section(self) -> None:
+    def test_invocation_flags_gate_user_lookup_model_catalog_and_skill_tool(self) -> None:
+        for name, flags in {
+            "both": 'user-invocable: YES\ndisable-model-invocation: "0"',
+            "user-only": "disable-model-invocation: true",
+            "model-only": "user-invocable: off",
+            "neither": "user-invocable: false\ndisable-model-invocation: 1",
+        }.items():
+            write_skill(self.root, name, f"---\ndescription: 描述\n{flags}\n---\n{name} 正文")
+        catalog = load_skills([self.root])
+        self.assertEqual(catalog.errors, ())
+        self.assertEqual(list(catalog.user_skills), ["both", "user-only"])
+        self.assertEqual(list(catalog.model_skills), ["both", "model-only"])
+        section = skills_section(catalog)
+        tool = SkillTool(catalog)
+        for name in catalog.by_name:
+            result = run_skill(tool, self.root, name)
+            if name in catalog.model_skills:
+                self.assertIn(f"- {name}:", section)
+                self.assertFalse(result.is_error)
+                self.assertEqual(result_text(result), f"{name} 正文")
+            else:
+                self.assertNotIn(name, section)
+                self.assertTrue(result.is_error)
+                self.assertNotIn("正文", result_text(result))
+        unknown = result_text(run_skill(tool, self.root, "unknown"))
+        self.assertIn("both, model-only", unknown)
+        self.assertNotIn("neither", unknown)
+        self.assertNotIn("user-only", unknown)
+
+    def test_rich_frontmatter_keeps_metadata_out_of_model_prompt(self) -> None:
         write_skill(
             self.root,
-            "visible",
-            "---\nname: visible\ndescription: 可见\n---\n可见正文",
-        )
-        write_skill(
-            self.root,
-            "manual",
-            "---\nname: manual\ndescription: 手动\ndisable-model-invocation: true\n---\n手动正文",
+            "audit",
+            """---
+description: 审查
+whenToUse: >
+  变更涉及
+  数据库时
+argument-hint: "[表名]"
+license: MIT
+compatibility: Requires Python
+metadata:
+  owner: "owner: internal"
+  version: '1.2'
+allowed-tools:
+  - read
+  - "grep"
+  - Bash(git diff:*)
+user-invocable: yes
+---
+审查正文
+""",
         )
         catalog = load_skills([self.root])
-        section = skills_section(catalog)
-        self.assertIn("- visible: 可见", section)
-        self.assertNotIn("manual", section)
-        tool = SkillTool(catalog)
-        result = run_skill(tool, self.root, "manual")
-        self.assertFalse(result.is_error)
-        self.assertEqual(result_text(result), "手动正文")
+        self.assertEqual(catalog.errors, ())
+        skill = catalog.user_skills["audit"]
+        self.assertEqual(skill.when_to_use, "变更涉及 数据库时")
+        self.assertEqual(skill.argument_hint, "[表名]")
+        self.assertEqual(skill.compatibility, "Requires Python")
+        self.assertEqual(skill.license, "MIT")
+        self.assertEqual(skill.metadata, {"owner": "owner: internal", "version": "1.2"})
+        self.assertEqual(skill.allowed_tools, ("read", "grep", "Bash(git diff:*)"))
+        self.assertEqual(skill.body, "审查正文")
+        prompt = skills_section(catalog)
+        self.assertIn("变更涉及 数据库时", prompt)
+        self.assertNotIn("internal", prompt)
+        self.assertNotIn("审查正文", prompt)
+
+    def test_inline_metadata_and_quoted_tool_patterns(self) -> None:
+        write_skill(
+            self.root,
+            "inline",
+            """---
+metadata: {owner: "internal, ops", version: 1.0}
+allowed-tools: ["Bash(git log:*)", read]
+user-invocable: "off" # model only
+---
+正文
+""",
+        )
+        skill = load_skills([self.root]).by_name["inline"]
+        self.assertEqual(skill.metadata, {"owner": "internal, ops", "version": "1.0"})
+        self.assertEqual(skill.allowed_tools, ("Bash(git log:*)", "read"))
+        self.assertFalse(skill.user_invocable)
+
+    def test_bad_metadata_and_malformed_tool_lists_do_not_hide_other_skills(self) -> None:
+        for i, value in enumerate(
+            (
+                "metadata:\n  team:\n    owner: dev",
+                "metadata: {owner: dev",
+                'metadata: {owner: "dev}',
+                "allowed-tools:\n  - read\n  grep",
+            )
+        ):
+            write_skill(self.root, f"bad-{i}", f"---\n{value}\n---\n正文")
+        write_skill(self.root, "ok", "正文")
+        catalog = load_skills([self.root])
+        self.assertEqual(list(catalog.by_name), ["ok"])
+        self.assertEqual(len(catalog.errors), 4)
+
+    def test_user_only_skills_do_not_auto_load(self) -> None:
+        write_skill(
+            self.root, "private", "---\ndisable-model-invocation: true\nforce-skills: on\n---\n正文"
+        )
+        catalog = load_skills([self.root])
+        self.assertEqual(forced_skills_section(catalog), "")
+        self.assertIn("private", catalog.user_skills)
+
+    def test_tool_names_accept_spaces_and_unindented_lists(self) -> None:
+        for name, value in (("space", "read grep bash"), ("list", "\n- read\n- grep\n- bash")):
+            write_skill(
+                self.root, name, f"---\nallowed-tools: {value}\nuser-invocable: off\n---\n正文"
+            )
+        catalog = load_skills([self.root])
+        self.assertEqual(catalog.errors, ())
+        self.assertEqual(catalog.user_skills, {})
+        for name in ("space", "list"):
+            self.assertEqual(catalog.by_name[name].allowed_tools, ("read", "grep", "bash"))
+
+    def test_invalid_invocation_flags_are_diagnosed_and_do_not_enable_skills(self) -> None:
+        invalid = (
+            "user-invocable: maybe",
+            "disable-model-invocation: null",
+            "userInvocable: false",
+            "disableModelInvocation: true",
+            "modelInvocable: false",
+            "user-invocable: off\nuser-invocable: on",
+        )
+        for i, fields in enumerate(invalid):
+            write_skill(self.root, f"bad-{i}", f"---\n{fields}\n---\n正文")
+        write_skill(self.root, "ok", "---\nuser-invocable: 1\n---\n有效")
+        catalog = load_skills([self.root])
+        self.assertEqual(list(catalog.by_name), ["ok"])
+        self.assertEqual(len(catalog.errors), len(invalid))
+        for i, fields in enumerate(invalid):
+            self.assertIn(f"bad-{i}", catalog.errors[i])
+            self.assertIn(fields.partition(":")[0], catalog.errors[i])
 
 
 class MultilineValueTest(unittest.TestCase):

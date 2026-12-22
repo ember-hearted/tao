@@ -2956,7 +2956,7 @@ function renderMenu(entries) {
 
     const description = document.createElement("span");
     description.className = "slash-description";
-    description.textContent = entry.description || "";
+    description.textContent = [entry.argument_hint, entry.description].filter(Boolean).join(" · ");
 
     row.append(name, kind, description);
     row.addEventListener("mousedown", event => event.preventDefault());
