@@ -3203,6 +3203,18 @@ svg {
   line-height: 1.6;
 }
 
+.field--toggle .field__toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 40px;
+}
+
+.field--toggle .field__toggle > label:first-child {
+  margin: 0;
+}
+
 .settings__error {
   min-height: 1.4em;
   color: var(--error);

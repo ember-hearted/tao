@@ -3873,6 +3873,9 @@ async function openSettings(tab = "general") {
     fillDefaultApproval(approvalOptions, data.default_approval);
     defaultApproval.disabled = data.approval_locked;
     defaultApproval.dataset.initial = data.default_approval;
+    const sandboxToggle = byId("sandbox");
+    sandboxToggle.checked = data.sandbox === true || data.default_sandbox === true;
+    sandboxToggle.dataset.initial = sandboxToggle.checked ? "1" : "0";
     byId("approval-note").textContent = data.approval_locked
       ? "审批模式已由启动配置锁定。"
       : "用于新建、打开会话和下次 CLI 启动。按需审批会在写文件和执行命令前询问。自动允许执行普通命令。完全放开不再询问，也不拦截敏感命令。";
@@ -4067,6 +4070,7 @@ async function saveSettings() {
     payload.default_approval = defaultApproval.value;
   }
   if (thinkingEl.value) payload.thinking = thinkingEl.value;
+  payload.sandbox = byId("sandbox").checked;
   try {
     if (modelsPayload !== null) {
       await postJson("/api/models", modelsPayload);
@@ -4085,12 +4089,17 @@ async function saveSettings() {
       showToast("默认审批模式已保存，新建或打开会话后生效");
       return;
     }
+    if (data.pending_sandbox === true || data.pending_sandbox === false) {
+      showToast("本轮沿用原沙箱设置，新设置在本轮和后台任务结束后生效");
+      return;
+    }
     showToast(
       "设置已更新：" +
         data.provider +
         " / " +
         data.model +
-        (data.thinking ? "，思考 " + data.thinking : ""),
+        (data.thinking ? "，思考 " + data.thinking : "") +
+        (data.sandbox ? "，沙箱开" : "，沙箱关"),
     );
   } catch (error) {
     settingsError.textContent = error.message;

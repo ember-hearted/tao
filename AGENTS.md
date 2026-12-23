@@ -25,6 +25,7 @@
 - `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 为 `ask`、`allow`、`bypass`、`read-only`
 - `read-only` 只留 `category == "read"`. 按工具名 `deny` 直接拒绝. `ask` 无确认通道则拒绝. `allow` 自动执行普通命令, 点名受保护配置或密钥的 bash 仍要确认. `bypass` 完全放开, 不询问也不拦截这类命令
 - 工具只执行动作. 读工具不挂路径规则, 相对路径相对会话 `PathContext.root` 解析, 绝对路径与根外路径可读. 写路径边界在 `agent.rules`, 不写进工具. 可选沙箱默认关闭, `--sandbox` 或设置 `sandbox` 打开
+- 用户可改设置以 `src/app/settings.py` 的 `UI_SETTINGS` 为清单. Web 设置页与 TUI `/settings` 按 `surfaces` 同步接入, `tests/test_settings_parity.py` 检查两边都接上
 - 扩展按命令行、profile、`~/.tao/extensions`、`<cwd>/.tao/extensions` 收集, 同一解析路径只留第一次
 - `tao`、`tui`、`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个前台会话。切换不会中止后台会话，每个运行中的会话独立维护审批和事件。见 `docs/A8.md`
 - TUI 的 `Editor` 保留各会话的输入与历史，审批和提问单独输入。`Transcript` 按消息列表与布局缓存历史行。扩展命令和快捷动作沿用服务端注册表，TUI 将动作返回的消息放入草稿。
@@ -79,7 +80,7 @@ just docs-sync-check
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
 - `scripts/check_docs.py` 拒绝 `README.md`、`docs/README.md`、`docs/plan.md`、`docs/providers.md` 里的 `\d+ passed` 和 `覆盖率 \d+%`
 
-当前门禁: 1323 passed, 5 skipped, 覆盖率 92.56% (16792 statements, 1250 miss). pyright 无错误. ruff 通过.
+当前门禁: 1327 passed, 7 skipped, 覆盖率 91.92% (17022 statements, 1376 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 
