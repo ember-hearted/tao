@@ -11,7 +11,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 
 from .client import Row, Snapshot
-from .tui_cells import clean, clip, paint, wrap
+from .tui_cells import cells, clean, clip, paint, wrap
 
 # 未知语言会让 Pygments 加载环境中的第三方插件。这里只使用内置词法器。
 _LANGUAGES = {
@@ -87,7 +87,7 @@ def _tool(call: Row, result: Row | None, width: int, expanded: bool, active: boo
     args = call.get("arguments")
     if not isinstance(args, dict):
         args = {}
-    color = "90"
+    color = "32"
     if result is None:
         state = "执行中" if active else "无结果"
         color = "36" if active else "90"
@@ -100,7 +100,7 @@ def _tool(call: Row, result: Row | None, width: int, expanded: bool, active: boo
     if result and (elapsed := result.get("duration_ms")) is not None:
         state += f" · {elapsed} ms"
     title = _tool_title(name, args, state)
-    yield paint(clip("  " + title, width), color)
+    yield paint(" ● ", color) + paint(clip(title, width - 3), "1" if result is None else "90")
 
     output = str((result or {}).get("text") or "")
     if expanded:
@@ -110,7 +110,7 @@ def _tool(call: Row, result: Row | None, width: int, expanded: bool, active: boo
                 yield paint("    " + line, "90")
         if output:
             for line in wrap("输出 " + output, width - 4):
-                yield paint("    " + line, color)
+                yield paint("    " + line, "31" if result and result.get("is_error") else "90")
     elif output and result and result.get("is_error"):
         yield paint(clip("    " + output, width), color)
 
@@ -120,12 +120,19 @@ def _plain(text: str, style: str, width: int) -> Iterator[str]:
         yield paint(line, style)
 
 
+def _user(text: str, width: int) -> Iterator[str]:
+    for i, line in enumerate(wrap(text, width - 4)):
+        prefix = " > " if not i else "   "
+        yield paint(prefix + line + " " * (width - cells(line) - 3), "1;97;48;5;24")
+
+
 def _assistant(text: str, thinking: str, width: int, color: bool) -> Iterator[str]:
     if thinking:
-        yield from _plain("  思考 · " + thinking, "90", width)
+        for line in wrap(thinking, width - 3):
+            yield paint(" │ " + line, "3;90")
     if text:
-        for i, line in enumerate(_markdown(text, width - 4, color)):
-            yield (paint("τ   ", "1;32") if not i else "    ") + line
+        for line in _markdown(text, width - 2, color):
+            yield " " + line
 
 
 def _history(
@@ -143,11 +150,16 @@ def _history(
         index += 1
         text = str(message.get("text") or "")
         if message.get("role") == "user":
-            lines.extend(_plain("你  " + (text or "[图片]"), "1;36", width))
+            if lines:
+                lines.append("")
+            lines.extend(_user(text or "[图片]", width))
+            lines.append("")
         elif message.get("role") == "tool":
             lines.extend(_tool({}, message, width, expand_tools, False))
         elif message.get("role") == "assistant":
             thinking = str(message.get("thinking") or "") if show_thinking else ""
+            if lines and lines[-1] and (text or thinking):
+                lines.append("")
             lines.extend(_assistant(text, thinking, width, color))
             if message.get("stopped"):
                 lines.extend(_plain("  已中止", "33", width))
@@ -202,6 +214,8 @@ class Transcript:
 
         lines = self._rows.copy()
         thinking = snapshot.draft_thinking if show_thinking else ""
+        if lines and lines[-1] and (snapshot.draft or thinking):
+            lines.append("")
         lines.extend(_assistant(snapshot.draft, thinking, width, color))
         if snapshot.draft_thinking and not show_thinking and not snapshot.draft:
             lines.extend(_plain("  思考中…", "90", width))
