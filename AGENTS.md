@@ -61,12 +61,13 @@ node --test tests/js/*.js
 just web-test
 ```
 
-- `just check` = lint + typecheck + `scripts/check_docs.py` + pytest. lint 会 `ruff check --fix` 并 `ruff format` (改文件). 只检查用上面两条 ruff
+- `just check` = lint + typecheck + `scripts/check_docs.py` + `scripts/check_comments.py` + pytest. lint 会 `ruff check --fix` 并 `ruff format` (改文件). 只检查用上面两条 ruff
 - `just web-test` = `node --test tests/js/*.js`. pytest 门槛 80%, `pyproject.toml` 的 `--cov-fail-under=80`
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
-- `scripts/check_docs.py` 检查 `README.md`、`AGENTS.md` 与 `docs/**/*.md` 的本地链接, 并拒绝 `README.md`、`docs/README.md`、`docs/providers.md` 里的 `\d+ passed` 和 `覆盖率 \d+%`
+- `scripts/check_docs.py` 检查本地链接, 拒绝写死通过数和覆盖率, 只允许白名单内的 `.md`, 且 `README.md` <= 150 行、`AGENTS.md` <= 100 行
+- `scripts/check_comments.py` 扫描 `src/` 的 `.py`/`.js`/`.css`: 禁止装饰分隔注释, 非空行不少于 30 的文件纯注释密度不超过 20%
 
-当前门禁: 1329 passed, 5 skipped, 覆盖率 92.15% (17152 statements, 1346 miss). pyright 无错误. ruff 通过.
+当前门禁: 1337 passed, 7 skipped, 覆盖率 91.94% (17154 statements, 1382 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 
