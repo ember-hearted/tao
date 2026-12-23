@@ -187,7 +187,7 @@ class WriteBoundaryRule:
             except (OSError, ValueError, RuntimeError):
                 return "ask", "无法解析工作区路径或命令"
             return "ask", "调用涉及工作区外、敏感或无法确定范围的操作"
-        if call.mode in {"bypass", "full-access", "danger-full-access", "auto-review"}:
+        if call.mode in {"bypass", "auto-review"}:
             return "allow", None
         if call.category != "write":
             return "allow", None

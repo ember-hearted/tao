@@ -763,7 +763,7 @@ class ReplFeaturesTest(unittest.TestCase):
         with mock.patch("app.repl.save_defaults") as save:
             code, out, err, _ = self.execute(
                 replace(self.options(approval="read-only"), approval_locked=True),
-                ["/settings approval full-access", "/settings", "/quit"],
+                ["/settings approval bypass", "/settings", "/quit"],
                 FauxStream([]),
             )
         self.assertEqual(code, 0)

@@ -143,7 +143,7 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
         details = {
             "read-only": "只读, 禁止写入和执行",
             "workspace-write": "允许工作区写入",
-            "full-access": "跳过审批, 可能执行危险命令",
+            "bypass": "跳过审批, 可能执行危险命令",
             "auto-review": "自动审查, 可能误放行危险操作",
         }
         choices = [Choice(mode, mode, details[mode]) for mode in PRIMARY_MODES]
