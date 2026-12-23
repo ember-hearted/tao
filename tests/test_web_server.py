@@ -3215,6 +3215,113 @@ class FilePreviewTest(SessionTestCase):
             )
 
 
+class FileOpenTest(SessionTestCase):
+    def test_open_path_and_attachment_with_system_app(self) -> None:
+        folder = self.root / ".tao" / "attachments"
+        self.enterContext(mock.patch("app.web.handlers.attachments_dir", return_value=folder))
+        server = self.start_with_sessions(stream=FauxStream([FauxStep(text="收到")]))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        upload = {"name": "文件 1.txt", "data": "aGVsbG8="}
+        status, reply = self.post_json(server, "/api/chat", {"text": "", "files": [upload]})
+        self.assertEqual(status, 200, reply)
+        events.wait("agent_end")
+        refs = cast(list[dict[str, str]], reply["files"])
+        file = self.root / "notes.txt"
+        file.write_bytes(b"hi")
+        history = self.get_json(server, "/api/history")[1]
+        with mock.patch("app.web.handlers.open_with_system") as opener:
+            status, body = self.post_json(
+                server,
+                "/api/files/open",
+                {"session_id": history["file_session"], "path": file.name},
+            )
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body, {"ok": True})
+            opener.assert_called_once_with(file.resolve())
+            reopened = self.start_with_sessions()
+            reopened_history = self.get_json(reopened, "/api/history")[1]
+            payload = {
+                "session_id": reopened_history["file_session"],
+                "attachment": refs[0]["id"],
+            }
+            status, body = self.post_json(reopened, "/api/files/open", payload)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body, {"ok": True})
+            stored = folder / f"{refs[0]['id']}-{upload['name']}"
+            opener.assert_called_with(stored.resolve())
+        self.assertFalse(self.stream.requests)
+
+    def test_open_guards_session_local_origin_and_path(self) -> None:
+        server = self.start_with_sessions()
+        history = self.get_json(server, "/api/history")[1]
+        (self.root / "notes.txt").write_bytes(b"hi")
+        (self.root / "sub").mkdir()
+        payload = {"session_id": history["file_session"], "path": "notes.txt"}
+        url = "/api/files/open"
+        with mock.patch("app.web.handlers.open_with_system") as opener:
+            self.assertEqual(self.post_json(server, url, payload)[0], 200)
+            for changes, code in [
+                ({"session_id": "stale"}, 409),
+                ({"path": "../outside"}, 400),
+                ({"path": ".tao/settings.json"}, 400),
+                ({"path": "sub"}, 400),
+                ({"path": "missing"}, 400),
+                ({"path": 1}, 400),
+                ({"attachment": "a" * 32}, 400),
+                ({"path": "notes.txt", "attachment": "a" * 32}, 400),
+            ]:
+                self.assertEqual(self.post(server, url, {**payload, **changes})[0], code)
+            self.assertEqual(
+                self.post(server, url, {"session_id": history["file_session"]})[0], 400
+            )
+            unknown = {"session_id": history["file_session"], "attachment": "a" * 32}
+            self.assertEqual(self.post(server, url, unknown)[0], 404)
+            body = json.dumps(payload).encode()
+            for headers in [
+                {"Origin": "https://other.invalid"},
+                {"Host": "other.invalid"},
+                {"Sec-Fetch-Site": "cross-site"},
+                {"Content-Type": "text/plain"},
+            ]:
+                self.assertEqual(self.request(server, "POST", url, body, headers)[0], 403)
+            opener.assert_called_once_with((self.root / "notes.txt").resolve())
+
+    def test_open_reports_launcher_failure_without_leaking_path(self) -> None:
+        server = self.start_with_sessions()
+        history = self.get_json(server, "/api/history")[1]
+        file = self.root / "secret.txt"
+        file.write_bytes(b"hi")
+        payload = {"session_id": history["file_session"], "path": file.name}
+        with mock.patch(
+            "app.web.handlers.open_with_system", side_effect=OSError(f"cannot open {file}")
+        ):
+            status, body = self.post_json(server, "/api/files/open", payload)
+        self.assertEqual(status, 400, body)
+        self.assertNotIn(str(file), str(body["error"]))
+        self.assertNotIn(file.name, str(body["error"]))
+
+    def test_open_and_preview_resolve_relative_to_session_root(self) -> None:
+        server = self.start_with_sessions()
+        history = self.get_json(server, "/api/history")[1]
+        other = self.root / "worktree"
+        other.mkdir()
+        (other / "notes.txt").write_bytes(b"session\n")
+        payload = {"session_id": history["file_session"], "path": "notes.txt"}
+        with (
+            mock.patch.object(
+                WebApp, "_session_cwd", new_callable=mock.PropertyMock, return_value=str(other)
+            ),
+            mock.patch("app.web.handlers.open_with_system") as opener,
+        ):
+            status, body = self.post_json(server, "/api/files/open", payload)
+            self.assertEqual(status, 200, body)
+            opener.assert_called_once_with((other / "notes.txt").resolve())
+            status, page = self.post_json(server, "/api/files/preview", payload)
+            self.assertEqual(status, 200, page)
+            self.assertEqual(page["data"], "session\n")
+
+
 class PlanWebTest(SessionTestCase):
     def test_read_only_session_can_inspect_but_not_edit_plan(self) -> None:
         board = TeamBoard(session=SessionStore(self.initial, cwd=str(self.root)), enabled=True)
