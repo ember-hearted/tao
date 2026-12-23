@@ -1994,7 +1994,7 @@ svg {
 }
 
 .turn__body > :has(+ .text),
-.turn__body > :is(.text, .message-actions):not(:last-child) {
+.turn__body > .text:not(:last-child) {
   margin-bottom: 10px;
 }
 
@@ -2648,15 +2648,6 @@ svg {
   height: 64px;
 }
 
-.attachment img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  border: 1px solid var(--line);
-  border-radius: 9px;
-  object-fit: cover;
-}
-
 .attachment__remove {
   position: absolute;
   top: -7px;
@@ -2783,10 +2774,6 @@ svg {
 
 .turn__body > .message-actions {
   margin-top: 6px;
-}
-
-.process-group > .message-actions {
-  margin-left: 24px;
 }
 
 .message-actions, .queue-row, .message-edit {

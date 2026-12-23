@@ -172,6 +172,34 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
       copied: "",
     });
 
+    const preview = await evaluate(page.cdp, `(async () => {
+      resetChat();
+      const canvas = document.createElement("canvas");
+      const blob = await new Promise(resolve => canvas.toBlob(resolve));
+      await addAttachments([new File([blob], "sample.png", {type: "image/png"})]);
+      const draft = document.querySelector("#attachments img");
+      const open = async thumb => {
+        thumb.click();
+        const dialog = document.querySelector("#image-lightbox");
+        if (!dialog.open) return false;
+        const img = dialog.querySelector("img");
+        await img.decode();
+        const enlarged = img.src === thumb.src && img.width > thumb.width;
+        const closed = new Promise(resolve => dialog.addEventListener("close", resolve, {once:true}));
+        dialog.querySelector("button").click();
+        await closed;
+        return enlarged;
+      };
+      const draftOpened = await open(draft);
+      const kept = draft.isConnected;
+      document.querySelector('#attachments [aria-label="移除图片"]').click();
+      const removed = !draft.isConnected && !document.querySelector("#image-lightbox").open;
+      renderHistory([{role:"user", images:[{mime_type:"image/png", data:draft.src.split(",")[1]}]}]);
+      const sentOpened = await open(chatEl.querySelector(".msg--user img"));
+      return {draftOpened, kept, removed, sentOpened};
+    })()`);
+    assert.deepEqual(preview, {draftOpened:true, kept:true, removed:true, sentOpened:true});
+
     const nativeTitles = await evaluate(page.cdp, `document.body.querySelectorAll("[title]").length`);
     assert.equal(nativeTitles, 0);
   } finally {

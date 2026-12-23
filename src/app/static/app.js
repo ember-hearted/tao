@@ -1590,6 +1590,21 @@ function imageDataUrl(item) {
   return "data:" + item.mime_type + ";base64," + item.data;
 }
 
+function imageButton(item) {
+  const url = imageDataUrl(item);
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "msg__image";
+  button.setAttribute("aria-label", item.name ? `放大图片：${item.name}` : "放大图片");
+  button.addEventListener("click", () => openImageLightbox(url));
+  const pic = document.createElement("img");
+  pic.src = url;
+  pic.alt = item.name || "图片";
+  pic.loading = "lazy";
+  button.append(pic);
+  return button;
+}
+
 function openImageLightbox(url) {
   lightboxImg.src = url;
   if (!lightboxEl.open) lightboxEl.showModal();
@@ -1666,7 +1681,7 @@ function showCopied(button) {
   );
 }
 
-function appendReplyActions(turn, text, entryId) {
+function appendReplyActions(turn, { text, entryId }) {
   if (!text.trim()) return;
   const actions = document.createElement("div");
   actions.className = "message-actions";
@@ -1772,21 +1787,7 @@ function appendMessageImages(box, images) {
   if (picked.length > 0) {
     const strip = document.createElement("div");
     strip.className = "msg__images";
-    picked.forEach((item) => {
-      const url = imageDataUrl(item);
-      // 点开页内大图. data: 链接在新标签打开会被浏览器拦, 所以用对话框放大.
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "msg__image";
-      button.setAttribute("aria-label", "放大图片");
-      button.addEventListener("click", () => openImageLightbox(url));
-      const pic = document.createElement("img");
-      pic.src = url;
-      pic.alt = "用户发送的图片";
-      pic.loading = "lazy";
-      button.append(pic);
-      strip.append(button);
-    });
+    picked.forEach((item) => strip.append(imageButton(item)));
     box.append(strip);
   }
 }
@@ -2009,6 +2010,7 @@ function syncStepWindow(turn) {
 
 function archiveStep(turn) {
   turn.nextStep = false;
+  turn.reply = null;
   if (!turn.body.childElementCount) return;
   finishStream(turn);
   const step = turn.steps.childElementCount + 1;
@@ -2030,9 +2032,8 @@ function foldFinalStep(turn) {
   finishStream(turn);
   const children = [...turn.body.children];
   const answer = [...children].reverse().find((node) => node.classList.contains("text")) || null;
-  const processNodes = children.filter(
-    (node) => node !== answer && !node.classList.contains("message-actions"),
-  );
+  const processNodes = children.filter((node) => node !== answer);
+  if (answer && turn.reply) appendReplyActions(turn, turn.reply);
   if (!processNodes.length) {
     turn.reasoningSegment = null;
     if (answer) turn.text = answer;
@@ -2183,6 +2184,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     liveClear: 0,
     body,
     nextStep: false,
+    reply: null,
     text: null,
     stream: null,
     index: key,
@@ -2709,7 +2711,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
         made.innerHTML = markdown.render(text);
         if (report) foldRepeatedReport(made);
         setupFolds(made);
-        appendReplyActions(turn, text, row.entry_id);
+        if (!calls.length) turn.reply = { text, entryId: row.entry_id };
       }
       if (calls.length > 0) {
         calls.forEach((call) => {
@@ -3183,10 +3185,7 @@ function renderAttachments() {
     const wrap = document.createElement("div");
     wrap.className = item.kind === "image" ? "attachment" : "attachment attachment--file";
     if (item.kind === "image") {
-      const pic = document.createElement("img");
-      pic.src = imageDataUrl(item);
-      pic.alt = item.name || "图片";
-      wrap.append(pic);
+      wrap.append(imageButton(item));
     } else {
       const name = document.createElement("span");
       name.className = "attachment__name";
@@ -5953,7 +5952,9 @@ function bindEvents() {
         ?.filter(block => block.type === "text")
         .map(block => block.text)
         .join("");
-      if (text) appendReplyActions(current, text, data.entry_id);
+      if (text && data.message.stop_reason !== "toolUse") {
+        current.reply = { text, entryId: data.entry_id };
+      }
       if (data.message?.stop_reason === "aborted") current.stopped = true;
       if (data.message?.stop_reason === "error") current.failed = true;
     }
