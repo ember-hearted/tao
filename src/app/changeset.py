@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from ai.message import (
     ToolResultMessage,
     UserMessage,
 )
+from ai.process import spawn, tool_environment
 
 from .worktrees import _git, _git_raw, branch_status
 
@@ -77,6 +79,24 @@ _COMMAND_PATTERN = re.compile(
 )
 _MAX_EVIDENCE_ROWS = 40
 _MAX_DETAIL_LINE = 300
+_COMMIT_TYPES = (
+    "",
+    "feat",
+    "fix",
+    "refactor",
+    "docs",
+    "test",
+    "chore",
+    "perf",
+    "ci",
+    "build",
+    "style",
+    "revert",
+)
+_MAX_SCOPE = 40
+_MAX_SUBJECT = 500
+_CLI_TIMEOUT = 20
+_URL_PATTERN = re.compile(r"https?://\S+")
 
 
 class ChangesetError(ValueError):
@@ -445,6 +465,238 @@ def render_changeset(
     return "\n\n".join(blocks)
 
 
+def _commit_fields(record: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    value = record.get("commit")
+    title = _record_text(record.get("title"))
+    if not isinstance(value, dict):
+        return {"type": "", "scope": "", "subject": title}
+    subject = _record_text(value.get("subject")) or title
+    return {
+        "type": _record_text(value.get("type")),
+        "scope": _record_text(value.get("scope")),
+        "subject": subject,
+    }
+
+
+def commit_subject(record: dict[str, JsonValue]) -> str:
+    """提交信息首行: type(scope): subject、type: subject 或纯 subject。"""
+    fields = _commit_fields(record)
+    kind = cast("str", fields["type"])
+    scope = cast("str", fields["scope"])
+    subject = cast("str", fields["subject"])
+    if not kind:
+        return subject
+    if scope:
+        return f"{kind}({scope}): {subject}"
+    return f"{kind}: {subject}"
+
+
+def _changed_lines(record: dict[str, JsonValue]) -> list[str]:
+    lines: list[str] = []
+    for row in _record_rows(record.get("outcomes")):
+        name = _record_text(row.get("name"))
+        actual = _record_text(row.get("actual"))
+        if name and actual:
+            lines.append(f"- {name}: {actual}")
+        elif name or actual:
+            lines.append(f"- {name or actual}")
+    implementation = record.get("implementation")
+    impl = implementation if isinstance(implementation, dict) else {}
+    lines.extend(f"- {step}" for step in _record_strings(impl.get("steps")))
+    return lines
+
+
+def render_commit(record: dict[str, JsonValue], requirement: Requirement | None) -> str:
+    """从一条记录生成提交信息: 首行标题, 空行后跟需求、改动与验证。"""
+    parts: list[str] = []
+    if requirement is not None and requirement.text.strip():
+        parts.append(f"需求: {_inline(requirement.text)}")
+    changed = _changed_lines(record)
+    if changed:
+        parts.append("改动:\n" + "\n".join(changed))
+    verification: list[str] = []
+    for row in _record_rows(record.get("evidence")):
+        verification.append(
+            f"- {_record_text(row.get('kind'))}/{_record_text(row.get('outcome'))}: "
+            f"{_record_text(row.get('label'))}"
+        )
+    if verification:
+        parts.append("验证:\n" + "\n".join(verification))
+    subject = commit_subject(record)
+    if not parts:
+        return subject
+    return subject + "\n\n" + "\n\n".join(parts)
+
+
+def render_pr_body(record: dict[str, JsonValue], requirement: Requirement | None) -> str:
+    """从一条记录生成 PR/MR 正文, 按固定标题顺序, 空段删掉。"""
+    sections: list[str] = []
+
+    why: list[str] = []
+    if requirement is not None and requirement.text.strip():
+        why.append(requirement.text.strip())
+    implementation = record.get("implementation")
+    impl = implementation if isinstance(implementation, dict) else {}
+    summary = _record_text(impl.get("summary"))
+    if summary:
+        why.append(summary)
+    if why:
+        sections.append("## Why\n" + "\n\n".join(why))
+
+    changed = _changed_lines(record)
+    if changed:
+        sections.append("## What changed\n" + "\n".join(changed))
+
+    scope: list[str] = []
+    blast: list[str] = []
+    for row in _record_rows(record.get("impact")):
+        name = _record_text(row.get("name"))
+        paths = ", ".join(_record_strings(row.get("paths"))) or "无"
+        note = _record_text(row.get("note"))
+        tail = f" ({note})" if note else ""
+        kind = _record_text(row.get("scope"))
+        if kind == "related":
+            scope.append(f"- {name}: {paths}{tail}")
+        elif kind in ("extra", "unknown"):
+            blast.append(f"- [{kind}] {name}: {paths}{tail}")
+    if scope:
+        sections.append("## Scope\n" + "\n".join(scope))
+
+    tradeoffs: list[str] = []
+    for row in _record_rows(record.get("costs")):
+        line = (
+            f"- {_record_text(row.get('label'))}: "
+            f"{_record_text(row.get('baseline'))} -> {_record_text(row.get('current'))}"
+        )
+        note = _record_text(row.get("note"))
+        tradeoffs.append(f"{line} ({note})" if note else line)
+    for row in _record_rows(record.get("comparisons")):
+        title = _record_text(row.get("title"))
+        before = "; ".join(_record_strings(row.get("before"))) or "无"
+        after = "; ".join(_record_strings(row.get("after"))) or "无"
+        line = f"- {title}: {before} -> {after}"
+        note = _record_text(row.get("note"))
+        tradeoffs.append(f"{line}; 备注: {note}" if note else line)
+    for row in _record_rows(record.get("reuse")):
+        flag = "复用" if row.get("reused") is True else "未复用"
+        line = f"- {flag} {_record_text(row.get('name'))}"
+        note = _record_text(row.get("note"))
+        tradeoffs.append(f"{line} ({note})" if note else line)
+    if tradeoffs:
+        sections.append("## Tradeoffs\n" + "\n".join(tradeoffs))
+
+    if blast:
+        sections.append("## Blast Radius\n" + "\n".join(blast))
+
+    verification: list[str] = []
+    for row in _record_rows(record.get("outcomes")):
+        name = _record_text(row.get("name"))
+        actual = _record_text(row.get("actual"))
+        status = _record_text(row.get("status"))
+        if name or actual:
+            verification.append(f"- [{status}] {name}: {actual}")
+        elif status:
+            verification.append(f"- [{status}]")
+    for row in _record_rows(record.get("evidence")):
+        verification.append(
+            f"- [{_record_text(row.get('outcome'))}] {_record_text(row.get('kind'))}: "
+            f"{_record_text(row.get('label'))}"
+        )
+    if verification:
+        sections.append("## Verification\n" + "\n".join(verification))
+
+    return "\n\n".join(sections)
+
+
+def _run_cli(argv: Sequence[str], cwd: Path, *, missing: str) -> tuple[int, str, str]:
+    try:
+        with spawn(list(argv), cwd=str(cwd), env=tool_environment()) as process:
+            try:
+                out, err = process.communicate(timeout=_CLI_TIMEOUT)
+            except subprocess.TimeoutExpired as error:
+                process.kill()
+                process.communicate()
+                raise OSError(f"{argv[0]} 命令超时") from error
+            return (
+                process.returncode,
+                out.decode(errors="replace"),
+                err.decode(errors="replace"),
+            )
+    except FileNotFoundError as error:
+        raise OSError(missing) from error
+
+
+def _last_url(text: str) -> str:
+    found = _URL_PATTERN.findall(text)
+    if not found:
+        return ""
+    return found[-1].rstrip(".,;:)]}>\"'")
+
+
+def publish_pr(cwd: Path, title: str, body: str) -> str:
+    """用本机 gh 创建或更新当前分支的 PR, 返回结果文案。"""
+    cwd = Path(cwd)
+    missing = "未找到 gh 命令, 请先安装 GitHub CLI"
+    code, out, _ = _run_cli(["gh", "pr", "view", "--json", "url"], cwd, missing=missing)
+    if code == 0:
+        try:
+            raw: JsonValue = json.loads(out)
+        except ValueError as error:
+            raise OSError("无法解析 PR 地址") from error
+        url = _record_text(raw.get("url")) if isinstance(raw, dict) else ""
+        if not url:
+            raise OSError("无法解析 PR 地址")
+        code, _, err = _run_cli(
+            ["gh", "pr", "edit", "--title", title, "--body", body], cwd, missing=missing
+        )
+        if code:
+            raise OSError(err.strip()[-500:] or "更新 PR 失败")
+        return f"已更新 PR {url}"
+    code, out, err = _run_cli(
+        ["gh", "pr", "create", "--title", title, "--body", body], cwd, missing=missing
+    )
+    if code:
+        raise OSError(err.strip()[-500:] or "创建 PR 失败")
+    url = _last_url(out)
+    if not url:
+        raise OSError("未读到 PR 地址")
+    return f"已创建 PR {url}"
+
+
+def publish_mr(cwd: Path, title: str, body: str) -> str:
+    """用本机 glab 创建或更新当前分支的 MR, 返回结果文案。"""
+    cwd = Path(cwd)
+    missing = "未找到 glab 命令, 请先安装 GitLab CLI"
+    code, out, _ = _run_cli(["glab", "mr", "view", "--output", "json"], cwd, missing=missing)
+    if code == 0:
+        try:
+            raw: JsonValue = json.loads(out)
+        except ValueError as error:
+            raise OSError("无法解析 MR 地址") from error
+        url = _record_text(raw.get("web_url")) if isinstance(raw, dict) else ""
+        if not url:
+            raise OSError("无法解析 MR 地址")
+        code, _, err = _run_cli(
+            ["glab", "mr", "update", "--title", title, "--description", body],
+            cwd,
+            missing=missing,
+        )
+        if code:
+            raise OSError(err.strip()[-500:] or "更新 MR 失败")
+        return f"已更新 MR {url}"
+    code, out, err = _run_cli(
+        ["glab", "mr", "create", "--title", title, "--description", body],
+        cwd,
+        missing=missing,
+    )
+    if code:
+        raise OSError(err.strip()[-500:] or "创建 MR 失败")
+    url = _last_url(out)
+    if not url:
+        raise OSError("未读到 MR 地址")
+    return f"已创建 MR {url}"
+
+
 def _as_object(value: JsonValue, what: str) -> dict[str, JsonValue]:
     if not isinstance(value, dict):
         raise ChangesetError(f"{what} 应为对象")
@@ -533,6 +785,19 @@ def _flag(data: dict[str, JsonValue], key: str) -> bool:
     if not isinstance(value, bool):
         raise ChangesetError(f"字段 {key} 应为布尔值")
     return value
+
+
+def _commit(value: JsonValue, title: str) -> dict[str, JsonValue]:
+    if value is None:
+        return {"type": "", "scope": "", "subject": title}
+    data = _as_object(value, "字段 commit")
+    kind = _text(data, "type")
+    if kind not in _COMMIT_TYPES:
+        options = "/".join(item for item in _COMMIT_TYPES if item)
+        raise ChangesetError(f"字段 commit.type 应为 {options} 或留空")
+    scope = _text(data, "scope", _MAX_SCOPE)
+    subject = _text(data, "subject", _MAX_SUBJECT) or title
+    return {"type": kind, "scope": scope, "subject": subject}
 
 
 def _version(value: JsonValue) -> dict[str, JsonValue]:
@@ -661,6 +926,7 @@ def parse_changeset(data: JsonValue) -> dict[str, JsonValue]:
         "version": version,
         "requirement_source": requirement_source,
         "title": title,
+        "commit": _commit(raw.get("commit"), title),
         "outcomes": cast("list[JsonValue]", outcomes),
         "implementation": _implementation(raw.get("implementation")),
         "comparisons": cast(
@@ -784,14 +1050,19 @@ __all__ = (
     "Requirement",
     "change_version",
     "collect_evidence",
+    "commit_subject",
     "current_records",
     "fork_point",
     "latest_changeset",
     "latest_review",
     "parse_changeset",
     "parse_review",
+    "publish_mr",
+    "publish_pr",
     "record_changeset",
     "record_review",
     "render_changeset",
+    "render_commit",
+    "render_pr_body",
     "requirement_from",
 )
