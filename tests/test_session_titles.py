@@ -2,16 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
 
 from agent.runtime import Runtime
 from agent.session import JsonlBackend, SessionStore
-from agent.titles import normalize_title, session_title, title_from_entries
+from agent.titles import (
+    count_turns,
+    generate_title,
+    normalize_title,
+    session_title,
+    title_from_entries,
+)
+from ai.event import AgentEvent
 from ai.message import ImageContent, JsonValue, SystemMessage, UserMessage
-from ai.providers.faux import FauxStream
+from ai.providers.faux import FauxStep, FauxStream
+from ai.stream import StreamChunk, StreamRequest
 from app.web.handlers import WebApp
 
 
@@ -96,6 +106,129 @@ class SessionTitleTest(unittest.TestCase):
         title = session_title(self.path)
         assert title is not None
         self.assertEqual(title.text, "第一条")
+
+
+class AutoTitleTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.path = self.root / "s.jsonl"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def runtime(self, stream: object, rounds: int | None) -> Runtime:
+        return Runtime(
+            stream=stream,  # type: ignore[arg-type]
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            session=SessionStore(self.path, cwd=str(self.root)),
+            auto_title_rounds=rounds,
+        )
+
+    def turn(self, runtime: Runtime, text: str) -> None:
+        async def collect() -> list[AgentEvent]:
+            return [event async for event in runtime.run(text)]
+
+        asyncio.run(collect())
+
+    def test_updates_title_every_rounds_and_skips_between(self) -> None:
+        stream = FauxStream(
+            [
+                FauxStep(text="先看登录"),
+                FauxStep(text="已经改了登录"),
+                FauxStep(text="修复登录流程"),
+                FauxStep(text="继续排查"),
+                FauxStep(text="最后检查"),
+                FauxStep(text="收尾标题"),
+            ]
+        )
+        runtime = self.runtime(stream, 2)
+        self.turn(runtime, "修一下登录")
+        first = session_title(self.path)
+        assert first is not None
+        self.assertEqual(first.source, "first-message")
+        self.assertEqual(len(stream.requests), 1)
+        self.turn(runtime, "再看看")
+        titled = session_title(self.path)
+        assert titled is not None
+        self.assertEqual(titled.source, "info")
+        self.assertEqual(titled.text, "修复登录流程")
+        self.assertEqual(len(stream.requests), 3)
+        title_request = stream.requests[-1]
+        self.assertEqual(title_request.tools, [])
+        self.assertEqual(len(title_request.messages), 1)
+        prompt = title_request.messages[0]
+        self.assertIsInstance(prompt, UserMessage)
+        assert isinstance(prompt, UserMessage) and isinstance(prompt.content, str)
+        self.assertIn("用户: 修一下登录", prompt.content)
+        self.assertIn("助手: 已经改了登录", prompt.content)
+        self.turn(runtime, "还有吗")
+        self.assertEqual(len(stream.requests), 4)
+        current = session_title(self.path)
+        assert current is not None
+        self.assertEqual(current.text, "修复登录流程")
+        self.turn(runtime, "收尾")
+        updated = session_title(self.path)
+        assert updated is not None
+        self.assertEqual(updated.text, "收尾标题")
+        self.assertEqual(len(stream.requests), 6)
+
+    def test_failed_title_call_keeps_previous_title(self) -> None:
+        inner = FauxStream([FauxStep(text="回答")])
+
+        def stream(request: StreamRequest) -> Iterator[StreamChunk]:
+            if not request.tools and len(request.messages) == 1:
+                raise RuntimeError("标题失败")
+            return inner(request)
+
+        runtime = self.runtime(stream, 1)
+        self.turn(runtime, "第一问")
+        title = session_title(self.path)
+        assert title is not None
+        self.assertEqual(title.text, "第一问")
+        self.assertEqual(title.source, "first-message")
+
+    def test_disabled_by_default_makes_no_title_request(self) -> None:
+        stream = FauxStream([FauxStep(text="回答")])
+        runtime = self.runtime(stream, None)
+        self.turn(runtime, "第一问")
+        self.assertEqual(len(stream.requests), 1)
+        self.assertIsNone(runtime.auto_title_rounds)
+
+    def test_set_auto_title_rounds_validates(self) -> None:
+        runtime = self.runtime(FauxStream([]), None)
+        runtime.set_auto_title_rounds(3)
+        self.assertEqual(runtime.auto_title_rounds, 3)
+        with self.assertRaises(ValueError):
+            runtime.set_auto_title_rounds(0)
+        with self.assertRaises(ValueError):
+            runtime.set_auto_title_rounds(True)  # type: ignore[arg-type]
+
+    def test_generate_title_strips_wrappers(self) -> None:
+        stream = FauxStream([FauxStep(text="标题:「排查登录失败」\n说明")])
+        title = generate_title(
+            stream,
+            [
+                UserMessage(content="登录挂了", timestamp=0),
+            ],
+        )
+        self.assertEqual(title, "排查登录失败")
+
+    def test_count_turns_skips_injections_and_notices(self) -> None:
+        store = SessionStore(self.path, cwd=str(self.root))
+        store.append_message(UserMessage(content="第一问", timestamp=0))
+        store.append_message(UserMessage(content="改模型了", timestamp=1, settings_notice=True))
+        store.append_message(
+            UserMessage(
+                content='<system-reminder kind="project-context">上下文</system-reminder>',
+                timestamp=2,
+            )
+        )
+        store.append_message(UserMessage(content="(之前的对话摘要)\n摘要", timestamp=0))
+        store.append_message(UserMessage(content="第二问", timestamp=3))
+        self.assertEqual(count_turns(store.branch()), 2)
 
 
 class SessionListTitleTest(unittest.TestCase):

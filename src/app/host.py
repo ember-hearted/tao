@@ -29,6 +29,7 @@ from agent.skills import SkillCatalog
 from ai.stream import StreamFn
 
 from .agents import build_general_agent
+from .settings import auto_title_config
 
 type StreamFactory = Callable[[str, str], StreamFn]
 
@@ -163,6 +164,7 @@ class AgentHost:
         if self._stream_factory is None:
             raise RuntimeError("AgentHost 没有流工厂")
         stream = self._stream_factory(self.provider, self.model)
+        enabled, rounds = auto_title_config()
         return build_general_agent(
             profile=self.profile,
             stream=stream,
@@ -179,6 +181,7 @@ class AgentHost:
             stream_factory=self._stream_factory,
             schedule=self.schedule,
             im=self.im,
+            auto_title_rounds=rounds if enabled else None,
         )
 
     async def _deliver_schedule(self, task: ScheduledTask) -> str:

@@ -33,6 +33,7 @@ from .agents import (
 )
 from .credentials import credentials_env
 from .host import AgentHost
+from .settings import auto_title_config
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -174,6 +175,7 @@ async def run_print(
         thinking=options.thinking,
     )
     session = SessionStore(options.session_path, cwd=options.cwd, backend=options.session_backend)
+    enabled, rounds = auto_title_config()
     runtime = build_general_agent(
         profile=profile,
         stream=stream,
@@ -189,6 +191,7 @@ async def run_print(
         session=session,
         schedule=host.schedule,
         im=host.im,
+        auto_title_rounds=rounds if enabled else None,
     )
     write_extension_errors(runtime, err)
 

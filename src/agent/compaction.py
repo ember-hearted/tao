@@ -141,7 +141,7 @@ def _is_summary(message: Message) -> bool:
     )
 
 
-def _user_turn(message: Message) -> bool:
+def user_turn(message: Message) -> bool:
     if not isinstance(message, UserMessage) or message.settings_notice or _is_summary(message):
         return False
     return not isinstance(message.content, str) or not message.content.startswith(
@@ -151,7 +151,7 @@ def _user_turn(message: Message) -> bool:
 
 def manual_start_index(messages: list[Message]) -> int:
     """优先保留最后一轮. 只有一轮时保留最终答复, 不拆开工具调用与结果."""
-    turns = [i for i, message in enumerate(messages) if _user_turn(message)]
+    turns = [i for i, message in enumerate(messages) if user_turn(message)]
     if len(turns) >= 2:
         return turns[-1]
     if turns and isinstance(messages[-1], AssistantMessage):
@@ -168,7 +168,7 @@ def bounded_summary(text: str) -> str:
 
 def sliding_context(messages: list[Message], window_size: int) -> list[Message]:
     """请求级滑窗. 工具与通知跟随所属用户轮, 系统头与最新项目规则独立保留."""
-    turns = [i for i, message in enumerate(messages) if _user_turn(message)]
+    turns = [i for i, message in enumerate(messages) if user_turn(message)]
     if len(turns) <= window_size:
         return messages
     start = turns[-window_size]
@@ -293,4 +293,5 @@ __all__ = (
     "should_compact",
     "sliding_context",
     "tokens_before",
+    "user_turn",
 )

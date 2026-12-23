@@ -63,6 +63,7 @@ from .compaction import (
     should_compact,
     sliding_context,
     tokens_before,
+    user_turn,
 )
 from .entry import CompactionEntry, Event, MessageEntry, Replace
 from .extensions import ComposedHooks, ExtensionRegistry, load_extensions
@@ -94,6 +95,7 @@ from .prompt import (
 from .session import ContextView, SessionError, SessionStore
 from .skills import SkillCatalog, load_skills
 from .skills.tool import SkillTool
+from .titles import count_turns, generate_title, title_from_entries
 
 
 def _default_now_ms() -> int:
@@ -329,6 +331,7 @@ class Runtime:
         temperature: float | None = None,
         max_tokens: int | None = None,
         thinking_level: str | None = None,
+        auto_title_rounds: int | None = None,
     ) -> None:
         self._stream = stream
         self._provider = provider
@@ -391,6 +394,7 @@ class Runtime:
         self._temperature = temperature
         self._max_tokens = max_tokens
         self._tool_order = tuple(tool_order)
+        self._auto_title_rounds = _positive_rounds(auto_title_rounds)
         self._tools: dict[str, Tool] = _ordered_tools(
             _merge_tools(tools, self._extensions, self._skills), self._tool_order
         )
@@ -549,6 +553,15 @@ class Runtime:
     def thinking_level(self) -> str | None:
         """当前生效的思考档位. None 表示不指定, 由供应商默认值决定."""
         return self._thinking_level
+
+    @property
+    def auto_title_rounds(self) -> int | None:
+        """自动更新会话标题的轮数间隔; None 表示关闭."""
+        return self._auto_title_rounds
+
+    def set_auto_title_rounds(self, rounds: int | None) -> None:
+        """开关自动标题并设定间隔轮数; 下一轮结束时生效."""
+        self._auto_title_rounds = _positive_rounds(rounds)
 
     @property
     def session_id(self) -> str | None:
@@ -901,12 +914,14 @@ class Runtime:
         self._refresh_project_context()
         # 只在输入边界提取授权。项目提示、摘要、工具通知也可能是 user 角色。
         review_input = "" if trusted_input else None
+        human_turn = False
         if user_text is not None:
             message = (
                 user_text
                 if isinstance(user_text, UserMessage)
                 else UserMessage(content=user_text, timestamp=self._now_ms())
             )
+            human_turn = user_turn(message)
             if (
                 trusted_input
                 and not message.settings_notice
@@ -939,6 +954,27 @@ class Runtime:
                 if self._session is not None and isinstance(event.message, AssistantMessage):
                     event = replace(event, entry_id=self._session.leaf)
             yield event
+        if human_turn and not self.aborted:
+            await self._maybe_auto_title()
+
+    async def _maybe_auto_title(self) -> None:
+        """到了设定的轮数就请模型重起一个标题, 作为 session_info 写回会话。"""
+        rounds = self._auto_title_rounds
+        session = self._session
+        if rounds is None or session is None:
+            return
+        entries = session.branch()
+        turns = count_turns(entries)
+        if turns == 0 or turns % rounds:
+            return
+        messages = [entry.message for entry in entries if isinstance(entry, MessageEntry)]
+        title = await asyncio.to_thread(generate_title, self._stream, messages)
+        if title is None:
+            return
+        current = title_from_entries(entries)
+        if current is not None and current.text == title:
+            return
+        session.set_session_info(title)
 
     def _require_session(self) -> SessionStore:
         if self._session is None:
@@ -1117,6 +1153,12 @@ class Runtime:
             self._session.append_message(message)
         else:
             self._append_memory(message)
+
+
+def _positive_rounds(value: int | None) -> int | None:
+    if value is not None and (type(value) is not int or value <= 0):
+        raise ValueError("auto_title_rounds 必须是正整数")
+    return value
 
 
 def _ordered_tools(tools: Mapping[str, Tool], order: Sequence[str]) -> dict[str, Tool]:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -22,8 +23,11 @@ from workspace.tools.bash import BashTool
 APPROVAL_USAGE = "<" + "|".join(PRIMARY_MODES) + ">"
 APPROVAL_WARNING = "bypass 跳过审批; auto-review 自动审查为实验功能, 可能误放行危险操作。"
 
-SettingKind = Literal["select", "toggle"]
+SettingKind = Literal["select", "toggle", "number"]
 SettingSurface = Literal["web", "tui"]
+
+DEFAULT_AUTO_TITLE_ROUNDS = 3
+AUTO_TITLE_ROUNDS_MAX = 99
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +45,14 @@ class SettingSpec:
 UI_SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("approval", "默认审批模式", "select", ("web", "tui"), "ask"),
     SettingSpec("sandbox", "执行沙箱", "toggle", ("web", "tui"), False),
+    SettingSpec("auto_title", "自动更新会话标题", "toggle", ("web", "tui"), False),
+    SettingSpec(
+        "auto_title_rounds",
+        "自动更新标题轮数",
+        "number",
+        ("web", "tui"),
+        DEFAULT_AUTO_TITLE_ROUNDS,
+    ),
     SettingSpec("format", "默认 SSE 格式", "select", ("web",), "ag-ui"),
     SettingSpec("thinking", "思考档位", "select", ("web", "tui"), None),
     SettingSpec("provider", "provider", "select", ("web", "tui"), ""),
@@ -87,11 +99,63 @@ def sandbox_choice(value: str) -> bool:
     raise ValueError("用法: /settings sandbox <on|off>")
 
 
+def auto_title_flag(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("auto_title 应为 true 或 false")
+    return value
+
+
+def auto_title_choice(value: str) -> bool:
+    token = value.strip().lower()
+    if token in {"on", "true", "1", "开"}:
+        return True
+    if token in {"off", "false", "0", "关"}:
+        return False
+    raise ValueError("用法: /settings auto_title <on|off>")
+
+
+def parse_auto_title_rounds(value: object) -> int:
+    """自动标题轮数: 1 到 99 的整数, 也收字符串形式的命令参数."""
+    message = f"auto_title_rounds 应为 1 到 {AUTO_TITLE_ROUNDS_MAX} 的整数"
+    if isinstance(value, bool):
+        raise ValueError(message)
+    if isinstance(value, int):
+        rounds = value
+    elif isinstance(value, str) and value.strip().isdecimal():
+        rounds = int(value.strip())
+    else:
+        raise ValueError(message)
+    if not 1 <= rounds <= AUTO_TITLE_ROUNDS_MAX:
+        raise ValueError(message)
+    return rounds
+
+
+def auto_title_values(config: Mapping[str, object]) -> tuple[bool, int]:
+    """从设置对象取 (是否开启, 轮数); 轮数无效时回落默认值."""
+    enabled = config.get("auto_title", False) is True
+    try:
+        rounds = parse_auto_title_rounds(config.get("auto_title_rounds", DEFAULT_AUTO_TITLE_ROUNDS))
+    except ValueError:
+        rounds = DEFAULT_AUTO_TITLE_ROUNDS
+    return enabled, rounds
+
+
+def auto_title_config() -> tuple[bool, int]:
+    """读用户设置里的自动标题配置; 文件不可读或格式坏时按关闭处理."""
+    try:
+        config = load_settings()
+    except (OSError, ValueError):
+        return False, DEFAULT_AUTO_TITLE_ROUNDS
+    return auto_title_values(cast(dict[str, object], config))
+
+
 def save_defaults(
     *,
     wire: str | None = None,
     approval: ApprovalMode | None = None,
     sandbox: bool | None = None,
+    auto_title: bool | None = None,
+    auto_title_rounds: int | None = None,
 ) -> None:
     data = load_settings()
     if wire is not None:
@@ -100,6 +164,10 @@ def save_defaults(
         data["approval"] = approval
     if sandbox is not None:
         data["sandbox"] = sandbox_flag(sandbox)
+    if auto_title is not None:
+        data["auto_title"] = auto_title_flag(auto_title)
+    if auto_title_rounds is not None:
+        data["auto_title_rounds"] = parse_auto_title_rounds(auto_title_rounds)
     path = settings_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
