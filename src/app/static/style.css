@@ -1339,7 +1339,11 @@ svg {
 }
 
 .msg--agent:has(.thinking:not([hidden]), .turn__body > .thinking__reasoning, .turn__body > .tool) {
-  gap: 2px;
+  gap: 6px;
+}
+
+.msg--agent:has(.thinking[data-open="true"]:not([hidden])) {
+  gap: 0;
 }
 
 .turn__process {
@@ -1606,18 +1610,66 @@ svg {
 }
 
 .thinking[data-open="true"]:not([hidden]) {
-  padding-bottom: 8px;
+  padding-bottom: 0;
 }
 
-.thinking[data-open="true"] .thinking__wrap,
-.turn__body > .thinking__reasoning,
-.turn__body > .tool {
+.thinking[data-open="true"] .thinking__wrap {
+  position: relative;
+  padding: 2px 0 0;
+}
+
+.thinking[data-open="true"] .thinking__steps {
+  padding: 2px 0 2px 24px;
+}
+
+.thinking[data-open="true"] .thinking__wrap::before {
+  content: "";
+  position: absolute;
+  top: 10px;
+  bottom: 0;
+  left: var(--rail-x, 10px);
+  width: 1px;
+  background: var(--line-strong);
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.msg--agent:has(.thinking[data-open="true"]:not([hidden])) .turn__body > .thinking__reasoning,
+.msg--agent:has(.thinking[data-open="true"]:not([hidden])) .turn__body > .tool {
   box-sizing: border-box;
   width: auto;
   max-width: calc(100% - var(--rail-x, 10px));
   margin-left: var(--rail-x, 10px);
-  padding-left: 16px;
-  border-left: 1px solid color-mix(in srgb, var(--line-strong) 72%, transparent);
+  padding-left: 14px;
+  border-left: 1px solid var(--line-strong);
+}
+
+.process-group {
+  position: relative;
+  min-width: 0;
+}
+
+.process-group__step {
+  position: relative;
+}
+
+.process-group__step::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: -17px;
+  width: 7px;
+  height: 7px;
+  border: 1px solid color-mix(in srgb, var(--line-strong) 88%, transparent);
+  border-radius: 50%;
+  background: var(--stage-bg);
+  box-sizing: border-box;
+  transform: translateY(-50%);
+}
+
+.msg--agent[data-streaming="true"] .process-group:last-child .process-group__step::before {
+  border-color: var(--accent);
+  background: var(--accent);
 }
 
 .thinking__head,
@@ -1721,9 +1773,9 @@ svg {
 
 .thinking__body {
   max-height: 260px;
-  margin: 2px 0 10px 7px;
-  padding: 2px 0 2px 16px;
-  border-left: 1px solid var(--line-strong);
+  margin: 2px 0 10px;
+  padding: 2px 0 2px 18px;
+  border-left: 0;
   color: var(--muted);
   font: 12.5px/1.75 var(--font-ui);
   overflow: auto;
@@ -1734,10 +1786,6 @@ svg {
 .thinking__steps {
   display: grid;
   row-gap: 4px;
-}
-
-.process-group {
-  min-width: 0;
 }
 
 .process-group__step {

@@ -61,7 +61,8 @@ test("message head drops the spotlight and keeps a running flow shimmer", () => 
   assert.match(css, /\.msg__head::before/);
   assert.match(css, /prefers-reduced-motion:\s*reduce/);
   assert.match(css, /head-flow/);
-  assert.match(css, /border-left:\s*1px solid/);
+  assert.match(css, /\.thinking\[data-open="true"\]\s+\.thinking__wrap::before/);
+  assert.match(css, /\.process-group__step::before/);
 });
 
 test("thinking head sits in the message head and shimmers only while running", { timeout: 60000 }, async () => {
@@ -109,6 +110,8 @@ test("thinking head sits in the message head and shimmers only while running", {
         border: getComputedStyle(head).borderTopWidth,
         radius: getComputedStyle(head).borderRadius,
         guide: preview ? getComputedStyle(preview).borderLeftWidth : "0px",
+        previewLeft: preview ? preview.getBoundingClientRect().left : 0,
+        brandLeft: head.querySelector(".msg__avatar").getBoundingClientRect().left,
         reduced,
         thinkingHidden: turn.querySelector(".thinking").hidden,
       };
@@ -122,7 +125,8 @@ test("thinking head sits in the message head and shimmers only while running", {
     assert.equal(live.border, "0px");
     assert.equal(live.radius, "0px");
     assert.equal(live.hairline, "1px");
-    assert.equal(live.guide, "1px");
+    assert.equal(live.guide, "0px");
+    assert.equal(Math.abs(live.previewLeft - live.brandLeft) < 2, true);
     if (live.reduced) {
       assert.equal(live.animation === "none" || live.duration === "0s" || live.duration === "0.001ms", true);
     } else {
@@ -218,7 +222,9 @@ test("thinking head sits in the message head and shimmers only while running", {
         open: thinking.dataset.open,
         border: getComputedStyle(thinking).borderBottomWidth,
         height: thinking.getBoundingClientRect().height,
-        guide: getComputedStyle(thinking.querySelector(".thinking__wrap")).borderLeftWidth,
+        guide: getComputedStyle(thinking.querySelector(".thinking__wrap"), "::before").width,
+        cotBorder: getComputedStyle(thinking.querySelector(".thinking__body")).borderLeftWidth,
+        dots: thinking.querySelectorAll(".process-group__step").length,
       };
       turn.querySelector(".thinking__head").click();
       return { collapsed, expanded };
@@ -230,6 +236,8 @@ test("thinking head sits in the message head and shimmers only while running", {
     assert.equal(seam.expanded.border, "0px");
     assert.equal(seam.expanded.height > 0, true);
     assert.equal(seam.expanded.guide, "1px");
+    assert.equal(seam.expanded.cotBorder, "0px");
+    assert.equal(seam.expanded.dots > 0, true);
 
     const narrow = await evaluate(page.cdp, `(() => {
       const turn = chatEl.querySelector(".turn");
