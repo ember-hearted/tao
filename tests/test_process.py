@@ -93,6 +93,33 @@ def test_bash_nested_python_has_no_visible_console(tmp_path: Path) -> None:
     asyncio.run(run_command())
 
 
+@pytest.mark.skipif(os.name != "nt" or not HAS_BASH, reason="requires Windows and Bash")
+def test_bash_keeps_windowless_host_windowless(tmp_path: Path) -> None:
+    host = """
+import asyncio
+import os
+from types import SimpleNamespace
+
+from ai.process import console_window
+from ai.tool import ToolContext
+from workspace.tools.bash import BashTool
+
+assert console_window() == 0
+context = ToolContext(cwd=os.getcwd(), signal=SimpleNamespace(aborted=False))
+result = asyncio.run(BashTool().execute("test", {"command": "echo ok"}, context))
+assert not result.is_error, result.content
+assert console_window() == 0, "Bash opened a console for the host"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", host],
+        cwd=tmp_path,
+        creationflags=_CREATE_NO_WINDOW,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
 def test_posix_spawn_flags_stay_clear() -> None:
     if os.name == "nt":
         pytest.skip("POSIX flags")
