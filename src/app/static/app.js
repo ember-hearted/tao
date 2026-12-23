@@ -120,6 +120,7 @@ let current = null;
 let follow = true;
 let currentPath = "";
 let viewPath = "";
+let fileSession = null;
 let historySeq = 0;
 let initialised = false;
 let sessions = [];
@@ -1361,6 +1362,8 @@ async function loadSessions() {
 }
 
 function resetChat() {
+  fileSession = null;
+  fileViewer.close();
   if (current) {
     window.clearInterval(current.phaseTimer);
     window.clearTimeout(current.liveClear);
@@ -1805,8 +1808,12 @@ function appendUser(text, images = [], thread = chatEl, sending = false, files =
   if (text) {
     const body = document.createElement("div");
     body.className = "msg__body";
-    renderSkillText(body, text);
-    if (text.includes("/")) loadCommands().then(() => renderSkillText(body, text));
+    const render = () => {
+      renderSkillText(body, text);
+      window.TaoFileLinks.decorate(body);
+    };
+    render();
+    if (text.includes("/")) loadCommands().then(render);
     box.append(body);
   }
   if (thread === chatEl) {
@@ -1852,8 +1859,11 @@ function appendMessageFiles(box, files) {
   const strip = document.createElement("div");
   strip.className = "msg__files";
   picked.forEach((item) => {
-    const chip = document.createElement("span");
+    const chip = document.createElement("button");
+    chip.type = "button";
     chip.className = "msg__file";
+    chip.disabled = !item.id;
+    if (item.id) chip.dataset.attachment = item.id;
     chip.append(icon("paperclip"), item.name);
     strip.append(chip);
   });
@@ -2346,6 +2356,7 @@ function applyStreamFrame(turn, stream, frame) {
     const block = document.createElement("div");
     block.className = "block";
     block.innerHTML = markdown.render(source);
+    window.TaoFileLinks.decorate(block);
     if (stream.tailEl) turn.text.insertBefore(block, stream.tailEl);
     else turn.text.appendChild(block);
     setupFolds(block);
@@ -2444,6 +2455,7 @@ function finishStream(turn) {
   if (turn.text && done.text.trim()) {
     turn.text.innerHTML = done.html;
     if (modeSwitch.getAttribute("aria-checked") === "true") foldRepeatedReport(turn.text);
+    window.TaoFileLinks.decorate(turn.text);
     setupFolds(turn.text);
   }
   turn.stream = null;
@@ -2584,6 +2596,15 @@ function buildTool(data) {
   const inLabel = document.createElement("p");
   inLabel.className = "tool__label";
   inLabel.textContent = isBash ? "命令" : "输入";
+  if (["read", "edit", "write"].includes(toolName) && typeof args?.path === "string") {
+    const link = document.createElement("button");
+    link.type = "button";
+    link.className = "file-link";
+    link.textContent = "预览文件";
+    link.dataset.filePath = args.path;
+    if (toolName === "read" && args.offset > 0) link.dataset.line = String(args.offset);
+    inLabel.append(" · ", link);
+  }
   const inText = document.createElement("pre");
   inText.className = "tool__in";
   const command =
@@ -2760,7 +2781,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
       appendUser(
         typeof row.text === "string" ? row.text : "",
         Array.isArray(row.images) ? row.images : [],
-        thread,
+        thread, false, Array.isArray(row.files) ? row.files : [],
       );
       count += 1;
       return;
@@ -2782,6 +2803,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
         const made = newTextBlock(turn);
         made.innerHTML = markdown.render(text);
         if (report) foldRepeatedReport(made);
+        window.TaoFileLinks.decorate(made);
         setupFolds(made);
         if (!calls.length) turn.reply = { text, entryId: row.entry_id };
       }
@@ -2860,6 +2882,7 @@ async function loadHistory(path, seq) {
     viewPath = resolved;
     currentPath = resolved;
     updateHeader(resolved);
+    fileSession = data.file_session || null;
     toolLabels = data.tool_labels || {};
     renderHistory(Array.isArray(data.messages) ? data.messages : [], chatEl, data.running);
     if (data.draft) appendDelta({ delta: data.draft.text, thinking: data.draft.thinking });
@@ -3598,6 +3621,14 @@ async function submitMessage(text, images = [], files = []) {
     const data = await postJson(steer ? "/api/steer" : "/api/chat", payload, timeout);
     if (data?.ok !== true) throw new Error("未收到发送确认");
     if (seq !== historySeq) return true;
+    if (data.file_session) fileSession = data.file_session;
+    if (data.files?.length) {
+      files.splice(0, files.length, ...data.files);
+      box.querySelectorAll(".msg__file").forEach((chip, i) => {
+        chip.dataset.attachment = files[i].id;
+        chip.disabled = false;
+      });
+    }
     if (steer) {
       box.remove();
       if (data.queued_messages && version === queueVersion) renderQueue(data.queued_messages);
@@ -6110,6 +6141,7 @@ function bindEvents() {
       gitVersion++;
       reviews.reset();
       renderGit(null);
+      fileViewer.close();
       currentPath = next || currentPath;
       updateHeader(currentPath);
     }
@@ -6445,6 +6477,12 @@ const reviews = createReviewBoard({
     inputEl.focus();
     showToast("已加入会话草稿，请核对后发送");
   },
+});
+
+const fileViewer = createFileViewer({
+  container: threadScroll,
+  request: (ref, signal) => postJson("/api/files/preview", { ...ref, session_id: fileSession }, signal),
+  markdown, copyText, openImageLightbox,
 });
 
 initTheme();

@@ -224,6 +224,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.archive_session(payload, archived=False)
         worktree_chat = path == "/api/chat" and payload.get("worktree") is True
         if worktree_chat or path in (
+            "/api/files/preview",
             "/api/client",
             "/api/interactions/respond",
             "/api/workspaces",
@@ -237,6 +238,14 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 or (origin is not None and origin not in (f"http://{host}", f"https://{host}"))
             ):
                 raise WebRequestError(403, "只能通过同源 JSON 请求操作")
+            if path == "/api/files/preview":
+                port = cast(WebServer, self.server).port
+                if self.client_address[0] != "127.0.0.1" or host not in (
+                    f"127.0.0.1:{port}",
+                    f"localhost:{port}",
+                ):
+                    raise WebRequestError(403, "文件预览只允许本机连接")
+                return self.app.preview_file(payload)
             if path == "/api/client":
                 if (
                     self.client_address[0] != "127.0.0.1"
@@ -310,7 +319,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
 
     def _chat_request(
         self, payload: dict[str, JsonValue]
-    ) -> tuple[str, tuple[ImageContent, ...], tuple[FileUpload, ...]]:
+    ) -> tuple[str, tuple[ImageContent, ...], tuple[FileUpload | str, ...]]:
         """解析 /api/chat 的文本与可选图片、附件. 只有附件没有文字也允许."""
         images = self._require_images(payload)
         files = self._require_files(payload)
@@ -352,7 +361,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             blocks.append(ImageContent(data=data, mime_type=mime))
         return tuple(blocks)
 
-    def _require_files(self, payload: dict[str, JsonValue]) -> tuple[FileUpload, ...]:
+    def _require_files(self, payload: dict[str, JsonValue]) -> tuple[FileUpload | str, ...]:
         """校验 files 字段: 数量, 名字, base64 与解码后大小都在边界拦下."""
         raw = payload.get("files")
         if raw is None:
@@ -361,10 +370,16 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             raise WebRequestError(400, "files 必须是数组")
         if len(raw) > MAX_FILES:
             raise WebRequestError(400, f"一次最多 {MAX_FILES} 个附件")
-        uploads: list[FileUpload] = []
+        uploads: list[FileUpload | str] = []
         for index, item in enumerate(cast("list[JsonValue]", raw)):
             if not isinstance(item, dict):
                 raise WebRequestError(400, f"files[{index}] 必须是对象")
+            if "id" in item:
+                ident = item["id"]
+                if not isinstance(ident, str) or len(ident) != 32 or "data" in item:
+                    raise WebRequestError(400, "附件引用无效")
+                uploads.append(ident)
+                continue
             name = item.get("name")
             mime = item.get("mime_type", "application/octet-stream")
             data = item.get("data")
