@@ -255,15 +255,33 @@ test("keeps the latest step visible and folds older steps in output order", { ti
     const spotlight = await evaluate(page.cdp, `(() => {
       const head = chatEl.querySelector(".msg__head");
       const style = getComputedStyle(head);
+      const rect = head.getBoundingClientRect();
+      head.dispatchEvent(new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: rect.left + 20,
+        clientY: rect.top + rect.height / 2,
+        pointerType: "mouse",
+      }));
+      const left = getComputedStyle(head).backgroundImage;
+      head.dispatchEvent(new PointerEvent("pointermove", {
+        bubbles: true,
+        clientX: rect.right - 20,
+        clientY: rect.top + rect.height / 2,
+        pointerType: "mouse",
+      }));
+      const right = getComputedStyle(head).backgroundImage;
       return {
         radius: style.borderRadius,
         hasGlow: style.backgroundImage.includes("radial-gradient"),
         overflow: style.overflow,
+        moved: left !== right,
+        reduced: matchMedia("(prefers-reduced-motion: reduce)").matches,
       };
     })()`);
     assert.equal(spotlight.radius, "10px");
     assert.equal(spotlight.hasGlow, true);
     assert.equal(spotlight.overflow, "hidden");
+    assert.equal(spotlight.moved || spotlight.reduced, true);
 
     const actions = await evaluate(page.cdp, `(async () => {
       resetChat();

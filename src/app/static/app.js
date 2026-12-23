@@ -1840,11 +1840,13 @@ function appendThinking(turn, value) {
 
 function bindHeadSpotlight(head) {
   if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  head.addEventListener("pointermove", (event) => {
+  const follow = (event) => {
     const rect = head.getBoundingClientRect();
     head.style.setProperty("--spot-x", `${event.clientX - rect.left}px`);
     head.style.setProperty("--spot-y", `${event.clientY - rect.top}px`);
-  });
+  };
+  head.addEventListener("pointerenter", follow);
+  head.addEventListener("pointermove", follow);
   head.addEventListener("pointerleave", () => {
     head.style.removeProperty("--spot-x");
     head.style.removeProperty("--spot-y");
