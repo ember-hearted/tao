@@ -66,6 +66,11 @@ def resolve_agent_skills(
     return resolve_skills(profile.skills, cwd=cwd)
 
 
+def builtin_extensions_dir() -> Path:
+    """内置扩展目录; 随 app 包一起发布, 总是最先加载."""
+    return Path(__file__).resolve().parent / "extensions"
+
+
 def global_extensions_dir() -> Path:
     """用户级扩展目录; 每次调用时取当前用户目录."""
     return Path.home() / ".tao" / "extensions"
@@ -81,9 +86,10 @@ def project_extensions_dir(cwd: str) -> Path:
 def merge_extension_dirs(
     cli_extensions: Sequence[str], profile: AgentProfile, *, cwd: str = "."
 ) -> tuple[str, ...]:
-    """命令行、profile、全局 ~/.tao/extensions、项目 <cwd>/.tao/extensions.
+    """内置目录、命令行、profile、全局 ~/.tao/extensions、项目 <cwd>/.tao/extensions.
 
-    按这个顺序收集; 同一解析路径只保留第一次出现. 不存在的全局或项目目录跳过.
+    按这个顺序收集; 同一解析路径只保留第一次出现. 内置目录排在最前, 重名时
+    内置扩展先注册因此胜出. 不存在的全局或项目目录跳过.
     """
     merged: list[str] = []
     seen: set[str] = set()
@@ -98,6 +104,7 @@ def merge_extension_dirs(
         seen.add(key)
         merged.append(item)
 
+    add(str(builtin_extensions_dir()), must_exist=False)
     for item in (*cli_extensions, *(str(path) for path in profile.extensions)):
         add(item, must_exist=False)
     add(str(global_extensions_dir()), must_exist=True)
@@ -165,6 +172,7 @@ def build_general_agent(
 
 __all__ = (
     "build_general_agent",
+    "builtin_extensions_dir",
     "global_extensions_dir",
     "merge_extension_dirs",
     "project_extensions_dir",

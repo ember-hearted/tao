@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol, overload
 
+from agent.entry import SessionEntry
 from agent.loop import (
     AfterToolCallHook,
     BeforeToolCallHook,
@@ -21,6 +22,8 @@ from agent.loop import (
     ToLlmHook,
     TransformContextHook,
 )
+from agent.session import SessionStore
+from ai.message import JsonValue
 from ai.tool import Tool
 
 # 扩展能挂的循环钩子名. 顺序只用于文档, 不决定执行顺序.
@@ -180,12 +183,47 @@ class ExtensionError:
     error: str
 
 
+class ExtensionHost(Protocol):
+    """扩展能看到的会话宿主能力: 当前工作目录, 会话条目与记录写入."""
+
+    cwd: str
+
+    def session_entries(self) -> list[SessionEntry]: ...
+
+    def append_record(self, kind: str, data: JsonValue) -> None: ...
+
+
+class SessionHost:
+    """绑定一个会话存储的宿主实现. 没有会话时读为空, 写入报错."""
+
+    def __init__(self, cwd: str, session: SessionStore | None = None) -> None:
+        self.cwd = cwd
+        self._session = session
+
+    def session_entries(self) -> list[SessionEntry]:
+        if self._session is None:
+            return []
+        return self._session.branch()
+
+    def append_record(self, kind: str, data: JsonValue) -> None:
+        if self._session is None:
+            raise RuntimeError("当前宿主不支持会话记录写入")
+        self._session.append_custom(kind, data)
+
+
 class ExtensionAPI(Protocol):
     """扩展在 activate 里拿到的能力面.
 
     钩子按名字注册, 处理器签名与循环的钩子一致. 同一个钩子可以注册多个
     处理器, 注册表按注册顺序合成一个交给循环.
     """
+
+    @property
+    def cwd(self) -> str: ...
+
+    def session_entries(self) -> list[SessionEntry]: ...
+
+    def append_record(self, kind: str, data: JsonValue) -> None: ...
 
     def register_tool(self, tool: Tool) -> None: ...
 
@@ -232,6 +270,7 @@ __all__ = (
     "Extension",
     "ExtensionAPI",
     "ExtensionError",
+    "ExtensionHost",
     "HookHandler",
     "HookName",
     "QuickAction",
@@ -241,4 +280,5 @@ __all__ = (
     "QuickActionResult",
     "RegisteredCommand",
     "RegisteredSection",
+    "SessionHost",
 )

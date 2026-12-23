@@ -13,14 +13,14 @@ from pathlib import Path
 from typing import cast
 
 from .registry import ExtensionDraft, ExtensionRegistry
-from .types import ActivateFunction, ExtensionError
+from .types import ActivateFunction, ExtensionError, ExtensionHost
 
 # 模块名前缀, 避免和真实包撞名.
 MODULE_PREFIX = "tao_extension_"
 _counter = itertools.count(1)
 
 
-def load_extensions(paths: list[Path]) -> ExtensionRegistry:
+def load_extensions(paths: list[Path], *, host: ExtensionHost | None = None) -> ExtensionRegistry:
     """按给定目录顺序加载扩展. 不存在的目录跳过, 空目录得到空注册表."""
     registry = ExtensionRegistry()
     for directory in paths:
@@ -29,11 +29,11 @@ def load_extensions(paths: list[Path]) -> ExtensionRegistry:
         for path in sorted(directory.glob("*.py")):
             if path.name.startswith("_"):
                 continue
-            _load_one(registry, path)
+            _load_one(registry, path, host)
     return registry
 
 
-def _load_one(registry: ExtensionRegistry, path: Path) -> None:
+def _load_one(registry: ExtensionRegistry, path: Path, host: ExtensionHost | None) -> None:
     """加载单个扩展文件. 任何异常都变成一条错误, 不影响后续文件."""
     module_name = f"{MODULE_PREFIX}{path.stem}_{next(_counter)}"
     try:
@@ -51,7 +51,7 @@ def _load_one(registry: ExtensionRegistry, path: Path) -> None:
             )
             return
         activate = cast(ActivateFunction, raw_activate)
-        draft = ExtensionDraft()
+        draft = ExtensionDraft(host)
         activate(draft)
         registry.commit(draft)
     except Exception as error:  # 扩展是外部代码, 单个失败不拖垮其它

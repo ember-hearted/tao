@@ -6,12 +6,13 @@
 
 `print`、`run`、`serve` 启动时按下面的顺序收集扩展目录:
 
-1. 命令行 `--extension <目录>`. 可重复, 按给出顺序排列.
-2. 当前 `AgentProfile.extensions` 声明的目录.
-3. 用户目录 `~/.tao/extensions`. 目录存在时加入.
-4. 项目目录 `<cwd>/.tao/extensions`. 根取自会话工作目录. 目录存在时排在最后.
+1. 内置目录 `src/app/extensions`. 随外壳默认加载, 排在最前.
+2. 命令行 `--extension <目录>`. 可重复, 按给出顺序排列.
+3. 当前 `AgentProfile.extensions` 声明的目录.
+4. 用户目录 `~/.tao/extensions`. 目录存在时加入.
+5. 项目目录 `<cwd>/.tao/extensions`. 根取自会话工作目录. 目录存在时排在最后.
 
-同一解析路径只保留第一次出现. 不存在的全局或项目目录直接跳过, 不报错.
+同一解析路径只保留第一次出现. 不存在的全局或项目目录直接跳过, 不报错. 内置扩展先注册, 重名时内置名优先: 后加载的同名扩展被整体拒绝.
 
 加载器对每个目录做这些事:
 
@@ -34,7 +35,7 @@
 
 扩展在构造 Runtime 时加载一次, 没有热重载. 改完扩展文件后重启进程.
 
-直接构造 `Runtime` 时只加载传入的 `extensions`. 直接构造 `GeneralAgent` 时, 传入 `extensions` 就用传入值, 没有传时加载 `profile.extensions`. `~/.tao/extensions` 与 `<cwd>/.tao/extensions` 由 `app` 外壳的 `merge_extension_dirs` 追加.
+直接构造 `Runtime` 时只加载传入的 `extensions`. 直接构造 `GeneralAgent` 时, 传入 `extensions` 就用传入值, 没有传时加载 `profile.extensions`. 内置目录与 `~/.tao/extensions`、`<cwd>/.tao/extensions` 由 `app` 外壳的 `merge_extension_dirs` 追加, 内置目录排在最前.
 
 ## 完整示例
 
@@ -127,9 +128,9 @@ def activate(api: ExtensionAPI) -> None:
 
 ## activate(api)
 
-`activate(api)` 收到的对象满足 `agent.extensions.ExtensionAPI` 协议, 提供六个方法:
+`activate(api)` 收到的对象满足 `agent.extensions.ExtensionAPI` 协议, 提供九个成员:
 
-| 方法 | 作用 |
+| 成员 | 作用 |
 | --- | --- |
 | `register_tool(tool)` | 注册一个 `ai.tool.Tool` |
 | `register_command(command)` | 注册一个 `RegisteredCommand` |
@@ -137,6 +138,11 @@ def activate(api: ExtensionAPI) -> None:
 | `register_quick_action(action)` | 注册一个在 Web 快捷槽和 TUI 的 `/actions` 中可用的 `QuickAction` |
 | `send_message(text)` | 记录一条扩展消息 |
 | `on(hook, handler)` | 给循环钩子挂一个处理器 |
+| `cwd` | 当前工作目录 |
+| `session_entries()` | 返回当前会话分支的条目列表 |
+| `append_record(kind, data)` | 向当前会话追加一条自定义记录 `kind`, 数据为 `data` |
+
+`cwd`、`session_entries()`、`append_record(kind, data)` 来自会话宿主. `Runtime` 没有会话时 `cwd` 退回 `"."`, `session_entries()` 返回空列表, `append_record` 抛 `RuntimeError("当前宿主不支持会话记录写入")`. 写记录类扩展只在带会话的宿主上有用. 直接构造 `ExtensionDraft()` 且不传宿主时行为相同.
 
 `RegisteredCommand`、`RegisteredSection` 与 `QuickAction` 是 keyword-only 数据类, 构造时必须写参数名. `api.on` 接受的钩子名见[钩子](#钩子). 钩子处理器、命令处理函数和快捷动作处理器可以同步也可以异步.
 
@@ -436,7 +442,7 @@ def activate(api: ExtensionAPI) -> None:
 
 - **文件没有加载**: 确认目录在加载列表里, 文件名是 `.py` 且不以 `_` 开头, 文件在目录顶层而不是子目录, 模块里定义了可调用的 `activate(api)`. 不存在的目录会被静默跳过; 看一下启动时 stderr 有没有 `[extension]` 行.
 - **stderr 出现 `[extension] <路径>: <错误>`**: 读错误类型和消息. 常见原因有导入失败、`SyntaxError`、`activate` 抛异常和缺少 `activate(api)`. 修好后重启进程.
-- **工具或命令重名**: 后加载的扩展被整体拒绝并打印错误, 先加载的照常工作. 扩展工具与 profile 或内置工具重名时, 构造 Runtime 报 `工具名重复: <名字>`.
+- **工具或命令重名**: 后加载的扩展被整体拒绝并打印错误, 先加载的照常工作. 内置扩展排在最前, 同名时内置名优先. 扩展工具与 profile 或内置工具重名时, 构造 Runtime 报 `工具名重复: <名字>`.
 - **工具调用返回 `权限不足: 工具 <名字> 需要人工审批, 但当前外壳没有确认通道`**: 当前是 `ask` 模式且外壳没有确认通道, 或 `allow` 下碰到需确认的敏感 bash. 在外部 profile 的 `approvals` 里给这个工具写 `"allow"`, 或启动时加 `--approval allow` / `--approval bypass`. `read-only` 模式下写和执行工具按类别拒绝, 需要写或执行时换审批模式.
 - **修改扩展后行为没变**: 扩展只在构造 Runtime 时加载, 没有热重载. 重启进程再试.
 - **`/commands` 没有扩展命令或 `/cmd` 报 `未知命令`**: 命令没有注册, 或扩展加载失败. 检查扩展文件的 `activate` 与启动 stderr.
@@ -444,6 +450,7 @@ def activate(api: ExtensionAPI) -> None:
 - **`send_message` 没有输出**: 这是预期行为. 外壳不显示这些消息, 嵌入方读 `runtime.extensions.messages`.
 - **快捷槽没有自定义按钮**: 扩展必须加载成功并调用 `api.register_quick_action`; 检查启动 stderr 与 `/api/settings` 返回的 `quick_actions`. 重复 id 会让后加载的扩展整体被拒绝.
 - **快捷动作返回 409**：确认网页和终端的当前会话，重新打开动作列表。
+- **`append_record` 报 `当前宿主不支持会话记录写入`**: 当前 Runtime 或 `ExtensionDraft` 没有绑定会话. 带会话运行应用外壳, 或先用 `SessionHost(cwd=..., session=store)` 构造宿主.
 
 ## 相关文档
 

@@ -548,7 +548,8 @@ class ReplFeaturesTest(unittest.TestCase):
             self.options(with_extensions=False), ["/commands", "/cmd ping", "/quit"], stream
         )
         self.assertEqual(code, 0)
-        self.assertIn("没有可用的扩展命令", out)
+        self.assertIn("changes  查看本次变更说明", out)
+        self.assertNotIn("没有可用的扩展命令", out)
         self.assertIn("未知命令: ping", err)
         self.assertEqual(stream.requests, [])
 

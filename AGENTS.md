@@ -26,7 +26,7 @@
 - `read-only` 只留 `category == "read"`. 点名 `deny` 始终拒绝. `auto-review` 只用真实用户原文授权，拒绝或异常回退人工，无通道则拒绝. 模型和思考档位从下一请求生效，不改变已发出的请求和工具批
 - 工具只执行动作. `agent.rules` 按会话 `PathContext.root` 判断边界. `workspace-write` 下越界读写、敏感或范围不明的命令需确认. 沙箱独立且默认关闭, `--sandbox` 或设置 `sandbox` 打开
 - 用户可改设置以 `src/app/settings.py` 的 `UI_SETTINGS` 为清单. Web 设置页与 TUI `/settings` 按 `surfaces` 同步接入, `tests/test_settings_parity.py` 检查两边都接上
-- 扩展按命令行、profile、`~/.tao/extensions`、`<cwd>/.tao/extensions` 收集, 同一解析路径只留第一次
+- 扩展按内置、命令行、profile、`~/.tao/extensions`、`<cwd>/.tao/extensions` 收集, 同一解析路径只留第一次
 - `tao` 和 `tui` 在启动目录独立运行，按目录隔离会话，不监听端口。`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个前台会话。切换不会中止后台会话，每个运行中的会话独立维护审批和事件。
 - TUI 的 `Editor` 保留各会话的输入与历史，审批和提问单独输入。`Transcript` 按消息列表与布局缓存历史行。扩展命令和快捷动作沿用服务端注册表，TUI 将动作返回的消息放入草稿。
 - `run`、`tui` 与 `serve` 有流工厂时调用 `AgentHost.start`. `print` 构造宿主但不启动. `GET /api/overview` 刷新工作区名、用量和会话概览

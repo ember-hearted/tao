@@ -9,6 +9,7 @@ from .types import (
     Extension,
     ExtensionAPI,
     ExtensionError,
+    ExtensionHost,
     HookHandler,
     HookName,
     QuickAction,
@@ -18,6 +19,7 @@ from .types import (
     QuickActionResult,
     RegisteredCommand,
     RegisteredSection,
+    SessionHost,
 )
 
 __all__ = (
@@ -29,6 +31,7 @@ __all__ = (
     "ExtensionAPI",
     "ExtensionDraft",
     "ExtensionError",
+    "ExtensionHost",
     "ExtensionRegistry",
     "HookHandler",
     "HookName",
@@ -39,5 +42,6 @@ __all__ = (
     "QuickActionResult",
     "RegisteredCommand",
     "RegisteredSection",
+    "SessionHost",
     "load_extensions",
 )

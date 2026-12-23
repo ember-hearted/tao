@@ -15,6 +15,7 @@ from typing import Literal, cast, overload
 # AfterToolCallResult 用哨兵 Unset 区分没给的字段与显式 None. 合成时必须沿用
 # 同一个哨兵, 否则无法按字段合并.
 from agent import Unset
+from agent.entry import SessionEntry
 from agent.loop import (
     AfterToolCallContext,
     AfterToolCallHook,
@@ -38,6 +39,7 @@ from ai.tool import AbortHandle, Tool, ToolResult
 
 from .types import (
     ExtensionError,
+    ExtensionHost,
     HookHandler,
     HookName,
     QuickAction,
@@ -49,7 +51,8 @@ from .types import (
 class ExtensionDraft:
     """一次 activate 期间的暂存区. 加载成功后才合并进注册表."""
 
-    def __init__(self) -> None:
+    def __init__(self, host: ExtensionHost | None = None) -> None:
+        self._host = host
         self._tools: dict[str, Tool] = {}
         self._commands: dict[str, RegisteredCommand] = {}
         self._sections: dict[str, RegisteredSection] = {}
@@ -62,6 +65,20 @@ class ExtensionDraft:
         self._prepare_request: list[PrepareRequestHook] = []
         self._prepare_next_turn: list[PrepareNextTurnHook] = []
         self._finish_turn: list[FinishTurnHook] = []
+
+    @property
+    def cwd(self) -> str:
+        return self._host.cwd if self._host is not None else "."
+
+    def session_entries(self) -> list[SessionEntry]:
+        if self._host is None:
+            return []
+        return self._host.session_entries()
+
+    def append_record(self, kind: str, data: JsonValue) -> None:
+        if self._host is None:
+            raise RuntimeError("当前宿主不支持会话记录写入")
+        self._host.append_record(kind, data)
 
     def register_tool(self, tool: Tool) -> None:
         if tool.name in self._tools:

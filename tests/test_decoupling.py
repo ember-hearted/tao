@@ -17,7 +17,7 @@ from ai.message import JsonValue, ToolCall
 from ai.path import PathContext
 from ai.providers.faux import FauxStep, FauxStream
 from ai.tool import ToolContext, ToolResult
-from app.agents import merge_extension_dirs, project_extensions_dir
+from app.agents import builtin_extensions_dir, merge_extension_dirs, project_extensions_dir
 from app.profiles.default import build_profile
 from workspace.sandbox import LocalSandbox, sandbox_from_flag
 from workspace.tools.read import ReadTool
@@ -210,9 +210,10 @@ def test_dual_extension_dirs_load_global_then_project(
     project_ext.mkdir(parents=True)
     monkeypatch.setattr("app.agents.global_extensions_dir", lambda: home_ext)
 
+    builtin = str(builtin_extensions_dir())
     merged = merge_extension_dirs([], build_profile(), cwd=str(work))
-    assert merged == (str(home_ext), str(project_ext))
+    assert merged == (builtin, str(home_ext), str(project_ext))
     assert project_extensions_dir(str(work)) == project_ext
 
     again = merge_extension_dirs([str(home_ext)], build_profile(), cwd=str(work))
-    assert again == (str(home_ext), str(project_ext))
+    assert again == (builtin, str(home_ext), str(project_ext))

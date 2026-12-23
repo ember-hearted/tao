@@ -372,7 +372,7 @@ class EmptyRootsTest(SkillsDefaultsCase):
         self.project_skills()
         app = self.serve_app(skills=())
         entries = app.commands()
-        self.assertEqual({entry.kind for entry in entries}, {"builtin"})
+        self.assertEqual({entry.kind for entry in entries}, {"builtin", "extension"})
         self.assertEqual([entry for entry in entries if entry.kind == "skill"], [])
 
 
