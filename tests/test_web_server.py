@@ -72,6 +72,7 @@ from app.web import (
     run_web,
 )
 from app.web.folder_dialog import FolderDialogError, FolderPick
+from app.web.server import build_app
 
 SKILL_SOURCE = """---
 name: demo
@@ -3587,6 +3588,48 @@ class SessionsTest(SessionTestCase):
         ]
         self.assertIn("旧问题", users)
         self.assertIn("新问题", users)
+
+    def test_switch_restores_model_and_routes_next_request_per_session(self) -> None:
+        def factory(provider: str, model: str) -> StreamFn:
+            return FauxStream([FauxStep(text=f"{provider}/{model}")])
+
+        options = ServeOptions(
+            provider="default", model="initial", cwd=str(self.root), session_path=str(self.initial)
+        )
+        with mock.patch("app.web.server.live_stream_factory", return_value=factory):
+            server = self.serve(build_app(options))
+
+        def ask() -> str:
+            cursor = server.app.events.latest_id
+            events = EventStream(server, f"/api/events?format=tao/v1&since={cursor}")
+            self.addCleanup(events.close)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": "你好"})[0], 200)
+            events.wait("agent_end")
+            return text_deltas(events.snapshot())
+
+        initial = {"provider": "default", "model": "initial", "thinking": "high"}
+        first = {"provider": "one", "model": "a", "thinking": "low"}
+        second = {"provider": "two", "model": "b", "thinking": "medium"}
+        self.assertEqual(ask(), "default/initial")
+        status, old = self.post_json(server, "/api/sessions/new", {})
+        self.assertEqual(status, 200, old)
+        self.assertEqual(self.post_json(server, "/api/settings", first)[0], 200)
+        self.assertEqual(ask(), "one/a")
+        status, created = self.post_json(server, "/api/sessions/new", {})
+        self.assertEqual(status, 200, created)
+        self.assertEqual(ask(), "one/a")
+        self.assertEqual(self.post_json(server, "/api/settings", second)[0], 200)
+
+        for path, expected in (
+            (old["current"], first),
+            (created["current"], second),
+            (str(self.initial), initial),
+        ):
+            status, opened = self.post_json(server, "/api/sessions/open", {"path": path})
+            self.assertEqual(status, 200, opened)
+            settings = self.post_json(server, "/api/settings", {})[1]
+            self.assertEqual({key: settings[key] for key in expected}, expected)
+            self.assertEqual(ask(), f"{expected['provider']}/{expected['model']}")
 
     def test_open_preserves_provider_model_thinking_and_skills(self) -> None:
         skill_root = self.write_skill()

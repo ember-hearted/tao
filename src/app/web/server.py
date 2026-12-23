@@ -559,6 +559,7 @@ def build_app(
             switched,
             new_stream,
             interaction=target.interaction,
+            session=target.store,
             stream_factory=factory,
             schedule=host.schedule,
             im=host.im,

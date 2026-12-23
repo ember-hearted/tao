@@ -34,6 +34,7 @@ from agent.extensions import QuickActionContext
 from agent.general import GeneralAgent
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
+from agent.projection import RequestHeader
 from agent.runtime import Runtime
 from agent.schedule import ScheduleTarget
 from agent.session import (
@@ -192,7 +193,7 @@ class ServeOptions:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SessionSwitch:
-    """切换会话时交给装配器的输入: 目标文件与当前生效的设置.
+    """切换会话时交给装配器的输入: 目标文件与目标会话的设置.
 
     skills 传当前已加载的目录, 让新 Runtime 原样复用; None 表示仍按默认根发现.
     """
@@ -205,6 +206,28 @@ class SessionSwitch:
     approval: ApprovalMode = "ask"
     sandbox: bool = False
     interaction: WebInteraction = field(default_factory=WebInteraction)
+    store: SessionStore | None = None
+
+
+def _session_model(store: SessionStore, origin: _Session) -> tuple[str, str, str | None]:
+    # 显式选择可能比最后一次请求更新。没改过的设置则从普通请求恢复, 不用收尾模型。
+    route = store.last_model()
+    thinking = store.last_thinking_level()
+    if route is None or thinking is None:
+        for event in reversed(store.events()):
+            if event.type == "request/header" and event.payload.get("phase") != "final_rewrite":
+                header = RequestHeader.from_dict(event.payload)
+                route = route or (header.provider, header.model)
+                thinking = thinking or header.thinking_level
+                break
+    # 早期会话和从回复创建的分支可能没有请求头。
+    if route is None:
+        for entry in reversed(store.branch()):
+            if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage):
+                route = entry.message.provider, entry.message.model
+                break
+    provider, model = route or (origin.provider, origin.model)
+    return provider, model, thinking or origin.runtime.thinking_level
 
 
 # 按 (provider, model, thinking, skills, path) 重建一个 Runtime; 由 run_web 提供.
@@ -1496,29 +1519,37 @@ class WebApp:
         failure: str,
         approval: ApprovalMode | None = None,
         source: _Session | None = None,
+        resume: bool = False,
     ) -> _Session:
         origin = source or self._active
         builder = self._session_builder
         if builder is None:
             raise WebRequestError(400, "没有可用的会话装配器, 不能切换会话")
-        switch = SessionSwitch(
-            path=path,
-            provider=origin.provider,
-            model=origin.model,
-            thinking=origin.runtime.thinking_level,
-            skills=origin.runtime.skills,
-            approval=approval or self._default_approval,
-            sandbox=self._sandbox,
-        )
+        provider, model = origin.provider, origin.model
+        thinking = origin.runtime.thinking_level
+        store = None
         try:
+            if resume:
+                store = SessionStore(path, cwd=self.cwd, backend=self.session_backend)
+                provider, model, thinking = _session_model(store, origin)
+            switch = SessionSwitch(
+                path=path,
+                provider=provider,
+                model=model,
+                thinking=thinking,
+                skills=origin.runtime.skills,
+                approval=approval or self._default_approval,
+                sandbox=self._sandbox,
+                store=store,
+            )
             runtime = builder(switch)
         except Exception as error:
             raise WebRequestError(400, f"{failure}: {error}") from error
         session = _Session(
             runtime,
             path,
-            origin.provider,
-            origin.model,
+            switch.provider,
+            switch.model,
             switch.interaction,
             _SessionEvents(self._buffer_size),
         )
@@ -1569,7 +1600,9 @@ class WebApp:
         if new and cached is not None:
             await self._retire(cached)
             cached = None
-        await self._activate(cached or self._build_session(target, failure="切换会话失败"))
+        await self._activate(
+            cached or self._build_session(target, failure="切换会话失败", resume=not new)
+        )
         if new:
             self.session_backend.touch(Path(target))
         if not keep_empty:
