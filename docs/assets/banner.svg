@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 220" width="800" height="220" role="img" aria-labelledby="banner-title banner-desc">
-  <title id="banner-title">tao</title>
+  <title id="banner-title">τ</title>
   <desc id="banner-desc">本地工作区里的通用 agent</desc>
   <rect width="800" height="220" rx="28" fill="#1A1614"/>
   <rect x="1.5" y="1.5" width="797" height="217" rx="26.5" fill="none" stroke="#3D2C24" stroke-width="3"/>
@@ -9,7 +9,7 @@
     <path fill="#BE4936" d="M5 3h2v8H5Z"/>
     <path fill="#ECA52D" d="M9 7h2v4H7V9h2Z"/>
   </g>
-  <text x="210" y="108" fill="#F6EDE6" font-family="ui-sans-serif, system-ui, sans-serif" font-size="68" font-weight="700">tao</text>
-  <text x="212" y="150" fill="#C9B2A4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="22">本地工作区里的通用 agent</text>
-  <rect x="212" y="166" width="68" height="4" rx="2" fill="#E57944"/>
+  <text x="204" y="126" fill="#F6EDE6" font-family="ui-sans-serif, system-ui, sans-serif" font-size="112" font-weight="700">τ</text>
+  <text x="212" y="158" fill="#C9B2A4" font-family="ui-sans-serif, system-ui, sans-serif" font-size="22">本地工作区里的通用 agent</text>
+  <rect x="212" y="174" width="68" height="4" rx="2" fill="#E57944"/>
 </svg>

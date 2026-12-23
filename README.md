@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/assets/banner.svg" width="800" height="220" alt="tao：本地工作区里的通用 agent">
+  <img src="docs/assets/banner.svg" width="800" height="220" alt="τ：本地工作区里的通用 agent">
 </p>
 
-# tao
+# τ
 
 通用 agent。在本地工作区读文件、改文件、跑命令、搜索内容。
 
