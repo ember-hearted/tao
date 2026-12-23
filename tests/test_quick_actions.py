@@ -176,6 +176,32 @@ def test_quick_switch_prompt_is_session_scoped_and_restored(tmp_path: Path) -> N
     asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
+def test_loop_end_rewrite_keeps_full_answer_without_brief(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        directory = write_extension(
+            tmp_path,
+            QUICK_SOURCE
+            + """
+    api.register_quick_action(QuickAction(
+        id="keep", label="keep", kind="switch", at_loop_end=True, prompt="format-keep"
+    ))
+""",
+        )
+        stream = FauxStream([FauxStep(text="原稿"), FauxStep(text="改写")])
+        agent = agent_with(tmp_path, stream, directory)
+        agent.set_quick_action_active("keep", True)
+        async for _ in agent.run("原问题"):
+            pass
+        prompt = system_text(stream.requests[-1].messages)
+        assert "format-keep" in prompt
+        assert "只输出改写后的完整答复" in prompt
+        assert "人话模式" not in prompt
+        assert "不要复述、扩写或逐段改写上一条答复" not in prompt
+        await agent.close()
+
+    asyncio.run(scenario())
+
+
 def test_multiple_final_switches_share_one_rewrite_in_registration_order(tmp_path: Path) -> None:
     async def scenario() -> None:
         directory = write_extension(
@@ -209,6 +235,7 @@ def test_multiple_final_switches_share_one_rewrite_in_registration_order(tmp_pat
             prompt.index("人话模式") < prompt.index("format-first") < prompt.index("format-second")
         )
         assert "format-off" not in prompt and "回答只给一句话." not in prompt
+        assert "不要复述" in prompt and "只输出改写后的完整答复" not in prompt
         assert [m.role for m in rewrite.messages] == ["system", "user"]
         assert rewrite.messages[1].content == "草稿"
         assert not rewrite.tools

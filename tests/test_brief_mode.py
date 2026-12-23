@@ -46,6 +46,10 @@ def test_brief_rewrites_only_the_last_answer_when_enabled(tmp_path: Path) -> Non
         assert {tool.name for tool in ordinary.tools} == base_tools
         prompt = system_text(rewrite.messages)
         assert "人话模式" in prompt and "先给结论" in prompt
+        assert "不要拷贝" in prompt and "以图文为主" in prompt
+        assert "少用大面积文字" in prompt
+        assert "不要复述" in prompt
+        assert "只输出改写后的完整答复" not in prompt
         assert rewrite.messages[-1].content == "原答复"
         assert not rewrite.tools
         assert "先给结论" not in str(agent.messages)
@@ -147,7 +151,10 @@ def test_brief_applies_to_main_agent_only_and_composes_with_management(
         prompt = system_text(first.messages)
         assert "超管模式" in prompt
         assert all("人话模式" not in system_text(r.messages) for r in parent_stream.requests[:-1])
-        assert "人话模式" in system_text(parent_stream.requests[-1].messages)
+        rewrite_prompt = system_text(parent_stream.requests[-1].messages)
+        assert "人话模式" in rewrite_prompt
+        assert "不要拷贝" in rewrite_prompt and "以图文为主" in rewrite_prompt
+        assert "只输出改写后的完整答复" not in rewrite_prompt
         assert not parent_stream.requests[-1].tools
         assert not agent.error_message
         assert "dispatch_task" in {tool.name for tool in first.tools}
