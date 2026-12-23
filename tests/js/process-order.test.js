@@ -155,16 +155,13 @@ function assertOrder(snapshot, label) {
 }
 
 test("keeps the latest step visible and folds older steps in output order", { timeout: 60000 }, async () => {
-  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
   try {
     page = await launchPage({
       url: listen(server),
-      edgePath: browser,
       readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
-      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
     await evaluate(page.cdp, sendStream());
     assertOrder(await evaluate(page.cdp, READ_TURN), "streaming");

@@ -63,16 +63,13 @@ test("message head live slot is a single-line middle status", () => {
 });
 
 test("collapsed running turns show live activity in the message head", { timeout: 60000 }, async () => {
-  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
   try {
     page = await launchPage({
       url: listen(server),
-      edgePath: browser,
       readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
-      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
 
     const thinking = await evaluate(page.cdp, `(() => {

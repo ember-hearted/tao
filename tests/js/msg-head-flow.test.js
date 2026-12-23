@@ -66,16 +66,13 @@ test("message head drops the spotlight and keeps a running flow shimmer", () => 
 });
 
 test("thinking head sits in the message head and shimmers only while running", { timeout: 60000 }, async () => {
-  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
   try {
     page = await launchPage({
       url: listen(server),
-      edgePath: browser,
       readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
-      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
 
     const live = await evaluate(page.cdp, `(() => {
@@ -269,16 +266,13 @@ test("thinking head sits in the message head and shimmers only while running", {
 });
 
 test("clicking the message head toggles thinking once", { timeout: 60000 }, async () => {
-  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
   try {
     page = await launchPage({
       url: listen(server),
-      edgePath: browser,
       readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
-      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
 
     const result = await evaluate(page.cdp, `(() => {
