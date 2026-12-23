@@ -52,7 +52,6 @@ function listen(server) {
 test("message head live slot is a single-line middle status", () => {
   const css = fs.readFileSync(path.join(ROOT, "style.css"), "utf8");
   const app = fs.readFileSync(path.join(ROOT, "app.js"), "utf8");
-  assert.match(css, /\.msg__live\s*\{[^}]*flex:\s*1 1 auto/);
   assert.match(css, /\.msg__live\s*\{[^}]*min-width:\s*0/);
   assert.match(css, /\.msg__live\s*\{[^}]*overflow:\s*hidden/);
   assert.match(css, /\.msg__live\s*\{[^}]*text-overflow:\s*ellipsis/);
@@ -261,12 +260,28 @@ test("collapsed running turns show live activity in the message head", { timeout
     assert.equal(tool.active, "true");
     assert.equal(tool.previewHidden, true);
 
-    const expanded = await evaluate(page.cdp, `(() => {
+    const layout = await evaluate(page.cdp, `(() => {
       const send = (name, data) =>
         source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
       send("tool_end", { id: "read-1", name: "read", status: "ok", text: "FILE", duration_ms: 12 });
       send("message_start", { role: "assistant" });
       send("message_update", { thinking: "再核对设置" });
+      const head = chatEl.querySelector(".msg__head");
+      const height = head.offsetHeight;
+      send("message_update", { thinking: "继续检查分页示例的显示状态".repeat(20) });
+      const slot = head.querySelector(".msg__live");
+      const button = head.querySelector(".thinking__head");
+      return {
+        height, longHeight: head.offsetHeight,
+        truncated: slot.clientWidth > 0 && slot.scrollWidth > slot.clientWidth,
+        statsVisible: button.checkVisibility() && button.getBoundingClientRect().right <= head.getBoundingClientRect().right,
+      };
+    })()`);
+    assert.equal(layout.longHeight, layout.height, "long thinking must not wrap the message head");
+    assert.equal(layout.truncated, true);
+    assert.equal(layout.statsVisible, true);
+
+    const expanded = await evaluate(page.cdp, `(() => {
       const turn = chatEl.querySelector(".turn");
       turn.querySelector(".thinking__head").click();
       const slot = turn.querySelector(".msg__live");
