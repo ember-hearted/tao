@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from ..message import JsonValue
+from ..message import JsonValue, RunIssue
 
 # 目前只实现了一种协议. 加协议时同时扩这个集合与 registry 的工厂表.
 Protocol = Literal["openai"]
@@ -67,6 +67,22 @@ _COMPAT_STRING_KEYS = {
 }
 
 
+def _failure(status: int | None) -> RunIssue:
+    if status is None:
+        code, message = "CONFIG", "模型配置有误"
+    elif status in (401, 403):
+        code, message = "AUTH", "模型服务鉴权失败"
+    elif status == 408:
+        code, message = "TIMEOUT", "模型请求超时"
+    elif status == 429:
+        code, message = "RATE_LIMIT", "模型服务限流"
+    elif 500 <= status <= 599:
+        code, message = "SERVER", "模型服务暂时不可用"
+    else:
+        code, message = "REQUEST", "模型服务拒绝了请求"
+    return RunIssue(phase="failed", code=code, message=message, status=status)
+
+
 class ProviderError(Exception):
     """供应商层的一切失败. 配置缺失, 连不上, 响应不合形状都归一到这里."""
 
@@ -77,8 +93,10 @@ class ProviderError(Exception):
         status: int | None = None,
         body: str = "",
         retry_after: float | None = None,
+        issue: RunIssue | None = None,
     ) -> None:
         super().__init__(message)
+        self.issue: RunIssue = issue if issue is not None else _failure(status)
         self.status = status
         self.body = body
         self.retry_after = retry_after

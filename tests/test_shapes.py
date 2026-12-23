@@ -47,6 +47,7 @@ from ai.event import (
     MessageEnd,
     MessageStart,
     MessageUpdate,
+    RunIssue,
     ToolArgsProgress,
     ToolExecutionEnd,
     ToolExecutionStart,
@@ -152,6 +153,7 @@ def sample_events(messages: list[Message]) -> list[AgentEvent]:
         AgentStart(),
         TurnStart(turn=1),
         MessageStart(message=assistant),
+        RunIssue(phase="retrying", code="TIMEOUT", message="读取超时", attempt=1, max_retries=2),
         MessageUpdate(message=assistant, delta="我读", thinking_delta="先想"),
         ToolArgsProgress(index=0, name="read", bytes=12),
         MessageEnd(message=assistant),
@@ -287,6 +289,8 @@ def describe_event(event: AgentEvent) -> str:
             return f"消息开始 {event.message.role}"
         case MessageUpdate():
             return f"增量 {event.delta or event.thinking_delta}"
+        case RunIssue():
+            return event.description
         case ToolArgsProgress():
             return f"生成 {event.name} 参数 {event.bytes} 字节"
         case MessageEnd():
@@ -343,6 +347,7 @@ EVENT_HANDLERS: dict[str, Callable[[AgentEvent], str]] = {
     "agent_start": describe_event,
     "turn_start": describe_event,
     "message_start": describe_event,
+    "run_issue": describe_event,
     "message_update": describe_event,
     "tool_args_progress": describe_event,
     "message_end": describe_event,
@@ -646,6 +651,7 @@ class ShapeTest(unittest.TestCase):
                 "thinking_level",
                 "session_id",
                 "api_key",
+                "cancelled",
             },
             "StreamRequest 字段集合变了",
         )

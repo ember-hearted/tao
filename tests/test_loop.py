@@ -61,6 +61,7 @@ from ai.event import (
     MessageEnd,
     MessageStart,
     MessageUpdate,
+    RunIssue,
     ToolArgsProgress,
     ToolExecutionEnd,
     ToolExecutionStart,
@@ -655,6 +656,13 @@ class LoopTest(unittest.TestCase):
         class ProgressStream(FauxStream):
             def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
                 if not self.requests:
+                    yield RunIssue(
+                        phase="retrying",
+                        code="TIMEOUT",
+                        message="读取超时",
+                        attempt=1,
+                        max_retries=2,
+                    )
                     yield ToolArgsProgress(index=0, name="echo", bytes=14)
                 yield from super().__call__(request)
 

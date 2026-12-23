@@ -51,10 +51,11 @@ from ai.message import (
     ToolResultMessage,
     UserMessage,
 )
+from ai.providers import run_failure
 from ai.providers.config import ProviderError, find_model, find_provider, load_providers
 from ai.relay import RelayEncoder, tool_metrics
 from ai.sse import DEFAULT_BUFFER_SIZE, EventBuffer, EventRelay, WireEvent
-from ai.stream import StreamFn
+from ai.stream import RunIssue, StreamFn
 
 from ..repl import (
     _STAMP_FORMAT,
@@ -366,6 +367,14 @@ def _history_message(message: Message) -> dict[str, JsonValue] | None:
                 "tool_calls": _tool_calls(message),
                 **({"stopped": True} if message.stop_reason == "aborted" else {}),
                 **({"failed": True} if message.stop_reason == "error" else {}),
+                **({"issue": message.issue.to_dict()} if message.issue else {}),
+                **(
+                    {"error": message.error_message[:300]}
+                    if message.stop_reason == "error"
+                    and message.error_message
+                    and not message.issue
+                    else {}
+                ),
                 "timestamp": message.timestamp,
             }
         case ToolResultMessage():
@@ -456,6 +465,7 @@ class _SessionEvents(EventBuffer):
         self.phase = ""
         self.phase_start = self.last_data = 0.0
         self.generating: dict[int, JsonValue] = {}
+        self.issue: dict[str, JsonValue] | None = None
 
     def model_activity(self) -> dict[str, JsonValue]:
         now = time.monotonic()
@@ -469,7 +479,9 @@ class _SessionEvents(EventBuffer):
     def publish(self, event: WireEvent) -> WireEvent:
         data = event.data
         phase = self.phase
-        if event.type == "message_start" and data.get("role") == "assistant":
+        if event.type == "run_issue":
+            self.issue = data if data.get("phase") == "retrying" else None
+        elif event.type == "message_start" and data.get("role") == "assistant":
             phase = "waiting"
         elif event.type == "message_update" and (data.get("delta") or data.get("thinking")):
             phase = "answer" if data.get("delta") else "thinking"
@@ -484,6 +496,8 @@ class _SessionEvents(EventBuffer):
             phase = ""
             self.last_data = 0.0
             self.generating.clear()
+        if phase != "waiting":
+            self.issue = None
         if phase != self.phase:
             self.phase = phase
             self.phase_start = time.monotonic()
@@ -807,7 +821,8 @@ class WebApp:
             "revision": revision,
             "messages": messages,
             "tasks": tasks,
-            "error": run.error if run else "",
+            "error": run.error if run and not run.cancelled else "",
+            "issue": self._active.events.issue,
             "draft": draft.get("text", ""),
             "draft_thinking": draft.get("thinking", ""),
             "pending": self._active.pending(),
@@ -942,7 +957,7 @@ class WebApp:
             if event.id != cursor + 1:
                 raise WebRequestError(409, "事件缓冲已过期, 请重新加载会话")
             cursor = event.id
-            if event.type in ("message_update", "tool_start", "tool_end"):
+            if event.type in ("message_update", "tool_start", "tool_end", "run_issue"):
                 data = event.data
                 if event.type == "tool_end":
                     data = {**data, "is_error": data.get("status") == "error"}
@@ -1040,6 +1055,7 @@ class WebApp:
         return {
             "stats": session_stats(self.runtime.branch_messages(), self.runtime.context_window),
             "pending_interaction": self._active.pending(),
+            "issue": self._active.events.issue,
             "workspace": {
                 "name": workspace.name or str(workspace),
                 "path": str(workspace),
@@ -1439,6 +1455,7 @@ class WebApp:
         session = self._active if target == self._session_file() else self._background.get(target)
         if session and session.turn:
             history["running"] = True
+            history["issue"] = session.events.issue
             if session.events.phase:
                 history["model_activity"] = session.events.model_activity()
             if draft := session.events.draft():
@@ -1721,13 +1738,19 @@ class WebApp:
         assert run is not None
         runtime = session.runtime
         events = session.events
+        failure: RunIssue | None = None
         try:
             async for event in runtime.run(prompt):
+                if isinstance(event, RunIssue) and event.phase == "failed":
+                    failure = event
                 if not isinstance(runtime, GeneralAgent):
                     events.publish(self._encoder.encode(event, runtime.session_id))
                 await asyncio.sleep(0)
         except Exception as error:
-            run.error = str(error)
+            run.error = str(error) or "运行失败"
+            if failure is None and not runtime.aborted:
+                failure = run_failure(error)
+                events.publish(self._encoder.encode(failure, runtime.session_id))
         finally:
             session.interaction.stop()
             for queue in (runtime.pending.steering, runtime.pending.follow_up):
@@ -1747,7 +1770,10 @@ class WebApp:
             run.cancelled = runtime.aborted
             run.error = run.error or runtime.error_message or ""
             if run.error:
-                events.publish(WireEvent(type="run_error", data={"message": run.error}))
+                data: dict[str, JsonValue] = {"message": run.error, "cancelled": run.cancelled}
+                if failure is not None:
+                    data["issue"] = failure.to_dict()
+                events.publish(WireEvent(type="run_error", data=data))
             run.end = events.latest_id
             self._completed.append((session.client_id, run, events))
             if not self._closed and session.pending_approval:

@@ -20,8 +20,9 @@ from unittest import mock
 from agent.permissions import ApprovalMode
 from agent.session import SessionStore, session_id_from_path
 from ai.message import AssistantMessage, TextContent, ToolCall, UserMessage
+from ai.providers.config import ProviderError
 from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamChunk, StreamRequest
+from ai.stream import StreamChunk, StreamFn, StreamRequest
 from app.main import DEFAULT_MODEL, DEFAULT_PROVIDER, build_parser, main
 from app.print_mode import PrintOptions
 from app.repl import ReplOptions, _new_session_path, repl_banner, repl_prompt, run_repl
@@ -104,7 +105,7 @@ class ReplTest(unittest.TestCase):
         self,
         options: ReplOptions,
         lines: list[str],
-        stream: FauxStream | InterruptingStream | None = None,
+        stream: StreamFn | None = None,
         env: Mapping[str, str] | None = None,
     ) -> tuple[int, str, str, list[str]]:
         input_fn, prompts = scripted_input(lines)
@@ -361,12 +362,23 @@ class ReplTest(unittest.TestCase):
             picked = Path(_new_session_path(directory, "20261210-143000", avoid=avoid))
         self.assertEqual(picked.name, "20261210-143000-" + "b" * 32 + ".jsonl")
 
+    def test_provider_failure_replaces_raw_error_once(self) -> None:
+        error = ProviderError("raw provider response", status=401)
+
+        def stream(request: StreamRequest) -> Iterator[StreamChunk]:
+            raise error
+
+        code, out, err, _ = self.execute(self.options(), ["第一问", "/quit"], stream)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "\n")
+        self.assertEqual(err, f"{error.issue.description}\n")
+
     def test_runtime_error_is_reported_without_exiting(self) -> None:
         stream = FauxStream([])
         code, out, err, prompts = self.execute(self.options(), ["第一问", "/quit"], stream)
         self.assertEqual(code, 0)
         self.assertEqual(out, "\n")
-        self.assertIn("剧本用完了", err)
+        self.assertEqual(err.count("剧本用完了"), 1)
         self.assertEqual(prompts, [repl_prompt()] * 2)
 
     def test_ctrl_c_at_prompt_continues_then_second_exits(self) -> None:
@@ -398,6 +410,8 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(prompts, [repl_prompt()] * 3)
         self.assertIn("Ctrl+C", err)
         self.assertTrue(err.endswith("已中止\n"))
+        self.assertNotIn("运行失败", err)
+        self.assertNotIn("重试", err)
 
     def test_second_ctrl_c_during_run_exits(self) -> None:
         calls = 0

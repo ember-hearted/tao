@@ -130,6 +130,79 @@ test("process clock counts actual model activity, survives tool failure and rese
   }
 });
 
+test("process bar restores retries, clears on progress and keeps one failure after agent_end", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source && !activityBusy" });
+    await page.cdp.send("Emulation.setDeviceMetricsOverride", { width: 360, height: 740, deviceScaleFactor: 1, mobile: true });
+    const result = await evaluate(page.cdp, `(async () => {
+      const send = (type, data = {}) => source.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }));
+      const phase = () => chatEl.querySelector('.turn:last-child .msg__phase');
+      const retry = {phase:'retrying', code:'rate_limit', message:'请求过多', description:'请求过多，2 秒后重试（1/3）',
+        attempt:1, max_retries:3, delay_ms:2000, status:429};
+      const failed = {...retry, phase:'failed', description:'请求过多，请稍后再试 <b>提示</b>' + 'x'.repeat(300)};
+      const overview = issue => new Response(JSON.stringify({issue}));
+      window.fetch = async () => new Response(JSON.stringify({running:true, messages:[], draft:{text:'已收到'},
+        issue:{...retry, description:'历史重试'}}));
+      await loadHistory('', historySeq);
+      const resumed = phase().textContent;
+      window.fetch = async () => overview(retry);
+      await refreshActivity();
+      const restored = phase().textContent;
+      window.fetch = async () => overview(null);
+      await refreshActivity();
+      const cleared = phase().textContent;
+      send('run_issue', retry);
+      send('message_update', {delta:''});
+      const waiting = phase().textContent;
+      let release;
+      window.fetch = () => new Promise(resolve => { release = resolve; });
+      const pending = refreshActivity();
+      send('message_update', {delta:'部分回答'});
+      release(overview(retry));
+      await pending;
+      const recovered = phase().textContent;
+      window.fetch = async () => overview(null);
+      toastsEl.replaceChildren();
+      send('run_issue', failed);
+      send('message_end', {role:'assistant', message:{stop_reason:'error'}});
+      send('turn_end', {stop_reason:'error'});
+      send('agent_end');
+      send('run_error', {issue:failed, message:'兼容错误'});
+      const final = phase();
+      const head = final.parentElement;
+      const fits = final.checkVisibility() && final.scrollWidth <= final.clientWidth &&
+        head.scrollHeight <= head.clientHeight && head.scrollWidth <= head.clientWidth;
+      const live = [chatEl.querySelectorAll('.turn').length, final.textContent === '请求失败 · ' + failed.description,
+        fits, final.children.length, toastsEl.childElementCount, chatEl.querySelector('.text').textContent.trim()];
+      send('agent_start'); send('run_issue', retry);
+      send('turn_end', {stop_reason:'aborted'}); send('agent_end');
+      send('run_error', {cancelled:true, message:'旧错误'});
+      const stopped = [phase().textContent, toastsEl.childElementCount];
+      resetChat();
+      renderHistory([{role:'assistant',issue:failed,error:'旧提示'}, {role:'user',text:'再试'},
+        {role:'assistant',failed:true,error:'旧提示'}, {role:'user',text:'停止'},
+        {role:'assistant',stopped:true,error:'不能显示'}]);
+      const history = [...chatEl.querySelectorAll('.msg__phase')].map(el => el.textContent);
+      return {resumed, restored, cleared, waiting, recovered, live, stopped, history};
+    })()`);
+    assert.equal(result.resumed, "正在重试 · 历史重试");
+    assert.equal(result.restored, "正在重试 · 请求过多，2 秒后重试（1/3）");
+    assert.match(result.cleared, /^接收回答/);
+    assert.equal(result.waiting, result.restored);
+    assert.match(result.recovered, /^接收回答/);
+    assert.deepEqual(result.live, [1, true, true, 0, 0, "已收到部分回答"]);
+    assert.deepEqual(result.stopped, ["已停止", 0]);
+    assert.deepEqual(result.history, ["请求失败 · 请求过多，请稍后再试 <b>提示</b>" + "x".repeat(300), "请求失败 · 旧提示", "已停止"]);
+  } finally {
+    if (page) await page.dispose();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("collapsed running turns show live activity in the message head", { timeout: 60000 }, async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();

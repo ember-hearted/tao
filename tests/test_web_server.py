@@ -32,7 +32,7 @@ from agent.runtime import Runtime
 from agent.schedule import ScheduleService
 from agent.session import JsonlBackend, SessionStore, session_id_from_path
 from agent.team import TeamBoard
-from ai.event import AgentEvent, AgentStart
+from ai.event import AgentEvent, AgentStart, RunIssue
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -2010,6 +2010,8 @@ class SteerAbortTest(ServerTest):
         self.assertEqual(len(stream.requests), 1)
         error = events.wait("run_error")
         self.assertIn("已中止", cast(str, event_data(error)["message"]))
+        self.assertTrue(event_data(error)["cancelled"])
+        self.assertNotIn("run_issue", [e["event"] for e in events.snapshot()])
         self.assertEqual(self.post_json(server, "/api/abort")[0], 409)
 
 
@@ -3538,6 +3540,44 @@ class SessionsTest(SessionTestCase):
             sorted(path.name for path in self.sessions_dir.glob("*.jsonl")),
             sorted([self.initial.name, Path(created).name]),
         )
+
+    def test_retry_snapshot_then_single_failure_live_and_in_history(self) -> None:
+        release = threading.Event()
+
+        class FailingStream(FauxStream):
+            def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+                yield RunIssue(
+                    phase="retrying",
+                    code="TIMEOUT",
+                    message="读取超时",
+                    attempt=1,
+                    max_retries=3,
+                    delay_ms=500,
+                )
+                release.wait(5)
+                raise ProviderError("模型服务拒绝请求", status=401)
+
+        server = self.start_with_sessions(stream=FailingStream([]))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        try:
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": "问"})[0], 200)
+            retry = event_data(events.wait("run_issue"))
+            self.assertEqual(retry["phase"], "retrying")
+            self.assertEqual(self.get_json(server, "/api/history")[1]["issue"], retry)
+            self.assertEqual(self.get_json(server, "/api/overview")[1]["issue"], retry)
+            self.assertEqual(server.app.client_request({"method": "snapshot"})["issue"], retry)
+        finally:
+            release.set()
+        failure = event_data(events.wait("run_error"))["issue"]
+        assert isinstance(failure, dict)
+        self.assertEqual((failure["code"], failure["phase"]), ("AUTH", "failed"))
+        notices = [event_data(e) for e in events.snapshot() if e["event"] == "run_issue"]
+        self.assertEqual(notices, [retry, failure])
+        self.assertIsNone(self.get_json(server, "/api/overview")[1]["issue"])
+        rows = self.get_json(server, "/api/history")[1]["messages"]
+        assert isinstance(rows, list) and isinstance(rows[-1], dict)
+        self.assertEqual(rows[-1]["issue"], failure)
 
     def test_history_restores_live_argument_counts_only_while_generating(self) -> None:
         runtime = self.runtime(FauxStream([]))

@@ -1872,7 +1872,22 @@ const phaseLabels = {
   approval: "等待审批", question: "等待回答", tool: "执行工具", job: "等待后台任务", finishing: "处理中",
 };
 
+function setRunIssue(turn, issue) {
+  turn.issue = issue;
+  if (issue?.phase === "failed") turn.failed = true;
+  if (!issue) {
+    delete turn.phaseText.dataset.issue;
+    showPhase(turn);
+    return;
+  }
+  turn.phaseText.dataset.issue = issue.phase;
+  const label = issue.phase === "retrying" ? "正在重试" : "请求失败";
+  const text = label + " · " + issue.description;
+  if (turn.phaseText.textContent !== text) turn.phaseText.textContent = text;
+}
+
 function showPhase(turn) {
+  if (turn.issue) return;
   const phase = turn.phase;
   if (!phase) return;
   const now = Date.now();
@@ -1895,7 +1910,8 @@ function startPhase(turn, kind, last = null, since = null) {
   const start = since ?? (turn.phase?.kind === kind ? turn.phase.start : Date.now());
   turn.phase = { kind, start, last };
   if (!turn.phaseTimer) turn.phaseTimer = window.setInterval(() => showPhase(turn), 1000);
-  showPhase(turn);
+  if (turn.issue?.phase === "retrying") setRunIssue(turn, null);
+  else showPhase(turn);
 }
 
 function toolPhase(turn) {
@@ -2063,7 +2079,8 @@ function finishProcess(turn) {
   turn.phaseTimer = 0;
   turn.phase = null;
   turn.generating.clear();
-  turn.phaseText.textContent = stopped ? "已停止" : turn.failed ? "请求失败" : "已完成";
+  if (stopped || turn.issue?.phase === "retrying") setRunIssue(turn, null);
+  if (!turn.issue) turn.phaseText.textContent = stopped ? "已停止" : turn.failed ? "请求失败" : "已完成";
   const mark = stateMark(state);
   turn.mark.replaceWith(mark);
   turn.mark = mark;
@@ -2180,6 +2197,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     thinkingTime: time,
     liveStatus,
     phaseText,
+    issue: null,
     generating: new Map(),
     liveClear: 0,
     body,
@@ -2632,7 +2650,7 @@ function finishTurn(failed = false) {
   current.duration = Date.now() - current.startedAt;
   for (const entry of current.entries) {
     if (entry.box.dataset.status === "running") {
-      settleTool(entry, { status: failed ? "error" : "stopped" });
+      settleTool(entry, { status: current.failed && !current.stopped ? "error" : "stopped" });
     }
   }
   toolLines.clear();
@@ -2699,12 +2717,14 @@ function renderHistory(messages, thread = chatEl, running = false) {
       const text = typeof row.text === "string" ? row.text : "";
       const thinking = typeof row.thinking === "string" ? row.thinking : "";
       const calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
-      if (!turn && (text || thinking || calls.length > 0 || row.stopped || row.failed)) beginTurn();
+      const reason = row.issue?.phase === "failed" ? row.issue.description : row.error;
+      if (!turn && (text || thinking || calls.length > 0 || row.stopped || row.failed || reason)) beginTurn();
       if (!turn) return;
       markTime(turn, row);
       if (thinking || text || calls.length) archiveStep(turn);
       if (row.stopped) turn.stopped = true;
       if (row.failed) turn.failed = true;
+      if (reason && !row.stopped) setRunIssue(turn, { phase: "failed", description: reason });
       if (thinking) appendThinking(turn, thinking);
       if (text) {
         const made = newTextBlock(turn);
@@ -2799,6 +2819,7 @@ async function loadHistory(path, seq) {
       startPhase(current, activity.kind, last, now - activity.elapsed_ms);
       refreshLiveStatus(current);
     }
+    if (data.running && current && data.issue?.phase === "retrying") setRunIssue(current, data.issue);
     if (data.running || data.draft) setBusy(true);
     const cutoff = data.last_event_id;
     return typeof cutoff === "number" && cutoff >= 0 ? cutoff : 0;
@@ -5759,8 +5780,16 @@ async function refreshActivity() {
   try {
     const seq = historySeq;
     const version = queueVersion;
+    // 请求期间若 SSE 已更新阶段或提示，不用旧快照覆盖它。
+    const phase = current?.phase;
+    const issue = current?.issue;
     const raw = await getJson("/api/overview");
     if (seq !== historySeq) return scheduleActivityRefresh(0);
+    if (current && current.phase === phase && current.issue === issue && !current.failed && !current.stopped) {
+      if (raw.issue?.phase === "retrying" || (raw.issue === null && issue)) {
+        setRunIssue(current, raw.issue);
+      }
+    }
     renderStats(raw.stats);
     if (version === queueVersion) renderQueue(raw.queued_messages || []);
     const workspaceName = raw.workspace?.name || "工作区";
@@ -5928,6 +5957,10 @@ function bindEvents() {
     startPhase(turn, "waiting", null, Date.now());
     refreshLiveStatus(turn);
   });
+  onEvent("run_issue", issue => {
+    setRunIssue(ensureTurn(), issue);
+    scrollToEnd();
+  });
   onEvent("message_update", appendDelta);
   onEvent("tool_args_progress", ({index, name, bytes}) => {
     if (!current) return;
@@ -5982,8 +6015,10 @@ function bindEvents() {
     loadSessions();
   });
   onEvent("run_error", (data) => {
+    if (data.cancelled) return;
+    if (data.issue && current) setRunIssue(current, data.issue);
     finishTurn(true);
-    showToast(data.message || "运行失败", true);
+    if (!data.issue) showToast(data.message || "运行失败", true);
     setBusy(false);
     loadSessions();
   });

@@ -54,7 +54,7 @@ from .agents import (
 )
 from .credentials import credentials_env
 from .host import AgentHost
-from .print_mode import _ThinkingLine, _write_event
+from .print_mode import _TurnStderr, _write_event
 from .settings import APPROVAL_USAGE, APPROVAL_WARNING, approval_mode, sandbox_choice, save_defaults
 
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
@@ -601,22 +601,21 @@ async def _run_turn(
     runtime: Runtime,
     text: str,
     out: TextIO,
-    err: TextIO,
+    stderr: _TurnStderr,
     started: asyncio.Future[None],
 ) -> bool:
     """跑一轮并分流事件. 返回是否正常跑完; 流里按 Ctrl+C 时先中止再返回 False."""
-    thinking = _ThinkingLine(err)
     try:
         async for event in runtime.run(text):
             if not started.done() and _shows_text(event):
                 started.set_result(None)
-            _write_event(event, out, err, thinking)
+            _write_event(event, out, stderr)
     except KeyboardInterrupt:
         await runtime.abort()
         return False
     finally:
         # 流被中断时可能没有 MessageEnd, 思考行仍要收尾.
-        thinking.close()
+        stderr.close()
     return True
 
 
@@ -955,8 +954,9 @@ async def run_repl(
             started: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             if isinstance(settings.stream, ThreadedStream) and sys.stdin.isatty():
                 started.set_result(None)
+            stderr = _TurnStderr(err)
             run_task: asyncio.Task[bool] = asyncio.create_task(
-                _run_turn(runtime, text, out, err, started)
+                _run_turn(runtime, text, out, stderr, started)
             )
             outcome = await _supervise(
                 run_task,
@@ -970,9 +970,8 @@ async def run_repl(
                 err=err,
             )
             interrupted = outcome.interrupted
-            if not outcome.reported and runtime.error_message is not None:
-                err.write(f"{runtime.error_message}\n")
-                err.flush()
+            if not outcome.reported:
+                stderr.finish(runtime.error_message, aborted=runtime.aborted)
             pending = await _apply_pending_runtime(runtime, settings)
             if not isinstance(pending, GeneralAgent):
                 raise RuntimeError("REPL 需要 GeneralAgent")

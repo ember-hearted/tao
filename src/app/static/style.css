@@ -1463,6 +1463,7 @@ svg {
   overflow-wrap: anywhere;
 }
 
+.msg__head:has(.msg__phase[data-issue]),
 .msg--agent[data-streaming="true"] .msg__head {
   flex-wrap: wrap;
   row-gap: 4px;
@@ -1471,6 +1472,17 @@ svg {
 .msg--agent[data-streaming="true"] .msg__phase {
   color: var(--ink);
   max-width: calc(100% - 40px);
+}
+
+.msg__phase[data-issue] {
+  min-width: 0;
+  max-width: calc(100% - 40px);
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.msg--agent .msg__phase[data-issue="failed"] {
+  color: var(--error);
 }
 
 .msg__live {

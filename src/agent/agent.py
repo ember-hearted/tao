@@ -25,7 +25,7 @@ from ai.event import (
     TurnEnd,
 )
 from ai.message import AssistantMessage, Message, SystemMessage, TextContent, Usage, UserMessage
-from ai.providers import ProviderError
+from ai.providers import ProviderError, run_failure
 from ai.sandbox import SandboxAdapter
 from ai.stream import StreamFn
 from ai.tool import Tool
@@ -272,7 +272,8 @@ class Agent:
         self._idle_event = asyncio.Event()
         # 上一轮用过的中止标记到下一轮才清; 空闲时新按的中止仍能拦住这一次 run.
         if self._abort_handled:
-            self._abort.reset()
+            # 上轮的网络线程可能仍在退出, 不能让它看到下一轮已复位的信号。
+            self._abort = ManualAbort()
             self._abort_handled = False
         config = self._build_config()
         if self._permissions.mode == "auto-review":
@@ -305,7 +306,10 @@ class Agent:
             self._error_message = failure.error_message
             self.messages.append(failure)
             produced.append(failure)
-            yield MessageStart(message=failure)
+            if self._streaming_message is None:
+                yield MessageStart(message=failure)
+            if failure.issue is not None:
+                yield failure.issue
             yield MessageEnd(message=failure)
             yield TurnEnd(message=failure, tool_results=[])
             yield AgentEnd(messages=produced)
@@ -403,14 +407,19 @@ class Agent:
 
     def _failure_message(self, error: Exception) -> AssistantMessage:
         """造一条定稿的失败助手消息. 已有历史保持原样, 不做回滚."""
+        partial = self._streaming_message
+        issue = None if self._abort.aborted else run_failure(error)
         return AssistantMessage(
-            content=[TextContent(text="")],
+            content=partial.content
+            if isinstance(partial, AssistantMessage) and partial.content
+            else [TextContent(text="")],
             provider=self._active_route[0],
             model=self._active_route[1],
             usage=Usage(),
             stop_reason="aborted" if self._abort.aborted else "error",
             timestamp=self._now_ms(),
-            error_message=str(error),
+            error_message=(str(error) or issue.message) if issue else "已中止",
+            issue=issue,
         )
 
 
