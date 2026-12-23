@@ -173,6 +173,7 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
   try {
     page = await launchPage({
       url: listen(server),
+      extraArgs: ["--window-size=1280,800"],
       readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
     });
 
@@ -288,14 +289,16 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
     })()`);
     assert.deepEqual(preview, {draftOpened:true, kept:true, removed:true, sentOpened:true});
 
-    const badge = await evaluate(page.cdp, `(() => {
+    const { point, ...badge } = await evaluate(page.cdp, `(() => {
       const row = { path: 'test.jsonl', title: '长标题'.repeat(30), bytes: 200, running: true };
       const url = 'https://github.com/example/test-repo/pull/42';
       const item = sessionRow({ ...row, pr_url: url });
-      sessionList.append(item);
+      sessionList.replaceChildren(item);
       const link = item.querySelector('a');
+      const rect = link.getBoundingClientRect();
       return {
-        text: link?.textContent,
+        point: { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 },
+        text: link.innerText.trim(), icon: link.querySelector('svg')?.checkVisibility(),
         href: link?.href,
         label: link?.getAttribute('aria-label'),
         separate: link?.closest('button') === null,
@@ -306,10 +309,39 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
       };
     })()`);
     assert.deepEqual(badge, {
-      text: 'PR #42', href: 'https://github.com/example/test-repo/pull/42',
+      text: '', icon: true, href: 'https://github.com/example/test-repo/pull/42',
       label: '打开已提交的 PR #42', separate: true, titleKept: true, running: '运行中',
       plain: true, invalid: true,
     });
+    await page.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
+    assert.equal(await evaluate(page.cdp, 'tipEl.checkVisibility() && tipEl.textContent'), 'PR #42');
+
+    const menus = await evaluate(page.cdp, `(() => {
+      const row = { path: 'test.jsonl', title: '测试', bytes: 200 };
+      const snapshots = [];
+      for (const item of [sessionRow(row), sessionRow({ ...row, empty: true })]) {
+        sessionList.replaceChildren(item);
+        const more = item.querySelector('button[aria-label="更多操作"]');
+        more.focus();
+        const visible = el => el.checkVisibility({ visibilityProperty: true });
+        const actions = () => [...item.querySelectorAll('button:not(.conv__open)')]
+          .filter(button => button !== more && visible(button) && !button.disabled)
+          .map(button => button.ariaLabel).sort();
+        const closed = actions();
+        const trigger = visible(more.querySelector('svg')) && !more.disabled;
+        more.click();
+        const open = actions();
+        more.click();
+        snapshots.push({ trigger, closed, open, afterClose: actions() });
+      }
+      return snapshots;
+    })()`);
+    const common = ['复制会话 ID', '重命名会话'];
+    assert.deepEqual(menus, [
+      { trigger: true, closed: [], open: [...common, '归档会话'].sort(), afterClose: [] },
+      { trigger: true, closed: [], open: common, afterClose: [] },
+    ]);
+
     const files = await evaluate(page.cdp, `(async () => {
       resetChat();
       fileSession = 'local';

@@ -592,20 +592,11 @@ svg {
 .conv__pr {
   flex: none;
   align-self: center;
-  margin-right: 4px;
-  padding: 0 6px;
-  border-radius: 6px;
-  background: var(--accent-soft);
+  margin-right: 2px;
   color: var(--accent-text);
-  font: 600 11px/24px var(--font-mono);
-  text-underline-offset: 2px;
 }
 
-.conv__pr:hover,
-.conv__pr:focus-visible {
-  color: var(--ink);
-}
-
+.conv.is-renaming .conv__acts,
 .conv.is-renaming .conv__pr {
   display: none;
 }
@@ -622,6 +613,7 @@ svg {
 }
 
 .conv.is-archived .conv__acts,
+.conv__acts:has(:popover-open),
 .conv:hover .conv__acts,
 .conv:focus-within .conv__acts {
   opacity: 1;
@@ -635,19 +627,22 @@ svg {
   }
 }
 
-.conv__act {
+.conv__act,
+.conv__pr {
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
+  width: 26px;
+  height: 26px;
   border-radius: 6px;
-  background: none;
-  color: var(--muted);
-  cursor: pointer;
 }
 
+.conv__act {
+  color: var(--muted);
+}
+
+.conv__pr:hover,
+.conv__pr:focus-visible,
+.conv__acts:has(:popover-open) > .conv__act,
 .conv__act:hover {
   background: var(--surface-2);
   color: var(--ink);
@@ -662,9 +657,41 @@ svg {
   color: var(--accent-text);
 }
 
-.conv__act .icon {
-  width: 13px;
-  height: 13px;
+.conv__act .icon,
+.conv__pr .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.conv__menu {
+  position: fixed;
+  inset: auto;
+  position-area: bottom span-left;
+  justify-self: end;
+  position-try-fallbacks: flip-block;
+  margin: 4px 0;
+  padding: 4px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-menu);
+  font-size: 13px;
+}
+
+.conv__menu .conv__act {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  height: auto;
+  padding: 5px 12px 5px 8px;
+  color: var(--ink);
+  outline-offset: -2px;
+}
+
+.conv__menu .icon {
+  color: var(--muted);
 }
 
 .conv__rename {

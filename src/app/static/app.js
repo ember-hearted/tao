@@ -1061,11 +1061,13 @@ function actionButton(name, label, handler) {
   button.type = "button";
   button.className = "conv__act";
   button.dataset.act = name;
-  button.dataset.tip = label;
   button.setAttribute("aria-label", label);
   button.append(icon(name));
-  button.addEventListener("click", (event) => {
-    event.stopPropagation();
+  if (!handler) return button;
+  if (viewingArchive) button.dataset.tip = label;
+  else button.append(label);
+  button.addEventListener("click", () => {
+    button.closest(".conv__menu")?.hidePopover();
     handler();
   });
   return button;
@@ -1143,15 +1145,18 @@ function sessionRow(row) {
     acts.append(copy, restore);
   } else {
     open.addEventListener("click", () => switchSession(row.path));
-    const actions = [
-      copy,
-      actionButton("edit", "重命名会话", () => startRename(item, row)),
-    ];
+    const more = actionButton("more", "更多操作");
+    const menu = document.createElement("div");
+    menu.className = "conv__menu";
+    menu.popover = "auto";
+    more.popoverTargetElement = menu;
+    copy.autofocus = true;
+    menu.append(copy, actionButton("edit", "重命名会话", () => startRename(item, row)));
     // 空会话是临时草稿: 不能归档, 切换会话时后端会自动关闭它.
     if (row.empty !== true && Number(row.bytes) > 0) {
-      actions.push(actionButton("archive", "归档会话", () => setArchived(row, true)));
+      menu.append(actionButton("archive", "归档会话", () => setArchived(row, true)));
     }
-    acts.append(...actions);
+    acts.append(more, menu);
   }
 
   item.append(open);
@@ -1162,9 +1167,9 @@ function sessionRow(row) {
     link.href = pr[0];
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    link.textContent = `PR #${pr[1]}`;
-    link.dataset.tip = `打开已提交的 ${link.textContent}`;
-    link.setAttribute("aria-label", link.dataset.tip);
+    link.append(icon("pull-request"));
+    link.dataset.tip = `PR #${pr[1]}`;
+    link.setAttribute("aria-label", `打开已提交的 ${link.dataset.tip}`);
     item.append(link);
   }
   item.append(acts);
@@ -6235,6 +6240,9 @@ composerEl.addEventListener("drop", (event) => {
 sessionNew.addEventListener("click", createSession);
 byId("sessions-heading").addEventListener("click", () => selectSessionList(false));
 byId("sessions-archived").addEventListener("click", () => selectSessionList(true));
+sessionList.parentElement.addEventListener("scroll", () => {
+  sessionList.querySelector(".conv__menu:popover-open")?.hidePopover();
+});
 sessionSearch.addEventListener("input", renderSessions);
 sessionSearch.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
@@ -6385,6 +6393,7 @@ lightboxEl.addEventListener("close", () => {
 
 document.addEventListener("keydown", (event) => {
   if (childDialog.open || byId("review-dialog").open) return;
+  if (event.key === "Escape" && sessionList.querySelector(".conv__menu:popover-open")) return;
   if (event.key === "Escape" && !modelMenu.hidden) {
     event.preventDefault();
     closeModelMenu({ restoreFocus: true });
