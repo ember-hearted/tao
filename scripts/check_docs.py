@@ -200,6 +200,9 @@ def _status_number_errors(root: Path) -> list[str]:
 
 def _git_toplevel(root: Path) -> Path | None:
     """root 恰好是 git 工作树根时返回该根, 否则返回 None。"""
+    # 钩子继承的 GIT_DIR 会让 git -C 把普通目录也当成工作树根。
+    if not (root / ".git").exists():
+        return None
     try:
         result = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "--show-toplevel"],

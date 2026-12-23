@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from scripts.check_docs import check_repo
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -37,7 +38,14 @@ def test_checker_reports_injected_drift(tmp_path: Path) -> None:
     assert any("providers.md#没有这一节" in error for error in errors)
 
 
-def test_checker_rejects_markdown_outside_whitelist(tmp_path: Path) -> None:
+@pytest.mark.parametrize("in_hook", [False, True], ids=["standalone", "pre-push"])
+def test_checker_rejects_markdown_outside_whitelist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_hook: bool
+) -> None:
+    if in_hook:
+        monkeypatch.setenv("GIT_DIR", str(REPO_ROOT / ".git"))
+    else:
+        monkeypatch.delenv("GIT_DIR", raising=False)
     docs = tmp_path / "docs"
     _write(docs / "README.md", "# docs\n")
     _write(tmp_path / "README.md", "# tao\n")
