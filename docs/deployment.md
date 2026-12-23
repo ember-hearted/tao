@@ -39,13 +39,19 @@ profile = AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_
 
 ## 审批模式
 
-`print`、`run`、`serve` 按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。可选 `ask`、`read-only`、`allow`、`bypass`。显式传入启动参数时，Web 不能更改审批策略。服务器部署可用 `--approval read-only` 固定只读。
+按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。支持 `read-only`、`workspace-write`、`full-access`、`auto-review`，旧值仍按原语义处理。显式指定 `--approval` 会锁定审批模式。服务器部署可用 `--approval read-only` 固定只读。
 
-Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、SSE 格式和执行沙箱到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。设置为 `allow` 会允许未单独限制的工具写文件和执行普通命令，点名受保护配置或密钥的 bash 仍要确认。写路径默认限制在会话工作区内，由规则层判定。`bypass` 完全放开，不能替代沙箱。可选沙箱默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
+TUI 用 `/approval`，行式终端用 `/settings approval workspace-write`。行式终端会同时保存默认值。运行中可以提交变更，审批和沙箱等本轮结束再重建，Web 和 TUI 还会等待后台作业和子代理结束。待答的审批必须单独回应。模型与思考档位的生效时机见[运行时切换](providers.md#运行时切换)。
+
+Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、SSE 格式和执行沙箱到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。`workspace-write` 允许工作区内常规开发，越界或风险不明时确认。`full-access` 跳过审批。实验性的 `auto-review` 可能误放行，且会额外调用模型。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
+
+输入框右下角的「添加附件」支持多选，也可粘贴或拖入文件。PNG、JPEG、GIF 和 WebP 作为图片块发送，每次最多 4 张，每张最多 5 MB。其他非空文件保存在服务端 `~/.tao/attachments`，消息中附上路径，每次最多 8 个，每个最多 10 MB。编码后整个请求不能超过 32 MB。
+
+技能引用和 `/plan` 可以带附件。文字、文件路径和图片在同一条用户消息中发送，`/plan` 也可仅附参考图。`/help`、`/commands`、`/settings`、`/cmd`、`/compact`、`/quit` 不接收附件，页面会保留草稿。
 
 ## 存储和中继
 
-不需要配置即可使用内存中继和 `~/.tao/sessions/*.jsonl`。旧目录可以用 `--sessions-dir .tao/sessions` 指定，不会搬迁或删除旧记录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL。不同工作区需要隔离时请分别指定 sessions-dir，否则会共享历史和续跑列表。
+不需要配置即可使用内存中继和 `~/.tao/sessions/*.jsonl`。旧目录可以用 `--sessions-dir .tao/sessions` 指定，不会搬迁或删除旧记录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL。独立 TUI 按启动目录隔离历史，默认保存在 `~/.tao/sessions/workspaces/<目录标识>/`。`tao run` 和 `tao serve` 的主工作区默认共享历史，需要隔离时分别指定 `--sessions-dir`。
 
 以下是 `~/.tao/settings.json` 的服务器示例。命令行参数优先。运行 `uv run --extra server python -m app.main serve` 可加载可选依赖。环境变量请在服务进程中配置。
 

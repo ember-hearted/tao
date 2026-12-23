@@ -5,10 +5,15 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from app.client import Client, ClientError, Row, Snapshot, Turn
+from app.main import main
 from app.tui import _Screen, run_tui
+from app.tui_cells import cells
 
 IDLE = Snapshot(
     session_id="existing",
@@ -67,7 +72,7 @@ class Terminal(StringIO):
         return True
 
 
-def run(service: Service, *chunks: str) -> str:
+def run(service: Service | list[str], *chunks: str) -> str:
     terminal = Terminal()
     read = iter(chunks)
 
@@ -80,11 +85,33 @@ def run(service: Service, *chunks: str) -> str:
         patch("app.tui.sys.stdout", terminal),
         patch("app.tui._keyboard", keyboard),
     ):
-        assert run_tui(service) == 0
+        code = main(service) if isinstance(service, list) else run_tui(service)
+        assert code == 0
     output = terminal.getvalue()
     assert output.startswith("\x1b[?1049h")
     assert output.endswith("\x1b[?1049l")
     return output
+
+
+def test_standalone_tui_uses_launch_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = tmp_path / "project one"
+    second = tmp_path / "project two"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.chdir(first)
+    output = run([], "/new\r", "/sessions\r", "\x04")
+    assert str(first.resolve()) in output
+    session_id = re.findall(r"[0-9a-f]{32}", output)[-1]
+    monkeypatch.chdir(second)
+    output = run(["tui"], "/sessions\r", "/load missing\r", "\x04")
+    assert str(second.resolve()) in output
+    assert "找不到此工作区的会话" in output
+    assert session_id not in output
+    monkeypatch.chdir(first)
+    assert session_id in run(["tui", "--continue"], "/session\r", "\x04")
 
 
 def test_edit_chinese_paste_and_detach_leaves_turn_running() -> None:
@@ -172,19 +199,20 @@ def test_viewport_scroll_tasks_and_terminal_escape_filter() -> None:
         ],
     )
     screen = _Screen(snapshot)
-    frame = screen.frame(50, 3)
+    frame = screen.frame(50, 10)
     assert "开始" not in frame and "任务 1/2" in frame and "read · 完成" in frame
-    screen.key(Service(), "page-up", 3)
-    frame = screen.frame(50, 3)
+    screen.key(Service(), "page-up", 10)
+    frame = screen.frame(50, 10)
     assert (
         "开始" in frame
         and "\x1b]52" not in frame
         and "\x07" not in frame
         and "\x1b[2J" not in frame
     )
-    screen.key(Service(), "\x1b", 3)
-    screen.key(Service(), "你", 3)
-    assert re.search(r"\x1b\[7;5H$", screen.frame(50, 3))
+    screen.key(Service(), "\x1b", 10)
+    screen.key(Service(), "你", 10)
+    rows, cursor = screen.layout(50, 10)
+    assert cursor == f"\x1b[{rows.index(' 你') + 1};4H"
 
 
 def test_noninteractive_rejected_before_network() -> None:
@@ -255,7 +283,7 @@ def test_completions_quick_action_and_multiline_submission() -> None:
 
 
 def test_selectors_filter_keep_draft_and_submit_only_on_enter() -> None:
-    service = Interactive(replace(IDLE, thinking="medium"))
+    service = Interactive(replace(IDLE, thinking="medium", running=True, can_steer=True))
     screen = _Screen(service.current)
     for key in ("paste:草稿", "\x0c", "b", "\r", "backtab", "\x0c", "z", "\r"):
         screen.key(service, key, 8)
@@ -270,6 +298,20 @@ def test_selectors_filter_keep_draft_and_submit_only_on_enter() -> None:
     for key in ("\r", "up", "\r"):
         screen.key(service, key, 8)
     assert service.requests[-1] == ("existing", "/settings thinking low")
+
+
+def test_approval_picker_keeps_current_legacy_value_and_submits_standard_mode() -> None:
+    service = Interactive(replace(IDLE, approval="ask", running=True, can_steer=True))
+    screen = _Screen(service.current)
+    screen._submit(service, "/approval")
+    frame = screen.frame(90, 12)
+    for mode in ("read-only", "workspace-write", "full-access", "auto-review", "> ask"):
+        assert mode in frame
+    assert "实验" in frame and "误放行" in frame
+    assert "bypass" not in frame
+    for key in ("up", "\r"):
+        screen.key(service, key, 12)
+    assert service.requests == [("existing", "/settings approval auto-review")]
 
 
 def test_resume_fork_and_invalidation_on_external_session_switch() -> None:
@@ -339,6 +381,45 @@ def test_approval_isolated_from_drafts_history_and_paste() -> None:
     assert "手动输入" in screen.notice
     screen.update(IDLE)
     assert screen.editor.text == "草稿"
+
+
+def test_editor_between_rules_and_completion_above_footer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    screen = _Screen(replace(IDLE, approval="ask", thinking="high", provider="local"))
+    rows, cursor = screen.layout(80, 24)
+    assert "tao" in rows[1] and "/help" in "".join(rows)
+    assert IDLE.session_id not in "".join(rows)
+    assert rows[-5:-2] == ["─" * 80, " ", "─" * 80]
+    assert cursor == "\x1b[21;2H"
+    assert "/project" in rows[-2] and "ask" in rows[-2]
+    assert rows[-1].endswith("(local) demo • high")
+    screen.key(Service(), "\x0f", 24)
+    assert "Ctrl+T 思考内容" in screen.frame(80, 24)
+    screen.key(Service(), "\x0f", 24)
+    screen.editor.set_text("你好\n世界")
+    rows, cursor = screen.layout(80, 24)
+    assert rows[-5:-3] == [" 你好", " 世界"] and cursor == "\x1b[21;6H"
+    screen.editor.set_text("/")
+    rows, cursor = screen.layout(80, 24)
+    index = rows.index(" /")
+    assert rows[index + 1] == "─" * 80
+    assert rows[index + 2].startswith("> /help")
+    assert cursor == f"\x1b[{index + 1};3H"
+    screen.key(Service(), "\x1b", 24)
+    rows, cursor = screen.layout(80, 24)
+    assert rows[-4] == " /" and cursor == "\x1b[21;3H"
+
+
+@pytest.mark.parametrize(("width", "height"), [(8, 4), (18, 7), (38, 12), (100, 24)])
+def test_layout_keeps_cursor_and_rows_inside_terminal(width: int, height: int) -> None:
+    screen = _Screen(replace(IDLE, cwd="/目录/" * 20, model="模型" * 20, approval="read-only"))
+    for draft in ("", "多行\n" * 20 + "中文", "/", "长" * 66):
+        screen.editor.set_text(draft)
+        rows, cursor = screen.layout(width, height)
+        assert len(rows) == height
+        assert all(cells(re.sub(r"\x1b\[[0-9;]*m", "", row)) <= width for row in rows)
+        y, x = map(int, re.findall(r"\d+", cursor))
+        assert 1 <= y <= height and 1 <= x <= width
 
 
 def test_incremental_redraw_toggles_and_narrow_footer() -> None:

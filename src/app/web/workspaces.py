@@ -14,7 +14,7 @@ from .folder_dialog import FolderDialogError, pick_folder
 from .handlers import WebApp, WebRequestError
 
 
-def _key(path: Path) -> str:
+def workspace_key(path: Path) -> str:
     return hashlib.sha256(os.fsencode(os.path.normcase(path))).hexdigest()[:24]
 
 
@@ -46,7 +46,7 @@ class Workspaces:
                     if (
                         path.is_absolute()
                         and path != paths["main"]
-                        and _key(path) == marker.parent.name
+                        and workspace_key(path) == marker.parent.name
                     ):
                         paths.setdefault(marker.parent.name, path)
                 except (OSError, ValueError):
@@ -73,7 +73,7 @@ class Workspaces:
             path = path.resolve(strict=True)
         except (OSError, ValueError, RuntimeError) as error:
             raise WebRequestError(400, "需要服务器上已存在的目录绝对路径") from error
-        key = "main" if path == Path(self.main.cwd).resolve() else _key(path)
+        key = "main" if path == Path(self.main.cwd).resolve() else workspace_key(path)
         with self._creation:
             if self._closed or self.build is None:
                 raise WebRequestError(409, "此服务未启用多工作区")

@@ -8,7 +8,6 @@ import os
 import re
 import signal
 import subprocess
-import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -26,9 +25,6 @@ _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_NO_WINDOW = 0x08000000
 _STARTF_USESHOWWINDOW = 0x00000001
 _SW_HIDE = 0
-_STD_HANDLES = (-10, -11, -12)
-
-_console_lock = threading.Lock()
 
 
 def tool_environment() -> dict[str, str]:
@@ -81,40 +77,6 @@ def console_window() -> int:
     kernel32.GetConsoleWindow.restype = ctypes.c_void_p
     handle = kernel32.GetConsoleWindow()
     return int(handle or 0)
-
-
-def ensure_inheritable_console() -> bool:
-    """保证宿主有可继承的控制台窗口, 供 Bash 及其原生后代附着.
-
-    已有窗口时原样保留, 不隐藏用户正在用的终端. 没有窗口时分配一块并立刻隐藏,
-    同时恢复标准输入输出句柄, 避免 AllocConsole 改掉服务进程的 stdio.
-    """
-    if os.name != "nt":
-        return False
-    with _console_lock:
-        if console_window():
-            return True
-        _allocate_hidden_console()
-        return bool(console_window())
-
-
-def _allocate_hidden_console() -> None:
-    ctypes = import_module("ctypes")
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    kernel32.GetStdHandle.restype = ctypes.c_void_p
-    saved = [kernel32.GetStdHandle(handle) for handle in _STD_HANDLES]
-    allocated = bool(kernel32.AllocConsole())
-    if not allocated:
-        # 已附着无窗口控制台时 AllocConsole 会失败, 先脱离再分配带窗口的隐藏控制台.
-        kernel32.FreeConsole()
-        allocated = bool(kernel32.AllocConsole())
-    if allocated:
-        handle = console_window()
-        if handle:
-            user32.ShowWindow(handle, _SW_HIDE)
-    for handle_id, handle in zip(_STD_HANDLES, saved, strict=True):
-        kernel32.SetStdHandle(handle_id, handle)
 
 
 @overload
@@ -207,7 +169,6 @@ async def _windows_tree(
             startup.hStdOutput = startup.hStdError = crt.get_osfhandle(log.fileno())
             os.set_inheritable(null.fileno(), True)
             os.set_inheritable(log.fileno(), True)
-            ensure_inheritable_console()
             flags, hide_window = shell_creationflags(console_window=bool(console_window()))
             if hide_window:
                 startup.dwFlags |= getattr(constants, "STARTF_USESHOWWINDOW", _STARTF_USESHOWWINDOW)

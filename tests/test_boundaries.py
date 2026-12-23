@@ -8,7 +8,7 @@
 - 反向导入 app 从其它包不允许
 - 跨包只准用公开名: 不能从别的包导入下划线开头的模块或符号
 
-agent 包内部再分一层: loop.py、agent.py、permissions.py 只做循环与权限,
+agent 包内部再分一层: 循环、权限、规则、自动审查模块只做循环与权限,
 只允许相对导入彼此, 不导入会话、投影或 GeneralAgent. 扫描对象是 src 下
 四个包的全部 .py 文件, 不维护模块清单.
 """
@@ -33,9 +33,9 @@ ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
     "workspace": frozenset({"ai"}),
     "app": frozenset({"ai", "agent", "workspace"}),
 }
-# 循环三件只允许相对导入彼此, 不能碰到同包的会话与装配模块.
-_LOOP_MODULES = ("agent.py", "loop.py", "permissions.py", "rules.py")
-_LOOP_RELATIVE = frozenset({".loop", ".permissions", ".rules"})
+# 审查与规则同属循环层, 递归依赖会话与装配模块也不允许.
+_LOOP_MODULES = ("agent.py", "loop.py", "permissions.py", "rules.py", "review.py")
+_LOOP_RELATIVE = frozenset({".loop", ".permissions", ".rules", ".review"})
 PRODUCT_FACADE_IMPORTS: dict[Path, frozenset[str]] = {}
 
 
