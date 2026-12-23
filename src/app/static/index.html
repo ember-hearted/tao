@@ -677,6 +677,21 @@
               </div>
               <p class="field__note">默认关闭。开启后用 bwrap 隔离命令执行，并限制工作区外写入。</p>
             </div>
+            <div class="field field--toggle">
+              <div class="field__toggle">
+                <label for="auto-title">自动更新会话标题</label>
+                <label class="switch">
+                  <input id="auto-title" data-setting="auto_title" type="checkbox" spellcheck="false" />
+                  <span class="switch__track" aria-hidden="true"></span>
+                </label>
+              </div>
+              <p class="field__note">默认关闭。开启后，会话每完成若干轮对话，用当前模型把标题更新成当前话题的短标题。</p>
+            </div>
+            <div class="field">
+              <label for="auto-title-rounds">自动更新标题轮数</label>
+              <input id="auto-title-rounds" data-setting="auto_title_rounds" type="number" min="1" max="99" step="1" spellcheck="false" />
+              <p class="field__note">每完成这么多轮对话更新一次会话标题，可设 1 到 99。</p>
+            </div>
           </section>
 
           <section

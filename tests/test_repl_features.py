@@ -561,7 +561,8 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(
             out,
-            "provider: faux\nmodel: faux-1\nthinking: medium\napproval: ask\nsandbox: 关\n",
+            "provider: faux\nmodel: faux-1\nthinking: medium\napproval: ask\nsandbox: 关\n"
+            "auto_title: 关\nauto_title_rounds: 3\n",
         )
         self.assertEqual(err, "")
 

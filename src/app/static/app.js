@@ -4227,6 +4227,12 @@ async function openSettings(tab = "general") {
     const sandboxToggle = byId("sandbox");
     sandboxToggle.checked = data.pending_sandbox ?? data.sandbox ?? data.default_sandbox;
     sandboxToggle.dataset.initial = sandboxToggle.checked ? "1" : "0";
+    const autoTitleToggle = settingsPanel.querySelector('[data-setting="auto_title"]');
+    const autoTitleRounds = settingsPanel.querySelector('[data-setting="auto_title_rounds"]');
+    autoTitleToggle.checked = data.auto_title === true;
+    autoTitleToggle.dataset.initial = autoTitleToggle.checked ? "1" : "0";
+    autoTitleRounds.value = String(data.auto_title_rounds ?? 3);
+    autoTitleRounds.dataset.initial = autoTitleRounds.value;
     byId("approval-note").textContent = data.approval_locked
       ? "审批模式已由启动配置锁定。"
       : "用于新建、打开会话和下次 CLI 启动。完全放开会跳过审批。自动审查是实验功能，可能误放行危险操作，不能替代沙箱。";
@@ -4432,6 +4438,23 @@ async function saveSettings() {
   if (thinkingEl.value) payload.thinking = thinkingEl.value;
   const sandbox = byId("sandbox");
   if (sandbox.checked !== (sandbox.dataset.initial === "1")) payload.sandbox = sandbox.checked;
+  const autoTitle = settingsPanel.querySelector('[data-setting="auto_title"]');
+  const autoTitleRounds = settingsPanel.querySelector('[data-setting="auto_title_rounds"]');
+  const rounds = Number(autoTitleRounds.value);
+  if (!Number.isInteger(rounds) || rounds < 1 || rounds > 99) {
+    settingsSave.disabled = false;
+    settingsSave.textContent = "保存";
+    settingsError.textContent = "自动更新标题轮数应为 1 到 99 的整数";
+    selectSettingsTab("general");
+    autoTitleRounds.focus();
+    return;
+  }
+  if (autoTitle.checked !== (autoTitle.dataset.initial === "1")) {
+    payload.auto_title = autoTitle.checked;
+  }
+  if (autoTitleRounds.value !== autoTitleRounds.dataset.initial) {
+    payload.auto_title_rounds = rounds;
+  }
   try {
     if (modelsPayload !== null) {
       await postJson("/api/models", modelsPayload);

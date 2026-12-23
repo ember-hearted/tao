@@ -76,7 +76,16 @@ from ..repl import (
     _run_extension_command,
     _session_is_empty,
 )
-from ..settings import approval_mode, sandbox_choice, sandbox_flag, save_defaults
+from ..settings import (
+    approval_mode,
+    auto_title_choice,
+    auto_title_config,
+    auto_title_flag,
+    parse_auto_title_rounds,
+    sandbox_choice,
+    sandbox_flag,
+    save_defaults,
+)
 from ..worktrees import branch_status, create_worktree, rollback_worktree
 from .attachments import Attachment, manifest, restore, store
 from .file_reader import PreviewError, read_preview
@@ -99,7 +108,7 @@ HELP_TEXT = (
     "  /plan <目标>         只规划或调整任务树, 本轮不执行\n"
     "  /compact            立即压缩历史上下文\n"
     "  /help               显示这段帮助\n"
-    "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox\n"
+    "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox/auto_title\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /<技能名> [要求]    可在消息中途插入技能, 保留完整原文\n"
@@ -682,6 +691,11 @@ class WebApp:
         self._approval_locked = approval_locked or session_builder is None
         self._sandbox = sandbox
         self._default_sandbox = sandbox
+        enabled, rounds = auto_title_config()
+        self._auto_title = enabled
+        self._default_auto_title = enabled
+        self._auto_title_rounds = rounds
+        runtime.set_auto_title_rounds(rounds if enabled else None)
         self._services = services
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -1707,9 +1721,11 @@ class WebApp:
             approval += f" (待生效: {self._active.pending_approval})"
         if self._active.pending_sandbox is not None:
             sandbox += f" (待生效: {'开' if self._active.pending_sandbox else '关'})"
+        auto_title = "开" if self._auto_title else "关"
         return (
             f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}\n"
-            f"approval: {approval}\nsandbox: {sandbox}"
+            f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
+            f"auto_title_rounds: {self._auto_title_rounds}"
         )
 
     def _builtin_output(self, text: str) -> str:
@@ -1828,11 +1844,20 @@ class WebApp:
                         except ValueError as error:
                             raise WebRequestError(400, str(error)) from error
                         await self._update_settings({"sandbox": enabled})
+                    case [_, "auto_title", choice]:
+                        try:
+                            enabled = auto_title_choice(choice)
+                        except ValueError as error:
+                            raise WebRequestError(400, str(error)) from error
+                        await self._update_settings({"auto_title": enabled})
+                    case [_, "auto_title_rounds", value]:
+                        await self._update_settings({"auto_title_rounds": value})
                     case _:
                         raise WebRequestError(
                             400,
                             "用法: /settings thinking <档位>、/settings model <供应商>/<模型>、"
-                            "/settings approval <模式> 或 /settings sandbox <on|off>",
+                            "/settings approval <模式>、/settings sandbox <on|off>、"
+                            "/settings auto_title <on|off> 或 /settings auto_title_rounds <1-99>",
                         )
             return {"ok": True, "output": self._settings_output()}
         if message in ("/help", "/commands", "/quit"):
@@ -2031,7 +2056,7 @@ class WebApp:
                 await self._finish_approval(session)
             if not self._closed and session.pending_sandbox is not None:
                 await self._finish_sandbox(session)
-            if session is not self._active:
+            if session is not self._active or runtime.auto_title_rounds is not None:
                 self._publish(WireEvent(type="sessions_updated", data={}))
 
     def _publish(self, event: WireEvent) -> None:
@@ -2231,6 +2256,9 @@ class WebApp:
             "sandbox": self._sandbox,
             "pending_sandbox": self._active.pending_sandbox,
             "default_sandbox": self._default_sandbox,
+            "auto_title": self._auto_title,
+            "default_auto_title": self._default_auto_title,
+            "auto_title_rounds": self._auto_title_rounds,
             "tool_labels": dict(self.runtime.tool_labels),
             "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
             "management_available": isinstance(self.runtime, GeneralAgent)
@@ -2401,6 +2429,20 @@ class WebApp:
             if len(payload) == 1:
                 await self._set_sandbox(enabled)
                 return self.settings()
+        if "auto_title" in payload:
+            try:
+                auto_title = auto_title_flag(payload["auto_title"])
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+        else:
+            auto_title = self._auto_title
+        if "auto_title_rounds" in payload:
+            try:
+                auto_title_rounds = parse_auto_title_rounds(payload["auto_title_rounds"])
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+        else:
+            auto_title_rounds = self._auto_title_rounds
         if "approval" in payload or "default_approval" in payload:
             if self._approval_locked:
                 raise WebRequestError(403, "审批模式已由启动配置锁定")
@@ -2472,18 +2514,23 @@ class WebApp:
             target = (provider, model)
         change_format = wire != self.default_format.name
         change_approval = default != self._default_approval
+        change_auto = (auto_title, auto_title_rounds) != (self._auto_title, self._auto_title_rounds)
         stream = self._model_stream(*target) if target is not None else None
-        if change_format or change_approval:
+        if change_format or change_approval or change_auto:
             try:
                 save_defaults(
                     wire=wire if change_format else None,
                     approval=default if change_approval else None,
+                    auto_title=auto_title if change_auto else None,
+                    auto_title_rounds=auto_title_rounds if change_auto else None,
                 )
             except (OSError, ValueError) as error:
                 raise WebRequestError(400, str(error)) from error
             self._default_approval = default
             if change_format:
                 self.default_format = create_format(wire)
+            if change_auto:
+                self._set_auto_title(auto_title, auto_title_rounds)
         if "sandbox" in payload:
             await self._set_sandbox(sandbox_flag(payload["sandbox"]))
         if target is not None and stream is not None:
@@ -2492,9 +2539,18 @@ class WebApp:
             self._active.provider, self._active.model = target
         if level is not None:
             self.runtime.set_thinking_level(level)
-        if stream is not None or level is not None:
+        if stream is not None or level is not None or change_auto:
             self._publish(WireEvent(type="settings_changed", data={}))
         return self.settings()
+
+    def _set_auto_title(self, enabled: bool, rounds: int) -> None:
+        """把新的自动标题配置同步给当前与后台会话. 下一轮结束时按新值决定."""
+        self._auto_title = enabled
+        self._default_auto_title = enabled
+        self._auto_title_rounds = rounds
+        effective = rounds if enabled else None
+        for session in (self._active, *self._background.values()):
+            session.runtime.set_auto_title_rounds(effective)
 
     def run_quick_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         """执行一个扩展注册的快捷动作, 返回前端效果与更新后的设置."""

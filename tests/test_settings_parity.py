@@ -145,6 +145,26 @@ class SettingsParityTest(unittest.TestCase):
             self.assertIn(marker, html, f"设置页缺少 {marker}")
             self.assertIn(spec.key, script, f"app.js 未读写设置 {spec.key}")
 
+    def test_auto_title_settings_update_runtime_and_file(self) -> None:
+        server = self.start_server()
+        status, data = self.api(
+            server, "POST", "/api/settings", {"auto_title": True, "auto_title_rounds": 4}
+        )
+        self.assertEqual(status, 200)
+        self.assertIs(data["auto_title"], True)
+        self.assertEqual(data["auto_title_rounds"], 4)
+        self.assertEqual(server.app.runtime.auto_title_rounds, 4)
+        self.assertEqual(load_settings()["auto_title"], True)
+        self.assertEqual(load_settings()["auto_title_rounds"], 4)
+        status, data = self.api(server, "POST", "/api/settings", {"auto_title": False})
+        self.assertEqual(status, 200)
+        self.assertIs(data["auto_title"], False)
+        self.assertIsNone(server.app.runtime.auto_title_rounds)
+        bad_rounds = self.api(server, "POST", "/api/settings", {"auto_title_rounds": 0})
+        self.assertEqual(bad_rounds[0], 400)
+        bad_flag = self.api(server, "POST", "/api/settings", {"auto_title": "yes"})
+        self.assertEqual(bad_flag[0], 400)
+
     def test_sandbox_updates_web_state_and_settings_file(self) -> None:
         server = self.start_server()
         self.assertIs(self.api(server, "POST", "/api/settings", {})[1]["sandbox"], False)
@@ -173,6 +193,8 @@ class SettingsParityTest(unittest.TestCase):
         commands = {
             "approval": "/settings approval allow",
             "sandbox": "/settings sandbox on",
+            "auto_title": "/settings auto_title on",
+            "auto_title_rounds": "/settings auto_title_rounds 2",
             "thinking": "/settings thinking high",
             "provider": f"/settings model {current['provider']}/{current['model']}",
             "model": f"/settings model {current['provider']}/{current['model']}",
@@ -191,6 +213,8 @@ class SettingsParityTest(unittest.TestCase):
         settings = self.api(server, "POST", "/api/settings", {})[1]
         self.assertEqual(settings["approval"], "allow")
         self.assertIs(settings["sandbox"], True)
+        self.assertIs(settings["auto_title"], True)
+        self.assertEqual(settings["auto_title_rounds"], 2)
         self.assertEqual(settings["thinking"], "high")
         self.assertEqual(settings["provider"], current["provider"])
         self.assertEqual(settings["model"], current["model"])
@@ -227,3 +251,38 @@ class SettingsParityTest(unittest.TestCase):
         self.assertIn("sandbox: 关\n", text)
         self.assertIn("sandbox: 开\n", text)
         self.assertIs(load_settings()["sandbox"], True)
+
+    def test_repl_settings_auto_title(self) -> None:
+        out = io.StringIO()
+        err = io.StringIO()
+        lines = iter(
+            ["/settings auto_title on", "/settings auto_title_rounds 5", "/settings", "/quit"]
+        )
+
+        def read(_prompt: str) -> str:
+            try:
+                return next(lines)
+            except StopIteration as error:
+                raise EOFError from error
+
+        options = ReplOptions(
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            approval="allow",
+        )
+        code = asyncio.run(
+            run_repl(
+                options,
+                stream=FauxStream([FauxStep(text="ok")]),
+                input_fn=read,
+                out=out,
+                err=err,
+            )
+        )
+        self.assertEqual(code, 0, err.getvalue())
+        text = out.getvalue()
+        self.assertIn("auto_title: 开\n", text)
+        self.assertIn("auto_title_rounds: 5\n", text)
+        self.assertEqual(load_settings()["auto_title"], True)
+        self.assertEqual(load_settings()["auto_title_rounds"], 5)

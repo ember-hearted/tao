@@ -55,7 +55,17 @@ from .agents import (
 from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _TurnStderr, _write_event
-from .settings import APPROVAL_USAGE, APPROVAL_WARNING, approval_mode, sandbox_choice, save_defaults
+from .settings import (
+    APPROVAL_USAGE,
+    APPROVAL_WARNING,
+    DEFAULT_AUTO_TITLE_ROUNDS,
+    approval_mode,
+    auto_title_choice,
+    auto_title_config,
+    parse_auto_title_rounds,
+    sandbox_choice,
+    save_defaults,
+)
 
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
 # 会话文件名: 时间戳, 可选完整会话 id (新文件必有), 旧文件同秒重名还有 -1, -2 后缀.
@@ -115,6 +125,10 @@ _HELP = (
     "                      danger-full-access 并入 bypass\n"
     "  /settings sandbox <on|off>\n"
     "                      开关执行沙箱, 默认关闭\n"
+    "  /settings auto_title <on|off>\n"
+    "                      开关自动更新会话标题, 默认关闭\n"
+    "  /settings auto_title_rounds <1-99>\n"
+    "                      每多少轮对话更新一次标题\n"
     "  /commands           列出扩展命令\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /quit               退出; /exit 与 exit 同效\n"
@@ -166,6 +180,8 @@ class _Settings:
     gate: Interaction | None = None
     pending_sandbox: bool | None = None
     pending_approval: ApprovalMode | None = None
+    auto_title: bool = False
+    auto_title_rounds: int = DEFAULT_AUTO_TITLE_ROUNDS
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -369,9 +385,11 @@ def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
         approval += f" (待生效: {settings.pending_approval})"
     if settings.pending_sandbox is not None:
         sandbox += f" (待生效: {'开' if settings.pending_sandbox else '关'})"
+    auto_title = "开" if settings.auto_title else "关"
     out.write(
         f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n"
-        f"approval: {approval}\nsandbox: {sandbox}\n"
+        f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
+        f"auto_title_rounds: {settings.auto_title_rounds}\n"
     )
     out.flush()
 
@@ -546,9 +564,47 @@ async def _handle_settings(
         out.write(f"sandbox: {'开' if enabled else '关'}\n")
         out.flush()
         return runtime
+    if name == "auto_title":
+        try:
+            enabled = auto_title_choice(argument)
+        except ValueError as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        try:
+            save_defaults(auto_title=enabled)
+        except (OSError, ValueError) as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        settings.auto_title = enabled
+        runtime.set_auto_title_rounds(settings.auto_title_rounds if enabled else None)
+        out.write(f"auto_title: {'开' if enabled else '关'}\n")
+        out.flush()
+        return runtime
+    if name == "auto_title_rounds":
+        try:
+            rounds = parse_auto_title_rounds(argument)
+        except ValueError as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        try:
+            save_defaults(auto_title_rounds=rounds)
+        except (OSError, ValueError) as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        settings.auto_title_rounds = rounds
+        if settings.auto_title:
+            runtime.set_auto_title_rounds(rounds)
+        out.write(f"auto_title_rounds: {rounds}\n")
+        out.flush()
+        return runtime
     err.write(
         "用法: /settings [thinking <off|low|medium|high> | model <provider>/<model> | "
-        f"approval {APPROVAL_USAGE} | sandbox <on|off>]\n"
+        f"approval {APPROVAL_USAGE} | sandbox <on|off> | auto_title <on|off> | "
+        "auto_title_rounds <1-99>]\n"
     )
     err.flush()
     return runtime
@@ -815,6 +871,7 @@ def _build_runtime(
     thinking = options.thinking
     if thinking is None and default_thinking is not None:
         thinking = session.last_thinking_level() or default_thinking
+    enabled, rounds = auto_title_config()
     return build_general_agent(
         profile=profile,
         stream=stream,
@@ -832,6 +889,7 @@ def _build_runtime(
         stream_factory=stream_factory,
         schedule=schedule,
         im=im,
+        auto_title_rounds=rounds if enabled else None,
     )
 
 
@@ -881,6 +939,7 @@ async def run_repl(
 
     session_path = _session_path(options)
     options = replace(options, session_path=session_path)
+    enabled, rounds = auto_title_config()
     settings = _Settings(
         provider=options.provider,
         model=options.model,
@@ -890,6 +949,8 @@ async def run_repl(
         session_path=session_path,
         stream=stream,
         options=options,
+        auto_title=enabled,
+        auto_title_rounds=rounds,
     )
     gate = _ConfirmGate(err, options.cwd)
     profile = resolve_profile(options.agent, options.cwd)

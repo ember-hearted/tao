@@ -134,6 +134,7 @@ def build_general_agent(
     schedule: ScheduleService | None = None,
     im: ImService | None = None,
     sandbox: bool = False,
+    auto_title_rounds: int | None = None,
 ) -> GeneralAgent:
     from agent.permissions import Permissions
     from workspace.sandbox import sandbox_from_flag
@@ -158,6 +159,7 @@ def build_general_agent(
         stream_factory=stream_factory,
         schedule=schedule,
         im=im,
+        auto_title_rounds=auto_title_rounds,
     )
 
 

@@ -157,6 +157,7 @@ class GeneralAgent(Runtime):
         im: ImService | None = None,
         context_window: int | None = None,
         prune_tools: bool = True,
+        auto_title_rounds: int | None = None,
     ) -> None:
         if session_backend is not None:
             if session is not None:
@@ -301,6 +302,7 @@ class GeneralAgent(Runtime):
             skills=skills,
             context_window=resolved_context,
             window_size=profile.window_size,
+            auto_title_rounds=auto_title_rounds,
             transform_context=prune_tool_results(context_window=lambda: self.context_window)
             if prune_tools
             else None,
