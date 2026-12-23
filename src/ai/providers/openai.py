@@ -551,6 +551,10 @@ def _usage(chunk: dict[str, object], current: Usage, model: ModelInfo) -> Usage:
     if prompt is None:
         return current
     completion = _as_int(usage.get("completion_tokens"))
+    reported_total = _as_int(usage.get("total_tokens")) or 0
+    # 部分兼容接口会在真正用量之后再送一块全零 usage, 不能覆盖已读到的计数.
+    if prompt <= 0 and (completion or 0) <= 0 and reported_total <= 0:
+        return current
     details = usage.get("prompt_tokens_details")
     cached = None
     cache_write = 0

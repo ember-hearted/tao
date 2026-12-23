@@ -74,6 +74,14 @@ test("context shows the latest prompt against the window, even in compact mode",
   assert.equal(contextLabel({ context_window: 128000 }, false), "");
 });
 
+test("turn-end context reading stays on the conversation prompt, not 0%", () => {
+  const afterTurn = { context_tokens: 8000, context_window: 1_000_000 };
+  assert.equal(contextLabel(afterTurn, false), "上下文 0.8%");
+  assert.notEqual(contextLabel(afterTurn, false), "上下文 0.0%");
+  assert.match(app, /onEvent\("agent_end"/);
+  assert.match(app, /renderStats\(raw\.stats\)/);
+});
+
 test("usage abbreviates counts but only full cache hits read 100%", () => {
   assert.equal(compactTokens(517), "517");
   assert.equal(compactTokens(12200), "12.2K");

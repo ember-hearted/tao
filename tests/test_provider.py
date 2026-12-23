@@ -352,6 +352,34 @@ class ProviderTest(unittest.TestCase):
         assert usage.cost_total is not None
         self.assertAlmostEqual(usage.cost_total, (6 + 4) / 1_000_000 * 1.0 + 2 / 1_000_000 * 2.0)
 
+    def test_trailing_zero_usage_does_not_clear_real_counts(self) -> None:
+        payloads: list[object] = [
+            {"choices": [{"delta": {"content": "好"}, "finish_reason": "stop"}]},
+            {
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 20,
+                    "total_tokens": 1020,
+                },
+            },
+            {
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                },
+            },
+        ]
+        with fake_server(chunks=sse(payloads)) as server:
+            result = list(stream_for(server)(request_for([])))
+        done = result[-1]
+        assert isinstance(done, StreamDone)
+        self.assertEqual(done.usage.input, 1000)
+        self.assertEqual(done.usage.output, 20)
+        self.assertEqual(done.usage.total_tokens, 1020)
+
     def test_reasoning_content_streams_as_thinking_delta(self) -> None:
         payloads: list[object] = [
             {"choices": [{"delta": {"reasoning_content": "先想"}, "finish_reason": None}]},
