@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
 import pytest
@@ -20,6 +21,7 @@ from ai.providers.config import (
     find_model,
     find_provider,
     load_providers,
+    merge_extra_body,
 )
 from ai.providers.registry import create_stream, list_providers
 from app.main import DEFAULT_MODEL, DEFAULT_PROVIDER, main, resolve_model_selection
@@ -611,6 +613,160 @@ def test_tai_replay_default_is_scoped_to_the_existing_model_and_respects_overrid
         assert (
             find_model(load_providers(path)["tai-test"], model_id).compat.reasoning_field == field
         )
+
+
+def test_extra_body_parses_json_values_and_rejects_non_objects(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extra = {
+        "enable_thinking": True,
+        "seed": 7,
+        "top_p": 0.9,
+        "service_tier": "flex",
+        "note": None,
+        "tags": ["a", 1, False, None],
+        "chat_template_kwargs": {"enable_thinking": True, "nested": {"k": "v"}},
+    }
+    path = _write_models(
+        tmp_path / "models.json",
+        {"mycompat": _minimal_provider(models=[{"id": "example-1", "extraBody": extra}])},
+    )
+    monkeypatch.setenv(MODELS_FILE_ENV, str(path))
+
+    model = find_model(find_provider("mycompat"), "example-1")
+    assert model.extra_body == extra
+    assert model.extra_body is not extra
+    nested = extra["chat_template_kwargs"]
+    assert isinstance(nested, dict)
+    nested["enable_thinking"] = False
+    reloaded = find_model(find_provider("mycompat"), "example-1")
+    assert reloaded.extra_body is not None
+    assert reloaded.extra_body["chat_template_kwargs"] == {
+        "enable_thinking": True,
+        "nested": {"k": "v"},
+    }
+
+    bad_values: list[object] = [[], "x", 1, True]
+    for bad in bad_values:
+        path = _write_models(
+            tmp_path / "bad-extra.json",
+            {"bad": _minimal_provider(models=[{"id": "m", "extraBody": bad}])},
+        )
+        monkeypatch.setenv(MODELS_FILE_ENV, str(path))
+        with pytest.raises(ProviderError) as caught:
+            load_providers()
+        message = str(caught.value)
+        assert "extraBody" in message
+        assert str(path) in message
+
+
+def test_user_override_extra_body_inherits_clears_and_deep_merges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builtin = tmp_path / "builtin.json"
+    builtin.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "mycompat": _minimal_provider(
+                        models=[
+                            {
+                                "id": "example-1",
+                                "extraBody": {
+                                    "seed": 1,
+                                    "chat_template_kwargs": {
+                                        "enable_thinking": True,
+                                        "keep": "base",
+                                    },
+                                },
+                            }
+                        ]
+                    )
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(provider_config, "BUILTIN_MODELS_FILE", builtin)
+
+    omitted = _write_models(
+        tmp_path / "omit.json",
+        {"mycompat": {"models": [{"id": "example-1", "name": "kept"}]}},
+    )
+    inherited = find_model(load_providers(omitted)["mycompat"], "example-1")
+    assert inherited.name == "kept"
+    assert inherited.extra_body == {
+        "seed": 1,
+        "chat_template_kwargs": {"enable_thinking": True, "keep": "base"},
+    }
+
+    cleared = _write_models(
+        tmp_path / "clear.json",
+        {"mycompat": {"models": [{"id": "example-1", "extraBody": None}]}},
+    )
+    assert find_model(load_providers(cleared)["mycompat"], "example-1").extra_body is None
+
+    merged_path = _write_models(
+        tmp_path / "merge.json",
+        {
+            "mycompat": {
+                "models": [
+                    {
+                        "id": "example-1",
+                        "extraBody": {
+                            "seed": 9,
+                            "top_p": 0.8,
+                            "chat_template_kwargs": {"enable_thinking": False, "added": 1},
+                        },
+                    }
+                ]
+            }
+        },
+    )
+    merged = find_model(load_providers(merged_path)["mycompat"], "example-1")
+    assert merged.extra_body == {
+        "seed": 9,
+        "top_p": 0.8,
+        "chat_template_kwargs": {
+            "enable_thinking": False,
+            "keep": "base",
+            "added": 1,
+        },
+    }
+
+
+def test_merge_extra_body_deep_copies_and_overrides() -> None:
+    extra = {
+        "seed": 3,
+        "stream_options": {"include_usage": False, "custom": True},
+        "tags": ["a"],
+    }
+    body: dict[str, object] = {
+        "model": "m",
+        "stream_options": {"include_usage": True},
+        "temperature": 0.2,
+    }
+
+    merged = merge_extra_body(body, extra)
+
+    assert merged["seed"] == 3
+    assert merged["temperature"] == 0.2
+    assert merged["stream_options"] == {"include_usage": False, "custom": True}
+    tags = merged["tags"]
+    assert tags == ["a"]
+    assert isinstance(tags, list)
+    tagged = cast("list[object]", tags)
+    tagged.append("b")
+    extra_tags = extra["tags"]
+    assert extra_tags == ["a"]
+    stream_options = extra["stream_options"]
+    assert isinstance(stream_options, dict)
+    stream_options["custom"] = False
+    assert merged["stream_options"] == {"include_usage": False, "custom": True}
+    assert merge_extra_body({"model": "m"}, None) == {"model": "m"}
 
 
 def test_repository_models_json_default_startup_resolves(

@@ -3726,6 +3726,10 @@ function normalizeProviders(catalog) {
             : ["text"],
           reasoning: model.reasoning === true,
           reasoning_field: model.reasoning_field ?? null,
+          extra_body:
+            model.extra_body && typeof model.extra_body === "object" && !Array.isArray(model.extra_body)
+              ? model.extra_body
+              : null,
         })),
     });
   }
@@ -4082,6 +4086,14 @@ function collectModelsPayload() {
           focus: { selector: ".model-card__check input", index },
         };
       }
+      const extraBody = parseExtraBody(model.extra_body_text, model.extra_body);
+      if (extraBody.error) {
+        return {
+          error: `${id} 的额外请求体${extraBody.error}`,
+          providerKey: provider.key,
+          focus: { selector: ".model-card__extra-body", index },
+        };
+      }
       models.push({
         id,
         name: String(model.name || "").trim() || null,
@@ -4090,6 +4102,7 @@ function collectModelsPayload() {
         input: model.input,
         reasoning: !!model.reasoning,
         reasoning_field: model.reasoning_field,
+        extra_body: extraBody.value,
       });
     }
     const entry = { id: providerId, base_url: baseUrl, models };
@@ -4196,6 +4209,26 @@ function formatTokens(value) {
   return String(value);
 }
 
+function formatExtraBody(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "";
+  return JSON.stringify(value, null, 2);
+}
+
+function parseExtraBody(text, fallback) {
+  if (text == null) return { value: fallback ?? null };
+  const cleaned = String(text).trim();
+  if (!cleaned) return { value: null };
+  try {
+    const parsed = JSON.parse(cleaned);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: "必须是 JSON 对象" };
+    }
+    return { value: parsed };
+  } catch {
+    return { error: "不是合法 JSON" };
+  }
+}
+
 function parseTokens(text) {
   const cleaned = String(text || "")
     .trim()
@@ -4227,6 +4260,8 @@ function cloneModelsProviders(providers, current) {
       input: [...model.input],
       reasoning: !!model.reasoning,
       reasoning_field: model.reasoning_field,
+      extra_body: model.extra_body ?? null,
+      extra_body_text: formatExtraBody(model.extra_body),
       collapsed: true,
       context_text: null,
       max_text: null,
@@ -4390,6 +4425,20 @@ function modelCard(provider, model, index) {
   replayField.classList.add("model-card__replay");
   row.append(replayField);
 
+  const extraInput = document.createElement("textarea");
+  extraInput.className = "model-card__extra-body";
+  extraInput.rows = 4;
+  extraInput.spellcheck = false;
+  extraInput.placeholder = '例如 {"enable_thinking": true}，留空表示不追加';
+  extraInput.value = model.extra_body_text ?? formatExtraBody(model.extra_body);
+  extraInput.setAttribute("aria-label", "额外请求体");
+  extraInput.addEventListener("input", () => {
+    model.extra_body_text = extraInput.value;
+    modelsDirty = true;
+  });
+  const extraField = modelField("额外请求体", extraInput);
+  extraField.classList.add("model-card__extra");
+
   const inputsField = document.createElement("div");
   inputsField.className = "model-card__field";
   const legend = document.createElement("span");
@@ -4442,7 +4491,7 @@ function modelCard(provider, model, index) {
   switchLabel.append(reasonInput, track);
   reasoning.append(reasoningLabel, switchLabel);
 
-  body.append(row, inputsField, reasoning);
+  body.append(row, extraField, inputsField, reasoning);
   card.append(head, body);
   return card;
 }
@@ -4617,6 +4666,8 @@ function addModelDraft(providerKey) {
     max_output: 16384,
     input: ["text"],
     reasoning: false,
+    extra_body: null,
+    extra_body_text: "",
     collapsed: false,
     context_text: null,
     max_text: null,

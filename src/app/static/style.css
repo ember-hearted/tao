@@ -3387,6 +3387,28 @@ svg {
   grid-column: 1 / -1;
 }
 
+.model-card__extra textarea {
+  width: 100%;
+  min-height: 84px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--field-bg);
+  color: var(--ink);
+  font: 12.5px/1.45 var(--font-mono);
+  resize: vertical;
+}
+
+.model-card__extra textarea:hover {
+  border-color: var(--line-strong);
+}
+
+.model-card__extra textarea:focus {
+  border-color: var(--accent-border);
+  outline: 0;
+  box-shadow: var(--focus-ring);
+}
+
 .model-card__field {
   display: grid;
   gap: 6px;
