@@ -1675,7 +1675,7 @@ svg {
 }
 
 .thinking[data-open="true"] .thinking__steps {
-  padding: 2px 0 2px 24px;
+  padding: 2px 0 0 24px;
 }
 
 .thinking__earlier {
@@ -1757,15 +1757,18 @@ svg {
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 30px;
   text-align: left;
   cursor: pointer;
+}
+
+.thinking__reasoning summary,
+.tool__head {
+  min-height: 26px;
 }
 
 .msg__head .thinking__head {
   width: auto;
   max-width: min(72%, 100%);
-  min-height: 0;
   flex: none;
   margin-left: auto;
   gap: 6px;
@@ -1946,8 +1949,12 @@ svg {
 .turn__body {
   display: flex;
   flex-direction: column;
-  gap: 10px;
   min-width: 0;
+}
+
+.turn__body > :has(+ .text),
+.turn__body > :is(.text, .message-actions):not(:last-child) {
+  margin-bottom: 10px;
 }
 
 .tool[data-status="error"] {
@@ -1958,10 +1965,9 @@ svg {
 .tool__head {
   display: flex;
   width: 100%;
-  min-height: 34px;
   align-items: center;
   gap: 8px;
-  padding: 7px 2px 7px 0;
+  padding: 2px 2px 2px 0;
   border-radius: var(--r-sm);
   color: var(--muted);
   font: 12px/1.5 var(--font-ui);
