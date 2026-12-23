@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Literal, Self
 from agent.permissions import Permissions
 from ai.message import AssistantMessage, JsonValue, Message, TextContent, UserMessage
 from ai.providers.registry import create_stream
+from ai.sandbox import SandboxAdapter
 from ai.stream import StreamFn
 from ai.tool import Tool
 
@@ -299,6 +300,7 @@ class AgentRegistry:
         extensions: ExtensionRegistry | Sequence[str | Path] | None = None,
         skills: SkillCatalog | Sequence[str | Path] | None = None,
         permissions: Permissions | None = None,
+        sandbox: SandboxAdapter | None = None,
     ) -> AgentHandle:
         """派生一个子代理. name 是短名, 描述符里存全名 父/子.
 
@@ -345,6 +347,7 @@ class AgentRegistry:
             extensions=scope.extensions,
             skills=scope.skills,
             permissions=scope.permissions,
+            sandbox=sandbox,
         )
         handle = AgentHandle(
             descriptor=descriptor, runtime=runtime, session=child_session, scope=scope
@@ -428,6 +431,7 @@ class SubagentManager:
         extensions: ExtensionRegistry | Sequence[str | Path] | None = None,
         skills: SkillCatalog | Sequence[str | Path] | None = None,
         permissions: Permissions | None = None,
+        sandbox: SandboxAdapter | None = None,
         stream_for: SubagentStreamFactory | None = None,
         board: TeamBoard | None = None,
         on_idle_results: Callable[[], None] | None = None,
@@ -439,6 +443,7 @@ class SubagentManager:
         self._extensions = extensions
         self._skills = skills
         self._permissions = permissions
+        self._sandbox = sandbox
         self._stream_for = stream_for if stream_for is not None else _default_stream_for
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._board = board
@@ -657,6 +662,7 @@ class SubagentManager:
             extensions=self._extensions,
             skills=self._skills,
             permissions=self._permissions,
+            sandbox=self._sandbox,
         )
         handle.description = _limit_description(task)
         self._start(parent, handle, task)
@@ -899,6 +905,7 @@ class SubagentManager:
             extensions=scope.extensions,
             skills=scope.skills,
             permissions=scope.permissions,
+            sandbox=self._sandbox,
         )
         return AgentHandle(descriptor=descriptor, runtime=runtime, session=session, scope=scope)
 

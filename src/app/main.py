@@ -59,6 +59,7 @@ class _ShellArgs(argparse.Namespace):
     timeout: float
     approval_arg: ApprovalMode | None
     approval: ApprovalMode
+    sandbox: bool
     approval_locked: bool
     extension: list[str]
     skills: list[str]
@@ -112,9 +113,14 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         "--extension",
         action="append",
         default=[],
-        help="扩展目录, 可重复; 缺省自动加载 ~/.tao/extensions",
+        help="扩展目录, 可重复; 缺省自动加载 ~/.tao/extensions 与 <cwd>/.tao/extensions",
     )
     parser.add_argument("--skills", action="append", default=[], help="技能目录, 可重复")
+    parser.add_argument(
+        "--sandbox",
+        action="store_true",
+        help="启用可选执行沙箱; 默认关闭",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -224,6 +230,7 @@ def _print_options(args: _ShellArgs) -> PrintOptions:
         cwd=args.cwd,
         system=args.system,
         approval=args.approval,
+        sandbox=args.sandbox,
         extensions=tuple(args.extension),
         skills=_skills_option(args),
         timeout=args.timeout,
@@ -244,6 +251,7 @@ def _repl_options(args: _ShellArgs) -> ReplOptions:
         cwd=args.cwd,
         system=args.system,
         approval=args.approval,
+        sandbox=args.sandbox,
         extensions=tuple(args.extension),
         skills=_skills_option(args),
         timeout=args.timeout,
@@ -266,6 +274,7 @@ def _serve_options(args: _ShellArgs) -> ServeOptions:
         cwd=args.cwd,
         system=args.system,
         approval=args.approval,
+        sandbox=args.sandbox,
         extensions=tuple(args.extension),
         skills=_skills_option(args),
         timeout=args.timeout,
@@ -306,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
             config = load_settings()
             args.approval_locked = args.approval_arg is not None
             args.approval = args.approval_arg or approval_mode(config.get("approval", "ask"))
+            args.sandbox = bool(args.sandbox or config.get("sandbox", False))
             args.backend = session_backend(
                 args.session_backend or config.get("session_backend", "jsonl"),
                 args.sessions_dir or config.get("sessions_dir"),

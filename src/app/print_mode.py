@@ -52,6 +52,7 @@ class PrintOptions:
     system: str = ""
     # 写与执行的审批方式. 打印模式没有确认通道, ask 会拒绝调用.
     approval: ApprovalMode = "ask"
+    sandbox: bool = False
     extensions: tuple[str, ...] = ()
     # 已加载的技能目录, 技能根目录序列, 或 None 表示按默认根发现.
     skills: SkillCatalog | Sequence[str | Path] | None = None
@@ -149,6 +150,7 @@ async def run_print(
         cwd=options.cwd,
         system=options.system,
         approval=options.approval,
+        sandbox=options.sandbox,
         extensions=options.extensions,
         skills=skills,
         thinking=options.thinking,
@@ -162,6 +164,7 @@ async def run_print(
         cwd=options.cwd,
         system=options.system,
         approval=options.approval,
+        sandbox=options.sandbox,
         extensions=options.extensions,
         skills=skills,
         thinking=options.thinking,

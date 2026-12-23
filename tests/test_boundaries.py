@@ -34,8 +34,8 @@ ALLOWED_IMPORTS: dict[str, frozenset[str]] = {
     "app": frozenset({"ai", "agent", "workspace"}),
 }
 # 循环三件只允许相对导入彼此, 不能碰到同包的会话与装配模块.
-_LOOP_MODULES = ("agent.py", "loop.py", "permissions.py")
-_LOOP_RELATIVE = frozenset({".loop", ".permissions"})
+_LOOP_MODULES = ("agent.py", "loop.py", "permissions.py", "rules.py")
+_LOOP_RELATIVE = frozenset({".loop", ".permissions", ".rules"})
 PRODUCT_FACADE_IMPORTS: dict[Path, frozenset[str]] = {}
 
 

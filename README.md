@@ -48,6 +48,7 @@ just serve
 | `tao acp` | 让编辑器通过标准输入输出接入同一服务，支持 Agent Client Protocol v1 |
 | `--agent` | 缺省 `default`. 声明文件, 或 `cwd` / `~` 下 `.agents/agents/<名字>.py` |
 | `--approval` | `ask`、`allow`、`bypass`、`read-only`. 未传则读 `~/.tao/settings.json` 的 `approval`, 没有则 `ask` |
+| `--sandbox` | 打开可选执行沙箱. 默认关闭. 也可在 `~/.tao/settings.json` 写 `"sandbox": true` |
 | 审批 | 行式 REPL 输入 `y` 允许, 回车拒绝. 网页显示名字、目录、参数. 「仅本次允许」执行, 「拒绝」不改设置. 提问不授权. `allow` 自动执行普通命令, 点名受保护配置或密钥的 bash 仍要确认. `bypass` 完全放开. [说明](docs/internals/ask-user.md) |
 
 ### 在网页、终端和编辑器中接续对话
@@ -72,7 +73,7 @@ just serve
 | --- | --- |
 | 会话 / 任务 / IM | `~/.tao/sessions` / `<cwd>/.tao/schedule.json` / `<cwd>/.tao/im` |
 | 模型 / 凭据 | `src/ai/providers/models.json`, 覆盖 `~/.tao/models.json` (`TAO_MODELS_FILE`) / `~/.dsh/.credentials.yaml` |
-| 扩展 / 流 | `--extension` 可重复, 或 `AgentProfile.extensions`. `~/.tao/extensions` 自动加载. SSE `ag-ui`, 网页 `tao/v1` |
+| 扩展 / 流 | `--extension` 可重复, 或 `AgentProfile.extensions`. `~/.tao/extensions` 与 `<cwd>/.tao/extensions` 自动加载. SSE `ag-ui`, 网页 `tao/v1` |
 
 ## Web
 

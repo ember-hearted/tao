@@ -32,7 +32,6 @@ from ai.tool import (
     make_result,
 )
 
-from .access import DENIED, FileAccess
 from .file_io import run_file_operation
 from .paths import resolve_read_path
 from .truncate import (
@@ -362,10 +361,7 @@ class ReadTool:
             return _error("Operation aborted")
 
         started = time.monotonic()
-        absolute = resolve_read_path(raw_path, context.cwd)
-        access = FileAccess(context.cwd)
-        if not access.allows(absolute, direct=True):
-            return make_result(DENIED, is_error=True)
+        absolute = resolve_read_path(raw_path, context.workspace_root())
         try:
             self.operations.access(absolute)
         except OSError as error:

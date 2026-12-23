@@ -70,16 +70,37 @@ def global_extensions_dir() -> Path:
     return Path.home() / ".tao" / "extensions"
 
 
-def merge_extension_dirs(cli_extensions: Sequence[str], profile: AgentProfile) -> tuple[str, ...]:
-    """命令行扩展目录在前, profile 自带的在后, 最后是存在的 ~/.tao/extensions, 按字符串去重."""
+def project_extensions_dir(cwd: str) -> Path:
+    """项目级扩展目录; 根取自会话工作目录, 不读进程 cwd."""
+    from ai.path import PathContext
+
+    return Path(PathContext.from_cwd(cwd).root) / ".tao" / "extensions"
+
+
+def merge_extension_dirs(
+    cli_extensions: Sequence[str], profile: AgentProfile, *, cwd: str = "."
+) -> tuple[str, ...]:
+    """命令行、profile、全局 ~/.tao/extensions、项目 <cwd>/.tao/extensions.
+
+    按这个顺序收集; 同一解析路径只保留第一次出现. 不存在的全局或项目目录跳过.
+    """
     merged: list[str] = []
+    seen: set[str] = set()
+
+    def add(item: str, *, must_exist: bool) -> None:
+        path = Path(item)
+        key = str(path.expanduser().resolve()) if path.exists() else str(path)
+        if must_exist and not path.is_dir():
+            return
+        if key in seen or item in merged:
+            return
+        seen.add(key)
+        merged.append(item)
+
     for item in (*cli_extensions, *(str(path) for path in profile.extensions)):
-        if item not in merged:
-            merged.append(item)
-    global_dir = global_extensions_dir()
-    global_path = str(global_dir)
-    if global_dir.is_dir() and global_path not in merged:
-        merged.append(global_path)
+        add(item, must_exist=False)
+    add(str(global_extensions_dir()), must_exist=True)
+    add(str(project_extensions_dir(cwd)), must_exist=True)
     return tuple(merged)
 
 
@@ -111,8 +132,10 @@ def build_general_agent(
     stream_factory: StreamFor | None = None,
     schedule: ScheduleService | None = None,
     im: ImService | None = None,
+    sandbox: bool = False,
 ) -> GeneralAgent:
     from agent.permissions import Permissions
+    from workspace.sandbox import sandbox_from_flag
 
     return GeneralAgent(
         profile=profile,
@@ -122,9 +145,10 @@ def build_general_agent(
         cwd=cwd,
         session=session,
         permissions=Permissions(mode=approval),
+        sandbox=sandbox_from_flag(sandbox, cwd=cwd),
         thinking_level=thinking,
         system=system,
-        extensions=merge_extension_dirs(extensions, profile),
+        extensions=merge_extension_dirs(extensions, profile, cwd=cwd),
         skills=skills,
         confirm=confirm,
         interaction=interaction,
@@ -138,6 +162,7 @@ __all__ = (
     "build_general_agent",
     "global_extensions_dir",
     "merge_extension_dirs",
+    "project_extensions_dir",
     "resolve_agent_skills",
     "resolve_profile",
     "write_extension_errors",

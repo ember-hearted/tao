@@ -169,6 +169,7 @@ class ReplOptions:
     thinking: str | None = None
     # 写与执行的审批方式: ask 逐个问 [y/N], allow 不问, bypass 完全放开, read-only 只给只读工具.
     approval: ApprovalMode = "ask"
+    sandbox: bool = False
     extensions: tuple[str, ...] = ()
     # 已加载的技能目录, 技能根目录序列, 或 None 表示按默认根发现.
     skills: SkillCatalog | Sequence[str | Path] | None = None
@@ -664,6 +665,7 @@ def _build_runtime(
         cwd=options.cwd,
         system=options.system,
         approval=options.approval,
+        sandbox=options.sandbox,
         extensions=options.extensions,
         skills=skills,
         thinking=thinking,

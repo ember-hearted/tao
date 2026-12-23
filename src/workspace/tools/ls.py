@@ -29,7 +29,6 @@ from ai.tool import (
     make_result,
 )
 
-from .access import DENIED, FileAccess
 from .file_io import run_file_operation
 from .ignore import WalkAborted, check_abort
 from .paths import path_exists, resolve_to_cwd
@@ -115,10 +114,7 @@ class LsTool:
         # limit 为 0 会一条都不列并报"(empty directory)", pi 把它当成 1.
         effective_limit = max(1, DEFAULT_LIMIT if limit is None else limit)
         text = raw_path if isinstance(raw_path, str) else ""
-        directory = resolve_to_cwd(text or ".", context.cwd)
-        access = FileAccess(context.cwd)
-        if not access.allows(directory, direct=True):
-            return make_result(DENIED, is_error=True)
+        directory = resolve_to_cwd(text or ".", context.workspace_root())
         signal = context.signal
         if getattr(signal, "aborted", False):
             return _error("Operation aborted")
@@ -143,8 +139,6 @@ class LsTool:
         entry_limit_reached = False
         try:
             for name in names:
-                if not access.allows(os.path.join(directory, name)):
-                    continue
                 if len(results) >= effective_limit:
                     entry_limit_reached = True
                     break

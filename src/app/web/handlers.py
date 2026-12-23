@@ -145,6 +145,7 @@ class ServeOptions:
     thinking: str | None = None
     session_backend: SessionBackend = field(default_factory=JsonlBackend)
     approval: ApprovalMode = "ask"
+    sandbox: bool = False
     approval_locked: bool = False
     extensions: tuple[str, ...] = ()
     # 已加载的技能目录, 技能根目录序列, 或 None 表示按默认根发现.
@@ -165,6 +166,7 @@ class ServeOptions:
             system=self.system,
             thinking=self.thinking,
             approval=self.approval,
+            sandbox=self.sandbox,
             session_backend=self.session_backend,
             extensions=self.extensions,
             skills=self.skills,

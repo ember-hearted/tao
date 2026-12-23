@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from typing import Literal, Protocol, Self, cast
 
 from .message import ImageContent, JsonValue, TextContent, ToolResultContent, Usage
+from .path import PathContext
+from .sandbox import ArgvWrapper
 
 # 约束采样配置。{"type": "json_schema", "strict": "prefer"|"require"}
 # 或 {"type": "grammar", "variants": {...}}。False 表示关掉。
@@ -154,7 +156,7 @@ type ToolCategory = Literal["read", "write", "exec"]
 class ToolContext:
     """执行时能拿到的东西。"""
 
-    # 工具的工作目录。
+    # 工具的工作目录。与 path.root 一致; 保留字段以免旧调用方改签名。
     cwd: str
     # 长命令必须监听它。
     signal: AbortHandle
@@ -164,6 +166,16 @@ class ToolContext:
     session_id: str | None = None
     provider: str | None = None
     model: str | None = None
+    # 会话路径上下文。缺省时由 cwd 构造, 工具只从这里解析相对路径。
+    path: PathContext | None = None
+    # 可选的 argv 包装。沙箱关闭时为 None, 工具按原命令启动。
+    wrap_argv: ArgvWrapper | None = None
+
+    def workspace_root(self) -> str:
+        """本次调用的工作目录. 优先 PathContext, 否则退回 cwd 字段."""
+        if self.path is not None:
+            return self.path.root
+        return self.cwd
 
 
 class Tool(Protocol):
@@ -245,6 +257,7 @@ __all__ = (
     "AbortHandle",
     "ConstrainedSampling",
     "JsonSchemaObject",
+    "PathContext",
     "Tool",
     "ToolCategory",
     "ToolContext",

@@ -29,7 +29,6 @@ from ai.tool import (
 )
 
 from . import file_lock
-from .access import DENIED, FileAccess
 from .file_io import atomic_write, run_file_operation
 from .paths import resolve_to_cwd
 
@@ -526,10 +525,7 @@ class EditTool:
         if not isinstance(raw_path, str) or not raw_path:
             raise RuntimeError("path must be a non-empty string")
         edits = _parse_edits(params.get("edits"))
-        absolute = resolve_to_cwd(raw_path, context.cwd)
-        access = FileAccess(context.cwd)
-        if not access.allows(absolute, direct=True):
-            return make_result(DENIED, is_error=True)
+        absolute = resolve_to_cwd(raw_path, context.workspace_root())
         signal = context.signal
         if getattr(signal, "aborted", False):
             raise RuntimeError("Operation aborted")

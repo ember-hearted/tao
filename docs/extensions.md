@@ -8,9 +8,10 @@
 
 1. 命令行 `--extension <目录>`. 可重复, 按给出顺序排列.
 2. 当前 `AgentProfile.extensions` 声明的目录.
-3. 用户目录 `~/.tao/extensions`. 目录存在时排在最后.
+3. 用户目录 `~/.tao/extensions`. 目录存在时加入.
+4. 项目目录 `<cwd>/.tao/extensions`. 根取自会话工作目录. 目录存在时排在最后.
 
-重复的目录字符串只保留第一次出现. 不存在的目录直接跳过, 不报错.
+同一解析路径只保留第一次出现. 不存在的全局或项目目录直接跳过, 不报错.
 
 加载器对每个目录做这些事:
 
@@ -33,7 +34,7 @@
 
 扩展在构造 Runtime 时加载一次, 没有热重载. 改完扩展文件后重启进程.
 
-直接构造 `Runtime` 时只加载传入的 `extensions`. 直接构造 `GeneralAgent` 时, 传入 `extensions` 就用传入值, 没有传时加载 `profile.extensions`. `~/.tao/extensions` 由 `app` 外壳的 `merge_extension_dirs` 追加.
+直接构造 `Runtime` 时只加载传入的 `extensions`. 直接构造 `GeneralAgent` 时, 传入 `extensions` 就用传入值, 没有传时加载 `profile.extensions`. `~/.tao/extensions` 与 `<cwd>/.tao/extensions` 由 `app` 外壳的 `merge_extension_dirs` 追加.
 
 ## 完整示例
 
@@ -421,7 +422,7 @@ def activate(api: ExtensionAPI) -> None:
 
 ## 安全与限制
 
-- 扩展是可信的 Python 代码, 在 tao 进程内直接执行, 没有沙箱. 只加载可信文件. 放进 `~/.tao/extensions` 的文件会随外壳启动自动加载.
+- 扩展是可信的 Python 代码, 在 tao 进程内直接执行. 可选执行沙箱默认关闭, 不约束扩展本身. 只加载可信文件. 放进 `~/.tao/extensions` 或项目 `.tao/extensions` 的文件会随外壳启动自动加载.
 - `execute`、钩子处理器、命令处理器和快捷动作处理器都跑在事件循环里. 同步的磁盘、网络、CPU 密集或子进程调用会卡住整个会话, 用 `asyncio.to_thread` 包起来.
 - 长任务要响应取消. `ToolContext.signal` 和钩子的 `signal` 都是 `AbortHandle`: 读 `signal.aborted`, 或用 `signal.add_listener` 注册回调, 取消后尽快返回.
 - `GeneralAgent` 装配的会话通过 `JobManager` 执行工具, 期限默认 300 秒. 工具类上的 `timeout_seconds` 或 `~/.tao/settings.json` 的 `tools.<名字>.timeout` 可以覆盖期限. 声明 `supports_background = True` 的工具才会进入后台任务机制.
