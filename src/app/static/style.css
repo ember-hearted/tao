@@ -1352,7 +1352,8 @@ svg {
 }
 
 .thinking[data-open="false"]:not([hidden]) {
-  margin-top: 10px;
+  margin: 0;
+  padding: 0;
 }
 
 .msg__head {
@@ -1584,9 +1585,8 @@ svg {
   font: 12.5px/1.6 var(--font-ui);
 }
 
-.thinking:not([hidden]) {
+.thinking[data-open="true"]:not([hidden]) {
   padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
 }
 
 .thinking__head,

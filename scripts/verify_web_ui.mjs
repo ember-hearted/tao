@@ -1215,7 +1215,7 @@ async function checkProcess(cdp, checks) {
     const aligned = chatEl.querySelector(".msg__head").contains(header) && sameWidth(step) &&
       chatEl.querySelector(".thinking__line").innerText === "最后一句。" &&
       header.innerText.includes("工具") && step.innerText.includes("320 毫秒");
-    const divider = getComputedStyle(chatEl.querySelector(".thinking")).borderBottomWidth === "1px";
+    const divider = getComputedStyle(chatEl.querySelector(".thinking")).borderBottomWidth === "0px";
     const noDividers = () => [...chatEl.querySelectorAll(
       ".thinking__steps, .process-group, .tool, .tool__body, .tool__out"
     )].every(node => {
@@ -1271,7 +1271,7 @@ async function checkProcess(cdp, checks) {
   })()`);
   pushCheck(checks, "内部子代理回传不渲染为命令输出或打断回复", result.history);
   pushCheck(checks, "过程栏与步骤同正文宽，回放耗时和最后一句", result.aligned);
-  pushCheck(checks, "思考区与正文之间有分隔线", result.divider);
+  pushCheck(checks, "思考区与正文之间不再画分隔线", result.divider);
   pushCheck(checks, "过程步骤及工具详情无内部横线", result.cleanSteps);
   pushCheck(checks, "历史阶段回复随工具按序展开，折叠后仍显示最终回复", result.folded);
   pushCheck(checks, "无思考和工具时仍可展开先前的阶段回复", result.stages);

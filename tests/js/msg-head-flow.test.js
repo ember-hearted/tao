@@ -187,6 +187,30 @@ test("thinking head sits in the message head and shimmers only while running", {
     assert.match(history.stats[2], /秒|毫秒$/);
     assert.equal(history.animation === "none" || history.animation === "", true);
 
+    const seam = await evaluate(page.cdp, `(() => {
+      const turn = chatEl.querySelector(".turn");
+      const thinking = turn.querySelector(".thinking");
+      const collapsed = {
+        open: thinking.dataset.open,
+        border: getComputedStyle(thinking).borderBottomWidth,
+        height: thinking.getBoundingClientRect().height,
+      };
+      turn.querySelector(".thinking__head").click();
+      const expanded = {
+        open: thinking.dataset.open,
+        border: getComputedStyle(thinking).borderBottomWidth,
+        height: thinking.getBoundingClientRect().height,
+      };
+      turn.querySelector(".thinking__head").click();
+      return { collapsed, expanded };
+    })()`);
+    assert.equal(seam.collapsed.open, "false");
+    assert.equal(seam.collapsed.border, "0px");
+    assert.equal(seam.collapsed.height, 0);
+    assert.equal(seam.expanded.open, "true");
+    assert.equal(seam.expanded.border, "0px");
+    assert.equal(seam.expanded.height > 0, true);
+
     const narrow = await evaluate(page.cdp, `(() => {
       const turn = chatEl.querySelector(".turn");
       const head = turn.querySelector(".msg__head");
