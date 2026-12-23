@@ -1,0 +1,593 @@
+"""一次变更的稳定版本、需求来源, 以及 ChangeSet 与 Review 记录的读写边界。
+
+版本把仓库根、分支、基线、基线提交、HEAD 提交与内容摘要绑在一起, key 是这六项的
+规范 JSON 的 sha256 前 16 位。分支范围用分叉点到 HEAD 的补丁摘要, 工作区范围用
+HEAD 到工作区的补丁加未跟踪文件摘要, 哈希直接吃进程输出字节, 不做编码归一化。
+
+ChangeSet 与 Review 存成会话自定义条目 tao.changeset 与 tao.review。磁盘数据在
+入口处严格校验, 列表与文本有长度上限; 缺口径的 pass 降级成 unknown, 指向未知证据
+的引用直接丢弃。旧记录版本或需求来源与当前不符时标 stale。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+
+from agent.compaction import user_turn
+from agent.entry import CustomEntry, MessageEntry, SessionEntry
+from agent.session import SessionStore
+from ai.message import JsonValue, TextContent, UserMessage
+
+from .worktrees import _git, _git_raw, branch_status
+
+CHANGESET_KIND = "tao.changeset"
+REVIEW_KIND = "tao.review"
+
+_MAX_TEXT = 500
+_MAX_NOTE = 2000
+_MAX_LONG = 4000
+_MAX_STEPS = 20
+_MAX_FINDINGS = 30
+_MAX_OUTCOMES = 100
+_MAX_COMPARISONS = 50
+_MAX_COSTS = 50
+_MAX_REUSE = 100
+_MAX_IMPACT = 1000
+_MAX_FILES = 1000
+_MAX_EVIDENCE = 200
+_MAX_REFS = 100
+
+_VERSION_FIELDS = ("repo", "branch", "base", "base_commit", "head", "digest", "key")
+_OUTCOME_STATUS = ("pass", "fail", "unknown")
+_EVIDENCE_OUTCOMES = ("passed", "failed", "unknown")
+_SCOPES = ("related", "extra", "unknown")
+_VERDICTS = ("accept", "revise", "reject")
+_SEVERITIES = ("high", "medium", "low")
+_DIFF_OPTIONS = (
+    "-c",
+    "core.fsmonitor=false",
+    "--no-optional-locks",
+)
+_HARDENING = (
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--ignore-submodules=dirty",
+    "--relative",
+)
+_HASH_CHUNK = 1 << 20
+
+
+class ChangesetError(ValueError):
+    """变更记录不符合约定形状或超出边界。"""
+
+
+def _canonical_json(fields: dict[str, str]) -> bytes:
+    return json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ChangeVersion:
+    """一次改动的稳定版本。key 由六个字段的规范 JSON 取 sha256 前 16 位。"""
+
+    repo: str
+    branch: str
+    base: str
+    base_commit: str
+    head: str
+    digest: str
+
+    @property
+    def key(self) -> str:
+        fields = {
+            "repo": self.repo,
+            "branch": self.branch,
+            "base": self.base,
+            "base_commit": self.base_commit,
+            "head": self.head,
+            "digest": self.digest,
+        }
+        return hashlib.sha256(_canonical_json(fields)).hexdigest()[:16]
+
+    def to_dict(self) -> dict[str, JsonValue]:
+        return {
+            "repo": self.repo,
+            "branch": self.branch,
+            "base": self.base,
+            "base_commit": self.base_commit,
+            "head": self.head,
+            "digest": self.digest,
+            "key": self.key,
+        }
+
+
+def fork_point(cwd: Path, head: str) -> tuple[str, str]:
+    """找主分支分叉点, 返回 (分叉引用名, 共同祖先提交)。"""
+    candidates = ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main"]
+    with suppress(OSError):
+        candidates.insert(0, _git(cwd, "symbolic-ref", "refs/remotes/origin/HEAD"))
+    for ref in candidates:
+        try:
+            return ref.removeprefix("refs/heads/"), _git(cwd, "merge-base", head, ref)
+        except OSError:
+            continue
+    raise OSError("无法找到与主分支的共同祖先")
+
+
+def _digest(patch: bytes) -> str:
+    return hashlib.sha256(patch).hexdigest()
+
+
+def change_version(cwd: Path, base: str) -> ChangeVersion:
+    """按工作区或分支范围算出当前版本; Git 事实读不到时抛 OSError。"""
+    if base not in ("worktree", "branch"):
+        raise ValueError(f"无效的变更范围: {base}")
+    cwd = Path(cwd)
+    branch, committed = branch_status(cwd)
+    if branch is None:
+        raise OSError("未找到可用的 Git 工作区")
+    try:
+        repo = str(Path(_git(cwd, "rev-parse", "--show-toplevel")).resolve())
+    except ValueError as error:
+        raise OSError("未找到可用的 Git 工作区") from error
+    try:
+        if base == "branch":
+            if not committed:
+                raise OSError("当前分支还没有提交")
+            head = _git(cwd, "rev-parse", "--verify", "HEAD")
+            name, base_commit = fork_point(cwd, head)
+            patch = _git_raw(
+                cwd,
+                *_DIFF_OPTIONS,
+                "diff",
+                *_HARDENING,
+                base_commit,
+                head,
+                "--",
+                ".",
+                timeout=15,
+            )
+            return ChangeVersion(
+                repo=repo,
+                branch=branch,
+                base=name,
+                base_commit=base_commit,
+                head=head,
+                digest=_digest(patch),
+            )
+        head = _git(cwd, "rev-parse", "--verify", "HEAD") if committed else ""
+        revisions = (head,) if head else ("--cached",)
+        patch = _git_raw(
+            cwd,
+            *_DIFF_OPTIONS,
+            "diff",
+            *_HARDENING,
+            *revisions,
+            "--",
+            ".",
+            timeout=15,
+        )
+        hasher = hashlib.sha256(patch)
+        names = _git_raw(
+            cwd,
+            *_DIFF_OPTIONS,
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            ".",
+        )
+        for name in names.split(b"\0"):
+            if not name:
+                continue
+            hasher.update(b"\0")
+            hasher.update(name)
+            hasher.update(b"\0")
+            with (cwd / os.fsdecode(name)).open("rb") as handle:
+                for chunk in iter(lambda: handle.read(_HASH_CHUNK), b""):
+                    hasher.update(chunk)
+        return ChangeVersion(
+            repo=repo,
+            branch=branch,
+            base="HEAD",
+            base_commit=head,
+            head=head,
+            digest=hasher.hexdigest(),
+        )
+    except ValueError as error:
+        raise OSError("无法读取 Git 事实") from error
+
+
+@dataclass(frozen=True, slots=True)
+class Requirement:
+    """本次改动的需求原文与它来自哪条会话条目。"""
+
+    text: str
+    source: str
+    at: str
+
+    def to_dict(self) -> dict[str, JsonValue]:
+        return {"text": self.text, "source": self.source, "at": self.at}
+
+
+def _message_text(message: UserMessage) -> str:
+    if isinstance(message.content, str):
+        return message.source_text or message.content
+    joined = " ".join(block.text for block in message.content if isinstance(block, TextContent))
+    return message.source_text or joined
+
+
+def requirement_from(entries: Sequence[SessionEntry]) -> Requirement | None:
+    """取会话分支里第一条真实用户消息, 跳过注入、设置提示与子代理回报。"""
+    for entry in entries:
+        if not isinstance(entry, MessageEntry):
+            continue
+        message = entry.message
+        if not isinstance(message, UserMessage) or not user_turn(message):
+            continue
+        text = _message_text(message)
+        if not text.strip():
+            continue
+        return Requirement(text=text, source=entry.id, at=entry.at)
+    return None
+
+
+def _as_object(value: JsonValue, what: str) -> dict[str, JsonValue]:
+    if not isinstance(value, dict):
+        raise ChangesetError(f"{what} 应为对象")
+    return cast("dict[str, JsonValue]", value)
+
+
+def _text(data: dict[str, JsonValue], key: str, limit: int = _MAX_TEXT) -> str:
+    value = data.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ChangesetError(f"字段 {key} 应为字符串")
+    text = value.strip()
+    if len(text) > limit:
+        raise ChangesetError(f"字段 {key} 不能超过 {limit} 字符")
+    return text
+
+
+def _required_text(data: dict[str, JsonValue], key: str, limit: int = _MAX_TEXT) -> str:
+    text = _text(data, key, limit)
+    if not text:
+        raise ChangesetError(f"缺字段 {key}")
+    return text
+
+
+def _rows(value: JsonValue, what: str, limit: int) -> list[dict[str, JsonValue]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ChangesetError(f"字段 {what} 应为数组")
+    if len(value) > limit:
+        raise ChangesetError(f"字段 {what} 不能超过 {limit} 项")
+    rows: list[dict[str, JsonValue]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ChangesetError(f"{what} 每项应为对象")
+        rows.append(cast("dict[str, JsonValue]", item))
+    return rows
+
+
+def _strings(
+    data: dict[str, JsonValue],
+    key: str,
+    limit: int = _MAX_STEPS,
+    max_len: int = _MAX_TEXT,
+) -> list[str]:
+    value = data.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ChangesetError(f"字段 {key} 应为字符串数组")
+    if len(value) > limit:
+        raise ChangesetError(f"字段 {key} 不能超过 {limit} 项")
+    out: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ChangesetError(f"字段 {key} 应为字符串数组")
+        text = item.strip()
+        if len(text) > max_len:
+            raise ChangesetError(f"字段 {key} 的每项不能超过 {max_len} 字符")
+        if text:
+            out.append(text)
+    return out
+
+
+def _choice(
+    data: dict[str, JsonValue],
+    key: str,
+    options: tuple[str, ...],
+    default: str | None,
+) -> str:
+    value = data.get(key)
+    if value is None:
+        if default is not None:
+            return default
+        raise ChangesetError(f"缺字段 {key}")
+    if not isinstance(value, str) or value not in options:
+        raise ChangesetError(f"字段 {key} 应为 {'/'.join(options)}")
+    return value
+
+
+def _flag(data: dict[str, JsonValue], key: str) -> bool:
+    value = data.get(key)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise ChangesetError(f"字段 {key} 应为布尔值")
+    return value
+
+
+def _version(value: JsonValue) -> dict[str, JsonValue]:
+    data = _as_object(value, "字段 version")
+    parsed: dict[str, JsonValue] = {}
+    for name in _VERSION_FIELDS:
+        item = data.get(name)
+        if not isinstance(item, str):
+            raise ChangesetError(f"version.{name} 应为字符串")
+        if len(item) > _MAX_LONG:
+            raise ChangesetError(f"version.{name} 不能超过 {_MAX_LONG} 字符")
+        parsed[name] = item
+    version = ChangeVersion(
+        repo=cast("str", parsed["repo"]),
+        branch=cast("str", parsed["branch"]),
+        base=cast("str", parsed["base"]),
+        base_commit=cast("str", parsed["base_commit"]),
+        head=cast("str", parsed["head"]),
+        digest=cast("str", parsed["digest"]),
+    )
+    if parsed["key"] != version.key:
+        raise ChangesetError("version.key 与字段不符")
+    return parsed
+
+
+def _evidence(row: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {
+        "id": _required_text(row, "id"),
+        "kind": _text(row, "kind"),
+        "label": _text(row, "label"),
+        "outcome": _choice(row, "outcome", _EVIDENCE_OUTCOMES, "unknown"),
+        "detail": _text(row, "detail", _MAX_LONG),
+    }
+
+
+def _evidence_ids(row: dict[str, JsonValue], known: set[str]) -> list[JsonValue]:
+    refs: list[JsonValue] = []
+    seen: set[str] = set()
+    for ident in _strings(row, "evidence", _MAX_REFS):
+        if ident in known and ident not in seen:
+            seen.add(ident)
+            refs.append(ident)
+    return refs
+
+
+def _outcome(row: dict[str, JsonValue], known: set[str]) -> dict[str, JsonValue]:
+    name = _text(row, "name")
+    expected = _text(row, "expected")
+    actual = _text(row, "actual")
+    status = _choice(row, "status", _OUTCOME_STATUS, "unknown")
+    refs = _evidence_ids(row, known)
+    if status == "pass" and (not actual or not refs):
+        status = "unknown"
+    return {
+        "name": name,
+        "expected": expected,
+        "actual": actual,
+        "status": status,
+        "evidence": refs,
+    }
+
+
+def _implementation(value: JsonValue) -> dict[str, JsonValue]:
+    if value is None:
+        return {"summary": "", "steps": []}
+    data = _as_object(value, "字段 implementation")
+    return {
+        "summary": _text(data, "summary", _MAX_LONG),
+        "steps": cast("list[JsonValue]", _strings(data, "steps", _MAX_STEPS)),
+    }
+
+
+def _comparison(row: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {
+        "title": _text(row, "title"),
+        "before": cast("list[JsonValue]", _strings(row, "before", _MAX_STEPS)),
+        "after": cast("list[JsonValue]", _strings(row, "after", _MAX_STEPS)),
+        "note": _text(row, "note", _MAX_NOTE),
+    }
+
+
+def _cost(row: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {
+        "label": _text(row, "label"),
+        "baseline": _text(row, "baseline"),
+        "current": _text(row, "current"),
+        "note": _text(row, "note", _MAX_NOTE),
+    }
+
+
+def _reuse(row: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    return {
+        "name": _text(row, "name"),
+        "reused": _flag(row, "reused"),
+        "note": _text(row, "note", _MAX_NOTE),
+    }
+
+
+def _impact(row: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    paths = _strings(row, "paths", _MAX_FILES)
+    return {
+        "name": _text(row, "name"),
+        "paths": cast("list[JsonValue]", paths),
+        "scope": _choice(row, "scope", _SCOPES, "unknown"),
+        "note": _text(row, "note", _MAX_NOTE),
+    }
+
+
+def parse_changeset(data: JsonValue) -> dict[str, JsonValue]:
+    """严格校验一份 ChangeSet 数据, 返回规范形状; 非法时抛 ChangesetError。"""
+    raw = _as_object(data, "ChangeSet")
+    version = _version(raw.get("version"))
+    requirement_source = _required_text(raw, "requirement_source")
+    title = _required_text(raw, "title")
+    evidence = [_evidence(row) for row in _rows(raw.get("evidence"), "evidence", _MAX_EVIDENCE)]
+    known: set[str] = set()
+    for row in evidence:
+        ident = cast(str, row["id"])
+        if ident in known:
+            raise ChangesetError(f"evidence id 重复: {ident}")
+        known.add(ident)
+    outcomes = [
+        _outcome(row, known) for row in _rows(raw.get("outcomes"), "outcomes", _MAX_OUTCOMES)
+    ]
+    return {
+        "version": version,
+        "requirement_source": requirement_source,
+        "title": title,
+        "outcomes": cast("list[JsonValue]", outcomes),
+        "implementation": _implementation(raw.get("implementation")),
+        "comparisons": cast(
+            "list[JsonValue]",
+            [
+                _comparison(row)
+                for row in _rows(raw.get("comparisons"), "comparisons", _MAX_COMPARISONS)
+            ],
+        ),
+        "costs": cast(
+            "list[JsonValue]",
+            [_cost(row) for row in _rows(raw.get("costs"), "costs", _MAX_COSTS)],
+        ),
+        "reuse": cast(
+            "list[JsonValue]",
+            [_reuse(row) for row in _rows(raw.get("reuse"), "reuse", _MAX_REUSE)],
+        ),
+        "impact": cast(
+            "list[JsonValue]",
+            [_impact(row) for row in _rows(raw.get("impact"), "impact", _MAX_IMPACT)],
+        ),
+        "evidence": cast("list[JsonValue]", evidence),
+    }
+
+
+def parse_review(data: JsonValue) -> dict[str, JsonValue]:
+    """严格校验一份 Review 数据, 返回规范形状; 非法时抛 ChangesetError。"""
+    raw = _as_object(data, "Review")
+    version = _version(raw.get("version"))
+    requirement_source = _required_text(raw, "requirement_source")
+    verdict = _choice(raw, "verdict", _VERDICTS, None)
+    reason = _text(raw, "reason", _MAX_NOTE)
+    findings: list[JsonValue] = []
+    for row in _rows(raw.get("findings"), "findings", _MAX_FINDINGS):
+        findings.append(
+            {
+                "severity": _choice(row, "severity", _SEVERITIES, None),
+                "title": _text(row, "title"),
+                "detail": _text(row, "detail", _MAX_LONG),
+                "evidence": cast("list[JsonValue]", _strings(row, "evidence", _MAX_REFS)),
+            }
+        )
+    return {
+        "version": version,
+        "requirement_source": requirement_source,
+        "verdict": verdict,
+        "reason": reason,
+        "findings": findings,
+    }
+
+
+def record_changeset(store: SessionStore, data: JsonValue) -> dict[str, JsonValue]:
+    """校验后把 ChangeSet 记进会话条目 tao.changeset。"""
+    record = parse_changeset(data)
+    store.append_custom(CHANGESET_KIND, record)
+    return record
+
+
+def record_review(store: SessionStore, data: JsonValue) -> dict[str, JsonValue]:
+    """校验后把 Review 记进会话条目 tao.review。"""
+    record = parse_review(data)
+    store.append_custom(REVIEW_KIND, record)
+    return record
+
+
+def _latest(
+    entries: Sequence[SessionEntry],
+    kind: str,
+    parse: Callable[[JsonValue], dict[str, JsonValue]],
+) -> dict[str, JsonValue] | None:
+    for entry in reversed(entries):
+        if not isinstance(entry, CustomEntry) or entry.custom_kind != kind:
+            continue
+        try:
+            return parse(entry.data)
+        except ChangesetError:
+            continue
+    return None
+
+
+def latest_changeset(entries: Sequence[SessionEntry]) -> dict[str, JsonValue] | None:
+    """最新一条可解析的 ChangeSet; 损坏的旧记录跳过。"""
+    return _latest(entries, CHANGESET_KIND, parse_changeset)
+
+
+def latest_review(entries: Sequence[SessionEntry]) -> dict[str, JsonValue] | None:
+    """最新一条可解析的 Review; 损坏的旧记录跳过。"""
+    return _latest(entries, REVIEW_KIND, parse_review)
+
+
+def _with_stale(
+    record: dict[str, JsonValue] | None,
+    version_key: str,
+    requirement_source: str,
+) -> dict[str, JsonValue] | None:
+    if record is None:
+        return None
+    version = record.get("version")
+    stored_key = version.get("key") if isinstance(version, dict) else None
+    stale = stored_key != version_key or record.get("requirement_source") != requirement_source
+    return {**record, "stale": stale}
+
+
+def current_records(
+    entries: Sequence[SessionEntry],
+    version_key: str,
+    requirement_source: str,
+) -> dict[str, JsonValue]:
+    """最新的 ChangeSet 与 Review, 各自带 stale 标记; 缺失为 None。"""
+    return {
+        "changeset": _with_stale(latest_changeset(entries), version_key, requirement_source),
+        "review": _with_stale(latest_review(entries), version_key, requirement_source),
+    }
+
+
+__all__ = (
+    "CHANGESET_KIND",
+    "REVIEW_KIND",
+    "ChangeVersion",
+    "ChangesetError",
+    "Requirement",
+    "change_version",
+    "current_records",
+    "fork_point",
+    "latest_changeset",
+    "latest_review",
+    "parse_changeset",
+    "parse_review",
+    "record_changeset",
+    "record_review",
+    "requirement_from",
+)

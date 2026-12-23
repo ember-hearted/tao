@@ -3,12 +3,12 @@
 import json
 import re
 import subprocess
-from contextlib import suppress
 from pathlib import Path
 
 from ai.message import JsonValue
 from ai.process import spawn, tool_environment
 
+from ..changeset import fork_point
 from ..worktrees import _git, branch_status
 
 _MAX_FILES = 500
@@ -74,18 +74,6 @@ def review_pr(cwd: Path, url: str) -> dict[str, JsonValue]:
     }
 
 
-def _fork(cwd: Path, head: str) -> tuple[str, str]:
-    candidates = ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main"]
-    with suppress(OSError):
-        candidates.insert(0, _git(cwd, "symbolic-ref", "refs/remotes/origin/HEAD"))
-    for ref in candidates:
-        try:
-            return ref.removeprefix("refs/heads/"), _git(cwd, "merge-base", head, ref)
-        except OSError:
-            continue
-    raise OSError
-
-
 def review_scope(cwd: Path, base: str) -> dict[str, JsonValue]:
     branch, committed = branch_status(cwd)
     result: dict[str, JsonValue] = {"branch": branch, "files": [], "truncated": False}
@@ -100,7 +88,7 @@ def review_scope(cwd: Path, base: str) -> dict[str, JsonValue]:
         head = _git(cwd, "rev-parse", "--verify", "HEAD") if committed else ""
         result["head"] = head
         if base == "branch":
-            name, fork = _fork(cwd, head)
+            name, fork = fork_point(cwd, head)
             result["base"] = f"{name} 分叉点 {fork[:10]} → HEAD"
             revisions = [fork, head]
         else:

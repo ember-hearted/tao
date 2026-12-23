@@ -65,6 +65,12 @@ from ai.relay import RelayEncoder, tool_metrics
 from ai.sse import DEFAULT_BUFFER_SIZE, EventBuffer, EventRelay, WireEvent
 from ai.stream import RunIssue, StreamFn
 
+from ..changeset import (
+    ChangeVersion,
+    change_version,
+    current_records,
+    requirement_from,
+)
 from ..repl import (
     _STAMP_FORMAT,
     _STAMP_NAME,
@@ -927,6 +933,49 @@ class WebApp:
             return {"pr": review_pr(cwd, url)}
         except (OSError, ValueError) as error:
             return {"error": f"无法读取 PR · {error}"}
+
+    def changeset(self, base: str) -> dict[str, JsonValue]:
+        if base not in {"worktree", "branch"}:
+            raise WebRequestError(400, "无效的评审范围")
+        return self._submit(self._changeset(base))
+
+    async def _changeset(self, base: str) -> dict[str, JsonValue]:
+        session = self._active
+        cwd = Path(self._session_cwd).resolve()
+        entries = await asyncio.to_thread(self._session_entries)
+        version: ChangeVersion | None = None
+        error: str | None = None
+        try:
+            version = await asyncio.to_thread(change_version, cwd, base)
+        except (OSError, ValueError) as exc:
+            error = str(exc) or "无法读取变更版本"
+        if session is not self._active or cwd != Path(self._session_cwd).resolve():
+            raise WebRequestError(409, "会话已变化, 请刷新评审")
+        requirement = requirement_from(entries)
+        records = current_records(
+            entries,
+            version.key if version is not None else "",
+            requirement.source if requirement is not None else "",
+        )
+        file = self._session_file()
+        return {
+            "session_id": session.client_id,
+            "path": str(file) if file is not None else session.path,
+            "version": version.to_dict() if version is not None else None,
+            "requirement": requirement.to_dict() if requirement is not None else None,
+            "changeset": records["changeset"],
+            "review": records["review"],
+            "error": error,
+        }
+
+    def _session_entries(self) -> list[SessionEntry]:
+        target = self._session_file()
+        if target is None or not self.session_backend.exists(target):
+            return []
+        try:
+            return SessionStore(target, cwd=self.cwd, backend=self.session_backend).branch()
+        except (OSError, SessionError, ValueError):
+            return []
 
     def _current_pr_url(self) -> str | None:
         target = self._session_file()

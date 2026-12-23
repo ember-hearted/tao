@@ -18,7 +18,7 @@ WORKTREE_DIR = ".worktree"
 WORKTREE_EXCLUDE = "/.worktree/"
 
 
-def _git(cwd: Path, *args: str, timeout: int = 4) -> str:
+def _git_raw(cwd: Path, *args: str, timeout: int = 4) -> bytes:
     env = {k: v for k, v in tool_environment().items() if not k.startswith("GIT_")}
     env["GIT_TERMINAL_PROMPT"] = "0"
     with spawn(["git", *args], cwd=str(cwd), env=env) as process:
@@ -30,7 +30,11 @@ def _git(cwd: Path, *args: str, timeout: int = 4) -> str:
             raise OSError("Git 操作超时") from error
         if process.returncode:
             raise OSError(err.decode(errors="replace").strip()[-500:] or "Git 操作失败")
-        return out.decode(errors="replace").rstrip("\r\n")
+        return out
+
+
+def _git(cwd: Path, *args: str, timeout: int = 4) -> str:
+    return _git_raw(cwd, *args, timeout=timeout).decode(errors="replace").rstrip("\r\n")
 
 
 def branch_status(cwd: Path) -> tuple[str | None, bool]:
