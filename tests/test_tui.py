@@ -5,9 +5,13 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import replace
 from io import StringIO
+from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from app.client import Client, ClientError, Row, Snapshot, Turn
+from app.main import main
 from app.tui import _Screen, run_tui
 
 IDLE = Snapshot(
@@ -67,7 +71,7 @@ class Terminal(StringIO):
         return True
 
 
-def run(service: Service, *chunks: str) -> str:
+def run(service: Service | list[str], *chunks: str) -> str:
     terminal = Terminal()
     read = iter(chunks)
 
@@ -80,11 +84,33 @@ def run(service: Service, *chunks: str) -> str:
         patch("app.tui.sys.stdout", terminal),
         patch("app.tui._keyboard", keyboard),
     ):
-        assert run_tui(service) == 0
+        code = main(service) if isinstance(service, list) else run_tui(service)
+        assert code == 0
     output = terminal.getvalue()
     assert output.startswith("\x1b[?1049h")
     assert output.endswith("\x1b[?1049l")
     return output
+
+
+def test_standalone_tui_uses_launch_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = tmp_path / "project one"
+    second = tmp_path / "project two"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.chdir(first)
+    output = run([], "/new\r", "/sessions\r", "\x04")
+    assert str(first.resolve()) in output
+    session_id = re.findall(r"[0-9a-f]{32}", output)[-1]
+    monkeypatch.chdir(second)
+    output = run(["tui"], "/sessions\r", "/load missing\r", "\x04")
+    assert str(second.resolve()) in output
+    assert "找不到此工作区的会话" in output
+    assert session_id not in output
+    monkeypatch.chdir(first)
+    assert session_id in run(["tui", "--continue"], "\x04")
 
 
 def test_edit_chinese_paste_and_detach_leaves_turn_running() -> None:

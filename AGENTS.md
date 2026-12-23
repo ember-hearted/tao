@@ -27,9 +27,9 @@
 - 工具只执行动作. 读工具不挂路径规则, 相对路径相对会话 `PathContext.root` 解析, 绝对路径与根外路径可读. 写路径边界在 `agent.rules`, 不写进工具. 可选沙箱默认关闭, `--sandbox` 或设置 `sandbox` 打开
 - 用户可改设置以 `src/app/settings.py` 的 `UI_SETTINGS` 为清单. Web 设置页与 TUI `/settings` 按 `surfaces` 同步接入, `tests/test_settings_parity.py` 检查两边都接上
 - 扩展按命令行、profile、`~/.tao/extensions`、`<cwd>/.tao/extensions` 收集, 同一解析路径只留第一次
-- `tao`、`tui`、`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个前台会话。切换不会中止后台会话，每个运行中的会话独立维护审批和事件。
+- `tao` 和 `tui` 在启动目录独立运行，按目录隔离会话，不监听端口。`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个前台会话。切换不会中止后台会话，每个运行中的会话独立维护审批和事件。
 - TUI 的 `Editor` 保留各会话的输入与历史，审批和提问单独输入。`Transcript` 按消息列表与布局缓存历史行。扩展命令和快捷动作沿用服务端注册表，TUI 将动作返回的消息放入草稿。
-- `run` 与 `serve` 有流工厂时调用 `AgentHost.start`. `print` 构造宿主但不启动. `GET /api/overview` 刷新工作区名、用量和会话概览
+- `run`、`tui` 与 `serve` 有流工厂时调用 `AgentHost.start`. `print` 构造宿主但不启动. `GET /api/overview` 刷新工作区名、用量和会话概览
 - 一轮最多 4 张图, 单张 5MB, png、jpeg、gif、webp, 请求体 32MB. 常量 `MAX_IMAGES`、`MAX_REQUEST_BYTES` 在 `src/app/web/server.py`
 - 技能文件 `.agents/skills/<名字>/SKILL.md`. 默认根 `~/.agents/skills` 与 `cwd/.agents/skills` (`src/agent/skills/catalog.py` 的 `default_skill_roots`)
 - `.tao/skills` 不是默认根, 用 `--skills`. 工作区在本仓库时, `src/agent/prompt.py` 才读本文件并附 docs 段

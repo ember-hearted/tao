@@ -5,6 +5,7 @@ import asyncio
 import sys
 from contextlib import ExitStack
 from dataclasses import replace
+from pathlib import Path
 from typing import cast
 
 from agent.mcp import McpError, McpServers
@@ -27,6 +28,7 @@ from .settings import (
     session_backend,
 )
 from .web import DEFAULT_FORMAT, DEFAULT_PORT, HOST, ServeOptions, format_names, run_web
+from .web.workspaces import workspace_key
 
 DEFAULT_PROVIDER = "tai-test"
 DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
@@ -69,7 +71,6 @@ class _ShellArgs(argparse.Namespace):
 
 
 def _add_common_options(parser: argparse.ArgumentParser) -> None:
-    """print, run 与 serve 共用的模型, 工具与会话开关."""
     parser.add_argument(
         "--provider",
         default=None,
@@ -90,7 +91,6 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--sessions-dir")
     parser.add_argument("--database", help="SQLite 文件路径或 PostgreSQL DSN")
     parser.add_argument("--no-mcp", action="store_true")
-    parser.add_argument("--cwd", default=".", help="工作目录")
     parser.add_argument(
         "--agent",
         default="default",
@@ -126,9 +126,10 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tao", description="tao 应用层")
     commands = parser.add_subparsers(dest="command", required=True)
-    tui = commands.add_parser("tui", aliases=["attach"], help="连接常驻服务的全屏终端界面")
+    tui = commands.add_parser("tui", help="在当前目录启动独立全屏终端")
+    attach = commands.add_parser("attach", help="通过全屏终端连接常驻服务")
     acp = commands.add_parser("acp", help="通过标准输入输出接入 ACP 编辑器")
-    for client in (tui, acp):
+    for client in (attach, acp):
         client.add_argument(
             "--url", default=f"http://{HOST}:{DEFAULT_PORT}", help="本机 tao serve 地址"
         )
@@ -136,30 +137,19 @@ def build_parser() -> argparse.ArgumentParser:
     printer = commands.add_parser("print", help="一次性打印模式")
     printer.add_argument("prompt", nargs="?", default=None, help="要发送的 prompt; 缺省读 stdin")
     printer.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
-    _add_common_options(printer)
     runner = commands.add_parser("run", help="行式 REPL")
-    session = runner.add_mutually_exclusive_group()
-    session.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
-    session.add_argument(
-        "--continue", dest="continue_latest", action="store_true", help="续跑最近一个会话文件"
-    )
-    session.add_argument(
-        "--new",
-        action="store_true",
-        help="新建带会话 ID 的时间戳会话文件, 不删旧文件",
-    )
-    _add_common_options(runner)
     server = commands.add_parser("serve", aliases=["web"], help="常驻服务与 Web 界面")
-    session = server.add_mutually_exclusive_group()
-    session.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
-    session.add_argument(
-        "--continue", dest="continue_latest", action="store_true", help="续跑最近一个会话文件"
-    )
-    session.add_argument(
-        "--new",
-        action="store_true",
-        help="新建带会话 ID 的时间戳会话文件, 不删旧文件",
-    )
+    for shell in (runner, tui, server):
+        session = shell.add_mutually_exclusive_group()
+        session.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
+        session.add_argument(
+            "--continue", dest="continue_latest", action="store_true", help="续跑最近一个会话文件"
+        )
+        session.add_argument("--new", action="store_true", help="新建会话, 不删旧文件")
+    for shell in (printer, runner, server):
+        shell.add_argument("--cwd", default=".", help="工作目录")
+    for shell in (printer, runner, tui, server):
+        _add_common_options(shell)
     server.add_argument("--relay", choices=("memory", "redis"))
     server.add_argument("--redis-url")
     server.add_argument("--redis-prefix")
@@ -172,7 +162,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="SSE 线协议名",
     )
-    _add_common_options(server)
     return parser
 
 
@@ -259,13 +248,10 @@ def _repl_options(args: _ShellArgs) -> ReplOptions:
 
 
 def _serve_options(args: _ShellArgs) -> ServeOptions:
-    """serve 子命令的参数转成一次 Web 外壳输入."""
     return ServeOptions(
         agent=args.agent,
         provider=args.provider,
         model=args.model,
-        host=args.host,
-        port=args.port,
         session_path=args.session,
         session_backend=args.backend,
         continue_latest=args.continue_latest,
@@ -279,8 +265,6 @@ def _serve_options(args: _ShellArgs) -> ServeOptions:
         skills=_skills_option(args),
         timeout=args.timeout,
         approval_locked=args.approval_locked,
-        format_name=args.format_name,
-        relay=args.events,
     )
 
 
@@ -290,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     # 这里按子类收窄, 让后面的构造不再碰 Any.
     argv = sys.argv[1:] if argv is None else argv
     args = cast(_ShellArgs, build_parser().parse_args(argv or ["tui"]))
-    if args.command in ("tui", "attach", "acp"):
+    if args.command in ("attach", "acp"):
         try:
             client = Client(args.url, args.workspace)
             if args.command == "acp":
@@ -321,6 +305,10 @@ def main(argv: list[str] | None = None) -> int:
                 args.sessions_dir or config.get("sessions_dir"),
                 args.database or config.get("database"),
             )
+            if args.command == "tui":
+                root = Path.cwd().resolve()
+                args.cwd = str(root)
+                args.backend.directory = args.backend.directory / "workspaces" / workspace_key(root)
             if args.command == "serve":
                 args.format_name = args.format_name or config.get("format", DEFAULT_FORMAT)
                 if args.format_name not in format_names():
@@ -353,8 +341,21 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if args.command == "run":
             return asyncio.run(run_repl(_repl_options(args)))
+        if args.command == "tui":
+            from .tui import run_tui
+
+            return run_tui(_serve_options(args))
         if args.command == "serve":
-            return run_web(replace(_serve_options(args), workspace_profile=profile_for))
+            return run_web(
+                replace(
+                    _serve_options(args),
+                    host=args.host,
+                    port=args.port,
+                    format_name=args.format_name,
+                    relay=args.events,
+                    workspace_profile=profile_for,
+                )
+            )
         return asyncio.run(run_print(_print_options(args)))
 
 

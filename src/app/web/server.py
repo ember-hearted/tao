@@ -401,18 +401,12 @@ def run_web(
     err: TextIO = sys.stderr,
 ) -> int:
     """起一个 Web 外壳并阻塞到 Ctrl+C. 返回 0; 模型配置错误 2, 端口起不来 1."""
-    factory: StreamFactory | None = None
-    if stream is None:
-        factory = _web_stream_factory(env, options.timeout)
-        try:
-            stream = factory(options.provider, options.model)
-        except ProviderError as error:
-            err.write(f"{error}\n")
-            err.flush()
-            return 2
-    else:
-        stream = ThreadedStream(stream)
-    app = _build_web_app(options, stream, factory, err)
+    try:
+        app = build_app(options, stream=stream, env=env, err=err)
+    except ProviderError as error:
+        err.write(f"{error}\n")
+        err.flush()
+        return 2
 
     def build_workspace(path: Path, directory: Path) -> WebApp:
         backend = copy(options.session_backend)
@@ -429,7 +423,7 @@ def run_web(
             continue_latest=True,
             relay=None,
         )
-        return _build_web_app(child, stream, factory, err)
+        return build_app(child, stream=stream, env=env, err=err)
 
     app.workspace_builder = build_workspace
     try:
@@ -447,9 +441,19 @@ def run_web(
     return 0
 
 
-def _build_web_app(
-    options: ServeOptions, stream: StreamFn, factory: StreamFactory | None, err: TextIO
+def build_app(
+    options: ServeOptions,
+    *,
+    stream: StreamFn | None = None,
+    env: Mapping[str, str] | None = None,
+    err: TextIO = sys.stderr,
 ) -> WebApp:
+    factory: StreamFactory | None = None
+    if stream is None:
+        factory = _web_stream_factory(env, options.timeout)
+        stream = factory(options.provider, options.model)
+    else:
+        stream = ThreadedStream(stream)
     settings = options.repl_options()
     profile = resolve_profile(settings.agent, options.cwd)
     skills = resolve_agent_skills(profile, settings.skills, cwd=options.cwd)
@@ -530,5 +534,6 @@ __all__ = (
     "MAX_REQUEST_BYTES",
     "WebRequestHandler",
     "WebServer",
+    "build_app",
     "run_web",
 )

@@ -28,14 +28,13 @@ flowchart BT
   workspace --> ai
 ```
 
-`tao serve` 拉起本机服务。网页、终端和编辑器接入同一进程，共用工作区与会话。
+`tao` 在启动目录独立运行全屏终端。要和网页、编辑器共享会话，先运行 `tao serve`，再用 `tao attach` 接入。
 
 ```mermaid
 flowchart LR
   Web --> serve["tao serve"]
-  TUI --> serve
+  attach["tao attach"] --> serve
   ACP --> serve
-  REPL --> serve
   serve --> shared["共享本机会话与工作区"]
 ```
 
@@ -56,11 +55,9 @@ uv tool install --python 3.13 --editable ".[server]"
 
 3. **启动**
 
-```powershell
-tao serve
-```
+在项目目录运行 `tao`。用 `/resume` 查看这个目录的会话。退出独立终端会停止本次运行中的任务。
 
-浏览器打开 <http://127.0.0.1:8000>。行式对话用 `tao run`。
+要用网页，运行 `tao serve` 后打开 <http://127.0.0.1:8000>。行式对话用 `tao run`。
 
 <details>
 <summary>CLI 常用命令与运行模式</summary>
@@ -70,7 +67,8 @@ tao serve
 | `tao print "…"` | 一轮文本，不启动常驻宿主 |
 | `tao run` | 行式 REPL。`--continue` 续最近未归档会话 |
 | `tao serve` 或 `tao web` | 常驻服务和网页，默认 `http://127.0.0.1:8000` |
-| `tao`、`tao tui`、`tao attach` | 全屏终端接入已启动的本机服务 |
+| `tao` 或 `tao tui` | 在当前目录独立运行全屏终端。`tao tui --continue` 续最近的会话 |
+| `tao attach` | 接入已有服务，支持 `--url` 和 `--workspace`。断开后任务继续运行 |
 | `tao acp` | 编辑器经标准输入输出接入同一服务 |
 
 常用开关：`--agent`（缺省 `default`）、`--approval ask|allow|bypass|read-only`、`--sandbox`。审批与提问见 [docs/internals/ask-user.md](docs/internals/ask-user.md)。

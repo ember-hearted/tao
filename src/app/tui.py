@@ -1,4 +1,4 @@
-"""常驻服务的全屏终端客户端。终端退出时保留服务上的会话与执行。"""
+"""全屏终端。独立运行, 或通过 attach 连接已有服务。"""
 
 from __future__ import annotations
 
@@ -10,9 +10,12 @@ import shutil
 import sys
 import time
 from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from importlib import import_module
+
+from ai.message import JsonValue
+from ai.providers.config import ProviderError
 
 from .client import Client, ClientError, Row, Snapshot
 from .repl import THINKING_LEVELS
@@ -20,6 +23,8 @@ from .tui_cells import cells, clean, clip, paint, wrap
 from .tui_editor import Editor
 from .tui_menu import Picker, catalog, option, picker, queue_actions
 from .tui_render import Transcript
+from .web import ServeOptions, WebApp, WebRequestError
+from .web.server import build_app
 
 _HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史   Ctrl+U 清空
 发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
@@ -28,7 +33,7 @@ _HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史   Ct
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
 扩展   /actions 快捷动作   /cmd 名字   /skill:名字   /commands 查看目录
 执行   /tasks 任务   /allow 仅允许本次   /deny 拒绝   /skip 跳过问题
-离开   Ctrl+C 中止当前轮次   Ctrl+D 或 /quit 断开连接"""
+离开   Ctrl+C 中止当前轮次   Ctrl+D 或 /quit 退出终端"""
 _NAV = {
     "A": "up",
     "B": "down",
@@ -490,10 +495,32 @@ def _keys(read: Callable[[], str]) -> Iterator[str]:
         yield ""
 
 
-def run_tui(client: Client) -> int:
+class _LocalClient(Client):
+    def __init__(self, app: WebApp) -> None:
+        self.app = app
+
+    def _call(self, method: str, **params: JsonValue) -> Row:
+        try:
+            return self.app.client_request({"method": method, **params})
+        except WebRequestError as error:
+            raise ClientError(str(error)) from error
+
+
+def run_tui(source: Client | ServeOptions) -> int:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         print("TUI 需要交互式终端", file=sys.stderr)
         return 2
+    if isinstance(source, Client):
+        return _run_screen(source)
+    try:
+        with closing(build_app(source)) as app:
+            return _run_screen(_LocalClient(app))
+    except ProviderError as error:
+        print(error, file=sys.stderr)
+        return 2
+
+
+def _run_screen(client: Client) -> int:
     try:
         screen = _Screen(client.snapshot())
         with _keyboard() as read:

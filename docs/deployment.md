@@ -45,7 +45,7 @@ Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页�
 
 ## 存储和中继
 
-不需要配置即可使用内存中继和 `~/.tao/sessions/*.jsonl`。旧目录可以用 `--sessions-dir .tao/sessions` 指定，不会搬迁或删除旧记录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL。不同工作区需要隔离时请分别指定 sessions-dir，否则会共享历史和续跑列表。
+不需要配置即可使用内存中继和 `~/.tao/sessions/*.jsonl`。旧目录可以用 `--sessions-dir .tao/sessions` 指定，不会搬迁或删除旧记录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL。独立 TUI 按启动目录隔离历史，默认保存在 `~/.tao/sessions/workspaces/<目录标识>/`。`tao run` 和 `tao serve` 的主工作区默认共享历史，需要隔离时分别指定 `--sessions-dir`。
 
 以下是 `~/.tao/settings.json` 的服务器示例。命令行参数优先。运行 `uv run --extra server python -m app.main serve` 可加载可选依赖。环境变量请在服务进程中配置。
 
