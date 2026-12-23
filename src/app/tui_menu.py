@@ -144,11 +144,11 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
             "read-only": "只读, 禁止写入和执行",
             "workspace-write": "允许工作区写入",
             "full-access": "跳过审批, 可能执行危险命令",
-            "auto-review": "自动审查 (实验), 可能误放行危险操作",
+            "auto-review": "自动审查, 可能误放行危险操作",
         }
         choices = [Choice(mode, mode, details[mode]) for mode in PRIMARY_MODES]
         if current and current not in PRIMARY_MODES:
-            choices.append(Choice(current, current, "兼容模式"))
+            choices.append(Choice(current, current))
     elif command == "/actions":
         for item in client.quick_actions(session):
             state = ("开" if item.get("active") else "关") if item.get("kind") == "switch" else ""

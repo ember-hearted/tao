@@ -3900,13 +3900,13 @@ const approvalOptions = [
   { value: "read-only", label: "只读", title: "不允许写文件和执行命令" },
   { value: "workspace-write", label: "工作区写入", title: "允许在工作区内写入，敏感操作需确认" },
   { value: "full-access", label: "完全访问", title: "跳过审批，可能执行危险命令" },
-  { value: "auto-review", label: "自动审查（实验）", title: "自动审查可能误放行危险操作，不能替代沙箱" },
+  { value: "auto-review", label: "自动审查", title: "自动审查可能误放行危险操作，不能替代沙箱" },
 ];
 const compatibleApprovals = [
-  { value: "ask", label: "按需审批（兼容）", title: "写文件和执行命令前询问，确认后执行" },
-  { value: "allow", label: "自动允许（兼容）", title: "自动执行普通命令并修改文件，敏感命令仍需确认" },
-  { value: "bypass", label: "完全放开（兼容）", title: "不询问，也不拦截敏感命令" },
-  { value: "danger-full-access", label: "完全访问（兼容）", title: "danger-full-access：跳过审批，可能执行危险命令" },
+  { value: "ask", label: "按需审批", title: "写文件和执行命令前询问，确认后执行" },
+  { value: "allow", label: "自动允许", title: "自动执行普通命令并修改文件，敏感命令仍需确认" },
+  { value: "bypass", label: "完全放开", title: "不询问，也不拦截敏感命令" },
+  { value: "danger-full-access", label: "完全放开", title: "danger-full-access：跳过审批，可能执行危险命令" },
 ];
 
 function approvalChoices(value) {

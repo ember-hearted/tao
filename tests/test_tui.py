@@ -307,7 +307,8 @@ def test_approval_picker_keeps_current_legacy_value_and_submits_standard_mode() 
     frame = screen.frame(90, 12)
     for mode in ("read-only", "workspace-write", "full-access", "auto-review", "> ask"):
         assert mode in frame
-    assert "实验" in frame and "误放行" in frame
+    assert "实验" not in frame and "兼容" not in frame
+    assert "误放行" in frame
     assert "bypass" not in frame
     for key in ("up", "\r"):
         screen.key(service, key, 12)
