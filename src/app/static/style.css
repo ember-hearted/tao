@@ -25,6 +25,8 @@
   --accent-text: #f0a88e;
   --accent-soft: rgb(217 119 87 / 16%);
   --accent-tint: rgb(217 119 87 / 24%);
+  --spot-core: rgb(217 119 87 / 58%);
+  --spot-mid: rgb(217 119 87 / 22%);
   --accent-border: rgb(217 119 87 / 46%);
   --accent-ink: #23140f;
   --ok: #9ec9a9;
@@ -93,6 +95,8 @@
   --accent-text: #a84f33;
   --accent-soft: rgb(217 119 87 / 11%);
   --accent-tint: rgb(217 119 87 / 17%);
+  --spot-core: rgb(217 119 87 / 46%);
+  --spot-mid: rgb(217 119 87 / 18%);
   --accent-border: rgb(217 119 87 / 42%);
   --accent-ink: #fffaf6;
   --ok: #3f7b58;
@@ -1365,7 +1369,7 @@ svg {
 
 .msg__head {
   --spot-x: 18%;
-  --spot-y: 0%;
+  --spot-y: 50%;
   display: flex;
   min-width: 0;
   min-height: var(--head-height, 34px);
@@ -1377,9 +1381,10 @@ svg {
   border-radius: var(--r-md);
   background:
     radial-gradient(
-      140px circle at var(--spot-x) var(--spot-y),
-      var(--accent-tint),
-      transparent 68%
+      190px circle at var(--spot-x) var(--spot-y),
+      var(--spot-core),
+      var(--spot-mid) 34%,
+      transparent 70%
     ),
     var(--card-bg);
   box-shadow: 0 0 18px var(--accent-soft);
