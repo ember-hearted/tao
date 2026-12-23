@@ -315,6 +315,26 @@ def test_approval_picker_keeps_current_legacy_value_and_submits_standard_mode() 
     assert service.requests == [("existing", "/settings approval auto-review")]
 
 
+def test_session_lists_mark_pr_without_changing_load_target() -> None:
+    service = Service(replace(IDLE, session_id="other"))
+    rows = [
+        {"id": "existing", "title": "已提交", "pr_url": "https://github.com/org/repo/pull/42"},
+        {"id": "other", "title": "普通会话"},
+    ]
+    with patch.object(service, "sessions", return_value=rows):
+        screen = _Screen(service.current)
+        for key in ("paste:/sessions", "\r"):
+            screen.key(service, key, 16)
+        assert "已提交 [PR #42]  existing" in screen.frame(90, 16)
+        for key in ("paste:/resume", "\r"):
+            screen.key(service, key, 16)
+        frame = screen.frame(90, 16)
+        assert "已提交 [PR #42]" in frame and "普通会话 [PR" not in frame
+        for key in ("#", "4", "2", "\r"):
+            screen.key(service, key, 16)
+        assert screen.snapshot.session_id == "existing"
+
+
 def test_resume_fork_and_invalidation_on_external_session_switch() -> None:
     service = Interactive()
     screen = _Screen(replace(IDLE, session_id="second"))

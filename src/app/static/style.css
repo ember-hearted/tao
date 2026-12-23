@@ -589,6 +589,27 @@ svg {
   cursor: pointer;
 }
 
+.conv__pr {
+  flex: none;
+  align-self: center;
+  margin-right: 4px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: 600 11px/24px var(--font-mono);
+  text-underline-offset: 2px;
+}
+
+.conv__pr:hover,
+.conv__pr:focus-visible {
+  color: var(--ink);
+}
+
+.conv.is-renaming .conv__pr {
+  display: none;
+}
+
 .conv__acts {
   display: flex;
   flex: none;

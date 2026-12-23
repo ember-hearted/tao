@@ -3282,6 +3282,66 @@ class SessionsTest(SessionTestCase):
             self.assertIsInstance(row["bytes"], int)
             self.assertIsInstance(row["updated_at"], str)
 
+    def test_sessions_mark_only_successful_pr_creation_and_keep_it_in_archive(self) -> None:
+        url = "https://github.com/example/test-repo/pull/42"
+        other = self.write_session("旧会话.jsonl", url)
+        store = SessionStore(other, cwd=str(self.root))
+        server = self.start_with_sessions()
+
+        def run(
+            call_id: str, command: str, output: str, *, error: bool = False, job_id: str = ""
+        ) -> None:
+            name = "job_output" if job_id else "bash"
+            args: dict[str, JsonValue] = {"job_id": job_id} if job_id else {"command": command}
+            store.append_message(
+                AssistantMessage(
+                    content=[ToolCall(id=call_id, name=name, arguments=args)],
+                    provider="faux",
+                    model="faux-1",
+                    usage=Usage(),
+                    stop_reason="toolUse",
+                    timestamp=1,
+                )
+            )
+            store.append_message(
+                ToolResultMessage(
+                    tool_call_id=call_id,
+                    tool_name=name,
+                    content=[TextContent(text=output)],
+                    is_error=error,
+                    timestamp=2,
+                )
+            )
+
+        def rows(archived: bool = False) -> list[dict[str, JsonValue]]:
+            path = "/api/sessions?archived=1" if archived else "/api/sessions"
+            status, data = self.get_json(server, path)
+            self.assertEqual(status, 200)
+            return cast(list[dict[str, JsonValue]], data["sessions"])
+
+        run("view", "gh pr view --json url -q .url", url)
+        run("failed", "gh pr create", url, error=True)
+        run("preview", "gh pr create --dry-run", url)
+        run("text", "echo 'gh pr create'", url)
+        run("invalid", "gh pr create", "https://github.com.evil/example/test-repo/pull/42")
+        self.assertFalse(any(row.get("pr_url") for row in rows()))
+
+        run("first", "gh pr create --fill", url)
+        self.assertEqual([row.get("pr_url") for row in rows() if not row["current"]], [url])
+        latest = "https://github.com/example/test-repo/pull/43"
+        run("next", "cd .worktrees/feature && gh pr create --draft", "[job_id=ab status=running]")
+        run("poll", "", f"[job_id=ab status=completed]\nwarning\n{latest}\n", job_id="ab")
+        run("review", "gh pr view", url)
+        self.assertEqual([row.get("pr_url") for row in rows() if row["current"]], [None])
+        status, data = self.post_json(server, "/api/client", {"method": "sessions"})
+        self.assertEqual(status, 200)
+        clients = cast(list[dict[str, JsonValue]], data["sessions"])
+        marked = [row.get("pr_url") for row in clients if row["title"] == "旧会话"]
+        self.assertEqual(marked, [latest])
+        status, _ = self.post_json(server, "/api/sessions/archive", {"path": str(other)})
+        self.assertEqual(status, 200)
+        self.assertEqual([row.get("pr_url") for row in rows(archived=True)], [latest])
+
     def test_sessions_list_skips_non_file_jsonl_entries(self) -> None:
         (self.sessions_dir / "directory.jsonl").mkdir()
         server = self.start_with_sessions()

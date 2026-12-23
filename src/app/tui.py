@@ -22,7 +22,7 @@ from .client import Client, ClientError, Row, Snapshot
 from .repl import THINKING_LEVELS
 from .tui_cells import cells, clean, clip, paint, wrap
 from .tui_editor import Editor
-from .tui_menu import Picker, catalog, option, picker, queue_actions
+from .tui_menu import Picker, catalog, option, picker, queue_actions, session_label
 from .tui_render import Transcript
 from .web import ServeOptions, WebApp, WebRequestError
 from .web.server import build_app
@@ -286,7 +286,7 @@ class _Screen:
             self.ids = [str(row["id"]) for row in sessions]
             return (
                 "\n".join(
-                    f"{index}. {row.get('title') or '未命名'}  {row['id']}"
+                    f"{index}. {session_label(row)}  {row['id']}"
                     for index, row in enumerate(sessions, 1)
                 )
                 + "\n输入 /load 编号或ID 切换"
