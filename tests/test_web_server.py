@@ -13,6 +13,8 @@ import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import textwrap
 import threading
 import time
@@ -57,6 +59,7 @@ from ai.tool import (
     ToolResult,
     ToolUpdate,
 )
+from app.changeset import change_version, record_changeset, record_review
 from app.main import DEFAULT_MODEL, DEFAULT_PROVIDER, main
 from app.profiles.default import build_profile
 from app.repl import StreamFactory
@@ -4055,6 +4058,65 @@ class ReviewPrTest(SessionTestCase):
         status, data = self.get_json(server, "/api/review?base=pr")
         self.assertEqual(status, 200, data)
         self.assertEqual(data["error"], "当前会话还没有成功提交的 PR。")
+
+
+@unittest.skipUnless(shutil.which("git"), "Git not installed")
+class ChangesetApiTest(SessionTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        (self.root / ".gitignore").write_text(".tao/\n", encoding="utf-8")
+        (self.root / "app.txt").write_text("base\n", encoding="utf-8")
+        self.git("init", "-b", "main")
+        self.git("add", ".")
+        self.git(
+            "-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-m", "base"
+        )
+
+    def git(self, *args: str) -> None:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", *args], cwd=self.root, check=True, env=env, capture_output=True)
+
+    def test_changeset_endpoint_reports_version_requirement_and_stale(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        request = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        version = change_version(self.root, "worktree")
+        record_changeset(
+            store,
+            {
+                "version": version.to_dict(),
+                "requirement_source": request.id,
+                "title": "分页",
+            },
+        )
+        record_review(
+            store,
+            {
+                "version": version.to_dict(),
+                "requirement_source": request.id,
+                "verdict": "accept",
+                "reason": "看起来对",
+            },
+        )
+        server = self.start_with_sessions()
+        status, data = self.get_json(server, "/api/changeset")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["path"], str(self.initial.resolve()))
+        self.assertEqual(cast(dict[str, JsonValue], data["version"])["key"], version.key)
+        self.assertEqual(cast(dict[str, JsonValue], data["requirement"])["text"], "给列表加分页")
+        changeset = cast(dict[str, JsonValue], data["changeset"])
+        review = cast(dict[str, JsonValue], data["review"])
+        self.assertFalse(changeset["stale"])
+        self.assertFalse(review["stale"])
+        self.assertIsNone(data["error"])
+        self.assertIsInstance(data["session_id"], str)
+
+        (self.root / "app.txt").write_text("base\nmore\n", encoding="utf-8")
+        status, moved = self.get_json(server, "/api/changeset?base=worktree")
+        self.assertEqual(status, 200, moved)
+        self.assertNotEqual(cast(dict[str, JsonValue], moved["version"])["key"], version.key)
+        self.assertTrue(cast(dict[str, JsonValue], moved["changeset"])["stale"])
+        self.assertTrue(cast(dict[str, JsonValue], moved["review"])["stale"])
+        self.assertEqual(self.get_json(server, "/api/changeset?base=pr")[0], 400)
 
 
 class SessionActionsTest(SessionTestCase):

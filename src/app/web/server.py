@@ -181,6 +181,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/review":
             self._send_json(200, self.app.review(_first(query, "base") or "worktree"))
             return
+        if path == "/api/changeset":
+            self._send_json(200, self.app.changeset(_first(query, "base") or "worktree"))
+            return
         if path == "/api/overview":
             self._send_json(200, self.app.overview())
             return
