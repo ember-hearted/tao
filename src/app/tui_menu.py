@@ -147,6 +147,6 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
 def queue_actions(item: Choice) -> Picker:
     return Picker(
         "/queue",
-        [Choice("edit", "编辑"), Choice("promote", "移至队首"), Choice("remove", "移除")],
+        [Choice("edit", "编辑"), Choice("promote", "插队"), Choice("remove", "移除")],
         target=item,
     )

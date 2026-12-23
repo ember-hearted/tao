@@ -667,7 +667,7 @@ function setBusy(value) {
   sendEl.setAttribute("aria-label", value ? "停止本轮" : "发送消息");
   sendEl.dataset.tip = value ? "停止本轮" : "发送消息";
   composerHint.innerHTML = value
-    ? "运行中 · Enter 插话 · 点停止中止本轮"
+    ? "运行中 · Enter 排队 · 点停止中止本轮"
     : "Enter 发送 · Shift+Enter 换行 · <kbd>/</kbd> 命令";
   if (value) {
     setConnection("busy");
@@ -2017,15 +2017,15 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   tauMark.setAttribute("viewBox", "0 0 12 12");
   tauMark.setAttribute("shape-rendering", "crispEdges");
   avatar.append(tauMark);
-  const name = document.createElement("span");
-  name.className = "msg__name";
-  name.textContent = thread === agentChat ? agentView.name : "τ";
-  brand.append(avatar, name);
+  brand.append(avatar);
   if (thread === agentChat) {
+    const name = document.createElement("span");
+    name.className = "msg__name";
+    name.textContent = agentView.name;
     const tag = document.createElement("span");
     tag.className = "msg__tag";
     tag.textContent = "agent";
-    brand.append(tag);
+    brand.append(name, tag);
   }
   const liveStatus = document.createElement("span");
   liveStatus.className = "msg__live";
@@ -3313,8 +3313,15 @@ function renderQueue(items) {
         messageButton("移除", () => change("remove")));
     }
     row.dataset.text = item.text;
-    row.children[2].disabled = index === 0;
-    renderSkillText(row.firstChild, "排队 " + (index + 1) + " · " + item.text);
+    row.dataset.mode = item.mode || "follow_up";
+    const promote = row.children[2];
+    const promoted = row.dataset.mode === "steer";
+    promote.disabled = promoted;
+    promote.textContent = promoted ? "插队中" : "插队";
+    renderSkillText(
+      row.firstChild,
+      (promoted ? "插队中 " : "排队 ") + (index + 1) + " · " + item.text,
+    );
     if (queueBox.children[index] !== row) queueBox.insertBefore(row, queueBox.children[index] || null);
   }
   for (const row of old.values()) row.remove();

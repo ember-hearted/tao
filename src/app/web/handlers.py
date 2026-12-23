@@ -1692,18 +1692,19 @@ class WebApp:
             run.error = str(error)
         finally:
             session.interaction.stop()
-            for item in list(runtime.pending.steering):
-                if isinstance(item, UserMessage) and item.queue_id:
-                    runtime.pending.steering.remove(item)
-                    events.publish(
-                        WireEvent(
-                            type="queue_returned",
-                            data={
-                                "id": item.queue_id,
-                                "text": item.source_text or str(item.content),
-                            },
+            for queue in (runtime.pending.steering, runtime.pending.follow_up):
+                for item in list(queue):
+                    if isinstance(item, UserMessage) and item.queue_id:
+                        queue.remove(item)
+                        events.publish(
+                            WireEvent(
+                                type="queue_returned",
+                                data={
+                                    "id": item.queue_id,
+                                    "text": item.source_text or str(item.content),
+                                },
+                            )
                         )
-                    )
             session.turn = None
             run.cancelled = runtime.aborted
             run.error = run.error or runtime.error_message or ""
@@ -1756,12 +1757,20 @@ class WebApp:
             timestamp=time.time_ns() // 1_000_000,
         )
 
+    def _queued_row(self, item: UserMessage, mode: str) -> dict[str, JsonValue] | None:
+        if not item.queue_id or not isinstance(item.content, str):
+            return None
+        return {"id": item.queue_id, "text": item.source_text or item.content, "mode": mode}
+
     def _queued_messages(self) -> list[JsonValue]:
-        return [
-            {"id": item.queue_id, "text": item.source_text or item.content}
-            for item in self.runtime.pending.steering
-            if isinstance(item, UserMessage) and item.queue_id and isinstance(item.content, str)
-        ]
+        rows: list[JsonValue] = []
+        for item in self.runtime.pending.steering:
+            if isinstance(item, UserMessage) and (row := self._queued_row(item, "steer")):
+                rows.append(row)
+        for item in self.runtime.pending.follow_up:
+            if isinstance(item, UserMessage) and (row := self._queued_row(item, "follow_up")):
+                rows.append(row)
+        return rows
 
     def steer(self, text: str) -> dict[str, JsonValue]:
         return self._submit(self._steer(text.strip()))
@@ -1772,7 +1781,7 @@ class WebApp:
         if not self.running:
             raise WebRequestError(409, "当前没有运行中的轮次")
         item = self._input_message(text, uuid4().hex)
-        self.runtime.pending.steering.append(item)
+        self.runtime.pending.follow_up.append(item)
         return {"ok": True, "id": item.queue_id, "queued_messages": self._queued_messages()}
 
     def update_queue(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
@@ -1782,25 +1791,35 @@ class WebApp:
         self._update_queue(payload.get("id"), payload.get("action"), payload.get("text"))
         return {"ok": True, "queued_messages": self._queued_messages()}
 
+    def _queued_item(
+        self, ident: JsonValue
+    ) -> tuple[deque[str | UserMessage], int, UserMessage] | None:
+        for queue in (self.runtime.pending.steering, self.runtime.pending.follow_up):
+            for index, item in enumerate(queue):
+                if isinstance(item, UserMessage) and item.queue_id and item.queue_id == ident:
+                    return queue, index, item
+        return None
+
     def _update_queue(self, ident: JsonValue, action: JsonValue, text: JsonValue) -> None:
-        queue = self.runtime.pending.steering
-        for index, item in enumerate(queue):
-            if not isinstance(item, UserMessage) or not item.queue_id or item.queue_id != ident:
-                continue
-            if action == "edit":
-                if not isinstance(text, str) or not text.strip():
-                    raise WebRequestError(400, "消息不能为空")
-                if text.split(maxsplit=1)[:1] == ["/plan"]:
-                    raise WebRequestError(409, "请等当前轮次结束再规划")
-                queue[index] = self._input_message(text.strip(), item.queue_id)
-            elif action in ("promote", "remove"):
-                del queue[index]
-                if action == "promote":
-                    queue.appendleft(item)
-            else:
-                raise WebRequestError(400, "未知排队操作")
+        found = self._queued_item(ident)
+        if found is None:
+            raise WebRequestError(409, "消息已被取走或移除, 无法再修改")
+        queue, index, item = found
+        if action == "edit":
+            if not isinstance(text, str) or not text.strip():
+                raise WebRequestError(400, "消息不能为空")
+            if text.split(maxsplit=1)[:1] == ["/plan"]:
+                raise WebRequestError(409, "请等当前轮次结束再规划")
+            queue[index] = self._input_message(text.strip(), item.queue_id)
             return
-        raise WebRequestError(409, "消息已被取走或移除, 无法再修改")
+        if action == "remove":
+            del queue[index]
+            return
+        if action == "promote":
+            del queue[index]
+            self.runtime.pending.steering.appendleft(item)
+            return
+        raise WebRequestError(400, "未知排队操作")
 
     def abort(self) -> dict[str, JsonValue]:
         self._submit(self._abort())

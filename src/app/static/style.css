@@ -305,12 +305,6 @@ svg {
   image-rendering: crisp-edges;
 }
 
-.brand__name {
-  color: var(--ink);
-  font: 600 15px/1 var(--font-display);
-  letter-spacing: -0.022em;
-}
-
 .brand__tag {
   padding: 1px 5px;
   border: 1px solid var(--line);
@@ -1427,7 +1421,6 @@ svg {
   display: none;
 }
 
-.msg__head .msg__name,
 .msg__head .thinking__stat {
   min-width: 0;
   overflow: hidden;

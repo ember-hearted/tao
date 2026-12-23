@@ -719,6 +719,24 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(last.content, "还有吗")
         self.assertEqual(types_of(events).count("turn_start"), 2)
 
+    def test_follow_up_user_message_keeps_queue_id(self) -> None:
+        stream = FauxStream([FauxStep(text="第一句"), FauxStep(text="第二句")])
+        agent = self.make_agent(stream)
+        queued = UserMessage(content="排队原文", queue_id="q-follow", timestamp=1)
+        agent.pending.follow_up.append(queued)
+        events = asyncio.run(collect(agent.run("说吧")))
+        last = stream.requests[1].messages[-1]
+        self.assertIsInstance(last, UserMessage)
+        assert isinstance(last, UserMessage)
+        self.assertEqual(last.content, "排队原文")
+        self.assertEqual(last.queue_id, "q-follow")
+        queued_ids = [
+            event.message.queue_id
+            for event in events
+            if isinstance(event, MessageStart) and isinstance(event.message, UserMessage)
+        ]
+        self.assertIn("q-follow", queued_ids)
+
     def test_no_follow_up_means_one_turn(self) -> None:
         stream = FauxStream([FauxStep(text="只有一句")])
         agent = self.make_agent(stream)

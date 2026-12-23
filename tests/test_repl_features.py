@@ -213,25 +213,28 @@ class ReplFeaturesTest(unittest.TestCase):
 
     # ---- steering ----
 
-    def test_steering_line_reaches_the_next_request(self) -> None:
+    def test_queued_line_waits_until_the_turn_finishes(self) -> None:
         call = ToolCall(id="c1", name="slow", arguments={})
         stream = FauxStream(
             [
                 FauxStep(text="想一下", tool_calls=(call,), stop_reason="toolUse"),
-                FauxStep(text="插话收到了"),
+                FauxStep(text="本轮先答完"),
+                FauxStep(text="排队收到了"),
             ]
         )
         code, out, err, prompts = self.execute(
             self.options(approval="allow"), ["开始", "", "插话"], stream
         )
         self.assertEqual(code, 0)
-        self.assertEqual(len(stream.requests), 2)
+        self.assertEqual(len(stream.requests), 3)
         first = user_texts(stream.requests[0].messages)
         second = user_texts(stream.requests[1].messages)
+        third = user_texts(stream.requests[2].messages)
         self.assertEqual(first, ["开始"])
-        self.assertEqual(second, ["开始", "插话"])
-        self.assertIn("(steering) 插话", err)
-        self.assertEqual(out, "想一下\n插话收到了\n")
+        self.assertEqual(second, ["开始"])
+        self.assertEqual(third, ["开始", "插话"])
+        self.assertIn("(queued) 插话", err)
+        self.assertEqual(out, "想一下\n本轮先答完\n排队收到了\n")
         self.assertEqual(prompts, [repl_prompt()] * 4)
 
     def test_thinking_goes_to_err_with_one_prefix(self) -> None:
@@ -313,7 +316,7 @@ class ReplFeaturesTest(unittest.TestCase):
         _, _, err, _ = self.execute(self.options(), ["选择", "3", "2"], stream)
         self.assertIn("格式?", err)
         self.assertNotIn("[confirm]", err)
-        self.assertNotIn("(steering)", err)
+        self.assertNotIn("(queued)", err)
         result = tool_results(stream.requests[1].messages)[0]
         self.assertEqual(result.details, {"status": "answered", "answer": "CSV"})
 
@@ -477,7 +480,7 @@ class ReplFeaturesTest(unittest.TestCase):
             _, _, err, _ = self.execute(
                 self.options(approval="read-only"), ["提问", answer], stream
             )
-            self.assertNotIn("(steering)", err)
+            self.assertNotIn("(queued)", err)
             result = tool_results(stream.requests[1].messages)[0]
             expected = (
                 {"status": "skipped"}
