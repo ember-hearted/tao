@@ -1,24 +1,36 @@
 "use strict";
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseReview, reviewHistory, reviewExample } = require('../../src/app/static/review.js');
+const { parseReview, reviewHistory } = require('../../src/app/static/review.js');
 
-test('pagination preserves results but reduces returned rows on the last page', () => {
-  const old = reviewExample(501, false).pages[0];
-  const fixed = reviewExample(501, true).pages[0];
-  assert.deepEqual(old.rows, fixed.rows);
-  assert.deepEqual(old.rows.map(row => row.slice(0,5)), ['10001', '10002', '10003']);
-  assert.equal(old.received, 10003);
-  assert.equal(fixed.received, 3);
-  assert.equal(reviewExample(2, false).pages[0].rows.length, 20);
-});
+const sample = {
+  title: 'PR #128 用户分页', revision: 'abc1234',
+  checks: [], steps: ['用户查询', '服务端截取'], risk: '取回了整张表',
+  files: [{ path: 'users/query.py', reason: '分页查询', scope: 'related' }],
+  pages: [{ page: 2, rows: ['021 陈明'], received: 21, evidence: '示例查询记录 Q1' }],
+  changes: ['改用数据库分页'],
+};
 
 test('a report cannot claim success without evidence or use ambiguous page numbers', () => {
-  const input = reviewExample(2, false);
+  const input = structuredClone(sample);
   input.checks.push({ name: 'next', expected: '21', actual: '21', status: 'pass', evidence: '' });
   assert.equal(parseReview(JSON.stringify(input)).checks[0].status, 'unknown');
   input.pages.push(input.pages[0]);
   assert.throws(() => parseReview(JSON.stringify(input)), /页码/);
+});
+
+test('pages are sorted by page number and must carry valid counts and evidence', () => {
+  const input = structuredClone(sample);
+  input.pages = [
+    { page: 3, rows: ['041 王'], received: 1, evidence: 'Q2' },
+    { page: 1, rows: ['001 陈'], received: 20, evidence: 'Q1' },
+  ];
+  assert.deepEqual(parseReview(JSON.stringify(input)).pages.map(p => p.page), [1, 3]);
+  input.pages[0].received = -1;
+  assert.throws(() => parseReview(JSON.stringify(input)), /分页记录/);
+  input.pages[0].received = null;
+  input.pages[0].evidence = '';
+  assert.throws(() => parseReview(JSON.stringify(input)), /分页记录/);
 });
 
 test('review uses successful edits and latest completed response, never a pasted user block', () => {
