@@ -81,6 +81,8 @@ def test_worktree_isolates_writes_and_survives_reopen(options: ServeOptions) -> 
         info = status(app)
         cwd = Path(str(info["cwd"]))
         assert info["worktree"] and not info["can_create"]
+        assert cwd.is_relative_to(repo / ".worktree")
+        assert ".worktree" not in git(repo, "status", "--porcelain")
         assert info["branch"] == git(cwd, "branch", "--show-current") != "main"
         assert (cwd / "file").read_text() == "base"
         assert (cwd / "new.txt").read_text() == "ok"
@@ -141,9 +143,42 @@ def test_worktree_subdirectory_and_modes(options: ServeOptions, tmp_path: Path) 
         wait_turn(app)
         cwd = Path(str(status(app)["cwd"]))
         assert cwd.name == subdir.name and cwd != subdir
+        assert cwd.parent.parent == repo / ".worktree"
         assert (cwd / "file").read_text() == "base"
         assert app.settings()["management"] is True
         assert cwd.as_posix() in app.runtime.prompt_text
+    finally:
+        app.close()
+
+
+def test_worktree_location_setting_switches_root(options: ServeOptions, tmp_path: Path) -> None:
+    repo = Path(options.cwd)
+    commit(repo)
+    stream = FauxStream([FauxStep(text="one"), FauxStep(text="two")])
+    app = build_app(options, stream=stream)
+    try:
+        assert app.settings()["worktree"] == "workspace"
+        with pytest.raises(WebRequestError):
+            app.update_settings({"worktree": "elsewhere"})
+        session = str(status(app)["session"])
+        app.chat("first", worktree_session=session)
+        wait_turn(app)
+        first = Path(str(status(app)["cwd"]))
+        assert first.parent == repo / ".worktree"
+        path = app.session_path
+        assert path
+        assert ".worktree" not in git(repo, "status", "--porcelain")
+        app.new_session()
+        app.update_settings({"worktree": "home"})
+        assert app.settings()["worktree"] == "home"
+        session = str(status(app)["session"])
+        app.chat("second", worktree_session=session)
+        wait_turn(app)
+        second = Path(str(status(app)["cwd"]))
+        assert second.parent == tmp_path / ".tao-worktrees"
+        app.new_session()
+        app.open_session({"path": path})
+        assert status(app)["cwd"] == str(first)
     finally:
         app.close()
 

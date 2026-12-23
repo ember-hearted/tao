@@ -562,7 +562,7 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertEqual(
             out,
             "provider: faux\nmodel: faux-1\nthinking: medium\napproval: ask\nsandbox: 关\n"
-            "auto_title: 关\nauto_title_rounds: 3\n",
+            "auto_title: 关\nauto_title_rounds: 3\nworktree: workspace\n",
         )
         self.assertEqual(err, "")
 
@@ -642,6 +642,26 @@ class ReplFeaturesTest(unittest.TestCase):
         store = SessionStore(path, cwd=str(self.root))
         header = headers(store)[-1]
         self.assertEqual((header.provider, header.model), ("faux", "faux-1"))
+
+    def test_settings_worktree_location(self) -> None:
+        lines = [
+            "/settings worktree home",
+            "/settings",
+            "/settings worktree 工作区",
+            "/settings",
+            "/quit",
+        ]
+        code, out, err, _ = self.execute(self.options(), lines, FauxStream([]))
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("worktree: home\n", out)
+        self.assertIn("worktree: workspace\n", out)
+
+        code, out, err, _ = self.execute(
+            self.options(), ["/settings worktree nowhere", "/quit"], FauxStream([])
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("用法: /settings worktree <workspace|home>", err)
 
     def test_settings_unexpected_factory_error_does_not_exit(self) -> None:
         def factory(provider: str, model: str) -> StreamFn:

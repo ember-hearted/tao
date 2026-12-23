@@ -4166,6 +4166,7 @@ const fillModels = createPicker(modelEl);
 const fillThinking = createPicker(thinkingEl);
 const fillStatsView = createPicker(byId("stats-view"));
 const fillFormats = createPicker(byId("sse-format"));
+const fillWorktree = createPicker(byId("worktree-location"));
 
 function modelOptionLabel(model) {
   const name = typeof model.name === "string" ? model.name.trim() : "";
@@ -4215,6 +4216,12 @@ async function openSettings(tab = "general") {
     const model = typeof data.model === "string" ? data.model : "";
     renderSettingsSelections(provider, model);
     fillFormats(data.formats.map((value) => ({ value, label: value })), data.format);
+    const worktreeLocation = byId("worktree-location");
+    fillWorktree([
+      { value: "workspace", label: "工作区 .worktree", title: "放在仓库根目录的 .worktree" },
+      { value: "home", label: "用户目录 ~/.tao-worktrees", title: "放在用户目录的 .tao-worktrees" },
+    ], data.worktree || "workspace");
+    worktreeLocation.dataset.initial = data.worktree || "workspace";
     fillStatsView([
       { value: "compact", label: "简洁" },
       { value: "detailed", label: "详细" },
@@ -4429,6 +4436,10 @@ async function saveSettings() {
     payload.default_approval = defaultApproval.value;
   }
   if (thinkingEl.value) payload.thinking = thinkingEl.value;
+  const worktreeLocation = byId("worktree-location");
+  if (worktreeLocation.value !== worktreeLocation.dataset.initial) {
+    payload.worktree = worktreeLocation.value;
+  }
   const sandbox = byId("sandbox");
   if (sandbox.checked !== (sandbox.dataset.initial === "1")) payload.sandbox = sandbox.checked;
   const autoTitle = settingsPanel.querySelector('[data-setting="auto_title"]');

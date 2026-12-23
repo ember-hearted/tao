@@ -28,6 +28,9 @@ SettingSurface = Literal["web", "tui"]
 
 DEFAULT_AUTO_TITLE_ROUNDS = 3
 AUTO_TITLE_ROUNDS_MAX = 99
+WORKTREE_MODES = ("workspace", "home")
+DEFAULT_WORKTREE_MODE = "workspace"
+WORKTREE_USAGE = "<" + "|".join(WORKTREE_MODES) + ">"
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +56,7 @@ UI_SETTINGS: tuple[SettingSpec, ...] = (
         ("web", "tui"),
         DEFAULT_AUTO_TITLE_ROUNDS,
     ),
+    SettingSpec("worktree", "Worktree 位置", "select", ("web", "tui"), DEFAULT_WORKTREE_MODE),
     SettingSpec("format", "默认 SSE 格式", "select", ("web",), "ag-ui"),
     SettingSpec("thinking", "思考档位", "select", ("web", "tui"), None),
     SettingSpec("provider", "provider", "select", ("web", "tui"), ""),
@@ -149,6 +153,33 @@ def auto_title_config() -> tuple[bool, int]:
     return auto_title_values(cast(dict[str, object], config))
 
 
+def worktree_mode(value: object) -> str:
+    if not isinstance(value, str) or value.strip() not in WORKTREE_MODES:
+        raise ValueError(f"worktree 应为 {' 或 '.join(WORKTREE_MODES)}")
+    return value.strip()
+
+
+def worktree_choice(value: str) -> str:
+    token = value.strip().lower()
+    if token in {"workspace", "工作区"}:
+        return "workspace"
+    if token in {"home", "user", "用户"}:
+        return "home"
+    raise ValueError(f"用法: /settings worktree {WORKTREE_USAGE}")
+
+
+def worktree_config() -> str:
+    """读用户设置里的 Worktree 位置; 文件不可读或值无效时落在工作区 .worktree."""
+    try:
+        config = load_settings()
+    except (OSError, ValueError):
+        return DEFAULT_WORKTREE_MODE
+    try:
+        return worktree_mode(config.get("worktree", DEFAULT_WORKTREE_MODE))
+    except ValueError:
+        return DEFAULT_WORKTREE_MODE
+
+
 def save_defaults(
     *,
     wire: str | None = None,
@@ -156,6 +187,7 @@ def save_defaults(
     sandbox: bool | None = None,
     auto_title: bool | None = None,
     auto_title_rounds: int | None = None,
+    worktree: str | None = None,
 ) -> None:
     data = load_settings()
     if wire is not None:
@@ -168,6 +200,8 @@ def save_defaults(
         data["auto_title"] = auto_title_flag(auto_title)
     if auto_title_rounds is not None:
         data["auto_title_rounds"] = parse_auto_title_rounds(auto_title_rounds)
+    if worktree is not None:
+        data["worktree"] = worktree_mode(worktree)
     path = settings_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)

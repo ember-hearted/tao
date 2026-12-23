@@ -57,10 +57,14 @@ class SettingsRegistryTest(unittest.TestCase):
         keys = {item.key: item for item in UI_SETTINGS}
         self.assertIn("approval", keys)
         self.assertIn("sandbox", keys)
+        self.assertIn("worktree", keys)
         self.assertEqual(keys["sandbox"].kind, "toggle")
         self.assertEqual(keys["sandbox"].default, False)
+        self.assertEqual(keys["worktree"].kind, "select")
+        self.assertEqual(keys["worktree"].default, "workspace")
         self.assertEqual(keys["approval"].surfaces, ("web", "tui"))
         self.assertEqual(keys["sandbox"].surfaces, ("web", "tui"))
+        self.assertEqual(keys["worktree"].surfaces, ("web", "tui"))
 
     def test_save_defaults_persists_sandbox(self) -> None:
         with TemporaryDirectory() as raw:
@@ -195,6 +199,7 @@ class SettingsParityTest(unittest.TestCase):
             "sandbox": "/settings sandbox on",
             "auto_title": "/settings auto_title on",
             "auto_title_rounds": "/settings auto_title_rounds 2",
+            "worktree": "/settings worktree home",
             "thinking": "/settings thinking high",
             "provider": f"/settings model {current['provider']}/{current['model']}",
             "model": f"/settings model {current['provider']}/{current['model']}",
@@ -215,10 +220,28 @@ class SettingsParityTest(unittest.TestCase):
         self.assertIs(settings["sandbox"], True)
         self.assertIs(settings["auto_title"], True)
         self.assertEqual(settings["auto_title_rounds"], 2)
+        self.assertEqual(settings["worktree"], "home")
         self.assertEqual(settings["thinking"], "high")
         self.assertEqual(settings["provider"], current["provider"])
         self.assertEqual(settings["model"], current["model"])
         self.assertEqual(load_settings()["sandbox"], True)
+        self.assertEqual(load_settings()["worktree"], "home")
+
+    def test_worktree_setting_updates_state_and_file(self) -> None:
+        server = self.start_server()
+        initial = self.api(server, "POST", "/api/settings", {})[1]
+        self.assertEqual(initial["worktree"], "workspace")
+        status, data = self.api(server, "POST", "/api/settings", {"worktree": "home"})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["worktree"], "home")
+        self.assertEqual(load_settings()["worktree"], "home")
+        self.assertEqual(
+            self.api(server, "POST", "/api/settings", {"worktree": "elsewhere"})[0], 400
+        )
+        status, data = self.api(server, "POST", "/api/settings", {"worktree": "workspace"})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["worktree"], "workspace")
+        self.assertEqual(load_settings()["worktree"], "workspace")
 
     def test_repl_settings_toggle_sandbox(self) -> None:
         out = io.StringIO()

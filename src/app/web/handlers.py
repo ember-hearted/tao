@@ -78,6 +78,7 @@ from ..repl import (
     _session_is_empty,
 )
 from ..settings import (
+    WORKTREE_USAGE,
     approval_mode,
     auto_title_choice,
     auto_title_config,
@@ -86,6 +87,9 @@ from ..settings import (
     sandbox_choice,
     sandbox_flag,
     save_defaults,
+    worktree_choice,
+    worktree_config,
+    worktree_mode,
 )
 from ..worktrees import branch_status, create_worktree, rollback_worktree
 from .attachments import Attachment, manifest, restore, store
@@ -110,7 +114,8 @@ HELP_TEXT = (
     "  /plan <目标>         只规划或调整任务树, 本轮不执行\n"
     "  /compact            立即压缩历史上下文\n"
     "  /help               显示这段帮助\n"
-    "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox/auto_title\n"
+    "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox/\n"
+    "                      auto_title/worktree\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /<技能名> [要求]    可在消息中途插入技能, 保留完整原文\n"
@@ -719,6 +724,7 @@ class WebApp:
         self._auto_title = enabled
         self._default_auto_title = enabled
         self._auto_title_rounds = rounds
+        self._worktree = worktree_config()
         runtime.set_auto_title_rounds(rounds if enabled else None)
         self._services = services
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1781,7 +1787,7 @@ class WebApp:
         return (
             f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}\n"
             f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
-            f"auto_title_rounds: {self._auto_title_rounds}"
+            f"auto_title_rounds: {self._auto_title_rounds}\nworktree: {self._worktree}"
         )
 
     def _builtin_output(self, text: str) -> str:
@@ -1908,12 +1914,19 @@ class WebApp:
                         await self._update_settings({"auto_title": enabled})
                     case [_, "auto_title_rounds", value]:
                         await self._update_settings({"auto_title_rounds": value})
+                    case [_, "worktree", choice]:
+                        try:
+                            mode = worktree_choice(choice)
+                        except ValueError as error:
+                            raise WebRequestError(400, str(error)) from error
+                        await self._update_settings({"worktree": mode})
                     case _:
                         raise WebRequestError(
                             400,
                             "用法: /settings thinking <档位>、/settings model <供应商>/<模型>、"
                             "/settings approval <模式>、/settings sandbox <on|off>、"
-                            "/settings auto_title <on|off> 或 /settings auto_title_rounds <1-99>",
+                            "/settings auto_title <on|off>、/settings auto_title_rounds <1-99> "
+                            f"或 /settings worktree {WORKTREE_USAGE}",
                         )
             return {"ok": True, "output": self._settings_output()}
         if message in ("/help", "/commands", "/quit"):
@@ -2315,6 +2328,7 @@ class WebApp:
             "auto_title": self._auto_title,
             "default_auto_title": self._default_auto_title,
             "auto_title_rounds": self._auto_title_rounds,
+            "worktree": self._worktree,
             "tool_labels": dict(self.runtime.tool_labels),
             "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
             "management_available": isinstance(self.runtime, GeneralAgent)
@@ -2499,6 +2513,13 @@ class WebApp:
                 raise WebRequestError(400, str(error)) from error
         else:
             auto_title_rounds = self._auto_title_rounds
+        if "worktree" in payload:
+            try:
+                worktree = worktree_mode(payload["worktree"])
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+        else:
+            worktree = self._worktree
         if "approval" in payload or "default_approval" in payload:
             if self._approval_locked:
                 raise WebRequestError(403, "审批模式已由启动配置锁定")
@@ -2571,14 +2592,16 @@ class WebApp:
         change_format = wire != self.default_format.name
         change_approval = default != self._default_approval
         change_auto = (auto_title, auto_title_rounds) != (self._auto_title, self._auto_title_rounds)
+        change_worktree = worktree != self._worktree
         stream = self._model_stream(*target) if target is not None else None
-        if change_format or change_approval or change_auto:
+        if change_format or change_approval or change_auto or change_worktree:
             try:
                 save_defaults(
                     wire=wire if change_format else None,
                     approval=default if change_approval else None,
                     auto_title=auto_title if change_auto else None,
                     auto_title_rounds=auto_title_rounds if change_auto else None,
+                    worktree=worktree if change_worktree else None,
                 )
             except (OSError, ValueError) as error:
                 raise WebRequestError(400, str(error)) from error
@@ -2587,6 +2610,8 @@ class WebApp:
                 self.default_format = create_format(wire)
             if change_auto:
                 self._set_auto_title(auto_title, auto_title_rounds)
+            if change_worktree:
+                self._worktree = worktree
         if "sandbox" in payload:
             await self._set_sandbox(sandbox_flag(payload["sandbox"]))
         if target is not None and stream is not None:
@@ -2595,7 +2620,7 @@ class WebApp:
             self._active.provider, self._active.model = target
         if level is not None:
             self.runtime.set_thinking_level(level)
-        if stream is not None or level is not None or change_auto:
+        if stream is not None or level is not None or change_auto or change_worktree:
             self._publish(WireEvent(type="settings_changed", data={}))
         return self.settings()
 

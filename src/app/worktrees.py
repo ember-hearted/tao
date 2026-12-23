@@ -12,6 +12,11 @@ from agent.entry import CustomEntry
 from agent.session import SessionError, SessionStore
 from ai.process import spawn, tool_environment
 
+from .settings import worktree_config
+
+WORKTREE_DIR = ".worktree"
+WORKTREE_EXCLUDE = "/.worktree/"
+
 
 def _git(cwd: Path, *args: str, timeout: int = 4) -> str:
     env = {k: v for k, v in tool_environment().items() if not k.startswith("GIT_")}
@@ -46,9 +51,25 @@ def branch_status(cwd: Path) -> tuple[str | None, bool]:
             return None, False
 
 
-def _root() -> Path:
+def _home_root() -> Path:
     # ~/.tao 是受保护的配置目录, 不能在其中放可写的源码。
     return Path.home() / ".tao-worktrees"
+
+
+def _workspace_root(root: Path) -> Path:
+    return root / WORKTREE_DIR
+
+
+def _base_root(root: Path) -> Path:
+    """按设置选工作树存放目录; 读不到设置或值无效时落在工作区 .worktree."""
+    if worktree_config() == "home":
+        return _home_root()
+    return _workspace_root(root)
+
+
+def _candidate_roots(root: Path) -> tuple[Path, ...]:
+    """恢复与回滚同时认工作区 .worktree 与旧默认 ~/.tao-worktrees."""
+    return (_workspace_root(root), _home_root())
 
 
 def _repo(cwd: Path) -> tuple[Path, Path]:
@@ -56,6 +77,22 @@ def _repo(cwd: Path) -> tuple[Path, Path]:
         cwd, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"
     ).splitlines()
     return Path(root).resolve(), Path(common).resolve()
+
+
+def _exclude_workspace_dir(common: Path) -> None:
+    """把工作区里的 .worktree 排除出主仓库状态, 不改用户的 .gitignore."""
+    path = common / "info" / "exclude"
+    try:
+        text = path.read_text(encoding="utf-8") if path.is_file() else ""
+        if WORKTREE_EXCLUDE in text.splitlines():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as file:
+            if text and not text.endswith("\n"):
+                file.write("\n")
+            file.write(f"{WORKTREE_EXCLUDE}\n")
+    except OSError:
+        return
 
 
 def session_cwd(workspace: str, session: SessionStore) -> str:
@@ -68,16 +105,19 @@ def session_cwd(workspace: str, session: SessionStore) -> str:
     assert header is not None
     path = Path(header.cwd)
     try:
-        if path.is_relative_to(_root()) and path.resolve().is_relative_to(_root().resolve()):
-            root, common = _repo(Path(workspace))
-            tree, linked = _repo(path)
+        root, common = _repo(Path(workspace))
+        tree, linked = _repo(path)
+        resolved = path.resolve()
+        for base in _candidate_roots(root):
+            if not (path.is_relative_to(base) and resolved.is_relative_to(base.resolve())):
+                continue
             if (
                 common == linked
-                and tree.parent == _root().resolve()
+                and tree.parent == base.resolve()
                 and re.fullmatch(r"[0-9a-f]{12}", tree.name)
-                and path.resolve().relative_to(tree) == Path(workspace).resolve().relative_to(root)
+                and resolved.relative_to(tree) == Path(workspace).resolve().relative_to(root)
             ):
-                return str(path.resolve())
+                return str(resolved)
     except (ValueError, OSError):
         pass
     raise SessionError(f"会话的 Worktree 已移除或不属于此工作区, 请检查 {path}")
@@ -85,10 +125,12 @@ def session_cwd(workspace: str, session: SessionStore) -> str:
 
 def create_worktree(workspace: str) -> Path:
     cwd = Path(workspace).resolve()
-    root, _ = _repo(cwd)
+    root, common = _repo(cwd)
     relative = cwd.relative_to(root)
     ident = uuid4().hex[:12]
-    tree = _root() / ident
+    tree = _base_root(root) / ident
+    if tree.parent == _workspace_root(root):
+        _exclude_workspace_dir(common)
     tree.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if relative.parts:
         kind = _git(cwd, "cat-file", "-t", f"HEAD:{relative.as_posix()}")
@@ -101,7 +143,14 @@ def create_worktree(workspace: str) -> Path:
 def rollback_worktree(workspace: str, cwd: Path) -> None:
     """仅撤销未能绑定会话的全新工作树。Git 拒绝移除时保留现场。"""
     with contextlib.suppress(OSError, ValueError):
-        tree = _root() / cwd.relative_to(_root()).parts[0]
         repo = Path(workspace)
-        _git(repo, "worktree", "remove", str(tree))
-        _git(repo, "branch", "-d", f"tao/{tree.name}")
+        root, _ = _repo(repo)
+        resolved = cwd.resolve()
+        for base in _candidate_roots(root):
+            resolved_base = base.resolve()
+            if not resolved.is_relative_to(resolved_base):
+                continue
+            tree = resolved_base / resolved.relative_to(resolved_base).parts[0]
+            _git(repo, "worktree", "remove", str(tree))
+            _git(repo, "branch", "-d", f"tao/{tree.name}")
+            return

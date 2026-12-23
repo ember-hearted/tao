@@ -492,6 +492,7 @@ class StaticTest(ServerTest):
             b'id="thinking" data-setting="thinking" role="combobox"',
             b'id="sse-format" data-setting="format" role="combobox"',
             b'id="default-approval" data-setting="approval" role="combobox"',
+            b'id="worktree-location" data-setting="worktree" role="combobox"',
             b'id="sandbox" data-setting="sandbox"',
             b'id="models-settings-button"',
             b'href="#i-gear"',

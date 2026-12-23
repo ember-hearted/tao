@@ -4,7 +4,8 @@
 的 /quit 先中止当前轮再退出. 写与执行类工具执行前问一次 [y/N], 默认拒绝, 回答
 与插话共用同一条输入队列. 扩展命令用 /commands 列出, /cmd <名字> [参数] 执行.
 /settings 显示当前 provider/model/thinking/approval/sandbox, 并可换档位、模型、
-审批或沙箱; 沙箱与审批在空闲时重建会话, 运行中等本轮结束再生效.
+审批或沙箱; 沙箱与审批在空闲时重建会话, 运行中等本轮结束再生效. worktree 设置
+Worktree 的存放位置, 默认工作区 .worktree.
 缺省每次新建 ~/.tao/sessions/YYYYMMDD-HHMMSS-<会话 id>.jsonl;
 --continue 续最近一个会话文件, --session 用显式路径, --new 也是新建.
 EOF 退出.
@@ -59,12 +60,16 @@ from .settings import (
     APPROVAL_USAGE,
     APPROVAL_WARNING,
     DEFAULT_AUTO_TITLE_ROUNDS,
+    DEFAULT_WORKTREE_MODE,
+    WORKTREE_USAGE,
     approval_mode,
     auto_title_choice,
     auto_title_config,
     parse_auto_title_rounds,
     sandbox_choice,
     save_defaults,
+    worktree_choice,
+    worktree_config,
 )
 
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
@@ -129,6 +134,8 @@ _HELP = (
     "                      开关自动更新会话标题, 默认关闭\n"
     "  /settings auto_title_rounds <1-99>\n"
     "                      每多少轮对话更新一次标题\n"
+    f"  /settings worktree {WORKTREE_USAGE}\n"
+    "                      Worktree 存放位置, 默认工作区 .worktree\n"
     "  /commands           列出扩展命令\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /quit               退出; /exit 与 exit 同效\n"
@@ -182,6 +189,7 @@ class _Settings:
     pending_approval: ApprovalMode | None = None
     auto_title: bool = False
     auto_title_rounds: int = DEFAULT_AUTO_TITLE_ROUNDS
+    worktree: str = DEFAULT_WORKTREE_MODE
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -389,7 +397,7 @@ def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
     out.write(
         f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n"
         f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
-        f"auto_title_rounds: {settings.auto_title_rounds}\n"
+        f"auto_title_rounds: {settings.auto_title_rounds}\nworktree: {settings.worktree}\n"
     )
     out.flush()
 
@@ -601,10 +609,27 @@ async def _handle_settings(
         out.write(f"auto_title_rounds: {rounds}\n")
         out.flush()
         return runtime
+    if name == "worktree":
+        try:
+            mode = worktree_choice(argument)
+        except ValueError as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        try:
+            save_defaults(worktree=mode)
+        except (OSError, ValueError) as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        settings.worktree = mode
+        out.write(f"worktree: {mode}\n")
+        out.flush()
+        return runtime
     err.write(
         "用法: /settings [thinking <off|low|medium|high> | model <provider>/<model> | "
         f"approval {APPROVAL_USAGE} | sandbox <on|off> | auto_title <on|off> | "
-        "auto_title_rounds <1-99>]\n"
+        f"auto_title_rounds <1-99> | worktree {WORKTREE_USAGE}]\n"
     )
     err.flush()
     return runtime
@@ -955,6 +980,7 @@ async def run_repl(
         options=options,
         auto_title=enabled,
         auto_title_rounds=rounds,
+        worktree=worktree_config(),
     )
     gate = _ConfirmGate(err, options.cwd)
     profile = resolve_profile(options.agent, options.cwd)
