@@ -621,6 +621,7 @@ async function previewArchive(name, url) {
 }
 
 function switchAgent(name) {
+  reviews.leave();
   closeActivity();
   closeModelMenu();
   if (name === (agentView?.name || "lead")) return;
@@ -1375,6 +1376,7 @@ function resetChat() {
 }
 
 function showSession(path, { reloadCurrent = false } = {}) {
+  reviews.reset();
   if (agentView) switchAgent("lead");
   activityData = null;
   hideMenu();
@@ -1426,6 +1428,7 @@ function afterSwitch(data) {
 async function switchSession(path) {
   if (!path) return;
   if (path === currentPath && path === viewPath) {
+    reviews.leave();
     if (agentView) switchAgent("lead");
     closeDrawer();
     inputEl.focus();
@@ -5766,6 +5769,7 @@ function renderInteraction(item, sessionId, workspace) {
   pendingInteraction = item ? { ...item, session_id: sessionId } : null;
   if (current && toolLines.size) toolPhase(current);
   interactionForm.hidden = !item;
+  if (item) reviews.leave();
   interactionFields.replaceChildren();
   if (!item) return;
   const approval = item.kind === "approval";
@@ -6084,6 +6088,7 @@ function bindEvents() {
   onEvent("agent_end", () => {
     finishTurn();
     setBusy(false);
+    reviews.updated();
     loadSettingsSummary();
     loadSessions();
   });
@@ -6103,6 +6108,7 @@ function bindEvents() {
       showSession(next);
     } else {
       gitVersion++;
+      reviews.reset();
       renderGit(null);
       currentPath = next || currentPath;
       updateHeader(currentPath);
@@ -6346,7 +6352,7 @@ lightboxEl.addEventListener("close", () => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (childDialog.open) return;
+  if (childDialog.open || byId("review-dialog").open) return;
   if (event.key === "Escape" && !modelMenu.hidden) {
     event.preventDefault();
     closeModelMenu({ restoreFocus: true });
@@ -6418,6 +6424,28 @@ async function start() {
     if (!document.hidden) refreshActivity();
   });
 }
+
+const reviews = createReviewBoard({
+  getJson, isAgentNotice,
+  session: () => ({ path: viewPath, seq: historySeq, busy }),
+  prepare() {
+    if (pendingInteraction) {
+      showToast("请先处理会话中的待答请求");
+      return false;
+    }
+    if (agentView) switchAgent("lead");
+    hideMenu();
+    closeModelMenu();
+    closeActivity();
+    return true;
+  },
+  draft(text) {
+    inputEl.value = [inputEl.value, text].filter(Boolean).join("\n\n");
+    inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+    inputEl.focus();
+    showToast("已加入会话草稿，请核对后发送");
+  },
+});
 
 initTheme();
 const rebuildMessageNav = setupMessageNav();
