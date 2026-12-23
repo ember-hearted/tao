@@ -62,6 +62,74 @@ test("message head live slot is a single-line middle status", () => {
   assert.match(app, /refreshLiveStatus/);
 });
 
+test("process clock counts actual model activity, survives tool failure and resets on switch", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source !== null" });
+    const states = await evaluate(page.cdp, `(async () => {
+      let now = 100000;
+      Date.now = () => now;
+      const timers = new Set();
+      window.setInterval = fn => { timers.add(fn); return fn; };
+      window.clearInterval = fn => timers.delete(fn);
+      const send = (type, data = {}, target = source) =>
+        target.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }));
+      const results = [];
+      const tick = seconds => {
+        now += seconds * 1000;
+        timers.forEach(fn => fn());
+        results.push(chatEl.querySelector('.turn:last-child .msg__phase')?.textContent);
+      };
+      const model = () => send('message_start', {role:'assistant'});
+      send('agent_start'); model(); tick(31);
+      send('message_update', {thinking:'x'}); tick(5);
+      send('message_update', {delta:'first'}); tick(9);
+      send('heartbeat'); send('message_update', {delta:''}); send('sessions_updated'); tick(22);
+      send('tool_args_progress', {index:0, name:'edit', bytes:2});
+      send('tool_args_progress', {index:1, name:'', bytes:1}); tick(1);
+      send('tool_args_progress', {index:0, name:'edit', bytes:9}); tick(2);
+      send('message_end', {role:'assistant', message:{stop_reason:'toolUse'}});
+      send('tool_start', {id:'a',name:'job_output',args:{wait:true}}); tick(40);
+      renderInteraction({request_id:'a',kind:'approval',tool:'job_output'}, 's', '.'); tick(38);
+      renderInteraction(null);
+      send('tool_end', {id:'a',status:'ok'});
+      send('tool_start', {id:'b',name:'grep'}); tick(8);
+      send('tool_update', {id:'b',text:'已读取 40 个文本文件'});
+      results.push(chatEl.querySelector('.msg__live').textContent);
+      send('tool_end', {id:'b',status:'error'}); model(); tick(2);
+      send('message_update', {delta:'recovered'}); send('agent_end'); tick(4);
+      send('agent_start'); send('turn_end', {stop_reason:'aborted'}); send('agent_end'); tick(0);
+      send('agent_start'); send('run_error', {message:'failed'}); tick(0);
+      results.push(timers.size);
+      send('agent_start'); model();
+      const previous = source;
+      previous.close(); connectEvents(0);
+      send('message_update', {thinking:'stale'}, previous); tick(6);
+      resetChat(); results.push(timers.size);
+      window.fetch = async () => new Response(JSON.stringify({running:true, messages:[],
+        model_activity:{kind:'args', elapsed_ms:21000, idle_ms:8000, calls:[{index:1,name:'edit',bytes:15}]}}));
+      await loadHistory('resumed', historySeq); tick(1);
+      resetChat(); results.push(timers.size);
+      return results;
+    })()`);
+    assert.deepEqual(states, [
+      "等待模型 31 秒 · 尚未收到模型数据", "接收思考 5 秒 · 最近数据 5 秒前",
+      "接收回答 9 秒 · 最近数据 9 秒前", "接收回答 31 秒 · 已 31 秒未收到模型数据",
+      "正在生成工具参数 1 秒 · 最近数据 1 秒前 · #1 edit 2 B · #2 工具 1 B",
+      "正在生成工具参数 3 秒 · 最近数据 2 秒前 · #1 edit 9 B · #2 工具 1 B",
+      "等待后台任务 40 秒", "等待审批 38 秒", "执行工具 8 秒", "已读取 40 个文本文件", "等待模型 2 秒",
+      "已完成", "已停止", "请求失败", 0, "等待模型 6 秒", 0,
+      "正在生成工具参数 22 秒 · 最近数据 9 秒前 · #2 edit 15 B", 0,
+    ]);
+  } finally {
+    if (page) await page.dispose();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("collapsed running turns show live activity in the message head", { timeout: 60000 }, async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();

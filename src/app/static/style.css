@@ -1456,6 +1456,23 @@ svg {
   gap: 8px;
 }
 
+.msg__phase {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.msg--agent[data-streaming="true"] .msg__head {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.msg--agent[data-streaming="true"] .msg__phase {
+  color: var(--ink);
+  max-width: calc(100% - 40px);
+}
+
 .msg__live {
   flex: 1 1 auto;
   min-width: 0;

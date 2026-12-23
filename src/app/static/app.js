@@ -1315,6 +1315,8 @@ async function loadSessions() {
 
 function resetChat() {
   if (current) {
+    window.clearInterval(current.phaseTimer);
+    window.clearTimeout(current.liveClear);
     if (current.stream && current.stream.frame) {
       window.cancelAnimationFrame(current.stream.frame);
     }
@@ -1350,6 +1352,7 @@ function showSession(path, { reloadCurrent = false } = {}) {
   renderStats(null);
   renderPlanDock(null);
   renderQueue([]);
+  loadingEvents = null;
   if (!next && !reloadCurrent) return;
   const pending = [];
   loadingEvents = pending;
@@ -1863,6 +1866,43 @@ function setProcessStat(node, text) {
   node.hidden = !text;
 }
 
+const phaseLabels = {
+  waiting: "等待模型", thinking: "接收思考", answer: "接收回答", args: "正在生成工具参数",
+  approval: "等待审批", question: "等待回答", tool: "执行工具", job: "等待后台任务", finishing: "处理中",
+};
+
+function showPhase(turn) {
+  const phase = turn.phase;
+  if (!phase) return;
+  const now = Date.now();
+  const seconds = start => Math.max(0, Math.floor((now - start) / 1000));
+  const parts = [phaseLabels[phase.kind] + " " + seconds(phase.start) + " 秒"];
+  if (phase.kind === "waiting") {
+    if (seconds(phase.start) >= 30) parts.push("尚未收到模型数据");
+  } else if (phase.last != null) {
+    const idle = seconds(phase.last);
+    parts.push(idle >= 30 ? `已 ${idle} 秒未收到模型数据` : `最近数据 ${idle} 秒前`);
+  }
+  if (phase.kind === "args") {
+    for (const [index, call] of turn.generating) parts.push(`#${index + 1} ${call.name || "工具"} ${call.bytes} B`);
+  }
+  const text = parts.join(" · ");
+  if (turn.phaseText.textContent !== text) turn.phaseText.textContent = text;
+}
+
+function startPhase(turn, kind, last = null, since = null) {
+  const start = since ?? (turn.phase?.kind === kind ? turn.phase.start : Date.now());
+  turn.phase = { kind, start, last };
+  if (!turn.phaseTimer) turn.phaseTimer = window.setInterval(() => showPhase(turn), 1000);
+  showPhase(turn);
+}
+
+function toolPhase(turn) {
+  const entry = toolLines.values().next().value;
+  if (!entry) return startPhase(turn, "finishing");
+  startPhase(turn, pendingInteraction?.kind || (entry.waitingJob ? "job" : "tool"));
+}
+
 function liveActivityText(turn) {
   const running = [...turn.body.querySelectorAll(":scope > .tool")].find(
     (box) => box.dataset.status === "running",
@@ -1878,10 +1918,10 @@ function liveActivityText(turn) {
     }
     return [name, detail].filter(Boolean).join(" ") || name || "正在执行";
   }
-  if (turn.reasoningSegment) {
-    return turn.reasoningSegment.line.textContent.trim() || "正在思考";
+  if (turn.phase?.kind === "thinking" && turn.reasoningSegment) {
+    return turn.reasoningSegment.line.textContent.trim();
   }
-  return "正在思考";
+  return "";
 }
 
 function refreshLiveStatus(turn) {
@@ -2017,8 +2057,12 @@ function finishProcess(turn) {
   turn.thinking.dataset.state = "done";
   const last = turn.entries.at(-1);
   const stopped = turn.stopped || last?.box.dataset.status === "stopped";
-  const failed = turn.failed || last?.box.dataset.status === "error";
-  const state = stopped ? "aborted" : failed ? "failed" : "completed";
+  const state = stopped ? "aborted" : turn.failed ? "failed" : "completed";
+  window.clearInterval(turn.phaseTimer);
+  turn.phaseTimer = 0;
+  turn.phase = null;
+  turn.generating.clear();
+  turn.phaseText.textContent = stopped ? "已停止" : turn.failed ? "请求失败" : "已完成";
   const mark = stateMark(state);
   turn.mark.replaceWith(mark);
   turn.mark = mark;
@@ -2111,7 +2155,9 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   meta.append(tools, time);
   const chev = icon("chevron");
   thinkingHead.append(mark, line, meta, chev);
-  head.append(brand, liveStatus, thinkingHead);
+  const phaseText = document.createElement("span");
+  phaseText.className = "msg__phase";
+  head.append(brand, phaseText, liveStatus, thinkingHead);
 
   const wrap = document.createElement("div");
   wrap.className = "thinking__wrap";
@@ -2132,6 +2178,8 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     thinkingTools: tools,
     thinkingTime: time,
     liveStatus,
+    phaseText,
+    generating: new Map(),
     liveClear: 0,
     body,
     nextStep: false,
@@ -2166,6 +2214,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
 
   box.append(process, body);
   appendChatBox(thread, box);
+  if (streaming) startPhase(turn, "waiting");
   refreshLiveStatus(turn);
   return turn;
 }
@@ -2332,6 +2381,7 @@ function appendDelta(data) {
   if (!data.thinking && !data.delta) return;
   const turn = ensureTurn();
   if (turn.nextStep) archiveStep(turn);
+  startPhase(turn, data.delta ? "answer" : "thinking", Date.now());
   if (data.thinking) appendThinking(turn, data.thinking);
   if (data.delta) appendText(turn, data.delta);
   scrollToEnd();
@@ -2495,7 +2545,8 @@ function buildTool(data) {
   });
 
   box.append(head, body);
-  return { box, head, name, summary, state, time, mark, inText, outText, outLabel };
+  const waitingJob = toolName === "job_output" && args?.wait === true;
+  return { box, head, name, summary, state, time, mark, inText, outText, outLabel, waitingJob };
 }
 
 function appendToolTo(turn, data, { track = true } = {}) {
@@ -2515,6 +2566,7 @@ function appendTool(data) {
   if (data.id && toolLines.has(data.id)) return toolLines.get(data.id);
   const turn = ensureTurn();
   const entry = appendToolTo(turn, data);
+  toolPhase(turn);
   scrollToEnd();
   return entry;
 }
@@ -2564,7 +2616,10 @@ function finishTool(data) {
   }
   settleTool(entry, data);
   if (data.id) toolLines.delete(data.id);
-  if (current) refreshLiveStatus(current);
+  if (current) {
+    toolPhase(current);
+    refreshLiveStatus(current);
+  }
   scrollToEnd();
 }
 
@@ -2583,7 +2638,7 @@ function finishTurn(failed = false) {
   current.box.dataset.streaming = "false";
   finishProcess(current);
   refreshLiveStatus(current);
-  if (!current.body.childElementCount && current.thinking.hidden) {
+  if (!current.failed && !current.stopped && !current.body.childElementCount && current.thinking.hidden) {
     current.box.remove();
   }
   current = null;
@@ -2642,11 +2697,12 @@ function renderHistory(messages, thread = chatEl, running = false) {
       const text = typeof row.text === "string" ? row.text : "";
       const thinking = typeof row.thinking === "string" ? row.thinking : "";
       const calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
-      if (!turn && (text || thinking || calls.length > 0)) beginTurn();
+      if (!turn && (text || thinking || calls.length > 0 || row.stopped || row.failed)) beginTurn();
       if (!turn) return;
       markTime(turn, row);
       if (thinking || text || calls.length) archiveStep(turn);
       if (row.stopped) turn.stopped = true;
+      if (row.failed) turn.failed = true;
       if (thinking) appendThinking(turn, thinking);
       if (text) {
         const made = newTextBlock(turn);
@@ -2680,7 +2736,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
     }
   });
 
-  const live = running ? turn : null;
+  const live = running ? turn || beginTurn() : null;
   historyTools.forEach((entry, id) => {
     if (!live?.box.contains(entry.box)) settleTool(entry, { status: "unknown" });
     else if (thread === chatEl) toolLines.set(id, entry);
@@ -2697,7 +2753,11 @@ function renderHistory(messages, thread = chatEl, running = false) {
       made.mark = mark;
       made.startedAt = made.firstAt ?? Date.now();
       made.nextStep = true;
-      if (thread === chatEl) current = made;
+      if (thread === chatEl) {
+        current = made;
+        if (toolLines.size) toolPhase(made);
+        else startPhase(made, "waiting");
+      }
     } else {
       foldFinalStep(made);
       finishProcess(made);
@@ -2729,6 +2789,14 @@ async function loadHistory(path, seq) {
     toolLabels = data.tool_labels || {};
     renderHistory(Array.isArray(data.messages) ? data.messages : [], chatEl, data.running);
     if (data.draft) appendDelta({ delta: data.draft.text, thinking: data.draft.thinking });
+    const activity = data.model_activity;
+    if (current && activity) {
+      const now = Date.now();
+      const last = activity.idle_ms == null ? null : now - activity.idle_ms;
+      for (const call of activity.calls) current.generating.set(call.index, call);
+      startPhase(current, activity.kind, last, now - activity.elapsed_ms);
+      refreshLiveStatus(current);
+    }
     if (data.running || data.draft) setBusy(true);
     const cutoff = data.last_event_id;
     return typeof cutoff === "number" && cutoff >= 0 ? cutoff : 0;
@@ -2745,6 +2813,7 @@ let historyCutoff = 0;
 
 function onEvent(name, handler) {
   source.addEventListener(name, (event) => {
+    if (event.currentTarget !== source) return;
     let data = {};
     try {
       data = JSON.parse(event.data || "{}");
@@ -5601,6 +5670,7 @@ let pendingInteraction = null;
 function renderInteraction(item, sessionId, workspace) {
   if (item?.request_id === pendingInteraction?.request_id) return;
   pendingInteraction = item ? { ...item, session_id: sessionId } : null;
+  if (current && toolLines.size) toolPhase(current);
   interactionForm.hidden = !item;
   interactionFields.replaceChildren();
   if (!item) return;
@@ -5849,9 +5919,20 @@ function bindEvents() {
     loadSessions();
   });
   onEvent("message_start", (data) => {
-    if (data.role === "assistant") ensureTurn().nextStep = true;
+    if (data.role !== "assistant") return;
+    const turn = ensureTurn();
+    turn.nextStep = true;
+    turn.generating.clear();
+    startPhase(turn, "waiting", null, Date.now());
+    refreshLiveStatus(turn);
   });
   onEvent("message_update", appendDelta);
+  onEvent("tool_args_progress", ({index, name, bytes}) => {
+    if (!current) return;
+    current.generating.set(index, { name, bytes });
+    startPhase(current, "args", Date.now());
+    refreshLiveStatus(current);
+  });
   onEvent("queue_returned", data => {
     renderQueue(queueItems.filter(item => item.id !== data.id));
     delivery(appendUser(data.text, [], chatEl, true), "failed", "本轮已结束，排队消息未送达");
@@ -5864,6 +5945,9 @@ function bindEvents() {
       delivery(appendUser(text, [], chatEl, true), "sent", "");
     }
     if (data.role === "assistant" && current) {
+      current.generating.clear();
+      startPhase(current, "finishing");
+      refreshLiveStatus(current);
       finishStream(current);
       const text = data.message?.content
         ?.filter(block => block.type === "text")
@@ -5885,6 +5969,7 @@ function bindEvents() {
   onEvent("tool_end", finishTool);
   onEvent("turn_end", data => {
     if (current && data.stop_reason === "aborted") current.stopped = true;
+    if (current && data.stop_reason === "error") current.failed = true;
   });
   onEvent("agent_end", () => {
     finishTurn();

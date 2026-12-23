@@ -47,7 +47,7 @@ from ai.message import (
 )
 from ai.providers.config import ProviderError, find_model, find_provider
 from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest
+from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest, ToolArgsProgress
 from ai.tool import (
     ConstrainedSampling,
     JsonSchemaObject,
@@ -3538,6 +3538,44 @@ class SessionsTest(SessionTestCase):
             sorted(path.name for path in self.sessions_dir.glob("*.jsonl")),
             sorted([self.initial.name, Path(created).name]),
         )
+
+    def test_history_restores_live_argument_counts_only_while_generating(self) -> None:
+        runtime = self.runtime(FauxStream([]))
+        server = self.start_app(
+            WebApp(runtime, provider="faux", model="faux-1", session_path=str(self.initial))
+        )
+        release = threading.Event()
+        ready = threading.Event()
+
+        async def generating(prompt: str) -> AsyncIterator[AgentEvent]:
+            del prompt
+            yield AgentStart()
+            yield ToolArgsProgress(index=0, name="edit", bytes=2)
+            yield ToolArgsProgress(index=0, name="edit", bytes=9)
+            yield ToolArgsProgress(index=1, name="read", bytes=4)
+            ready.set()
+            await asyncio.to_thread(release.wait, 5)
+
+        with mock.patch.object(server.app.runtime, "run", generating):
+            events = EventStream(server)
+            self.addCleanup(events.close)
+            try:
+                self.assertEqual(self.post_json(server, "/api/chat", {"text": "问"})[0], 200)
+                events.wait("tool_args_progress")
+                self.assertTrue(ready.wait(5))
+                activity = self.get_json(server, "/api/history")[1]["model_activity"]
+                assert isinstance(activity, dict)
+                self.assertEqual(activity["kind"], "args")
+                self.assertEqual(
+                    activity["calls"],
+                    [
+                        {"index": 0, "name": "edit", "bytes": 9},
+                        {"index": 1, "name": "read", "bytes": 4},
+                    ],
+                )
+                self.assertIsInstance(activity["idle_ms"], int)
+            finally:
+                release.set()
 
     def test_open_and_new_leave_a_running_turn_in_the_background(self) -> None:
         server = self.start_with_sessions()
