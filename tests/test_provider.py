@@ -1111,6 +1111,59 @@ class ProviderTest(unittest.TestCase):
         image = as_dict(parts[1])
         self.assertEqual(image["type"], "image_url")
 
+    def test_tool_batch_keeps_image_user_message_after_all_tool_results(self) -> None:
+        messages: list[Message] = [
+            AssistantMessage(
+                content=[
+                    ToolCall(id="call_1", name="read", arguments={"path": "a.png"}),
+                    ToolCall(id="call_2", name="read", arguments={"path": "b.py"}),
+                    ToolCall(id="call_3", name="read", arguments={"path": "c.py"}),
+                ],
+                stop_reason="toolUse",
+                usage=Usage(),
+                provider="test",
+                model="test-1",
+                timestamp=1,
+            ),
+            ToolResultMessage(
+                tool_call_id="call_1",
+                tool_name="read",
+                content=[
+                    TextContent(text="Read image file [image/png]"),
+                    ImageContent(data="QUJD", mime_type="image/png"),
+                ],
+                is_error=False,
+                timestamp=2,
+            ),
+            ToolResultMessage(
+                tool_call_id="call_2",
+                tool_name="read",
+                content=[TextContent(text="ok")],
+                is_error=False,
+                timestamp=3,
+            ),
+            ToolResultMessage(
+                tool_call_id="call_3",
+                tool_name="read",
+                content=[TextContent(text="ok")],
+                is_error=False,
+                timestamp=4,
+            ),
+        ]
+        with fake_server(chunks=[]) as server:
+            list(stream_for(server, image=True)(request_for(messages)))
+            body = server.bodies[0]
+        raw_messages = as_list(body["messages"])
+        self.assertEqual(
+            [as_dict(item)["role"] for item in raw_messages],
+            ["assistant", "tool", "tool", "tool", "user"],
+        )
+        tool_ids = [as_dict(item)["tool_call_id"] for item in raw_messages[1:4]]
+        self.assertEqual(tool_ids, ["call_1", "call_2", "call_3"])
+        user = as_dict(raw_messages[4])
+        parts = as_list(user["content"])
+        self.assertEqual(as_dict(parts[1])["type"], "image_url")
+
     def test_tool_images_degrade_without_image_input(self) -> None:
         messages: list[Message] = [
             ToolResultMessage(
