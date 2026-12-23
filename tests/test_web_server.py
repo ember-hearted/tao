@@ -3811,6 +3811,63 @@ class SessionsTest(SessionTestCase):
         self.assertEqual(app.session_path, str(self.initial))
 
 
+class ReviewPrTest(SessionTestCase):
+    def _add_created_pr(self, url: str) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        store.append_message(UserMessage(content="做分页", timestamp=0))
+        store.append_message(
+            AssistantMessage(
+                content=[
+                    ToolCall(id="a", name="bash", arguments={"command": "gh pr create --fill"})
+                ],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="toolUse",
+                timestamp=1,
+            )
+        )
+        store.append_message(
+            ToolResultMessage(
+                tool_call_id="a",
+                tool_name="bash",
+                content=[TextContent(text=url)],
+                is_error=False,
+                timestamp=2,
+            )
+        )
+
+    def test_pr_source_returns_submitted_pr_content(self) -> None:
+        url = "https://github.com/example/test-repo/pull/42"
+        self._add_created_pr(url)
+        server = self.start_with_sessions()
+        pr: dict[str, JsonValue] = {
+            "number": 42,
+            "url": url,
+            "title": "标题",
+            "body": "## Why\n目标",
+            "state": "OPEN",
+            "head": "feat/x",
+            "base": "main",
+            "additions": 1,
+            "deletions": 0,
+            "files": [],
+        }
+        with mock.patch("app.web.handlers.review_pr", return_value=pr) as read:
+            status, data = self.get_json(server, "/api/review?base=pr")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["pr"], pr)
+        self.assertEqual(data["path"], str(self.initial.resolve()))
+        read.assert_called_once()
+        self.assertEqual(self.get_json(server, "/api/review?base=bogus")[0], 400)
+
+    def test_pr_source_without_pr_reports_error(self) -> None:
+        server = self.start_with_sessions()
+        status, data = self.get_json(server, "/api/review?base=pr")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["error"], "当前会话还没有成功提交的 PR。")
+
+
 class SessionActionsTest(SessionTestCase):
     """会话改名、归档与恢复。"""
 

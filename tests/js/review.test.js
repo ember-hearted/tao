@@ -1,7 +1,7 @@
 "use strict";
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseReview, reviewHistory } = require('../../src/app/static/review.js');
+const { parseReview, reviewHistory, parsePrSections } = require('../../src/app/static/review.js');
 
 const sample = {
   title: 'PR #128 用户分页', revision: 'abc1234',
@@ -31,6 +31,15 @@ test('pages are sorted by page number and must carry valid counts and evidence',
   input.pages[0].received = null;
   input.pages[0].evidence = '';
   assert.throws(() => parseReview(JSON.stringify(input)), /分页记录/);
+});
+
+test('PR body sections split by level two headings and fall back to one text block', () => {
+  assert.deepEqual(parsePrSections('## Why\n目标\n\n## What changed\n- 改 A\n'), [
+    { title: 'Why', text: '目标' },
+    { title: 'What changed', text: '- 改 A' },
+  ]);
+  assert.deepEqual(parsePrSections('没有标题的说明'), [{ title: 'PR 说明', text: '没有标题的说明' }]);
+  assert.deepEqual(parsePrSections(''), []);
 });
 
 test('review uses successful edits and latest completed response, never a pasted user block', () => {

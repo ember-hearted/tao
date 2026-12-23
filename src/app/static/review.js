@@ -9,7 +9,7 @@ const reviewFormat = {
 };
 
 function reviewPrompt(base) {
-  const target = base === "branch" ? "当前分支相对主分支分叉点的已提交改动" : "工作区相对 HEAD 的改动和未跟踪文件";
+  const target = base === "branch" ? "当前分支相对主分支分叉点的已提交改动" : base === "pr" ? "当前会话已提交 PR 的改动" : "工作区相对 HEAD 的改动和未跟踪文件";
   return `请只读评审${target}，核对会话原始需求。说明用户结果、实现代价、复用情况和无关变更。没有证据标 unknown，不要虚构、不要输出敏感信息。不要修改文件。最后用一个标记为 tao-review 的 Markdown 代码块输出严格 JSON，格式如下：\n${JSON.stringify(reviewFormat)}\n如有分页查询的实际记录，可加 pages 数组，每项含 page（页码）、rows（本页显示文本的字符串数组）、received（数据库返回行数，未知为 null）、evidence（证据出处）。只列实际验证过的页。`;
 }
 
@@ -68,6 +68,23 @@ function reviewHistory(messages) {
     }
   }
   return { request, answer, writes, runs: runs.slice(-8).reverse(), report: answer.match(/```tao-review\s*\n([\s\S]*?)\n```/)?.[1] };
+}
+
+function parsePrSections(body) {
+  const text = String(body || "");
+  const sections = [];
+  let current = null;
+  for (const line of text.split(/\r?\n/)) {
+    const heading = /^##\s+(.+?)\s*$/.exec(line);
+    if (heading) {
+      current = { title: heading[1], lines: [] };
+      sections.push(current);
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  if (!sections.length) return text.trim() ? [{ title: "PR 说明", text: text.trim() }] : [];
+  return sections.map(item => ({ title: item.title, text: item.lines.join("\n").trim() }));
 }
 
 function createReviewBoard({ getJson, session, isAgentNotice, prepare, draft }) {
@@ -201,6 +218,35 @@ function createReviewBoard({ getJson, session, isAgentNotice, prepare, draft }) 
     draw(data, headline, result, implementation, problem, false);
   }
 
+  function renderPr(payload) {
+    if (payload.error) {
+      content.replaceChildren(element("p", "rv-dim", payload.error));
+      return;
+    }
+    const pr = payload.pr || {};
+    const files = (pr.files || []).map(file => ({ path: file.path, added: file.added, deleted: file.deleted, scope: "unknown" }));
+    const sections = parsePrSections(pr.body);
+    const verify = sections.find(item => /^(verification|验证)$/i.test(item.title));
+    const rest = sections.filter(item => item !== verify);
+    const data = {
+      title: pr.title || "PR",
+      revision: [pr.number != null ? `PR #${pr.number}` : "PR", pr.state, [pr.head, pr.base].filter(Boolean).join(" → ")].filter(Boolean).join(" · "),
+      files,
+      changes: [],
+    };
+    const result = section("01　功能结果", verify ? "PR 验证记录" : "未提供验证记录", verify ? "" : "rv-alert");
+    if (verify) result.append(element("p", "rv-answer", verify.text));
+    else result.append(element("p", "rv-dim", "PR 正文没有验证记录。"));
+    const implementation = section("02　怎么实现的？", "PR 说明", rest.length ? "" : "rv-alert");
+    if (!rest.length) implementation.append(element("p", "rv-dim", "PR 正文没有实现说明。"));
+    for (const item of rest) {
+      implementation.append(element("p", "rv-route", item.title), element("p", "rv-answer", item.text));
+    }
+    const counts = Number.isFinite(pr.additions) && Number.isFinite(pr.deletions) ? ` · +${pr.additions} −${pr.deletions}` : "";
+    const headline = `${files.length} 个变更文件${counts} · 内容来自 GitHub，未在本机复验`;
+    draw(data, headline, result, implementation, false, false);
+  }
+
   function renderLocal(git, history) {
     const data = {
       title: source() === "branch" ? "分支提交" : "工作区变更",
@@ -315,6 +361,11 @@ function createReviewBoard({ getJson, session, isAgentNotice, prepare, draft }) 
           loadReport(evidence.report, "session");
           lastReport = evidence.report;
         }
+      } else if (base === "pr") {
+        const result = await getJson("/api/review?base=pr", options);
+        if (!valid()) return;
+        if ((result.path || "") !== (session().path || "")) throw Error("会话已变化，请刷新");
+        renderPr(result);
       }
       if (source() === "report") renderReport();
       status.textContent = current.busy ? "会话仍在运行。完成后请刷新。" : "";
@@ -366,10 +417,10 @@ function createReviewBoard({ getJson, session, isAgentNotice, prepare, draft }) 
     draft(reviewPrompt(source()));
   };
   function updated() {
-    if (!board.hidden) status.textContent = "会话已有新结果，点击工作区变更或分支提交重新读取。";
+    if (!board.hidden) status.textContent = "会话已有新结果，点击工作区变更、分支提交或 PR 重新读取。";
     if (board.hidden && source() === "report" && reportOption.dataset.origin === "session") selectSource("worktree");
   }
   return { leave, reset, updated };
 }
 
-if (typeof module !== "undefined") module.exports = { parseReview, reviewHistory };
+if (typeof module !== "undefined") module.exports = { parseReview, reviewHistory, parsePrSections };
