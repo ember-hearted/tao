@@ -200,6 +200,39 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
     })()`);
     assert.deepEqual(preview, {draftOpened:true, kept:true, removed:true, sentOpened:true});
 
+    const files = await evaluate(page.cdp, `(async () => {
+      resetChat();
+      fileSession = 'local';
+      const calls = [];
+      let cancelled = false;
+      postJson = async (url, payload, signal) => {
+        calls.push([url, payload]);
+        if (payload.attachment) return new Promise(resolve => {
+          signal.addEventListener('abort', () => { cancelled = true; resolve({}); });
+        });
+        return { path:payload.path, kind:'text', data:'abc', line:payload.line,
+          size:12, offset:payload.line === 1 ? 0 : 3, next_offset:null };
+      };
+      renderHistory([{role:'user', files:[{name:'sample.txt', id:'ref'}]},
+        {role:'assistant', text:'[源码](src/app.js:2:3)'}]);
+      if (calls.length || document.querySelector('.file-viewer')) throw Error('提前加载文件');
+      chatEl.querySelector('[data-attachment]').click();
+      chatEl.querySelector('[data-file-path]').click();
+      await Promise.resolve();
+      await Promise.resolve();
+      const marked = document.querySelector('.file-viewer mark b').textContent;
+      document.querySelector('.file-viewer [data-prev]').click();
+      await Promise.resolve();
+      document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape'}));
+      return { calls, marked, cancelled, closed: !document.querySelector('.file-viewer') };
+    })()`);
+    const api = '/api/files/preview';
+    assert.deepEqual(files, { marked:'c', cancelled:true, closed:true, calls:[
+      [api, { attachment:'ref', line:1, offset:0, session_id:'local' }],
+      [api, { path:'src/app.js', line:2, offset:0, session_id:'local' }],
+      [api, { path:'src/app.js', line:1, offset:0, session_id:'local' }],
+    ] });
+
     const nativeTitles = await evaluate(page.cdp, `document.body.querySelectorAll("[title]").length`);
     assert.equal(nativeTitles, 0);
   } finally {

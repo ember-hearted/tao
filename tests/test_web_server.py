@@ -3155,6 +3155,64 @@ class SessionTestCase(ServerTest):
         return self.serve(KeepOpenServer.instances[0].app)
 
 
+class FilePreviewTest(SessionTestCase):
+    def test_attachment_only_round_trip_and_resend(self) -> None:
+        folder = self.root / ".tao" / "attachments"
+        self.enterContext(mock.patch("app.web.handlers.attachments_dir", return_value=folder))
+        server = self.start_with_sessions(stream=FauxStream([FauxStep(text="收到")]))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        upload = {"name": "文件 1.txt", "data": "aGVsbG8="}
+        status, reply = self.post_json(server, "/api/chat", {"text": "", "files": [upload]})
+        self.assertEqual(status, 200, reply)
+        events.wait("agent_end")
+        refs = cast(list[dict[str, str]], reply["files"])
+        self.assertEqual(set(refs[0]), {"id", "name"})
+        self.assertEqual(refs[0]["name"], upload["name"])
+        reopened = self.start_with_sessions()
+        history = self.get_json(reopened, "/api/history")[1]
+        row = cast(list[dict[str, JsonValue]], history["messages"])[0]
+        self.assertEqual(row["files"], refs)
+        self.assertEqual(row["text"], "")
+        payload = {"session_id": history["file_session"], "attachment": refs[0]["id"]}
+        status, page = self.post_json(reopened, "/api/files/preview", payload)
+        self.assertEqual(status, 200, page)
+        self.assertEqual(page["data"], "hello")
+        self.assertEqual(page["path"], upload["name"])
+        status, replay = self.post_json(reopened, "/api/chat", {"text": "重发", "files": refs})
+        self.assertEqual(status, 200, replay)
+        self.assertEqual(replay["files"], refs)
+        self.assertEqual(len(list(folder.iterdir())), 1)
+
+    def test_preview_is_session_scoped_local_and_read_only(self) -> None:
+        server = self.start_with_sessions()
+        history = self.get_json(server, "/api/history")[1]
+        file = self.root / "路径.txt"
+        file.write_bytes(b"first\nsecond\n")
+        payload = {"session_id": history["file_session"], "path": file.name, "line": 2}
+        url = "/api/files/preview"
+        status, page = self.post_json(server, url, payload)
+        self.assertEqual(status, 200, page)
+        self.assertEqual(page["data"], "second\n")
+        self.assertFalse(self.stream.requests)
+        self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], history["messages"])
+        for changes, code in [
+            ({"session_id": "stale"}, 409),
+            ({"offset": True}, 400),
+            ({"line": -1}, 400),
+            ({"attachment": "a" * 32}, 400),
+            ({"path": "../outside"}, 400),
+            ({"path": ".tao/settings.json"}, 400),
+        ]:
+            self.assertEqual(self.post(server, url, {**payload, **changes})[0], code)
+        unknown = {"session_id": history["file_session"], "attachment": "a" * 32}
+        self.assertEqual(self.post(server, url, unknown)[0], 404)
+        for headers in [{"Origin": "https://other.invalid"}, {"Host": "other.invalid"}]:
+            self.assertEqual(
+                self.request(server, "POST", url, json.dumps(payload).encode(), headers)[0], 403
+            )
+
+
 class PlanWebTest(SessionTestCase):
     def test_read_only_session_can_inspect_but_not_edit_plan(self) -> None:
         board = TeamBoard(session=SessionStore(self.initial, cwd=str(self.root)), enabled=True)

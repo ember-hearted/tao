@@ -69,6 +69,8 @@ from ..repl import (
     _session_is_empty,
 )
 from ..settings import approval_mode, sandbox_choice, sandbox_flag, save_defaults
+from .attachments import Attachment, manifest, restore, store
+from .file_reader import PreviewError, read_preview
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
@@ -325,7 +327,9 @@ def _tool_calls(message: AssistantMessage) -> list[JsonValue]:
     return calls
 
 
-def _history_message(message: Message) -> dict[str, JsonValue] | None:
+def _history_message(
+    message: Message, attachments: dict[str, Attachment] | None = None
+) -> dict[str, JsonValue] | None:
     """一条投影消息转成线形状. 系统消息不进历史, 返回 None."""
     match message:
         case UserMessage():
@@ -341,6 +345,17 @@ def _history_message(message: Message) -> dict[str, JsonValue] | None:
                 "text": message.source_text or text,
                 "timestamp": message.timestamp,
             }
+            if (
+                attachments is not None
+                and message.source_text is not None
+                and isinstance(message.content, list)
+                and text.endswith("</attachments>")
+            ):
+                files = restore(attachments_dir(), text, message.source_text)
+                if files:
+                    attachments.update((item.id, item) for item in files)
+                    row["files"] = [item.wire() for item in files]
+                    row["text"] = message.source_text
             # 没有图的旧行保持原形状, 前端按缺省空列表处理.
             images: list[JsonValue] = (
                 []
@@ -389,11 +404,12 @@ def _history_messages(
     legacy_source: Callable[[str], str] | None = None,
     *,
     entry_ids: Sequence[str | None] = (),
+    attachments: dict[str, Attachment] | None = None,
 ) -> list[JsonValue]:
     """投影消息序列转成按原顺序排列的线形状, 跳过系统消息."""
     rows: list[JsonValue] = []
     for index, message in enumerate(messages):
-        row = _history_message(message)
+        row = _history_message(message, attachments)
         if row is not None:
             if entry_ids and isinstance(message, AssistantMessage):
                 row["entry_id"] = entry_ids[index]
@@ -502,6 +518,7 @@ class _Session:
     interaction: WebInteraction
     events: _SessionEvents
     client_id: str = field(init=False)
+    attachments: dict[str, Attachment] = field(default_factory=dict[str, Attachment])
     latest: _Run | None = None
     turn: asyncio.Task[None] | None = None
     wake_pending: bool = False
@@ -764,6 +781,43 @@ class WebApp:
 
     async def _overview(self) -> dict[str, JsonValue]:
         return self._overview_payload()
+
+    def preview_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return self._submit(self._preview_file(payload))
+
+    async def _preview_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        session = self._active
+        if self._switching or payload.get("session_id") != session.client_id:
+            raise WebRequestError(409, "会话已变化, 请刷新后再打开文件")
+        offset, line = payload.get("offset", 0), payload.get("line", 1)
+        if type(offset) is not int or type(line) is not int:
+            raise WebRequestError(400, "无效的预览位置")
+        path, ident = payload.get("path"), payload.get("attachment")
+        if isinstance(ident, str) and "path" not in payload:
+            ref = session.attachments.get(ident)
+            if ref is None:
+                raise WebRequestError(404, "当前会话没有这个附件")
+            root, path = attachments_dir(), ref.filename
+        elif isinstance(path, str) and "attachment" not in payload:
+            root, ref = Path(self.cwd), None
+        else:
+            raise WebRequestError(400, "请指定文件路径或附件 ID")
+        try:
+            page = await asyncio.to_thread(read_preview, root, path, offset=offset, line=line)
+        except PreviewError as error:
+            raise WebRequestError(400, str(error)) from error
+        if session is not self._active:
+            raise WebRequestError(409, "会话已切换")
+        return {
+            "kind": page.kind,
+            "path": ref.name if ref else page.path,
+            "mime": page.mime,
+            "data": page.data,
+            "line": page.line,
+            "offset": page.offset,
+            "next_offset": page.next_offset,
+            "size": page.size,
+        }
 
     def client_request(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._client_request(payload))
@@ -1418,17 +1472,24 @@ class WebApp:
     async def _history(self, raw_path: str | None) -> dict[str, JsonValue]:
         if raw_path is None:
             if self.session_path is None:
-                return {"path": None, "messages": [], "last_event_id": self.events.latest_id}
+                return {
+                    "path": None,
+                    "messages": [],
+                    "last_event_id": self.events.latest_id,
+                    "file_session": self._active.client_id,
+                }
             target = Path(self.session_path).resolve()
         else:
             target = self._session_path_from({"path": raw_path}, allow_archived=True)
         messages: list[JsonValue] = []
+        current = target == self._session_file()
         if self.session_backend.exists(target):
             view = SessionStore(target, cwd=self.cwd, backend=self.session_backend).history()
             messages = _history_messages(
                 view.messages,
                 self._legacy_skill_source,
                 entry_ids=view.message_ids,
+                attachments=self._active.attachments if current else None,
             )
         history: dict[str, JsonValue] = {
             "path": str(target),
@@ -1436,7 +1497,9 @@ class WebApp:
             "last_event_id": self.events.latest_id,
         }
         history["tool_labels"] = dict(self.runtime.tool_labels)
-        session = self._active if target == self._session_file() else self._background.get(target)
+        if current:
+            history["file_session"] = self._active.client_id
+        session = self._active if current else self._background.get(target)
         if session and session.turn:
             history["running"] = True
             if session.events.phase:
@@ -1564,7 +1627,7 @@ class WebApp:
         images: Sequence[ImageContent] = (),
         *,
         interactive: bool = False,
-        files: Sequence[FileUpload] = (),
+        files: Sequence[FileUpload | str] = (),
     ) -> dict[str, JsonValue]:
         return self._submit(self._chat(text, images, interactive, files))
 
@@ -1573,7 +1636,7 @@ class WebApp:
         text: str,
         images: Sequence[ImageContent],
         interactive: bool,
-        files: Sequence[FileUpload] = (),
+        files: Sequence[FileUpload | str] = (),
     ) -> dict[str, JsonValue]:
         """本地命令不提交模型。技能和规划与普通消息共用附件组装路径。"""
         message = text.strip()
@@ -1631,7 +1694,14 @@ class WebApp:
                 f"当前模型 {self.provider}/{self.model} 不支持图片输入; "
                 "换一个支持图片输入的模型, 或去掉图片",
             )
-        self._start_turn(message, interactive, images=images, files=files)
+        stored = self._start_turn(message, interactive, images=images, files=files)
+        if stored:
+            self._active.attachments.update((ref.id, ref) for ref in stored)
+            return {
+                "ok": True,
+                "file_session": self._active.client_id,
+                "files": [ref.wire() for ref in stored],
+            }
         return {"ok": True}
 
     async def _resume_task(self) -> str | None:
@@ -1694,8 +1764,8 @@ class WebApp:
         session: _Session | None = None,
         *,
         images: Sequence[ImageContent] = (),
-        files: Sequence[FileUpload] = (),
-    ) -> None:
+        files: Sequence[FileUpload | str] = (),
+    ) -> list[Attachment]:
         if session is None and self._switching:
             raise WebRequestError(409, "会话正在切换")
         session = session or self._active
@@ -1706,13 +1776,15 @@ class WebApp:
         if session.pending_sandbox is not None:
             raise WebRequestError(409, "沙箱切换中, 请等待后台任务结束")
         prompt: str | UserMessage | None = text
+        stored: list[Attachment] = []
         if text is not None:
-            item = self._input_message(text, images=images, files=files)
+            item, stored = self._input_message(text, images=images, uploads=files)
             if images or files or item.source_text:
                 prompt = item
         session.interaction.enabled = interactive
         session.latest = _Run(session.events.latest_id)
         session.turn = asyncio.create_task(self._drive(session, prompt))
+        return stored
 
     async def _drive(
         self, session: _Session, prompt: str | list[TextContent | ImageContent] | UserMessage | None
@@ -1788,45 +1860,32 @@ class WebApp:
         queue_id: str | None = None,
         *,
         images: Sequence[ImageContent] = (),
-        files: Sequence[FileUpload] = (),
-    ) -> UserMessage:
+        uploads: Sequence[FileUpload | str] = (),
+    ) -> tuple[UserMessage, list[Attachment]]:
         if text.split(maxsplit=1)[:1] == ["/compact"]:
             raise WebRequestError(409, "请在本轮结束后压缩上下文")
         expanded = self._expand_skill(text)
-        stored = self._store_files(files)
-        body = "\n\n".join(filter(None, (expanded or text, stored)))
+        files: list[Attachment] = []
+        listing = ""
+        if uploads:
+            root = attachments_dir()
+            try:
+                files = store(root, uploads, self._active.attachments)
+            except (OSError, ValueError) as error:
+                raise WebRequestError(400, f"保存附件失败: {error}") from error
+            listing = manifest(root, files)
+        body = "\n\n".join(filter(None, (expanded or text, listing)))
         content: str | list[TextContent | ImageContent] = body
         if images or files:
             content = [TextContent(text=body)] if body else []
             content.extend(images)
-        return UserMessage(
+        item = UserMessage(
             content=content,
-            source_text=text if expanded or stored else None,
+            source_text=text if expanded or files else None,
             queue_id=queue_id,
             timestamp=time.time_ns() // 1_000_000,
         )
-
-    def _store_files(self, files: Sequence[FileUpload]) -> str:
-        """把非图片附件写到用户目录, 返回给模型看的路径清单."""
-        if not files:
-            return ""
-        root = attachments_dir()
-        created: list[Path] = []
-        lines: list[str] = []
-        try:
-            root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            for upload in files:
-                path = root / f"{uuid4().hex}-{upload.name}"
-                with path.open("xb") as target:
-                    created.append(path)
-                    target.write(upload.data)
-                lines.append(f"- {upload.name}: {path}")
-        except (OSError, ValueError) as error:
-            for path in created:
-                with contextlib.suppress(OSError):
-                    path.unlink()
-            raise WebRequestError(400, f"保存附件失败: {error}") from error
-        return "<attachments>\n" + "\n".join(lines) + "\n</attachments>"
+        return item, files
 
     def _queued_row(self, item: UserMessage, mode: str) -> dict[str, JsonValue] | None:
         if not item.queue_id or not isinstance(item.content, str):
@@ -1851,7 +1910,7 @@ class WebApp:
             raise WebRequestError(409, "请等当前轮次结束再规划")
         if not self.running:
             raise WebRequestError(409, "当前没有运行中的轮次")
-        item = self._input_message(text, uuid4().hex)
+        item, _ = self._input_message(text, uuid4().hex)
         self.runtime.pending.follow_up.append(item)
         return {"ok": True, "id": item.queue_id, "queued_messages": self._queued_messages()}
 
@@ -1881,7 +1940,7 @@ class WebApp:
                 raise WebRequestError(400, "消息不能为空")
             if text.split(maxsplit=1)[:1] == ["/plan"]:
                 raise WebRequestError(409, "请等当前轮次结束再规划")
-            queue[index] = self._input_message(text.strip(), item.queue_id)
+            queue[index], _ = self._input_message(text.strip(), item.queue_id)
             return
         if action == "remove":
             del queue[index]
