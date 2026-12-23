@@ -51,6 +51,11 @@ select = [
     "B",   # flake8-bugbear
     "SIM", # flake8-simplify
     "RUF", # ruff 专属规则
+    "ERA001", # 注释掉的代码
+    "PGH003", # 裸 # type: ignore
+    "PGH004", # 裸 # noqa
+    "TD003", # TODO 缺链接
+    "FIX002", # FIXME
 ]
 
 [tool.pyright]

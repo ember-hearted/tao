@@ -49,12 +49,23 @@ repos:
         require_serial: true
 
   # ---- 文档一致性 (commit) ----
-  # 本地链接与门禁数字; 引用失效或说明文档写死通过数会失败.
+  # 本地链接、门禁数字、markdown 白名单与入口文档行数.
   - repo: local
     hooks:
       - id: docs-check
         name: docs 一致性
         entry: uv --directory . run python scripts/check_docs.py
+        language: system
+        pass_filenames: false
+        always_run: true
+
+  # ---- 注释卫生 (commit) ----
+  # src/ 下装饰分隔注释或过高注释密度会失败.
+  - repo: local
+    hooks:
+      - id: comments-check
+        name: 注释卫生
+        entry: uv --directory . run python scripts/check_comments.py
         language: system
         pass_filenames: false
         always_run: true

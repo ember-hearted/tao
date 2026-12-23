@@ -23,15 +23,42 @@ def test_repository_docs_are_consistent() -> None:
 
 def test_checker_reports_injected_drift(tmp_path: Path) -> None:
     docs = tmp_path / "docs"
-    _write(docs / "README.md", "# docs\n\n见 [缺失](missing.md) 与 [坏锚点](ok.md#没有这一节)。\n")
-    _write(docs / "ok.md", "# 存在的标题\n")
+    _write(
+        docs / "README.md",
+        "# docs\n\n见 [缺失](missing.md) 与 [坏锚点](providers.md#没有这一节)。\n",
+    )
+    _write(docs / "providers.md", "# 存在的标题\n")
     _write(tmp_path / "README.md", "# tao\n\n[文档](docs/README.md)\n")
     _write(tmp_path / "AGENTS.md", "# AGENTS\n")
 
     errors = check_repo(tmp_path)
 
     assert any("missing.md" in error for error in errors)
-    assert any("ok.md#没有这一节" in error for error in errors)
+    assert any("providers.md#没有这一节" in error for error in errors)
+
+
+def test_checker_rejects_markdown_outside_whitelist(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    _write(docs / "README.md", "# docs\n")
+    _write(tmp_path / "README.md", "# tao\n")
+    _write(tmp_path / "AGENTS.md", "# AGENTS\n")
+    _write(tmp_path / "notes.md", "# extra\n")
+
+    errors = check_repo(tmp_path)
+
+    assert any("notes.md 不在 markdown 白名单内" in error for error in errors)
+
+
+def test_checker_rejects_overlong_entry_docs(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    _write(docs / "README.md", "# docs\n")
+    _write(tmp_path / "README.md", "\n".join(f"readme {index}" for index in range(151)) + "\n")
+    _write(tmp_path / "AGENTS.md", "\n".join(f"agents {index}" for index in range(101)) + "\n")
+
+    errors = check_repo(tmp_path)
+
+    assert any("README.md 有 151 行, 超过上限 150" in error for error in errors)
+    assert any("AGENTS.md 有 101 行, 超过上限 100" in error for error in errors)
 
 
 def test_checker_reports_duplicate_status_number(tmp_path: Path) -> None:

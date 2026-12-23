@@ -1,8 +1,10 @@
 """文档一致性检查。
 
-检查两件事:
+检查四件事:
 1. README.md、AGENTS.md 与 docs/**/*.md 里的本地链接指向存在的文件, 锚点也存在。
 2. 说明文档不写死测试通过数和覆盖率。
+3. 仓库里的 .md 必须落在 ALLOWED_MARKDOWN_FILES 白名单内。
+4. README.md 与 AGENTS.md 不超过入口文档行数上限。
 
 跑法:
 
@@ -14,12 +16,54 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# 当前仓库允许存在的 markdown。新增说明文件要先改这份名单。
+ALLOWED_MARKDOWN_FILES: frozenset[str] = frozenset(
+    {
+        ".github/pull_request_template.md",
+        "AGENTS.md",
+        "PERSONAL.md",
+        "README.md",
+        "docs/README.md",
+        "docs/deployment.md",
+        "docs/extensions.md",
+        "docs/internals/ask-user.md",
+        "docs/internals/out-of-scope.md",
+        "docs/providers.md",
+    }
+)
+
+# 入口文档行数上限, 按 splitlines() 计。
+ENTRY_DOC_LINE_CAPS: dict[str, int] = {
+    "README.md": 150,
+    "AGENTS.md": 100,
+}
+
+_SKIP_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        ".eggs",
+        "dist",
+        "build",
+        "htmlcov",
+        ".tao",
+    }
+)
 
 # 当前门禁数字只放在根 AGENTS.md; 其他地方出现就报错。
 _STATUS_FILES: tuple[str, ...] = (
@@ -154,6 +198,90 @@ def _status_number_errors(root: Path) -> list[str]:
     return errors
 
 
+def _git_toplevel(root: Path) -> Path | None:
+    """root 恰好是 git 工作树根时返回该根, 否则返回 None。"""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    toplevel = Path(result.stdout.strip()).resolve()
+    if toplevel != root.resolve():
+        return None
+    return toplevel
+
+
+def _tracked_markdown_files(root: Path) -> list[str] | None:
+    """git 仓库内返回已跟踪的 .md 相对路径; 否则返回 None 让调用方改走目录遍历。"""
+    if _git_toplevel(root) is None:
+        return None
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "*.md"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+    files = [line.strip().replace("\\", "/") for line in result.stdout.splitlines() if line.strip()]
+    return sorted(files)
+
+
+def _walk_markdown_files(root: Path) -> list[str]:
+    """遍历仓库根收集 .md, 跳过虚拟环境、依赖和缓存目录。"""
+    found: list[str] = []
+    for path in root.rglob("*.md"):
+        if any(part in _SKIP_DIR_NAMES for part in path.relative_to(root).parts[:-1]):
+            continue
+        if path.is_file():
+            found.append(path.relative_to(root).as_posix())
+    return sorted(found)
+
+
+def _markdown_inventory(root: Path) -> list[str]:
+    """列出需要接受白名单检查的 .md 文件。"""
+    tracked = _tracked_markdown_files(root)
+    if tracked is not None:
+        return tracked
+    return _walk_markdown_files(root)
+
+
+def _whitelist_errors(root: Path) -> list[str]:
+    """白名单之外的 .md 一律拒绝。"""
+    errors: list[str] = []
+    for rel in _markdown_inventory(root):
+        if rel not in ALLOWED_MARKDOWN_FILES:
+            errors.append(f"{rel} 不在 markdown 白名单内")
+    return errors
+
+
+def _line_count(path: Path) -> int:
+    """按文本行计数, 末尾无换行的最后一行也算一行。"""
+    return len(path.read_text(encoding="utf-8").splitlines())
+
+
+def _entry_doc_line_errors(root: Path) -> list[str]:
+    """入口文档超过行数上限就报错。"""
+    errors: list[str] = []
+    for rel, cap in ENTRY_DOC_LINE_CAPS.items():
+        path = root / rel
+        if not path.is_file():
+            continue
+        count = _line_count(path)
+        if count > cap:
+            errors.append(f"{rel} 有 {count} 行, 超过上限 {cap}")
+    return errors
+
+
 def check_repo(root: Path = REPO_ROOT) -> list[str]:
     """检查一个仓库根, 返回错误清单; 空清单表示全过。"""
     errors: list[str] = []
@@ -161,6 +289,8 @@ def check_repo(root: Path = REPO_ROOT) -> list[str]:
         errors.append("docs/README.md 不存在")
     errors.extend(_link_errors(root))
     errors.extend(_status_number_errors(root))
+    errors.extend(_whitelist_errors(root))
+    errors.extend(_entry_doc_line_errors(root))
     return errors
 
 

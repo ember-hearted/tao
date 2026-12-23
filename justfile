@@ -31,9 +31,15 @@ web-verify url:
 
 
 # ---- 文档一致性 ----
-# 本地链接是否存在, 以及说明文档是否写死测试通过数或覆盖率
+# 本地链接、门禁数字、markdown 白名单与入口文档行数
 docs-check:
     uv --directory . run python scripts/check_docs.py
+
+
+# ---- 注释卫生 ----
+# src/ 下禁止装饰分隔注释, 并限制纯注释行密度
+comments-check:
+    uv --directory . run python scripts/check_comments.py
 
 
 # ---- 依赖安全审计 ----
@@ -44,7 +50,7 @@ audit: audit-py
 
 
 # ---- 全量检查(本地可离线跑) ----
-check: lint typecheck docs-check test
+check: lint typecheck docs-check comments-check test
 
 # 完整门禁: 在 check 之外再跑依赖审计, 需要出网
 check-full: check audit

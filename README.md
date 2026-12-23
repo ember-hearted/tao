@@ -100,7 +100,7 @@ just check
 just web-test
 ```
 
-`just check` 跑 lint、类型检查、`scripts/check_docs.py` 和 pytest。`just web-test` 跑 `node --test tests/js/*.js`。
+`just check` 跑 lint、类型检查、`scripts/check_docs.py`、`scripts/check_comments.py` 和 pytest。`just web-test` 跑 `node --test tests/js/*.js`。
 
 提交说明用 `.gitmessage`。PR 用 `.github/pull_request_template.md`。本机开发流见 [PERSONAL.md](PERSONAL.md)。任务入口是 `justfile`。
 
