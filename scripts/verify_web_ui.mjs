@@ -2192,7 +2192,7 @@ async function checkActivity(cdp, checks) {
   pushCheck(
     checks,
     "会话概览展示四个标签",
-    opened.title === "运行现场" &&
+    opened.title === "会话概览" &&
       opened.labels.join("/") === "子代理/定时任务/任务树/时间线" &&
       opened.counts.length === 4 &&
       opened.counts.every((value) => Number.isInteger(value) && value >= 0),
@@ -2618,7 +2618,7 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
         const groupLabels = [...activityPanes.schedule.querySelectorAll(".schedule-group")].map(
           (node) => node.textContent,
         );
-        const scheduleNote = activityPanes.schedule.querySelector(".schedule-note")?.textContent || "";
+        const scheduleTitles = [...activityPanes.schedule.querySelectorAll(".panel-row__title")].map(el => el.textContent);
         const before = {
           note: activityPanes.tasks.querySelector(".task-tree-bar__note")?.textContent,
           button: activityPanes.tasks.querySelector(".task-tree-bar__close")?.textContent,
@@ -2628,7 +2628,7 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           childRows: activityPanes.tasks.querySelectorAll(".task-node--root .task-children > .task-node").length,
           meterNow: activityPanes.tasks.querySelector(".task-tree-bar__meter")?.getAttribute("aria-valuenow"),
           meterMax: activityPanes.tasks.querySelector(".task-tree-bar__meter")?.getAttribute("aria-valuemax"),
-          branches: activityPanes.tasks.querySelector(".task-tree-bar__eyebrow")?.textContent,
+          branches: activityPanes.tasks.querySelectorAll(".task-node--root").length,
         };
         activityPanes.tasks.querySelector('[data-task-id="task-2"]').click();
         before.deps = taskDetail.textContent;
@@ -2654,7 +2654,9 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           children: pane.querySelectorAll(".task-children > li").length,
           rootCount: pane.querySelectorAll(".task-node--root").length,
           dock: byId("plan-dock").innerText,
-          labels: [...pane.querySelectorAll(".task-card")].map(el => el.textContent),
+          labels: [...pane.querySelectorAll(".task-card__title")].map(el => el.textContent),
+          statuses: [...pane.querySelectorAll(".task-card .panel-row__tag")].map(el => el.textContent),
+          blocker: card("ship").innerText,
           line: getComputedStyle(card("ui").parentElement, "::after").borderBottomStyle,
         };
         card("ship").click();
@@ -2694,7 +2696,7 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
         await new Promise((resolve) => setTimeout(resolve, 80));
         const after = {
           note: activityPanes.tasks.querySelector(".task-tree-bar__note")?.textContent || null,
-          empty: activityPanes.tasks.querySelector(".activity-empty__title")?.textContent || "",
+          empty: activityPanes.tasks.querySelector(".activity-empty")?.innerText,
           count: byId("activity-count-tasks").textContent,
           toast: [...document.querySelectorAll("#toasts .toast")].map((node) => node.textContent),
           rows: activityPanes.tasks.querySelectorAll(".task-node").length,
@@ -2742,7 +2744,7 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           renderAttachments();
           autoGrow();
         }
-        return { closeCalls, groupLabels, scheduleNote, before, planned, after };
+        return { closeCalls, groupLabels, scheduleTitles, before, planned, after };
       } finally {
         window.fetch = originalFetch;
         if (activityPanel.open) activityPanel.close();
@@ -2752,9 +2754,9 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
   pushCheck(
     checks,
     "定时任务按当前会话与工作区共享分组",
-    result.scheduleNote.includes("整个工作区") &&
+    result.scheduleTitles.join(",") === "当前提醒,共享巡检" &&
       result.groupLabels.join(",") === "当前会话 · 1,工作区共享 · 1",
-    JSON.stringify({ note: result.scheduleNote, groups: result.groupLabels }),
+    JSON.stringify({ titles: result.scheduleTitles, groups: result.groupLabels }),
   );
   pushCheck(
     checks,
@@ -2773,14 +2775,15 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
       result.before.deps.includes("#task-1") &&
       result.before.meterNow === "50" &&
       result.before.meterMax === "100" &&
-      result.before.branches.includes("目标 2"),
+      result.before.branches === 2,
     JSON.stringify(result.before),
   );
   const plan = result.planned;
   pushCheck(checks, "多层加权进度只分配父任务的份额",
     plan.progress === "56%" && plan.goal.includes("75%") && plan.rootCount === 2 &&
     plan.children === 2 && plan.dock.includes("56%"), JSON.stringify(plan));
-  pushCheck(checks, "树节点只显示名称，连线区分父子，详情渲染 Markdown",
+  pushCheck(checks, "树节点显示状态与阻塞原因，连线区分父子，详情渲染 Markdown",
+    plan.statuses.join(",") === "进行中,已完成,待开始,阻塞" && plan.blocker.includes("等待 #feature") &&
     plan.labels.join(",") === "登录,接口,表单,发布" && plan.line === "solid" &&
     plan.wait.includes("等待 #feature") && plan.markdown === "键盘" && plan.result.includes("联调通过"), JSON.stringify(plan));
   pushCheck(checks, "刷新保留折叠，点击计划从独立时间线展开并定位下一步",
@@ -2803,7 +2806,7 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
     "完成任务树一次关闭整棵树",
     result.closeCalls.length === 1 &&
       JSON.stringify(result.closeCalls[0]) === "{}" &&
-      result.after.empty === "还没有任务" &&
+      result.after.empty?.replace(/\s+/g, "") === "暂无任务制定计划" &&
       result.after.count === "0" &&
       result.after.rows === 0 &&
       result.after.toast.some((text) => text.includes("任务树已关闭")),

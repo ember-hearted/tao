@@ -672,8 +672,7 @@
     <dialog class="activity" id="activity-panel" aria-labelledby="activity-title">
       <header class="activity__head">
         <div class="activity__heading">
-          <p class="activity__eyebrow">会话概览</p>
-          <h2 id="activity-title">运行现场</h2>
+          <h2 id="activity-title">会话概览</h2>
         </div>
         <div class="activity__tools">
           <button
@@ -691,12 +690,14 @@
           </button>
         </div>
       </header>
-      <div class="activity__context">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-folder" /></svg>
-        <span class="activity__context-name" id="activity-workspace">工作区</span>
-        <span class="activity__context-path" id="activity-workspace-path"></span>
-        <span class="activity__context-profile" id="activity-profile" hidden></span>
-      </div>
+      <details class="activity__context" hidden>
+        <summary>
+          <span class="activity__context-name" id="activity-workspace">工作区</span>
+          <span class="activity__context-profile" id="activity-profile" hidden></span>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>
+        </summary>
+        <div class="activity__context-path" id="activity-workspace-path"></div>
+      </details>
       <div class="activity__tabs" role="tablist" aria-label="会话概览分类">
         <button
           class="activity-tab"
@@ -708,7 +709,6 @@
           tabindex="0"
           data-activity-tab="subagents"
         >
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-users" /></svg>
           <span class="activity-tab__label">子代理</span>
           <span class="activity-tab__count" id="activity-count-subagents">0</span>
         </button>
@@ -722,7 +722,6 @@
           tabindex="-1"
           data-activity-tab="schedule"
         >
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-clock" /></svg>
           <span class="activity-tab__label">定时任务</span>
           <span class="activity-tab__count" id="activity-count-schedule">0</span>
         </button>
@@ -736,7 +735,6 @@
           tabindex="-1"
           data-activity-tab="tasks"
         >
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-tree" /></svg>
           <span class="activity-tab__label">任务树</span>
           <span class="activity-tab__count" id="activity-count-tasks">0</span>
         </button>
@@ -750,7 +748,6 @@
           tabindex="-1"
           data-activity-tab="timeline"
         >
-          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-clock" /></svg>
           <span class="activity-tab__label">时间线</span>
           <span class="activity-tab__count" id="activity-count-timeline">0</span>
         </button>

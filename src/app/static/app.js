@@ -5034,35 +5034,18 @@ function activityRow({ mark, title, tag, tone, lines }) {
   return row;
 }
 
-function activityEmpty(iconName, titleText, bodyText) {
+function activityEmpty(text) {
   const wrap = document.createElement("div");
   wrap.className = "activity-empty";
-  wrap.append(icon(iconName));
-  const title = document.createElement("p");
-  title.className = "activity-empty__title";
-  title.textContent = titleText;
-  const body = document.createElement("p");
-  body.className = "activity-empty__body";
-  body.textContent = bodyText;
-  wrap.append(title, body);
+  wrap.textContent = text;
   return wrap;
-}
-
-function renderActivityPlaceholder(paneName, iconName, titleText, bodyText) {
-  activityPanes[paneName].replaceChildren(activityEmpty(iconName, titleText, bodyText));
 }
 
 function renderSubagents(data) {
   const pane = activityPanes.subagents;
   pane.replaceChildren();
   if (!data.subagents.length) {
-    pane.append(
-      activityEmpty(
-        "users",
-        "还没有子代理",
-        "让 agent 派生子代理后，这里会显示它们的任务、状态与会话。",
-      ),
-    );
+    pane.append(activityEmpty("暂无子代理"));
     return;
   }
   const list = document.createElement("div");
@@ -5090,6 +5073,7 @@ function renderSubagents(data) {
     view.type = "button";
     view.className = "child-view";
     view.textContent = "进入会话";
+    view.setAttribute("aria-label", "进入会话：" + item.name);
     view.addEventListener("click", () => switchAgent(item.name));
     row.querySelector(".panel-row__main").append(view);
     list.append(row);
@@ -5101,19 +5085,9 @@ function renderSchedule(data) {
   const pane = activityPanes.schedule;
   pane.replaceChildren();
   if (!data.schedule.length) {
-    pane.append(
-      activityEmpty(
-        "clock",
-        "还没有定时任务",
-        "对 agent 说一件事和时间，例如「每天 9 点检查部署」，任务会出现在这里。",
-      ),
-    );
+    pane.append(activityEmpty("暂无定时任务"));
     return;
   }
-  const note = document.createElement("p");
-  note.className = "schedule-note";
-  note.textContent = "定时任务属于整个工作区，切换会话仍可查看。";
-  pane.append(note);
   const buildRow = (task) => {
     const status = activityText(task.status, "ended");
     const meta = SCHEDULE_STATUS[status] || [status || "未知", "none", "completed"];
@@ -5292,8 +5266,21 @@ function taskCard(task) {
   title.className = "task-card__title";
   title.innerHTML = markdown.inline(activityText(task.subject, "未命名任务"));
   for (const link of title.querySelectorAll("a")) link.replaceWith(link.textContent);
-  card.append(title);
-  card.setAttribute("aria-label", title.textContent + "，" + taskStatusMeta(task).label);
+  const meta = taskStatusMeta(task);
+  const status = document.createElement("span");
+  status.className = "panel-row__tag";
+  status.dataset.tone = meta.tone;
+  status.textContent = meta.label;
+  card.append(title, status);
+  if (meta.tone === "error") {
+    const waiting = task.dependencies.filter(dep => !dep.done).map(dep => "#" + dep.id);
+    const reason = task.blocked_reason || (waiting.length ? "等待 " + waiting.join("、") : task.failure?.reason);
+    const retry = task.cooldown_until && retryTime(task) + " 后可重试";
+    const notice = document.createElement("span");
+    notice.className = "task-card__notice";
+    notice.textContent = [reason, retry].filter(Boolean).join(" · ");
+    if (notice.textContent) card.append(notice);
+  }
   card.setAttribute("aria-controls", taskDetail.id);
   const show = () => showTaskDetail(task, card);
   card.addEventListener("pointerenter", e => { if (e.pointerType === "mouse") show(); });
@@ -5331,7 +5318,7 @@ function taskPercent(fraction) {
 }
 
 function taskPlanBar(plan, data) {
-  const { steps, next, progress, roots } = plan;
+  const { steps, next, progress } = plan;
   const count = status => steps.filter(step => step.status === status).length;
   const done = count("completed");
   const active = count("in_progress");
@@ -5341,16 +5328,10 @@ function taskPlanBar(plan, data) {
   bar.className = "task-tree-bar";
   const head = document.createElement("div");
   head.className = "task-tree-bar__head";
-  const heading = document.createElement("div");
-  heading.className = "task-tree-bar__heading";
-  const eyebrow = document.createElement("span");
-  eyebrow.className = "task-tree-bar__eyebrow";
-  eyebrow.textContent = "执行计划 · " + "目标 " + roots.length;
   const note = document.createElement("span");
   note.className = "task-tree-bar__note";
   note.textContent = taskPercent(progress) + "% · 已完成 " + done + " / " + steps.length + " 步";
   note.dataset.tip = "各层按权重分配进度，只统计最末级步骤";
-  heading.append(eyebrow, note);
   const closeTree = document.createElement("button");
   closeTree.type = "button";
   closeTree.className = "task-tree-bar__close";
@@ -5360,7 +5341,7 @@ function taskPlanBar(plan, data) {
     ? "等执行结束后关闭计划"
     : "关闭全部任务并保留时间线";
   closeTree.addEventListener("click", () => closeTasks());
-  head.append(heading);
+  head.append(note);
   if (data.can_plan) head.append(closeTree);
   const meter = document.createElement("div");
   meter.className = "task-tree-bar__meter";
@@ -5385,7 +5366,6 @@ function taskPlanBar(plan, data) {
     item.append(dot, label + " " + count);
     stats.append(item);
   };
-  stat("完成", done, "ok");
   stat("进行", active, "live");
   stat("排队", queued, "none");
   stat("可执行", count("pending"), "none");
@@ -5393,7 +5373,8 @@ function taskPlanBar(plan, data) {
   stat("限流", count("rate_limit"), "error");
   stat("待重试", count("failed"), "error");
   stat("取消", count("cancelled"), "none");
-  bar.append(head, meter, stats);
+  bar.append(head, meter);
+  if (stats.childElementCount) bar.append(stats);
   if (data.can_plan && !closeTree.disabled) {
     const actions = document.createElement("div");
     actions.className = "plan-actions";
@@ -5449,7 +5430,7 @@ const TASK_OPS = {
 function renderTimeline(history) {
   const pane = activityPanes.timeline;
   if (!history.length) {
-    renderActivityPlaceholder("timeline", "clock", "暂无变更", "任务的变化会按时间显示在这里。");
+    pane.replaceChildren(activityEmpty("暂无变更"));
     return;
   }
   const details = document.createElement("div");
@@ -5466,7 +5447,7 @@ function renderTimeline(history) {
     const failure = change.op === "release" && change.failure;
     const op = failure ? { cancelled: "取消", rate_limit: "限流", failed: "失败" }[failure.kind] : TASK_OPS[change.op];
     title.innerHTML = markdown.inline((op || "更新") + " · " + change.subject);
-    row.append(meta, title);
+    row.append(title, meta);
     const note = failure?.reason || change.blocked_reason || change.result;
     if (note) row.append(taskMarkdown(note));
     list.append(row);
@@ -5488,12 +5469,7 @@ function renderTasks(data) {
   const { roots } = plan;
   if (roots.length) pane.append(taskPlanBar(plan, data));
   if (!roots.length) {
-    const empty = activityEmpty(
-      "tree", "还没有任务",
-      data.can_plan
-        ? "写下目标，让助手先拆解步骤、依赖和验收标准。确认后再执行。"
-        : "当前会话仅可查看计划。",
-    );
+    const empty = activityEmpty(data.can_plan ? "暂无任务" : "暂无任务，当前会话仅可查看计划");
     if (data.can_plan) empty.append(planAction("制定计划", "/plan 请为以下目标制定计划，等我确认后再执行。\n"));
     pane.append(empty);
     return;
@@ -5581,8 +5557,8 @@ function renderActivity() {
     const scrollTop = body ? body.scrollTop : 0;
     if (data) {
       activityWorkspace.textContent = data.workspace.name;
-      activityWorkspacePath.textContent = data.workspace.path;
-      activityWorkspacePath.dataset.tip = data.workspace.path;
+      activityWorkspacePath.textContent = data.workspace.path || "未提供工作区路径";
+      activityWorkspacePath.parentElement.hidden = false;
       activityProfile.hidden = !data.profile;
       activityProfile.textContent = data.profile;
       activityCounts.subagents.textContent = String(data.subagents.length);
@@ -5594,16 +5570,11 @@ function renderActivity() {
       activityCounts.timeline.textContent = String(data.task_history.length);
       renderTimeline(data.task_history);
     } else {
-      const title = activityError ? "读取失败" : "正在读取…";
-      const bodyText = activityError || "子代理、定时任务、任务树与时间线会出现在这里。";
-      renderActivityPlaceholder("subagents", "users", title, bodyText);
-      renderActivityPlaceholder("schedule", "clock", title, bodyText);
-      renderActivityPlaceholder("tasks", "tree", title, bodyText);
-      activityCounts.subagents.textContent = "0";
-      activityCounts.schedule.textContent = "0";
-      activityCounts.tasks.textContent = "0";
-      activityCounts.timeline.textContent = "0";
-      renderActivityPlaceholder("timeline", "clock", title, bodyText);
+      activityWorkspacePath.parentElement.hidden = true;
+      for (const name of ACTIVITY_TAB_NAMES) {
+        activityPanes[name].replaceChildren(activityEmpty(activityError || "正在读取…"));
+        activityCounts[name].textContent = "0";
+      }
     }
     if (body) body.scrollTop = scrollTop;
   }

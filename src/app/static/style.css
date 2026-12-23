@@ -3968,17 +3968,7 @@ svg {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 18px 16px 8px 20px;
-}
-
-.activity__heading {
-  min-width: 0;
-}
-
-.activity__eyebrow {
-  margin-bottom: 3px;
-  color: var(--faint);
-  font: 10px/1.5 var(--font-mono);
+  padding: 16px 16px 0 20px;
 }
 
 .activity__heading h2 {
@@ -4011,53 +4001,39 @@ svg {
 }
 
 .activity__context {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  gap: 7px;
-  padding: 0 20px 14px;
+  margin: 0 20px 8px;
   color: var(--muted);
-  font: 11px/1.5 var(--font-mono);
+  font: 12px/1.5 var(--font-mono);
 }
 
-.activity__context > .icon {
-  width: 14px;
-  height: 14px;
-  flex: none;
-  color: var(--accent);
+.activity__context summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  cursor: pointer;
 }
 
-.activity__context-name {
-  max-width: 45%;
-  flex: none;
+.activity__context summary:hover { color: var(--ink); }
+.activity__context summary .icon { width: 12px; height: 12px; flex: none; }
+.activity__context:not([open]) .icon { transform: rotate(-90deg); }
+.activity__context-profile::before { content: "· "; }
+.activity__context-name, .activity__context-profile {
   overflow: hidden;
-  color: var(--ink);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .activity__context-path {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  color: var(--faint);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.activity__context-profile {
-  flex: none;
-  padding: 1px 7px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-pill);
-  color: var(--muted);
-  font-size: 10px;
-  white-space: nowrap;
+  max-height: 14dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .activity__tabs {
   display: grid;
-  grid-template-columns: 1fr 1.15fr 1fr 1fr;
+  grid-template-columns: 1fr 1.2fr 1fr 1fr;
   gap: 3px;
   margin: 0 14px;
   padding: 3px;
@@ -4084,12 +4060,6 @@ svg {
     background 160ms var(--ease),
     border-color 160ms var(--ease),
     color 160ms var(--ease);
-}
-
-.activity-tab > .icon {
-  width: 14px;
-  height: 14px;
-  flex: none;
 }
 
 .activity-tab:hover {
@@ -4123,7 +4093,7 @@ svg {
   border-radius: var(--r-pill);
   background: var(--surface-2);
   color: var(--muted);
-  font: 9.5px/1 var(--font-mono);
+  font: 11px/1 var(--font-mono);
 }
 
 .activity-tab[aria-selected="true"] .activity-tab__count {
@@ -4153,16 +4123,11 @@ svg {
   flex-direction: column;
 }
 
-.schedule-note {
-  padding: 0 10px 6px;
-  color: var(--faint);
-  font: 10.5px/1.5 var(--font-mono);
-}
-
 .schedule-group {
-  padding: 8px 10px 3px;
+  padding: 4px 10px 0;
   color: var(--muted);
-  font: 10px/1.4 var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .panel-row {
@@ -4265,7 +4230,7 @@ svg {
   border-radius: var(--r-pill);
   background: var(--surface-2);
   color: var(--muted);
-  font: 10px/1.6 var(--font-mono);
+  font: 11px/1.6 var(--font-mono);
   white-space: nowrap;
 }
 
@@ -4296,12 +4261,19 @@ svg {
 
 .panel-row__meta {
   margin-top: 2px;
-  overflow: hidden;
-  color: var(--faint);
-  font: 10.5px/1.55 var(--font-mono);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font: 11px/1.55 var(--font-mono);
 }
+
+.panel-row__main:has(.child-view) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 8px;
+}
+
+.panel-row__top, .panel-row__sub { grid-column: 1 / -1; }
+.panel-row__main .child-view { grid-column: 2; margin: 0; min-height: 24px; }
 
 .plan-dock {
   display: flex;
@@ -4414,6 +4386,8 @@ svg {
   background: var(--accent);
 }
 
+.task-history li > span { font-size: 13px; font-weight: 600; color: var(--ink); }
+
 .task-history small {
   display: block;
   color: var(--muted);
@@ -4434,22 +4408,9 @@ svg {
 
 .task-tree-bar__head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 10px;
-}
-
-.task-tree-bar__heading {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.task-tree-bar__eyebrow {
-  color: var(--faint);
-  font: 10px/1.4 var(--font-mono);
-  letter-spacing: 0.06em;
 }
 
 .task-tree-bar__note {
@@ -4526,10 +4487,6 @@ svg {
   background: var(--faint);
 }
 
-.task-stat[data-tone="ok"] i {
-  background: var(--ok);
-}
-
 .task-stat[data-tone="live"] i {
   background: var(--accent);
 }
@@ -4576,7 +4533,10 @@ svg {
 
 .task-node:has(> .task-children[hidden]) > .task-card::after { display: none; }
 .task-card {
-  display: block;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 8px;
   position: relative;
   width: 100%;
   padding: 7px 8px 7px 28px;
@@ -4586,6 +4546,19 @@ svg {
   color: var(--text);
   border-radius: 8px;
   overflow-wrap: anywhere;
+}
+
+.task-card__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-card__notice {
+  grid-column: 1 / -1;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--error);
 }
 
 .task-card::before {
@@ -4646,29 +4619,12 @@ svg {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
-  padding: 34px 24px 30px;
+  gap: 10px;
+  padding: 24px 12px;
   text-align: center;
-}
-
-.activity-empty > .icon {
-  width: 20px;
-  height: 20px;
-  margin-bottom: 2px;
-  color: var(--faint);
-}
-
-.activity-empty__title {
-  color: var(--ink);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.activity-empty__body {
-  max-width: 30ch;
+  overflow-wrap: anywhere;
   color: var(--muted);
-  font-size: 11.5px;
-  line-height: 1.7;
+  font-size: 13px;
 }
 
 .activity__foot {
@@ -4733,7 +4689,7 @@ svg {
   }
 
   .activity__head {
-    padding: 16px 12px 8px 16px;
+    padding: 16px 12px 0 16px;
   }
 
   .activity__tools {
@@ -4747,7 +4703,7 @@ svg {
   }
 
   .activity__context {
-    padding: 0 16px 12px;
+    margin: 0 16px 8px;
   }
 
   .activity__tabs {
@@ -4784,9 +4740,11 @@ svg {
   }
 }
 
-@media (max-width: 440px) {
-  .activity-tab > .icon {
-    display: none;
+@media (max-width: 400px) {
+  .activity-tab {
+    flex-direction: column;
+    gap: 2px;
+    padding: 3px 0;
   }
 }
 
