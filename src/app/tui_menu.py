@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from agent.permissions import PRIMARY_MODES
+
 from .client import Client, ClientError, Row, Snapshot
 from .repl import THINKING_LEVELS
-from .tui_cells import clip, paint
+from .tui_cells import cells, clip, paint
 from .tui_editor import Editor
 
 _LOCAL = {
@@ -16,6 +18,7 @@ _LOCAL = {
     "/new": "新建会话",
     "/model": "选择模型  Ctrl+L",
     "/thinking": "选择思考档位  Shift+Tab 循环",
+    "/approval": "选择会话审批模式",
     "/actions": "扩展快捷动作",
     "/fork": "从助手回复建立分支",
     "/queue": "编辑、插队或移除排队消息",
@@ -101,7 +104,14 @@ class Picker:
 
 def option(selected: bool, name: str, description: str, width: int) -> str:
     prefix = "> " if selected else "  "
-    return paint(clip(f"{prefix}{name}  {description}", width), "1;36" if selected else "0")
+    label = clip(prefix + name, width)
+    if not description:
+        return paint(label, "1;36") if selected else label
+    gap = max(2, min(18, width // 2) - cells(label))
+    detail = clip(" " * gap + description, width - cells(label))
+    if selected:
+        return paint(label + detail, "1;36")
+    return label + paint(detail, "90")
 
 
 def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
@@ -128,6 +138,17 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
     elif command == "/thinking":
         choices = [Choice(level, level) for level in THINKING_LEVELS]
         current = snapshot.thinking
+    elif command == "/approval":
+        current = snapshot.approval
+        details = {
+            "read-only": "只读, 禁止写入和执行",
+            "workspace-write": "允许工作区写入",
+            "full-access": "跳过审批, 可能执行危险命令",
+            "auto-review": "自动审查 (实验), 可能误放行危险操作",
+        }
+        choices = [Choice(mode, mode, details[mode]) for mode in PRIMARY_MODES]
+        if current and current not in PRIMARY_MODES:
+            choices.append(Choice(current, current, "兼容模式"))
     elif command == "/actions":
         for item in client.quick_actions(session):
             state = ("开" if item.get("active") else "关") if item.get("kind") == "switch" else ""

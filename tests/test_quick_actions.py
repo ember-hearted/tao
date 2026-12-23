@@ -103,6 +103,10 @@ def test_quick_action_validation_rejects_bad_shapes() -> None:
         QuickAction(id="btn", label="按钮", at_loop_end=True)
     with pytest.raises(ValueError, match="at_loop_end"):
         QuickAction(id="empty", label="空白", kind="switch", prompt=" ", at_loop_end=True)
+    with pytest.raises(ValueError, match="clear_prompt_on_disable"):
+        QuickAction(id="ok", label="好", kind="switch", prompt="x", clear_prompt_on_disable=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="clear_prompt_on_disable"):
+        QuickAction(id="btn", label="按钮", clear_prompt_on_disable=False)
     with pytest.raises(ValueError):
         QuickAction(id="ok", label="好", kind="other")  # type: ignore[arg-type]
 
@@ -174,6 +178,86 @@ def test_quick_switch_prompt_is_session_scoped_and_restored(tmp_path: Path) -> N
         await fresh.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_switch_disable_clears_prompt_from_prompt_builder(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        directory = write_extension(
+            tmp_path,
+            QUICK_SOURCE
+            + """
+    api.register_quick_action(QuickAction(
+        id="sticky", label="留下", kind="switch", prompt="留下这段提示.",
+        clear_prompt_on_disable=False,
+    ))
+""",
+        )
+        agent = agent_with(tmp_path, FauxStream([FauxStep(text="好")]), directory)
+        agent.update_prompt({"addendum": "回答只给一句话."})
+        agent.set_quick_action_active("terse", True)
+        agent.set_quick_action_active("terse", False)
+        assert "回答只给一句话." not in agent.prompt_text
+        agent.update_prompt({"addendum": "留下这段提示."})
+        agent.set_quick_action_active("sticky", True)
+        agent.set_quick_action_active("sticky", False)
+        assert "留下这段提示." in agent.prompt_text
+        await agent.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_prompt_retention_only_after_activation_survives_reopen(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        directory = write_extension(
+            tmp_path,
+            QUICK_SOURCE
+            + """
+    api.register_quick_action(QuickAction(
+        id="sticky", label="留下", kind="switch", prompt="sticky-rule",
+        clear_prompt_on_disable=False,
+    ))
+""",
+        )
+        stream = FauxStream([FauxStep(text="好") for _ in range(3)])
+        agent = agent_with(tmp_path, stream, directory)
+        async for _ in agent.run("初始"):
+            pass
+        assert "sticky-rule" not in system_text(stream.requests[-1].messages)
+        for action in ("terse", "sticky"):
+            agent.set_quick_action_active(action, True)
+            agent.set_quick_action_active(action, False)
+        await agent.close()
+        agent = agent_with(tmp_path, stream, directory)
+        assert not agent.quick_action_active("sticky")
+        for enable in (False, True):
+            agent.set_quick_action_active("sticky", enable)
+            async for _ in agent.run("再问"):
+                pass
+            text = system_text(stream.requests[-1].messages)
+            assert text.count("sticky-rule") == 1
+            assert "回答只给一句话." not in text
+        await agent.close()
+
+    asyncio.run(scenario())
+
+
+def test_disable_only_removes_standalone_prompt_blocks(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        directory = write_extension(tmp_path)
+        agent = agent_with(tmp_path, FauxStream([]), directory)
+        rule = "回答只给一句话."
+        other = f"反例: {rule} 不适用于此处。"
+        agent.force_system_prompt(rule)
+        agent.update_prompt({"addendum": f"保留\n\n{rule}", "other": other})
+        agent.set_quick_action_active("terse", True)
+        agent.set_quick_action_active("terse", False)
+        assert agent.prompt_text == f"保留\n\n{other}"
+        await agent.close()
+        reopened = agent_with(tmp_path, FauxStream([]), directory)
+        assert reopened.prompt_text == f"保留\n\n{other}"
+        await reopened.close()
+
+    asyncio.run(scenario())
 
 
 def test_loop_end_rewrite_keeps_full_answer_without_brief(tmp_path: Path) -> None:
@@ -332,6 +416,7 @@ def test_web_quick_actions_run_buttons_switch_model_and_report_errors(
             "icon": None,
             "kind": "switch",
             "at_loop_end": False,
+            "clear_prompt_on_disable": True,
             "active": False,
         }
 

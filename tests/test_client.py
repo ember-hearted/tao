@@ -23,7 +23,6 @@ from agent.extensions import (
     RegisteredCommand,
 )
 from agent.jobs import JobManager
-from agent.loop import ThreadedStream
 from agent.runtime import Runtime
 from agent.session import JsonlBackend
 from ai.message import JsonObject, ToolCall, Usage
@@ -31,7 +30,7 @@ from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest, TextDelta, ThinkingDelta
 from app.client import Client, ClientError
 from app.web import ServeOptions, WebRequestError, WebServer
-from app.web.server import _build_web_app
+from app.web.server import build_app
 
 
 @contextmanager
@@ -42,7 +41,7 @@ def serve(root: Path, stream: StreamFn) -> Generator[WebServer]:
         model="faux-1",
         session_backend=JsonlBackend(root / "sessions"),
     )
-    app = _build_web_app(settings, ThreadedStream(stream), None, StringIO())
+    app = build_app(settings, stream=stream, err=StringIO())
     with WebServer(app) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()

@@ -22,13 +22,23 @@ from .handlers import (
     WebApp,
     WebRequestError,
 )
-from .server import MAX_IMAGES, MAX_REQUEST_BYTES, WebRequestHandler, WebServer, run_web
+from .server import (
+    MAX_FILE_BYTES,
+    MAX_FILES,
+    MAX_IMAGES,
+    MAX_REQUEST_BYTES,
+    WebRequestHandler,
+    WebServer,
+    run_web,
+)
 
 __all__ = (
     "BUILTIN_COMMANDS",
     "DEFAULT_FORMAT",
     "DEFAULT_PORT",
     "HOST",
+    "MAX_FILES",
+    "MAX_FILE_BYTES",
     "MAX_IMAGES",
     "MAX_REQUEST_BYTES",
     "CommandEntry",

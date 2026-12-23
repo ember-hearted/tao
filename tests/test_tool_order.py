@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from typing import cast
 
 from agent.entry import MessageEntry
+from agent.permissions import Permissions
 from agent.runtime import Runtime
 from agent.session import SessionStore
 from ai.event import AgentEvent
@@ -93,6 +94,7 @@ class ToolOrderTest(unittest.TestCase):
             cwd=self.root,
             now_ms=fixed_clock(),
             tools=tools,
+            permissions=Permissions(mode="ask"),
             tool_order=tool_order,
             session=session,
         )
@@ -105,6 +107,7 @@ class ToolOrderTest(unittest.TestCase):
             model="faux-1",
             cwd=self.root,
             tools={t.name: t for t in build_profile().tools},
+            permissions=Permissions(mode="ask"),
         )
         asyncio.run(collect(agent.run("看看项目")))
 
@@ -117,6 +120,15 @@ class ToolOrderTest(unittest.TestCase):
         self.assertIn("并行", section)
         self.assertIn("./temp/", section)
         self.assertNotIn("执行 bash 命令 (ls、grep、find 等)", section)
+
+    def test_read_only_keeps_only_read_declarations_after_tool_update(self) -> None:
+        stream = FauxStream([FauxStep(text="答")])
+        agent = Runtime(stream=stream, provider="faux", model="faux-1", cwd=self.root)
+        agent.update_tools(all_tools())
+        asyncio.run(collect(agent.run("看看项目")))
+        request = stream.requests[0]
+        self.assertEqual([tool.name for tool in request.tools], ["read"])
+        self.assertNotIn("- bash:", tools_section(request.messages))
 
     def test_explicit_order_then_remaining_by_name(self) -> None:
         stream = FauxStream([FauxStep(text="答")])

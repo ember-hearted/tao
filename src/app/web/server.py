@@ -15,7 +15,7 @@ import contextlib
 import json
 import os
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from copy import copy
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,16 +26,14 @@ from urllib.parse import parse_qs, urlsplit
 from agent.loop import ThreadedStream
 from agent.runtime import Runtime
 from ai.message import ImageContent, JsonValue
-from ai.providers.config import ProviderError, find_model, find_provider
-from ai.providers.registry import create_stream
-from ai.stream import StreamChunk, StreamFn, StreamRequest
+from ai.providers.config import ProviderError
+from ai.stream import StreamFn
 from workspace.tools.read import MAX_IMAGE_BYTES
 
 from ..agents import resolve_agent_skills, resolve_profile, write_extension_errors
-from ..credentials import credentials_env
 from ..host import AgentHost
-from ..repl import StreamFactory, _build_runtime, _session_path
-from .handlers import HOST, ServeOptions, SessionSwitch, WebApp, WebRequestError
+from ..repl import StreamFactory, _build_runtime, _session_path, live_stream_factory
+from .handlers import HOST, FileUpload, ServeOptions, SessionSwitch, WebApp, WebRequestError
 from .interactions import WebInteraction
 from .sse import dispatch
 from .workspaces import Workspaces
@@ -43,7 +41,9 @@ from .workspaces import Workspaces
 # 一场消息最多四张图, 单张原始字节与 read 工具同一个上限.
 # 请求体上限按四张 5MB 图 base64 后约 28MB 再留余量.
 MAX_IMAGES = 4
+MAX_FILES = 8
 MAX_REQUEST_BYTES = 32 << 20
+MAX_FILE_BYTES = 10 << 20
 _ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 _STATIC_TYPES: dict[str, str] = {
@@ -251,10 +251,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 return self.workspaces.open(payload.get("path"))
             return self.app.respond(payload)
         if path == "/api/chat":
-            text, images = self._chat_request(payload)
+            text, images, files = self._chat_request(payload)
             interactive = payload.get("interactive", False)
             if not isinstance(interactive, bool):
                 raise WebRequestError(400, "interactive 必须为布尔值")
+            if files:
+                return self.app.chat(text, images, interactive=interactive, files=files)
             if interactive:
                 return self.app.chat(text, images, interactive=True)
             # 无图时保持旧调用形状, 路由测试的替身只认 WebApp 的公开面.
@@ -292,15 +294,18 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             raise WebRequestError(400, "text 必须是非空字符串")
         return text
 
-    def _chat_request(self, payload: dict[str, JsonValue]) -> tuple[str, tuple[ImageContent, ...]]:
-        """解析 /api/chat 的文本与可选图片. 只有图没有文字也允许."""
+    def _chat_request(
+        self, payload: dict[str, JsonValue]
+    ) -> tuple[str, tuple[ImageContent, ...], tuple[FileUpload, ...]]:
+        """解析 /api/chat 的文本与可选图片、附件. 只有附件没有文字也允许."""
         images = self._require_images(payload)
+        files = self._require_files(payload)
         text = payload.get("text")
         if not isinstance(text, str):
             raise WebRequestError(400, "text 必须是字符串")
-        if not text.strip() and not images:
+        if not text.strip() and not images and not files:
             raise WebRequestError(400, "text 必须是非空字符串")
-        return text, images
+        return text, images, files
 
     def _require_images(self, payload: dict[str, JsonValue]) -> tuple[ImageContent, ...]:
         """校验 images 字段: 数量, MIME, base64 与解码后大小都在边界拦下."""
@@ -332,6 +337,41 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 )
             blocks.append(ImageContent(data=data, mime_type=mime))
         return tuple(blocks)
+
+    def _require_files(self, payload: dict[str, JsonValue]) -> tuple[FileUpload, ...]:
+        """校验 files 字段: 数量, 名字, base64 与解码后大小都在边界拦下."""
+        raw = payload.get("files")
+        if raw is None:
+            return ()
+        if not isinstance(raw, list):
+            raise WebRequestError(400, "files 必须是数组")
+        if len(raw) > MAX_FILES:
+            raise WebRequestError(400, f"一次最多 {MAX_FILES} 个附件")
+        uploads: list[FileUpload] = []
+        for index, item in enumerate(cast("list[JsonValue]", raw)):
+            if not isinstance(item, dict):
+                raise WebRequestError(400, f"files[{index}] 必须是对象")
+            name = item.get("name")
+            mime = item.get("mime_type", "application/octet-stream")
+            data = item.get("data")
+            if not isinstance(name, str) or not name.strip():
+                raise WebRequestError(400, f"files[{index}].name 必须是非空字符串")
+            name = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
+            if not isinstance(mime, str) or not mime.strip():
+                raise WebRequestError(400, f"files[{index}].mime_type 必须是字符串")
+            if not isinstance(data, str) or not data:
+                raise WebRequestError(400, f"files[{index}].data 必须是非空 base64 字符串")
+            try:
+                decoded = base64.b64decode(data, validate=True)
+            except (binascii.Error, ValueError) as error:
+                raise WebRequestError(400, f"files[{index}].data 不是合法 base64") from error
+            if len(decoded) > MAX_FILE_BYTES:
+                raise WebRequestError(
+                    400,
+                    f"files[{index}] 超过 {MAX_FILE_BYTES // (1024 * 1024)}MB 上限",
+                )
+            uploads.append(FileUpload(name=name, data=decoded))
+        return tuple(uploads)
 
     def _read_json(self) -> dict[str, JsonValue]:
         raw_length = self.headers.get("Content-Length", "0")
@@ -376,22 +416,6 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _web_stream_factory(env: Mapping[str, str] | None, timeout: float) -> StreamFactory:
-    """先校验模型名, 每次实际请求再读取最新配置和密钥."""
-
-    def factory(provider: str, model: str) -> StreamFn:
-        find_model(find_provider(provider), model)
-
-        def stream(request: StreamRequest) -> Iterator[StreamChunk]:
-            source = env if env is not None else credentials_env(required=False)
-            adapter = create_stream(provider=provider, model=model, env=source, timeout=timeout)
-            return adapter(request)
-
-        return ThreadedStream(stream)
-
-    return factory
-
-
 def run_web(
     options: ServeOptions,
     *,
@@ -401,18 +425,12 @@ def run_web(
     err: TextIO = sys.stderr,
 ) -> int:
     """起一个 Web 外壳并阻塞到 Ctrl+C. 返回 0; 模型配置错误 2, 端口起不来 1."""
-    factory: StreamFactory | None = None
-    if stream is None:
-        factory = _web_stream_factory(env, options.timeout)
-        try:
-            stream = factory(options.provider, options.model)
-        except ProviderError as error:
-            err.write(f"{error}\n")
-            err.flush()
-            return 2
-    else:
-        stream = ThreadedStream(stream)
-    app = _build_web_app(options, stream, factory, err)
+    try:
+        app = build_app(options, stream=stream, env=env, err=err)
+    except ProviderError as error:
+        err.write(f"{error}\n")
+        err.flush()
+        return 2
 
     def build_workspace(path: Path, directory: Path) -> WebApp:
         backend = copy(options.session_backend)
@@ -429,7 +447,7 @@ def run_web(
             continue_latest=True,
             relay=None,
         )
-        return _build_web_app(child, stream, factory, err)
+        return build_app(child, stream=stream, env=env, err=err)
 
     app.workspace_builder = build_workspace
     try:
@@ -447,9 +465,19 @@ def run_web(
     return 0
 
 
-def _build_web_app(
-    options: ServeOptions, stream: StreamFn, factory: StreamFactory | None, err: TextIO
+def build_app(
+    options: ServeOptions,
+    *,
+    stream: StreamFn | None = None,
+    env: Mapping[str, str] | None = None,
+    err: TextIO = sys.stderr,
 ) -> WebApp:
+    factory: StreamFactory | None = None
+    if stream is None:
+        factory = live_stream_factory(env, options.timeout)
+        stream = factory(options.provider, options.model)
+    else:
+        stream = ThreadedStream(stream)
     settings = options.repl_options()
     profile = resolve_profile(settings.agent, options.cwd)
     skills = resolve_agent_skills(profile, settings.skills, cwd=options.cwd)
@@ -530,5 +558,6 @@ __all__ = (
     "MAX_REQUEST_BYTES",
     "WebRequestHandler",
     "WebServer",
+    "build_app",
     "run_web",
 )
