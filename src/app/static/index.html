@@ -640,43 +640,69 @@
             aria-labelledby="settings-tab-general"
             tabindex="0"
           >
-            <div class="field">
-              <label for="stats-view">性能与用量</label>
-              <button id="stats-view" role="combobox" type="button" class="picker" aria-expanded="false"></button>
-            </div>
-            <div class="field">
-              <label for="default-approval">默认审批模式</label>
-              <button id="default-approval" data-setting="approval" role="combobox" type="button" class="picker" aria-expanded="false"></button>
-            </div>
-            <div class="field">
-              <label for="sse-format">默认 SSE 格式</label>
-              <button id="sse-format" data-setting="format" role="combobox" type="button" class="picker" aria-expanded="false"></button>
-            </div>
-            <div class="field field--toggle">
-              <div class="field__toggle">
-                <label for="sandbox">执行沙箱</label>
-                <label class="switch">
-                  <input id="sandbox" data-setting="sandbox" type="checkbox" spellcheck="false" />
-                  <span class="switch__track" aria-hidden="true"></span>
-                </label>
-              </div>
-            </div>
-            <div class="field field--toggle">
-              <div class="field__toggle">
-                <label for="auto-title">自动更新会话标题</label>
-                <label class="switch">
-                  <input id="auto-title" data-setting="auto_title" type="checkbox" spellcheck="false" />
-                  <span class="switch__track" aria-hidden="true"></span>
-                </label>
-              </div>
-            </div>
-            <div class="field">
-              <label for="auto-title-rounds">自动更新标题轮数</label>
-              <input id="auto-title-rounds" data-setting="auto_title_rounds" type="number" min="1" max="99" step="1" spellcheck="false" />
-            </div>
-            <div class="field">
-              <label for="worktree-location">Worktree 位置</label>
-              <button id="worktree-location" data-setting="worktree" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+            <div class="settings-groups">
+              <section class="settings-group" aria-labelledby="settings-group-display">
+                <div class="settings-group__label">
+                  <span class="settings-group__index" aria-hidden="true">01</span>
+                  <p class="settings__section-title" id="settings-group-display">显示与格式</p>
+                </div>
+                <div class="settings-group__fields">
+                  <div class="field">
+                    <label for="stats-view">性能与用量</label>
+                    <button id="stats-view" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  </div>
+                  <div class="field">
+                    <label for="sse-format">默认 SSE 格式</label>
+                    <button id="sse-format" data-setting="format" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  </div>
+                </div>
+              </section>
+              <section class="settings-group" aria-labelledby="settings-group-session">
+                <div class="settings-group__label">
+                  <span class="settings-group__index" aria-hidden="true">02</span>
+                  <p class="settings__section-title" id="settings-group-session">会话命名</p>
+                </div>
+                <div class="settings-group__fields">
+                  <div class="field field--toggle">
+                    <div class="field__toggle">
+                      <label for="auto-title">自动更新会话标题</label>
+                      <label class="switch">
+                        <input id="auto-title" data-setting="auto_title" type="checkbox" spellcheck="false" />
+                        <span class="switch__track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="field field--narrow">
+                    <label for="auto-title-rounds">自动更新标题轮数</label>
+                    <input id="auto-title-rounds" data-setting="auto_title_rounds" type="number" min="1" max="99" step="1" spellcheck="false" />
+                  </div>
+                </div>
+              </section>
+              <section class="settings-group" aria-labelledby="settings-group-safety">
+                <div class="settings-group__label">
+                  <span class="settings-group__index" aria-hidden="true">03</span>
+                  <p class="settings__section-title" id="settings-group-safety">审批与隔离</p>
+                </div>
+                <div class="settings-group__fields">
+                  <div class="field">
+                    <label for="default-approval">默认审批模式</label>
+                    <button id="default-approval" data-setting="approval" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  </div>
+                  <div class="field field--toggle">
+                    <div class="field__toggle">
+                      <label for="sandbox">执行沙箱</label>
+                      <label class="switch">
+                        <input id="sandbox" data-setting="sandbox" type="checkbox" spellcheck="false" />
+                        <span class="switch__track" aria-hidden="true"></span>
+                      </label>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="worktree-location">Worktree 位置</label>
+                    <button id="worktree-location" data-setting="worktree" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  </div>
+                </div>
+              </section>
             </div>
           </section>
 
@@ -688,32 +714,44 @@
             tabindex="0"
             hidden
           >
-            <div class="settings__section">
-              <p class="settings__section-title">当前模型</p>
-              <div class="settings__pair">
-                <div class="field">
-                  <label for="provider">provider</label>
-                  <button id="provider" data-setting="provider" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+            <div class="settings-groups">
+              <section class="settings-group" aria-labelledby="settings-group-current-model">
+                <div class="settings-group__label">
+                  <span class="settings-group__index" aria-hidden="true">01</span>
+                  <p class="settings__section-title" id="settings-group-current-model">当前模型</p>
                 </div>
-                <div class="field">
-                  <label for="model">model</label>
-                  <button id="model" data-setting="model" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                <div class="settings-group__fields">
+                  <div class="settings__pair">
+                    <div class="field">
+                      <label for="provider">provider</label>
+                      <button id="provider" data-setting="provider" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                    </div>
+                    <div class="field">
+                      <label for="model">model</label>
+                      <button id="model" data-setting="model" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="thinking">思考档位</label>
+                    <button id="thinking" data-setting="thinking" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  </div>
                 </div>
-              </div>
-              <div class="field">
-                <label for="thinking">思考档位</label>
-                <button id="thinking" data-setting="thinking" role="combobox" type="button" class="picker" aria-expanded="false"></button>
-              </div>
-            </div>
-            <div class="settings__section">
-              <div class="settings__section-head">
-                <p class="settings__section-title">模型配置</p>
-                <button class="btn btn--ghost models-add-provider" id="models-add-provider" type="button">
-                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-plus" /></svg>
-                  <span>添加供应商</span>
-                </button>
-              </div>
-              <div class="providers-list" id="providers-list"></div>
+              </section>
+              <section class="settings-group" aria-labelledby="settings-group-models">
+                <div class="settings-group__label">
+                  <span class="settings-group__index" aria-hidden="true">02</span>
+                  <p class="settings__section-title" id="settings-group-models">模型配置</p>
+                </div>
+                <div class="settings-group__fields">
+                  <div class="settings-group__toolbar">
+                    <button class="btn btn--ghost models-add-provider" id="models-add-provider" type="button">
+                      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-plus" /></svg>
+                      <span>添加供应商</span>
+                    </button>
+                  </div>
+                  <div class="providers-list" id="providers-list"></div>
+                </div>
+              </section>
             </div>
           </section>
         </div>
