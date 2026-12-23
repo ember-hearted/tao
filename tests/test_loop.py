@@ -61,6 +61,7 @@ from ai.event import (
     MessageEnd,
     MessageStart,
     MessageUpdate,
+    ToolArgsProgress,
     ToolExecutionEnd,
     ToolExecutionStart,
     ToolExecutionUpdate,
@@ -650,9 +651,15 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(message.duration_ms, 4)
         self.assertEqual(AssistantMessage.from_dict(message.to_dict()), message)
 
-    def test_tool_batch_order_and_all_nine_events(self) -> None:
+    def test_tool_batch_order_and_all_events(self) -> None:
+        class ProgressStream(FauxStream):
+            def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+                if not self.requests:
+                    yield ToolArgsProgress(index=0, name="echo", bytes=14)
+                yield from super().__call__(request)
+
         call = tool_call("c1", text="hi")
-        stream = FauxStream(
+        stream = ProgressStream(
             [
                 FauxStep(text="我先回声", tool_calls=(call,), stop_reason="toolUse"),
                 FauxStep(text="好了"),

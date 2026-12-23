@@ -10,7 +10,7 @@
 6. finish_turn 决定继续还是结束. 没有决定时, 有工具结果或排队消息就再来一轮.
 7. 自然结束前, 非空的 final_prompt 触发一次无工具改写. 改写期间的插话恢复普通循环.
 
-事件顺序: agent_start -> (turn_start -> message_start -> message_update* ->
+事件顺序: agent_start -> (turn_start -> message_start -> (message_update | tool_args_progress)* ->
 message_end -> tool_execution_start -> tool_execution_update* -> tool_execution_end ->
 工具结果消息)* , 每轮在工具结果之后产出一条 turn_end -> agent_end. 事件协议由
 event.py 冻结, 本文件不新增事件种类.
@@ -35,6 +35,7 @@ from ai.event import (
     MessageEnd,
     MessageStart,
     MessageUpdate,
+    ToolArgsProgress,
     ToolExecutionEnd,
     ToolExecutionStart,
     ToolExecutionUpdate,
@@ -721,13 +722,16 @@ async def _stream_turn(
                 if first_token_ms is None and chunk.text:
                     first_token_ms = max(0, partial.timestamp - started)
                 yield MessageUpdate(message=partial, delta=chunk.text)
+            case ToolArgsProgress():
+                if tools is not None:
+                    yield chunk
             case StreamDone():
                 content: list[AssistantContent] = []
                 if chunk.thinking:
                     content.append(ThinkingContent(thinking=chunk.thinking))
                 if chunk.content:
                     content.append(TextContent(text=chunk.content))
-                if tools is not None:
+                if tools is not None and chunk.stop_reason in ("stop", "toolUse"):
                     content.extend(chunk.tool_calls)
                 completed = config.now_ms()
                 final = AssistantMessage(
@@ -994,6 +998,8 @@ async def _prepare_tool_call(
         return _Finalized(
             call=call, result=ToolResult(content=[], details={"code": "TOOL_ABORTED"})
         )
+    if call.arguments_error is not None:
+        return _Finalized(call=call, result=_error_result(call.arguments_error))
     tool = tools.get(call.name)
     if tool is None:
         return _Finalized(call=call, result=_error_result(f"没有名为 {call.name} 的工具"))

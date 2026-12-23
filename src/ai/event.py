@@ -1,4 +1,4 @@
-"""事件协议。外面只能通过这十个事件了解运行情况,不许读循环内部状态。
+"""事件协议。外面只能通过事件了解运行情况,不许读循环内部状态。
 
 判别字段是 type。界面、日志、测试都订阅同一份事件,
 所以界面不需要知道循环长什么样,循环也不需要知道界面长什么样。
@@ -10,6 +10,7 @@
       turn_start(1)
         message_start(assistant)
           message_update x N          文字与思考逐个到达
+          tool_args_progress x N      可与文字、思考交错
         message_end(assistant)
         tool_execution_start          每个调用一次
           tool_execution_update x N   可选,带部分结果
@@ -31,6 +32,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .message import AssistantMessage, JsonValue, Message, ToolResultMessage
+from .stream import ToolArgsProgress as ToolArgsProgress
 from .tool import ToolResult
 
 # 事件类型的规范集合。测试拿它和分派表对账。
@@ -39,6 +41,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "turn_start",
     "message_start",
     "message_update",
+    "tool_args_progress",
     "message_end",
     "tool_execution_start",
     "tool_execution_update",
@@ -149,6 +152,7 @@ type AgentEvent = (
     | TurnStart
     | MessageStart
     | MessageUpdate
+    | ToolArgsProgress
     | MessageEnd
     | ToolExecutionStart
     | ToolExecutionUpdate

@@ -1,6 +1,6 @@
 """统一流式契约。循环只认识这一条接口,供应商差异全部收在实现里。
 
-一个流函数收请求,吐出三种片段: 文字增量, 思考增量, 以及最后的完整结果.
+一个流函数收请求,吐出文字增量、思考增量、工具参数进度以及最后的完整结果.
 适配器负责地址、鉴权、SSE 解析和工具调用参数拼接,循环不接触任何供应商字段.
 """
 
@@ -64,6 +64,16 @@ class ThinkingDelta:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ToolArgsProgress:
+    """本次响应中一个调用的参数接收量。只传元数据, 不携带参数片段。"""
+
+    index: int
+    name: str
+    bytes: int
+    type: Literal["tool_args_progress"] = "tool_args_progress"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class StreamDone:
     """流的最后一次片段。携带完整结果,循环据此组装助手消息。"""
 
@@ -76,7 +86,7 @@ class StreamDone:
     type: Literal["stream_done"] = "stream_done"
 
 
-type StreamChunk = TextDelta | ThinkingDelta | StreamDone
+type StreamChunk = TextDelta | ThinkingDelta | ToolArgsProgress | StreamDone
 
 
 class StreamFn(Protocol):
@@ -105,5 +115,6 @@ __all__ = (
     "StreamRequest",
     "TextDelta",
     "ThinkingDelta",
+    "ToolArgsProgress",
     "tool_declarations",
 )
