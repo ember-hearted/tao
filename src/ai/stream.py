@@ -6,11 +6,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
-from .message import Message, StopReason, ToolCall, Usage
+from .message import Message, RunIssue, StopReason, ToolCall, Usage
 from .tool import Tool, ToolDeclaration
 
 _INPUT_RULE = (
@@ -41,6 +41,7 @@ class StreamRequest:
     session_id: str | None = None
     # 这一轮动态解析的密钥. None 表示由适配器退回构造时的密钥.
     api_key: str | None = None
+    cancelled: Callable[[], bool] = field(default=lambda: False, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -86,7 +87,7 @@ class StreamDone:
     type: Literal["stream_done"] = "stream_done"
 
 
-type StreamChunk = TextDelta | ThinkingDelta | ToolArgsProgress | StreamDone
+type StreamChunk = TextDelta | ThinkingDelta | ToolArgsProgress | RunIssue | StreamDone
 
 
 class StreamFn(Protocol):
@@ -109,6 +110,7 @@ def tool_declarations(tools: Mapping[str, Tool]) -> list[ToolDeclaration]:
 
 
 __all__ = (
+    "RunIssue",
     "StreamChunk",
     "StreamDone",
     "StreamFn",

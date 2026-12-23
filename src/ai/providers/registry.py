@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Mapping
 
-from ..stream import StreamFn
+from ..stream import RunIssue, StreamFn
 from .config import (
     ModelInfo,
     ProviderConfig,
@@ -19,7 +19,7 @@ from .config import (
     find_provider,
     load_providers,
 )
-from .openai import OpenAIChatStream, PayloadHook, ResponseHook
+from .openai import DEFAULT_MAX_RETRIES, OpenAIChatStream, PayloadHook, ResponseHook
 
 type AdapterFactory = Callable[
     [ProviderConfig, ModelInfo, str, float, int, PayloadHook | None, ResponseHook | None],
@@ -57,7 +57,7 @@ def create_stream(
     api_key: str | None = None,
     env: Mapping[str, str] | None = None,
     timeout: float = 60.0,
-    max_retries: int = 2,
+    max_retries: int = DEFAULT_MAX_RETRIES,
     on_payload: PayloadHook | None = None,
     on_response: ResponseHook | None = None,
 ) -> StreamFn:
@@ -88,7 +88,10 @@ def _resolve_api_key(
     if not key:
         raise ProviderError(
             f"缺少 API 密钥: 设置环境变量 {config.key_env}、在 models.json 配置 apiKey "
-            "或显式传入 api_key"
+            "或显式传入 api_key",
+            issue=RunIssue(
+                phase="failed", code="CONFIG", message=f"未配置模型密钥 {config.key_env}"
+            ),
         )
     return key
 

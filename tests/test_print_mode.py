@@ -12,7 +12,7 @@ import json
 import os
 import sys
 import unittest
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -21,6 +21,7 @@ from agent.permissions import ApprovalMode
 from agent.session import SessionStore
 from ai.message import ToolCall
 from ai.providers.faux import FauxStep, FauxStream
+from ai.stream import RunIssue, StreamChunk, StreamFn, StreamRequest, ThinkingDelta
 from app.credentials import credentials_env, load_refs
 from app.print_mode import PrintOptions, run_print
 
@@ -88,7 +89,7 @@ class PrintModeTest(unittest.TestCase):
     def run_print(
         self,
         options: PrintOptions,
-        stream: FauxStream | None = None,
+        stream: StreamFn | None = None,
         env: Mapping[str, str] | None = None,
     ) -> tuple[int, str, str]:
         out = io.StringIO()
@@ -250,12 +251,35 @@ class PrintModeTest(unittest.TestCase):
         self.assertEqual(len(stream.requests), 0)
         self.assertIn("prompt", err)
 
+    def test_retry_is_visible_before_recovery_and_only_on_stderr(self) -> None:
+        err = io.StringIO()
+        out = io.StringIO()
+        retry = RunIssue(
+            phase="retrying",
+            code="TIMEOUT",
+            message="请求超时",
+            attempt=1,
+            max_retries=2,
+            delay_ms=500,
+        )
+
+        def stream(request: StreamRequest) -> Iterator[StreamChunk]:
+            yield ThinkingDelta(text="考虑中")
+            yield retry
+            self.assertEqual(err.getvalue(), f"[thinking] 考虑中\n{retry.description}\n")
+            yield from FauxStream([FauxStep(text="恢复")])(request)
+
+        code = asyncio.run(run_print(self.options(), stream=stream, out=out, err=err))
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), "恢复\n")
+        self.assertEqual(err.getvalue().count(retry.description), 1)
+
     def test_runtime_error_returns_one(self) -> None:
         stream = FauxStream([])
         code, out, err = self.run_print(self.options(), stream)
         self.assertEqual(code, 1)
         self.assertEqual(out, "\n")
-        self.assertIn("剧本用完了", err)
+        self.assertEqual(err.count("剧本用完了"), 1)
 
     def test_session_file_is_persisted(self) -> None:
         path = self.root / "session.jsonl"

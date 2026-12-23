@@ -191,6 +191,71 @@ class UserMessage:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class RunIssue:
+    """一次请求的可展示故障。attempt 是计划或已执行的重试次数, 不含首发。"""
+
+    phase: Literal["retrying", "failed"]
+    code: str
+    message: str
+    attempt: int = 0
+    max_retries: int = 0
+    delay_ms: int = 0
+    status: int | None = None
+    type: Literal["run_issue"] = "run_issue"
+
+    @property
+    def description(self) -> str:
+        reason = self.message.rstrip("。")
+        if self.status is not None:
+            reason += f" (HTTP {self.status})"
+        if self.phase == "retrying":
+            wait = f"等待 {self.delay_ms / 1000:g} 秒" if self.delay_ms else "立即重试"
+            return f"{reason}。重试 {self.attempt}/{self.max_retries} · {wait}"
+        count = f"已重试 {self.attempt} 次。" if self.attempt else ""
+        if self.code in {"AUTH", "CONFIG", "REQUEST"}:
+            hint = "请检查模型设置后重试。"
+        elif self.code in {
+            "SERVER",
+            "TIMEOUT",
+            "TRANSPORT",
+            "RATE_LIMIT",
+            "EMPTY_RESPONSE",
+            "PROTOCOL",
+        }:
+            hint = "可稍后发送“继续”或切换模型。"
+        else:
+            hint = ""
+        return f"{reason}。{count}{hint}"
+
+    def to_dict(self) -> JsonObject:
+        return {
+            "phase": self.phase,
+            "code": self.code,
+            "message": self.message,
+            "description": self.description,
+            "attempt": self.attempt,
+            "max_retries": self.max_retries,
+            "delay_ms": self.delay_ms,
+            "status": self.status,
+        }
+
+    @classmethod
+    def from_dict(cls, data: JsonObject, lineno: int = 0) -> Self:
+        phase = _expect_str(data, "phase", lineno)
+        if phase not in ("retrying", "failed"):
+            raise _decode_error(lineno, "未知的错误阶段")
+        return cls(
+            phase=phase,
+            code=_expect_str(data, "code", lineno),
+            message=_expect_str(data, "message", lineno),
+            attempt=_expect_int(data, "attempt", lineno),
+            max_retries=_expect_int(data, "max_retries", lineno),
+            delay_ms=_expect_int(data, "delay_ms", lineno),
+            status=_optional_int(data, "status", lineno),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class AssistantMessage:
     """助手消息。内容块可带思考与工具调用。"""
 
@@ -201,6 +266,7 @@ class AssistantMessage:
     stop_reason: StopReason
     timestamp: int
     error_message: str | None = None
+    issue: RunIssue | None = None
     duration_ms: int | None = None
     first_token_ms: int | None = None
     role: Literal["assistant"] = "assistant"
@@ -215,6 +281,7 @@ class AssistantMessage:
             "stop_reason": self.stop_reason,
             "timestamp": self.timestamp,
             "error_message": self.error_message,
+            **({"issue": self.issue.to_dict()} if self.issue is not None else {}),
             **({"duration_ms": self.duration_ms} if self.duration_ms is not None else {}),
             **({"first_token_ms": self.first_token_ms} if self.first_token_ms is not None else {}),
         }
@@ -229,6 +296,9 @@ class AssistantMessage:
             stop_reason=_stop_reason_from_dict(data, lineno),
             timestamp=_expect_int(data, "timestamp", lineno),
             error_message=_optional_str(data, "error_message", lineno),
+            issue=RunIssue.from_dict(_expect_object(data, "issue", lineno), lineno)
+            if data.get("issue") is not None
+            else None,
             duration_ms=_optional_int(data, "duration_ms", lineno),
             first_token_ms=_optional_int(data, "first_token_ms", lineno),
         )

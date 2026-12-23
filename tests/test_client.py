@@ -28,7 +28,7 @@ from agent.session import JsonlBackend
 from ai.message import JsonObject, ToolCall, Usage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest, TextDelta, ThinkingDelta
-from app.client import Client, ClientError
+from app.client import Client, ClientError, Turn
 from app.web import ServeOptions, WebRequestError, WebServer
 from app.web.server import build_app
 
@@ -67,6 +67,24 @@ def web(server: WebServer, path: str, body: JsonObject | None = None) -> JsonObj
         return data
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_run_error_is_reported_once_unless_cancelled(cancelled: bool) -> None:
+    client = Client()
+    batch = {
+        "done": True,
+        "error": "原始错误",
+        "events": [
+            {"type": "run_issue", "data": {"phase": "failed", "description": "请检查设置"}},
+            {"type": "run_error", "data": {"cancelled": cancelled, "message": "原始错误"}},
+        ],
+    }
+    with patch.object(client, "_call", return_value=batch):
+        events = list(client.events(Turn("s", "turn", 0, None)))
+    assert events[-1].data == {"cancelled": cancelled}
+    errors = [event.data["message"] for event in events if event.type == "run_error"]
+    assert errors == ([] if cancelled else ["请检查设置"])
 
 
 def test_prompt_is_shared_and_bound_to_one_session(tmp_path: Path) -> None:

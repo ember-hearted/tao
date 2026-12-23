@@ -34,7 +34,7 @@ from agent.loop import (
     TransformContextHook,
 )
 from agent.permissions import ApprovalMode, Permissions
-from ai.event import AgentEvent, MessageEnd
+from ai.event import AgentEvent, MessageEnd, RunIssue
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -717,14 +717,10 @@ class Runtime:
             context_window=self._context_window,
             adapter=_adapter_defaults(provider, model),
         )
-        event = Event(
-            type="request/header",
-            seq=None,
-            at="",
-            payload=header.to_dict(),
-            id="",
-            parent_id=None,
-        )
+        self._log_event("request/header", header.to_dict())
+
+    def _log_event(self, kind: str, payload: dict[str, JsonValue]) -> None:
+        event = Event(type=kind, seq=None, at="", payload=payload, id="", parent_id=None)
         if self._session is not None:
             self._session.append_event(event)
         else:
@@ -928,7 +924,9 @@ class Runtime:
         async for event in self._agent.run(
             thinking_level=self._thinking_level, review_input=review_input
         ):
-            if isinstance(event, MessageEnd):
+            if isinstance(event, RunIssue):
+                self._log_event("run/issue", event.to_dict())
+            elif isinstance(event, MessageEnd):
                 self._persist(event.message)
                 if self._session is not None and isinstance(event.message, AssistantMessage):
                     event = replace(event, entry_id=self._session.leaf)

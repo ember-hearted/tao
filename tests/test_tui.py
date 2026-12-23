@@ -29,6 +29,32 @@ IDLE = Snapshot(
 )
 
 
+def test_retry_status_refreshes_without_history_revision() -> None:
+    client = Client()
+    row: Row = {
+        "session_id": "s",
+        "cwd": ".",
+        "model": "test",
+        "running": True,
+        "revision": "1",
+        "turn_id": "turn",
+        "messages": [],
+        "tasks": [],
+        "draft": "",
+        "issue": {"phase": "retrying", "description": "请求超时。2 秒后重试 (1/2)"},
+    }
+    with patch.object(client, "_call", return_value=row):
+        first = client.snapshot()
+        screen = _Screen(first)
+        assert screen.frame(80, 12).count("请求超时。2 秒后重试 (1/2)") == 1
+        assert "(1/2)" in screen.frame(20, 12)
+        row.pop("issue")
+        row["messages"] = None
+        screen.update(client.snapshot(first))
+        frame = screen.frame(80, 12)
+        assert "执行中" in frame and "重试" not in frame
+
+
 class Service(Client):
     def __init__(self, current: Snapshot = IDLE) -> None:
         self.current = current
