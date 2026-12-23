@@ -77,7 +77,6 @@ const settingsPanes = {
 const modelsButton = byId("models-settings-button");
 const modelsAddProvider = byId("models-add-provider");
 const providersListEl = byId("providers-list");
-const modelsFileEl = byId("models-file");
 const thinkingEl = byId("thinking");
 const providerEl = byId("provider");
 const modelEl = byId("model");
@@ -145,7 +144,6 @@ let modelsExpandedKey = null;
 let modelsRemovedProviders = [];
 let modelsDraftSeq = 0;
 let modelsCurrent = { provider: "", model: "" };
-let modelsPath = "";
 let modelMenuSeq = 0;
 let modelMenuSaving = false;
 let modelMenuState = { provider: "", model: "", thinking: "", groups: [] };
@@ -4227,9 +4225,6 @@ async function openSettings(tab = "general") {
     const sandboxToggle = byId("sandbox");
     sandboxToggle.checked = data.pending_sandbox ?? data.sandbox ?? data.default_sandbox;
     sandboxToggle.dataset.initial = sandboxToggle.checked ? "1" : "0";
-    byId("approval-note").textContent = data.approval_locked
-      ? "审批模式已由启动配置锁定。"
-      : "用于新建、打开会话和下次 CLI 启动。完全放开会跳过审批。自动审查是实验功能，可能误放行危险操作，不能替代沙箱。";
     fillThinking(
       ["", "off", "low", "medium", "high"].map((value) => ({ value, label: value || "未指定" })),
       data.thinking || "",
@@ -4241,7 +4236,6 @@ async function openSettings(tab = "general") {
     modelsRemovedProviders = [];
     modelsDraftSeq = 0;
     if (catalog !== null) {
-      modelsPath = typeof catalog.models_file === "string" ? catalog.models_file : "";
       const current =
         catalog.current && typeof catalog.current === "object" ? catalog.current : {};
       modelsCurrent = {
@@ -4250,7 +4244,6 @@ async function openSettings(tab = "general") {
       };
       modelsDraft = cloneModelsProviders(normalizeProviders(catalog), modelsCurrent);
     } else {
-      modelsPath = "";
       modelsCurrent = { provider: "", model: "" };
       modelsDraft = [];
     }
@@ -4894,7 +4887,6 @@ function renderProviderCard(provider, index) {
 
 function renderModelsPanel() {
   if (!modelsLoaded) {
-    modelsFileEl.textContent = "";
     providersListEl.replaceChildren();
     const failed = document.createElement("p");
     failed.className = "models-empty";
@@ -4910,7 +4902,6 @@ function renderModelsPanel() {
   ) {
     modelsExpandedKey = null;
   }
-  modelsFileEl.textContent = modelsPath ? "保存位置：" + modelsPath : "";
   providersListEl.replaceChildren();
   if (modelsDraft.length === 0) {
     const empty = document.createElement("p");

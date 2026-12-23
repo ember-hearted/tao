@@ -3441,12 +3441,6 @@ svg {
   visibility: hidden;
 }
 
-.field__note {
-  color: var(--faint);
-  font-size: 11px;
-  line-height: 1.6;
-}
-
 .field--toggle .field__toggle {
   display: flex;
   align-items: center;
@@ -3727,11 +3721,6 @@ svg {
 .models-add .icon {
   width: 14px;
   height: 14px;
-}
-
-.models-note {
-  margin-top: 8px;
-  overflow-wrap: anywhere;
 }
 
 .providers-list {
