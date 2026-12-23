@@ -152,8 +152,6 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             result = {"error": str(error)}
         self._send_json(status, result)
 
-    # ---- GET ----
-
     def _get_api(self, path: str, query: dict[str, list[str]]) -> None:
         if path == "/api/workspaces":
             self._send_json(200, self.workspaces.listing())
@@ -207,8 +205,6 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if value < 0:
             raise WebRequestError(400, "since 必须是非负整数")
         return value
-
-    # ---- POST ----
 
     def _post_api(self, path: str, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         if path == "/api/sessions/open":
@@ -356,8 +352,6 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             raise WebRequestError(400, "请求体必须是 JSON 对象")
         return cast("dict[str, JsonValue]", decoded)
 
-    # ---- 静态文件 ----
-
     def _serve_static(self, path: str) -> None:
         relative = path.lstrip("/") or "index.html"
         root = cast(WebServer, self.server).app.static_dir.resolve()
@@ -371,8 +365,6 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(content)
-
-    # ---- 写响应 ----
 
     def _send_json(self, status: int, payload: dict[str, JsonValue]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")

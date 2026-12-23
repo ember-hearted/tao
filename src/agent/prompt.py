@@ -93,7 +93,6 @@ DEFAULT_SECTION_ORDERS: dict[str, int] = {
     "cwd": 1600,
 }
 
-# 渲染顺序. 默认八段按 order 升序.
 SECTION_ORDER = tuple(sorted(DEFAULT_SECTION_ORDERS, key=lambda name: DEFAULT_SECTION_ORDERS[name]))
 
 

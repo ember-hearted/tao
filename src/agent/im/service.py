@@ -48,8 +48,6 @@ class ImService:
         self._started: list[ImAdapter] = []
         self._load()
 
-    # ---- 持久化 ----
-
     def _load(self) -> None:
         if not self.store_path.exists():
             return
@@ -92,8 +90,6 @@ class ImService:
         temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temp, self.store_path)
 
-    # ---- 适配器 ----
-
     def register_adapter(self, adapter: ImAdapter, *, default: bool = False) -> None:
         """登记平台适配器; default=True 时用于不带平台前缀的 chat."""
         self._adapters[adapter.name] = adapter
@@ -117,8 +113,6 @@ class ImService:
         self._started = []
         for adapter in started:
             await adapter.stop()
-
-    # ---- 绑定 ----
 
     def binding(self, chat: str) -> str | None:
         with self._lock:
@@ -146,8 +140,6 @@ class ImService:
             self._bindings[chat] = stored
             self._save()
             return stored
-
-    # ---- 消息 ----
 
     def _stamp(self) -> str:
         return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")

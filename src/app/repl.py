@@ -132,12 +132,12 @@ class _Line:
 
 @dataclass(frozen=True, slots=True)
 class _Eof:
-    """输入流读到底."""
+    pass
 
 
 @dataclass(frozen=True, slots=True)
 class _Interrupt:
-    """读输入时按了 Ctrl+C."""
+    pass
 
 
 type _InputEvent = _Line | _Eof | _Interrupt
@@ -167,8 +167,6 @@ class _Settings:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ReplOptions:
-    """一次行式 REPL 的全部输入."""
-
     provider: str
     model: str
     # 领域 agent: 内置名 (default) 或外部声明路径.

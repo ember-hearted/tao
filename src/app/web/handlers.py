@@ -311,9 +311,6 @@ class WebRequestError(Exception):
 _T = TypeVar("_T")
 
 
-# ---- 历史投影 ----
-
-
 def _joined_text(content: Sequence[TextContent | ImageContent | ThinkingContent | ToolCall]) -> str:
     """一条消息里所有文本块拼起来; 图片, 思考与工具调用不进 text 字段."""
     return "".join(block.text for block in content if isinstance(block, TextContent))
@@ -545,7 +542,6 @@ class WebApp:
         self._active.events.foreground = self.events
         self._bind(self._active)
         self._encoder = RelayEncoder()
-        # 静态页仍在 app 包下, 这里只存路径; 移动 static 属于另一条改动.
         self.static_dir = (
             static_dir if static_dir is not None else Path(__file__).parent.parent / "static"
         )
@@ -589,8 +585,6 @@ class WebApp:
         if isinstance(session.runtime, GeneralAgent):
             session.runtime.relay = session.events
             session.runtime.set_idle_results_hook(lambda: self._request_wake(session))
-
-    # ---- 生命周期 ----
 
     def _start_loop(self) -> None:
         """起后台事件循环线程. 循环就绪后才返回, 调用方可以直接投递协程."""
@@ -666,8 +660,6 @@ class WebApp:
             )
         except TimeoutError as error:
             raise WebRequestError(504, "事件循环等待超时") from error
-
-    # ---- 会话 ----
 
     @property
     def _sessions_dir(self) -> Path:
@@ -1411,8 +1403,6 @@ class WebApp:
                 history["draft"] = dict(draft)
         return history
 
-    # ---- 命令与技能 ----
-
     def commands(self) -> list[CommandEntry]:
         """内置命令, 扩展命令与技能. 工具名不在这里出现.
 
@@ -1523,8 +1513,6 @@ class WebApp:
                 hint = f"; 可用 {available}" if available else ""
                 raise WebRequestError(404, f"未知技能: {name}{hint}")
         return "\n\n".join([*bodies.values(), text]) if bodies else None
-
-    # ---- 一轮对话 ----
 
     def chat(
         self, text: str, images: Sequence[ImageContent] = (), *, interactive: bool = False
@@ -1723,8 +1711,6 @@ class WebApp:
         if not self._closed:
             self.events.publish(event)
 
-    # ---- 插话与中止 ----
-
     def respond(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         self._submit(self._respond(payload))
         return {"ok": True}
@@ -1838,8 +1824,6 @@ class WebApp:
             raise WebRequestError(409, "当前没有运行中的轮次")
         session.interaction.stop()
         await session.runtime.abort()
-
-    # ---- 设置 ----
 
     def models(self) -> dict[str, JsonValue]:
         """合并后的供应商与模型列表, 供设置下拉与模型配置弹窗读取."""
@@ -2148,8 +2132,6 @@ class WebApp:
             self.runtime.set_thinking_level(level)
         return self.settings()
 
-    # ---- 快捷动作 ----
-
     def run_quick_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         """执行一个扩展注册的快捷动作, 返回前端效果与更新后的设置."""
         return self._submit(self._run_quick_action(payload))
@@ -2263,8 +2245,6 @@ class WebApp:
             return factory(provider, model)
         except Exception as error:  # 工厂是外部实现, 失败只报一行
             raise WebRequestError(400, f"切换模型失败: {error}") from error
-
-    # ---- 出口 ----
 
     def wire_format(self, name: str | None) -> WireFormat:
         """按 ?format= 取线协议; 不给就用默认."""

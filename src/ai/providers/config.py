@@ -217,7 +217,6 @@ def find_provider(
     provider_id: str,
     providers: Mapping[str, ProviderConfig] | None = None,
 ) -> ProviderConfig:
-    """按 id 取供应商配置."""
     catalog = load_providers() if providers is None else providers
     config = catalog.get(provider_id)
     if config is None:
@@ -226,7 +225,6 @@ def find_provider(
 
 
 def find_model(config: ProviderConfig, model_id: str) -> ModelInfo:
-    """在一家的模型列表里按 id 取一项."""
     for model in config.models:
         if model.id == model_id:
             return model

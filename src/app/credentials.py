@@ -1,6 +1,6 @@
 """本地凭据读取. 只取 refs 段, 值只进进程环境, 不打印也不落盘.
 
-从 scripts/_credentials.py 搬进应用层, 脚本与应用共用这一份实现.
+脚本与应用共用这一份实现.
 """
 
 from __future__ import annotations

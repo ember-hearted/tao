@@ -1,7 +1,7 @@
 """Runtime 底座. 会话、提示、压缩、扩展、技能、持久化与分支都在这里.
 
-Agent 只跑循环; 本类把它的消息与事件接到磁盘与工程化能力上, 保留旧 Agent 门面
-的全部构造参数与语义, 便于调用方迁移. 通用产品门面是 agent.general.GeneralAgent,
+Agent 只跑循环; 本类把它的消息与事件接到磁盘与工程化能力上, 保留 Agent 门面
+的全部构造参数与语义. 通用产品门面是 agent.general.GeneralAgent,
 它在构造时装配工具, 压缩, 扩展, 技能, 多代理, 任务板与权限; 本类不绑定任何领域.
 """
 
@@ -215,7 +215,7 @@ def _adapter_defaults(provider: str, model: str) -> AdapterDefaults | None:
     )
 
 
-# 投影表只读且无状态, 进程内共用一份. surface 是阶段 2 唯一的实投影.
+# 投影表只读且无状态, 进程内共用一份.
 _SURFACE = SurfaceProjection()
 _PROJECTIONS = ProjectionRegistry()
 _PROJECTIONS.register(_SURFACE)
@@ -456,7 +456,7 @@ class Runtime:
             if session is None:
                 self._persist(initial)
             else:
-                # 会话文件仍到首个 run 或第一处提示修改才写, 与旧版落盘时机一致.
+                # 会话文件仍到首个 run 或第一处提示修改才写.
                 self._pending_prompt = initial
         self._agent = Agent(
             stream=stream,

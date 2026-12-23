@@ -1,8 +1,8 @@
 """MCP stdio 客户端与工具适配.
 
 线格式: stdin/stdout 上每行一条 JSON-RPC 2.0 消息, 请求带递增整数 id.
-本期覆盖: initialize 握手, tools/list (跟随 nextCursor 分页), tools/call.
-本期不做: resources, prompts, sampling, 服务器通知处理, HTTP 传输.
+覆盖: initialize 握手, tools/list (跟随 nextCursor 分页), tools/call.
+不做: resources, prompts, sampling, 服务器通知处理, HTTP 传输.
 
 错误策略: 统一抛 McpError. 请求等不到响应时按超时报错, 服务器进程退出时
 报错并附 stderr 末尾, 这样开发期能直接看到服务器自己的诊断.
@@ -240,7 +240,6 @@ class McpClient(McpSession):
 
     @property
     def pid(self) -> int | None:
-        """服务器进程号."""
         return self._process.pid
 
     @property
@@ -459,7 +458,7 @@ class McpClient(McpSession):
             # 有的服务器把我们的整数 id 回成字符串; 与其它 MCP 客户端一样归一.
             request_id = int(raw_id)
         else:
-            # 服务器发来的通知或请求; 本期不处理.
+            # 服务器发来的通知或请求; 这里不处理.
             return
         with self._pending_lock:
             pending = self._pending.pop(request_id, None)

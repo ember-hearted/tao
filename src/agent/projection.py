@@ -1,11 +1,11 @@
 """投影层。事件日志只增不减, 视图由投影在内存里重放事件得到。
 
-阶段 1 做 surface 投影: user/message、assistant/message、tool/result、
-system/message 四种事件折叠成消息序列。system/message 按旧 context() 相同的
+surface 投影把 user/message、assistant/message、tool/result、
+system/message 四种事件折叠成消息序列。system/message 按 context() 相同的
 段补丁与工具增删规则折成一个头部 SystemMessage; 其余消息保持事件顺序。
 
-阶段 3 把压缩事件折进同一投影: compaction/summary 把 first_kept 之前的表面
-替换成一条摘要消息 (与旧 build_summary_message 同形), first_kept 起的消息
+压缩事件折进同一投影: compaction/summary 把 first_kept 之前的表面
+替换成一条摘要消息, first_kept 起的消息
 原样保留; compaction/start 与 compaction/end 只维护未闭合事务的 busy 标记,
 不吞后续事件。多个压缩按 seq 顺序叠加, 后一个覆盖前一个, 摘要只留最新一条。
 

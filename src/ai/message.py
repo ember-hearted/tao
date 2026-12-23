@@ -29,8 +29,6 @@ MESSAGE_ROLES: tuple[str, ...] = ("system", "user", "assistant", "toolResult")
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TextContent:
-    """纯文本内容块。"""
-
     text: str
     type: Literal["text"] = "text"
 
@@ -321,8 +319,7 @@ class SystemMessage:
         )
 
 
-# 一层的联合。以后要给扩展留自定义消息,把它扩成 Message | CustomMessage,
-# 同时更新 MESSAGE_ROLES,测试会强迫你补上分派分支。
+# 一层的联合。加新角色时同时更新 MESSAGE_ROLES, 测试会强迫补上分派分支。
 type Message = SystemMessage | UserMessage | AssistantMessage | ToolResultMessage
 type AgentMessage = Message
 
@@ -348,7 +345,7 @@ def message_from_dict(data: dict[str, JsonValue], lineno: int = 0) -> Message:
             raise _decode_error(lineno, f"未知消息角色: {role!r}")
 
 
-# ---- 解码辅助。只在校验边界做检查 ----
+# 解码辅助只在校验边界做检查.
 
 _STOP_REASONS: tuple[str, ...] = (
     "pending",

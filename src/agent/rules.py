@@ -27,8 +27,6 @@ _PACKAGES = tuple(_SOURCE / name for name in ("agent", "ai", "app", "workspace")
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RuleCall:
-    """一次待判定的工具调用."""
-
     category: ToolCategory
     name: str
     args: dict[str, JsonValue]

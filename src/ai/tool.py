@@ -102,8 +102,6 @@ class AbortHandle(Protocol):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolResult:
-    """执行结果。"""
-
     # 给模型看的文本与图片。
     content: list[ToolResultContent]
     is_error: bool = False
@@ -154,8 +152,6 @@ type ToolCategory = Literal["read", "write", "exec"]
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolContext:
-    """执行时能拿到的东西。"""
-
     # 工具的工作目录。与 path.root 一致; 保留字段以免旧调用方改签名。
     cwd: str
     # 长命令必须监听它。

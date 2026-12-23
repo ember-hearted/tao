@@ -112,8 +112,6 @@ class AgentHost:
         if self.profile.im:
             await self.im.stop()
 
-    # ---- 会话 ----
-
     def _base(self, cwd: str | None) -> Path:
         raw = Path(cwd) if cwd is not None else Path(self.cwd)
         if raw.is_absolute():
@@ -183,8 +181,6 @@ class AgentHost:
             im=self.im,
         )
 
-    # ---- 定时任务投递 ----
-
     async def _deliver_schedule(self, task: ScheduledTask) -> str:
         target = task.target
         if target.kind == "session":
@@ -199,8 +195,6 @@ class AgentHost:
         text = f"[SCHEDULE REMINDER]\nThis is a scheduled message from the user.\n\n{task.prompt}"
         await self._run_turn(session_path, text)
         return str(session_path)
-
-    # ---- IM 入站投递 ----
 
     async def _on_im_message(self, chat: str, message: ImMessage, session_path: str) -> None:
         path = self._resolve_session_path(session_path, None)

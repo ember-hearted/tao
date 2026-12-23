@@ -176,7 +176,7 @@ class GeneralAgent(Runtime):
         )
         if skills is None:
             skills = profile.skills
-        # 领域工具按审批模式先过滤: read-only 只保留只读工具, 与旧外壳一致.
+        # 领域工具按审批模式先过滤: read-only 只保留只读工具.
         profile_tools: dict[str, Tool] = {}
         mcp_tools = mcp.tools.values() if profile.mcp and mcp is not None else ()
         for tool in (*profile.tools, *mcp_tools):

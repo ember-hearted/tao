@@ -1,7 +1,6 @@
 """会话标题派生: 显式 session_info 优先, 否则取第一条人类用户文本。
 
-现在只做确定性的读时派生, 不调用模型。以后模型标题可以写入 session_info,
-或者扩展这里的解析, 调用方拿到的仍是 SessionTitle。
+只做确定性的读时派生, 不调用模型。
 """
 
 from __future__ import annotations

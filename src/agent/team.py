@@ -693,8 +693,6 @@ class TeamBoard:
         self._commit(retired, "delete")
         return retired
 
-    # ---- 内部 ----
-
     def _replay(self, events: Sequence[Event]) -> None:
         for event, task in _snapshots(events):
             self._remember(task, event)

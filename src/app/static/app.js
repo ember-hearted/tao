@@ -169,8 +169,6 @@ const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGES = 4;
 const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
-/* ---------- 小工具 ---------- */
-
 function readCollapsed() {
   try {
     return window.localStorage.getItem(STORE_KEY) === "collapsed";
@@ -870,8 +868,6 @@ function setupMessageNav() {
   return rebuild;
 }
 
-/* ---------- 会话栏 ---------- */
-
 function openDrawer() {
   if (!mobileQuery.matches) return;
   shell.classList.add("is-open");
@@ -928,8 +924,6 @@ mobileQuery.addEventListener("change", () => {
   applyCollapse();
   syncSidebarUi();
 });
-
-/* ---------- 会话列表 ---------- */
 
 function sessionName(path) {
   if (!path) return "";
@@ -1391,8 +1385,6 @@ async function createSession() {
   }
 }
 
-/* ---------- 消息与事件 ---------- */
-
 const TOAST_INFO_MS = 3200;
 const TOAST_ERROR_MS = 5000;
 const MAX_TOASTS = 3;
@@ -1428,8 +1420,6 @@ function showToast(text, isError = false) {
   toastsEl.append(toast);
   window.setTimeout(() => dismissToast(toast), isError ? TOAST_ERROR_MS : TOAST_INFO_MS);
 }
-
-/* ---------- 悬停提示 ---------- */
 
 // 不用原生 title 提示框; 提示文案放在 data-tip, 悬停或聚焦时显示自绘浮层.
 function hideTip() {
@@ -3063,8 +3053,6 @@ async function getJson(path, options) {
   return data;
 }
 
-/* ---------- 输入与命令 ---------- */
-
 function autoGrow() {
   inputEl.style.height = "auto";
   inputEl.style.height = Math.min(inputEl.scrollHeight, 200) + "px";
@@ -3415,8 +3403,6 @@ async function abortTurn() {
   }
 }
 
-/* ---------- 设置 ---------- */
-
 function updateModelChip(data) {
   const provider = typeof data.provider === "string" ? data.provider : "";
   const model = typeof data.model === "string" ? data.model : "";
@@ -3447,8 +3433,6 @@ async function loadSettingsSummary() {
     modelName.textContent = "未连接";
   }
 }
-
-/* ---------- 模型与思考快捷切换 ---------- */
 
 const MODEL_THINKING_OPTIONS = [
   { value: "off", label: "off", title: "关闭思考" },
@@ -4200,8 +4184,6 @@ async function saveSettings() {
   }
 }
 
-/* ---------- 模型配置 ---------- */
-
 function formatTokens(value) {
   if (!Number.isFinite(value)) return "";
   if (value >= 1_000_000 && value % 1_000_000 === 0) return value / 1_000_000 + "M";
@@ -4730,8 +4712,6 @@ function removeProviderDraft(key) {
   modelsDirty = true;
   renderModelsPanel();
 }
-
-/* ---------- 会话概览 ---------- */
 
 const ACTIVITY_STATUS = {
   running: ["运行中", "live", "running"],
@@ -5764,8 +5744,6 @@ function closeActivity(force = false) {
   }
   if (activityPanel.open) activityPanel.close();
 }
-
-/* ---------- 接线 ---------- */
 
 function checkStream() {
   if (document.hidden || !source || Date.now() - lastFrameAt < 30000) return;
