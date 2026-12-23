@@ -84,7 +84,7 @@ from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
 from .models_config import save as save_models_config
-from .review import review_scope
+from .review import review_pr, review_scope
 from .stats import session_stats
 
 HOST = "127.0.0.1"
@@ -857,19 +857,42 @@ class WebApp:
         return self.runtime.cwd if isinstance(self.runtime, GeneralAgent) else self.cwd
 
     def review(self, base: str) -> dict[str, JsonValue]:
-        if base not in {"worktree", "branch"}:
+        if base not in {"worktree", "branch", "pr"}:
             raise WebRequestError(400, "无效的评审范围")
         return self._submit(self._review(base))
 
     async def _review(self, base: str) -> dict[str, JsonValue]:
         session = self._active
         cwd = Path(self._session_cwd).resolve()
-        result = await asyncio.to_thread(review_scope, cwd, base)
+        if base == "pr":
+            result = await asyncio.to_thread(self._review_pr, cwd)
+        else:
+            result = await asyncio.to_thread(review_scope, cwd, base)
         if session is not self._active or cwd != Path(self._session_cwd).resolve():
             raise WebRequestError(409, "会话已变化, 请刷新评审")
         result["session_id"] = session.client_id
-        result["path"] = session.path
+        file = self._session_file()
+        result["path"] = str(file) if file is not None else session.path
         return result
+
+    def _review_pr(self, cwd: Path) -> dict[str, JsonValue]:
+        url = self._current_pr_url()
+        if url is None:
+            return {"error": "当前会话还没有成功提交的 PR。"}
+        try:
+            return {"pr": review_pr(cwd, url)}
+        except (OSError, ValueError) as error:
+            return {"error": f"无法读取 PR · {error}"}
+
+    def _current_pr_url(self) -> str | None:
+        target = self._session_file()
+        if target is None or not self.session_backend.exists(target):
+            return None
+        try:
+            entries = SessionStore(target, cwd=self.cwd, backend=self.session_backend).entries()
+        except (OSError, SessionError, ValueError):
+            return None
+        return _created_pr(entries)
 
     def _can_create_worktree(self) -> bool:
         return (
