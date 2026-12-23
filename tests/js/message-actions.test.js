@@ -79,16 +79,13 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
   assert.match(html, /id="i-fork"/);
   assert.match(html, /id="i-check"/);
 
-  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
   try {
     page = await launchPage({
       url: listen(server),
-      edgePath: browser,
       readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
-      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
 
     const sent = await evaluate(page.cdp, `(() => {

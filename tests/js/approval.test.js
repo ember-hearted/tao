@@ -36,6 +36,7 @@ test("running session shows four modes, preserves legacy values and accepts mode
       const values = id => [...document.querySelectorAll('#' + id + '-options [role=option]')].map(row => row.dataset.value);
       const session = values('approval');
       const defaults = values('default-approval');
+      const labels = [...document.querySelectorAll('#approval-options [role=option], #default-approval-options [role=option]')].map(row => row.textContent.trim());
       const current = [approvalPicker.value, defaultApproval.value];
       const note = document.getElementById('approval-note').textContent;
       settingsPanel.close();
@@ -45,12 +46,14 @@ test("running session shows four modes, preserves legacy values and accepts mode
       modelMenuThinking.querySelector('[data-thinking=high]').click();
       await Promise.resolve();
       syncApproval({ approval: 'full-access', approval_locked: true });
-      return { session, defaults, current, note, changes, locked: approvalPicker.disabled, modes: values('approval') };
+      return { session, defaults, labels, current, note, changes, locked: approvalPicker.disabled, modes: values('approval') };
     })()`);
     const modes = ["read-only", "workspace-write", "full-access", "auto-review"];
     assert.deepEqual(result.session, [...modes, "ask"]);
     assert.deepEqual(result.defaults, [...modes, "allow"]);
     assert.deepEqual(result.current, ["ask", "allow"]);
+    assert.ok(result.labels.includes("自动审查"));
+    assert.doesNotMatch(result.labels.join(" "), /兼容|实验/);
     assert.match(result.note, /实验.*误放行/);
     assert.deepEqual(result.changes, [
       ["/api/settings", { provider: "local", model: "b" }],

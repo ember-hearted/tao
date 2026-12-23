@@ -12,6 +12,7 @@ from ai.event import (
     MessageEnd,
     MessageStart,
     MessageUpdate,
+    ToolArgsProgress,
     ToolExecutionEnd,
     ToolExecutionStart,
     ToolExecutionUpdate,
@@ -48,7 +49,7 @@ def _message_start(message: Message) -> WireEvent:
 
 
 class TaoTranslator:
-    """tao/v1 的翻译器. 事件名固定为十种循环事件的语义名.
+    """tao/v1 的翻译器. 工具参数生成进度独立于执行事件.
 
     message_update 同时带 delta 与 thinking 两个键, 每次只有一个是非空文本,
     前端因此不用猜这次增量属于哪一类. 工具事件用 tool_start/tool_update/
@@ -69,6 +70,11 @@ class TaoTranslator:
                 return WireEvent(
                     type="message_update",
                     data={"delta": event.delta, "thinking": event.thinking_delta or ""},
+                )
+            case ToolArgsProgress():
+                return WireEvent(
+                    type=event.type,
+                    data={"index": event.index, "name": event.name, "bytes": event.bytes},
                 )
             case MessageEnd():
                 return WireEvent(

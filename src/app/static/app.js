@@ -1073,6 +1073,7 @@ function sessionRow(row) {
   const date = rowDate(row);
   const item = document.createElement("div");
   item.className = viewingArchive ? "conv is-archived" : "conv";
+  if (row.running && !viewingArchive) item.classList.add("is-running");
   item.dataset.path = row.path;
   if (row.current || row.path === currentPath) item.setAttribute("aria-current", "true");
 
@@ -1081,7 +1082,8 @@ function sessionRow(row) {
   open.className = "conv__open";
   open.dataset.tip = `${sessionName(row.path)}\n${groupLabel(date)} ${timeLabel(date)} · ${sizeLabel(row.bytes)}`;
   const verb = viewingArchive ? "预览归档会话" : "打开会话";
-  open.setAttribute("aria-label", `${verb} ${sessionTitleText(row)}`);
+  const status = row.running ? `，${sessionMetaText(row, date)}` : "";
+  open.setAttribute("aria-label", `${verb} ${sessionTitleText(row)}${status}`);
   // aria-current 落在按钮上, 读屏才会念"当前"; 外层 div 的那份留给样式.
   if (row.current || row.path === currentPath) open.setAttribute("aria-current", "true");
 
@@ -1293,11 +1295,15 @@ function applySessions(data) {
   updateHeader(currentPath);
 }
 
+let sessionsRequest = 0;
 async function loadSessions() {
+  const request = ++sessionsRequest;
   try {
     const response = await fetch(apiUrl("/api/sessions"));
     if (!response.ok) return;
-    applySessions(await response.json());
+    const data = await response.json();
+    if (request !== sessionsRequest) return;
+    applySessions(data);
     if (!initialised) {
       initialised = true;
       if (currentPath && currentPath !== viewPath) showSession(currentPath);
@@ -1309,6 +1315,8 @@ async function loadSessions() {
 
 function resetChat() {
   if (current) {
+    window.clearInterval(current.phaseTimer);
+    window.clearTimeout(current.liveClear);
     if (current.stream && current.stream.frame) {
       window.cancelAnimationFrame(current.stream.frame);
     }
@@ -1344,6 +1352,7 @@ function showSession(path, { reloadCurrent = false } = {}) {
   renderStats(null);
   renderPlanDock(null);
   renderQueue([]);
+  loadingEvents = null;
   if (!next && !reloadCurrent) return;
   const pending = [];
   loadingEvents = pending;
@@ -1358,6 +1367,7 @@ function showSession(path, { reloadCurrent = false } = {}) {
 }
 
 function afterSwitch(data) {
+  sessionsRequest += 1;
   if (viewingArchive) selectSessionList(false);
   applySessions(data);
   if ((data.current || "") !== viewPath) showSession(data.current || "");
@@ -1856,6 +1866,43 @@ function setProcessStat(node, text) {
   node.hidden = !text;
 }
 
+const phaseLabels = {
+  waiting: "等待模型", thinking: "接收思考", answer: "接收回答", args: "正在生成工具参数",
+  approval: "等待审批", question: "等待回答", tool: "执行工具", job: "等待后台任务", finishing: "处理中",
+};
+
+function showPhase(turn) {
+  const phase = turn.phase;
+  if (!phase) return;
+  const now = Date.now();
+  const seconds = start => Math.max(0, Math.floor((now - start) / 1000));
+  const parts = [phaseLabels[phase.kind] + " " + seconds(phase.start) + " 秒"];
+  if (phase.kind === "waiting") {
+    if (seconds(phase.start) >= 30) parts.push("尚未收到模型数据");
+  } else if (phase.last != null) {
+    const idle = seconds(phase.last);
+    parts.push(idle >= 30 ? `已 ${idle} 秒未收到模型数据` : `最近数据 ${idle} 秒前`);
+  }
+  if (phase.kind === "args") {
+    for (const [index, call] of turn.generating) parts.push(`#${index + 1} ${call.name || "工具"} ${call.bytes} B`);
+  }
+  const text = parts.join(" · ");
+  if (turn.phaseText.textContent !== text) turn.phaseText.textContent = text;
+}
+
+function startPhase(turn, kind, last = null, since = null) {
+  const start = since ?? (turn.phase?.kind === kind ? turn.phase.start : Date.now());
+  turn.phase = { kind, start, last };
+  if (!turn.phaseTimer) turn.phaseTimer = window.setInterval(() => showPhase(turn), 1000);
+  showPhase(turn);
+}
+
+function toolPhase(turn) {
+  const entry = toolLines.values().next().value;
+  if (!entry) return startPhase(turn, "finishing");
+  startPhase(turn, pendingInteraction?.kind || (entry.waitingJob ? "job" : "tool"));
+}
+
 function liveActivityText(turn) {
   const running = [...turn.body.querySelectorAll(":scope > .tool")].find(
     (box) => box.dataset.status === "running",
@@ -1865,12 +1912,16 @@ function liveActivityText(turn) {
     const summary = running.querySelector(".tool__summary");
     const detail = summary && !summary.hidden ? summary.textContent.trim() : "";
     if (running.dataset.tool === "bash") return detail ? "执行 " + detail : "执行命令";
+    if (running.dataset.tool === "grep") {
+      const progress = running.querySelector(".tool__out")?.textContent;
+      if (progress) return progress;
+    }
     return [name, detail].filter(Boolean).join(" ") || name || "正在执行";
   }
-  if (turn.reasoningSegment) {
-    return turn.reasoningSegment.line.textContent.trim() || "正在思考";
+  if (turn.phase?.kind === "thinking" && turn.reasoningSegment) {
+    return turn.reasoningSegment.line.textContent.trim();
   }
-  return "正在思考";
+  return "";
 }
 
 function refreshLiveStatus(turn) {
@@ -2006,8 +2057,12 @@ function finishProcess(turn) {
   turn.thinking.dataset.state = "done";
   const last = turn.entries.at(-1);
   const stopped = turn.stopped || last?.box.dataset.status === "stopped";
-  const failed = turn.failed || last?.box.dataset.status === "error";
-  const state = stopped ? "aborted" : failed ? "failed" : "completed";
+  const state = stopped ? "aborted" : turn.failed ? "failed" : "completed";
+  window.clearInterval(turn.phaseTimer);
+  turn.phaseTimer = 0;
+  turn.phase = null;
+  turn.generating.clear();
+  turn.phaseText.textContent = stopped ? "已停止" : turn.failed ? "请求失败" : "已完成";
   const mark = stateMark(state);
   turn.mark.replaceWith(mark);
   turn.mark = mark;
@@ -2100,7 +2155,9 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   meta.append(tools, time);
   const chev = icon("chevron");
   thinkingHead.append(mark, line, meta, chev);
-  head.append(brand, liveStatus, thinkingHead);
+  const phaseText = document.createElement("span");
+  phaseText.className = "msg__phase";
+  head.append(brand, phaseText, liveStatus, thinkingHead);
 
   const wrap = document.createElement("div");
   wrap.className = "thinking__wrap";
@@ -2121,6 +2178,8 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     thinkingTools: tools,
     thinkingTime: time,
     liveStatus,
+    phaseText,
+    generating: new Map(),
     liveClear: 0,
     body,
     nextStep: false,
@@ -2155,6 +2214,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
 
   box.append(process, body);
   appendChatBox(thread, box);
+  if (streaming) startPhase(turn, "waiting");
   refreshLiveStatus(turn);
   return turn;
 }
@@ -2321,6 +2381,7 @@ function appendDelta(data) {
   if (!data.thinking && !data.delta) return;
   const turn = ensureTurn();
   if (turn.nextStep) archiveStep(turn);
+  startPhase(turn, data.delta ? "answer" : "thinking", Date.now());
   if (data.thinking) appendThinking(turn, data.thinking);
   if (data.delta) appendText(turn, data.delta);
   scrollToEnd();
@@ -2484,7 +2545,8 @@ function buildTool(data) {
   });
 
   box.append(head, body);
-  return { box, head, name, summary, state, time, mark, inText, outText, outLabel };
+  const waitingJob = toolName === "job_output" && args?.wait === true;
+  return { box, head, name, summary, state, time, mark, inText, outText, outLabel, waitingJob };
 }
 
 function appendToolTo(turn, data, { track = true } = {}) {
@@ -2504,6 +2566,7 @@ function appendTool(data) {
   if (data.id && toolLines.has(data.id)) return toolLines.get(data.id);
   const turn = ensureTurn();
   const entry = appendToolTo(turn, data);
+  toolPhase(turn);
   scrollToEnd();
   return entry;
 }
@@ -2553,7 +2616,10 @@ function finishTool(data) {
   }
   settleTool(entry, data);
   if (data.id) toolLines.delete(data.id);
-  if (current) refreshLiveStatus(current);
+  if (current) {
+    toolPhase(current);
+    refreshLiveStatus(current);
+  }
   scrollToEnd();
 }
 
@@ -2572,7 +2638,7 @@ function finishTurn(failed = false) {
   current.box.dataset.streaming = "false";
   finishProcess(current);
   refreshLiveStatus(current);
-  if (!current.body.childElementCount && current.thinking.hidden) {
+  if (!current.failed && !current.stopped && !current.body.childElementCount && current.thinking.hidden) {
     current.box.remove();
   }
   current = null;
@@ -2631,11 +2697,12 @@ function renderHistory(messages, thread = chatEl, running = false) {
       const text = typeof row.text === "string" ? row.text : "";
       const thinking = typeof row.thinking === "string" ? row.thinking : "";
       const calls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
-      if (!turn && (text || thinking || calls.length > 0)) beginTurn();
+      if (!turn && (text || thinking || calls.length > 0 || row.stopped || row.failed)) beginTurn();
       if (!turn) return;
       markTime(turn, row);
       if (thinking || text || calls.length) archiveStep(turn);
       if (row.stopped) turn.stopped = true;
+      if (row.failed) turn.failed = true;
       if (thinking) appendThinking(turn, thinking);
       if (text) {
         const made = newTextBlock(turn);
@@ -2669,7 +2736,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
     }
   });
 
-  const live = running ? turn : null;
+  const live = running ? turn || beginTurn() : null;
   historyTools.forEach((entry, id) => {
     if (!live?.box.contains(entry.box)) settleTool(entry, { status: "unknown" });
     else if (thread === chatEl) toolLines.set(id, entry);
@@ -2686,7 +2753,11 @@ function renderHistory(messages, thread = chatEl, running = false) {
       made.mark = mark;
       made.startedAt = made.firstAt ?? Date.now();
       made.nextStep = true;
-      if (thread === chatEl) current = made;
+      if (thread === chatEl) {
+        current = made;
+        if (toolLines.size) toolPhase(made);
+        else startPhase(made, "waiting");
+      }
     } else {
       foldFinalStep(made);
       finishProcess(made);
@@ -2718,6 +2789,14 @@ async function loadHistory(path, seq) {
     toolLabels = data.tool_labels || {};
     renderHistory(Array.isArray(data.messages) ? data.messages : [], chatEl, data.running);
     if (data.draft) appendDelta({ delta: data.draft.text, thinking: data.draft.thinking });
+    const activity = data.model_activity;
+    if (current && activity) {
+      const now = Date.now();
+      const last = activity.idle_ms == null ? null : now - activity.idle_ms;
+      for (const call of activity.calls) current.generating.set(call.index, call);
+      startPhase(current, activity.kind, last, now - activity.elapsed_ms);
+      refreshLiveStatus(current);
+    }
     if (data.running || data.draft) setBusy(true);
     const cutoff = data.last_event_id;
     return typeof cutoff === "number" && cutoff >= 0 ? cutoff : 0;
@@ -2734,6 +2813,7 @@ let historyCutoff = 0;
 
 function onEvent(name, handler) {
   source.addEventListener(name, (event) => {
+    if (event.currentTarget !== source) return;
     let data = {};
     try {
       data = JSON.parse(event.data || "{}");
@@ -3900,13 +3980,13 @@ const approvalOptions = [
   { value: "read-only", label: "只读", title: "不允许写文件和执行命令" },
   { value: "workspace-write", label: "工作区写入", title: "允许在工作区内写入，敏感操作需确认" },
   { value: "full-access", label: "完全访问", title: "跳过审批，可能执行危险命令" },
-  { value: "auto-review", label: "自动审查（实验）", title: "自动审查可能误放行危险操作，不能替代沙箱" },
+  { value: "auto-review", label: "自动审查", title: "自动审查可能误放行危险操作，不能替代沙箱" },
 ];
 const compatibleApprovals = [
-  { value: "ask", label: "按需审批（兼容）", title: "写文件和执行命令前询问，确认后执行" },
-  { value: "allow", label: "自动允许（兼容）", title: "自动执行普通命令并修改文件，敏感命令仍需确认" },
-  { value: "bypass", label: "完全放开（兼容）", title: "不询问，也不拦截敏感命令" },
-  { value: "danger-full-access", label: "完全访问（兼容）", title: "danger-full-access：跳过审批，可能执行危险命令" },
+  { value: "ask", label: "按需审批", title: "写文件和执行命令前询问，确认后执行" },
+  { value: "allow", label: "自动允许", title: "自动执行普通命令并修改文件，敏感命令仍需确认" },
+  { value: "bypass", label: "完全放开", title: "不询问，也不拦截敏感命令" },
+  { value: "danger-full-access", label: "完全放开", title: "danger-full-access：跳过审批，可能执行危险命令" },
 ];
 
 function approvalChoices(value) {
@@ -5023,35 +5103,18 @@ function activityRow({ mark, title, tag, tone, lines }) {
   return row;
 }
 
-function activityEmpty(iconName, titleText, bodyText) {
+function activityEmpty(text) {
   const wrap = document.createElement("div");
   wrap.className = "activity-empty";
-  wrap.append(icon(iconName));
-  const title = document.createElement("p");
-  title.className = "activity-empty__title";
-  title.textContent = titleText;
-  const body = document.createElement("p");
-  body.className = "activity-empty__body";
-  body.textContent = bodyText;
-  wrap.append(title, body);
+  wrap.textContent = text;
   return wrap;
-}
-
-function renderActivityPlaceholder(paneName, iconName, titleText, bodyText) {
-  activityPanes[paneName].replaceChildren(activityEmpty(iconName, titleText, bodyText));
 }
 
 function renderSubagents(data) {
   const pane = activityPanes.subagents;
   pane.replaceChildren();
   if (!data.subagents.length) {
-    pane.append(
-      activityEmpty(
-        "users",
-        "还没有子代理",
-        "让 agent 派生子代理后，这里会显示它们的任务、状态与会话。",
-      ),
-    );
+    pane.append(activityEmpty("暂无子代理"));
     return;
   }
   const list = document.createElement("div");
@@ -5079,6 +5142,7 @@ function renderSubagents(data) {
     view.type = "button";
     view.className = "child-view";
     view.textContent = "进入会话";
+    view.setAttribute("aria-label", "进入会话：" + item.name);
     view.addEventListener("click", () => switchAgent(item.name));
     row.querySelector(".panel-row__main").append(view);
     list.append(row);
@@ -5090,19 +5154,9 @@ function renderSchedule(data) {
   const pane = activityPanes.schedule;
   pane.replaceChildren();
   if (!data.schedule.length) {
-    pane.append(
-      activityEmpty(
-        "clock",
-        "还没有定时任务",
-        "对 agent 说一件事和时间，例如「每天 9 点检查部署」，任务会出现在这里。",
-      ),
-    );
+    pane.append(activityEmpty("暂无定时任务"));
     return;
   }
-  const note = document.createElement("p");
-  note.className = "schedule-note";
-  note.textContent = "定时任务属于整个工作区，切换会话仍可查看。";
-  pane.append(note);
   const buildRow = (task) => {
     const status = activityText(task.status, "ended");
     const meta = SCHEDULE_STATUS[status] || [status || "未知", "none", "completed"];
@@ -5281,8 +5335,21 @@ function taskCard(task) {
   title.className = "task-card__title";
   title.innerHTML = markdown.inline(activityText(task.subject, "未命名任务"));
   for (const link of title.querySelectorAll("a")) link.replaceWith(link.textContent);
-  card.append(title);
-  card.setAttribute("aria-label", title.textContent + "，" + taskStatusMeta(task).label);
+  const meta = taskStatusMeta(task);
+  const status = document.createElement("span");
+  status.className = "panel-row__tag";
+  status.dataset.tone = meta.tone;
+  status.textContent = meta.label;
+  card.append(title, status);
+  if (meta.tone === "error") {
+    const waiting = task.dependencies.filter(dep => !dep.done).map(dep => "#" + dep.id);
+    const reason = task.blocked_reason || (waiting.length ? "等待 " + waiting.join("、") : task.failure?.reason);
+    const retry = task.cooldown_until && retryTime(task) + " 后可重试";
+    const notice = document.createElement("span");
+    notice.className = "task-card__notice";
+    notice.textContent = [reason, retry].filter(Boolean).join(" · ");
+    if (notice.textContent) card.append(notice);
+  }
   card.setAttribute("aria-controls", taskDetail.id);
   const show = () => showTaskDetail(task, card);
   card.addEventListener("pointerenter", e => { if (e.pointerType === "mouse") show(); });
@@ -5320,7 +5387,7 @@ function taskPercent(fraction) {
 }
 
 function taskPlanBar(plan, data) {
-  const { steps, next, progress, roots } = plan;
+  const { steps, next, progress } = plan;
   const count = status => steps.filter(step => step.status === status).length;
   const done = count("completed");
   const active = count("in_progress");
@@ -5330,16 +5397,10 @@ function taskPlanBar(plan, data) {
   bar.className = "task-tree-bar";
   const head = document.createElement("div");
   head.className = "task-tree-bar__head";
-  const heading = document.createElement("div");
-  heading.className = "task-tree-bar__heading";
-  const eyebrow = document.createElement("span");
-  eyebrow.className = "task-tree-bar__eyebrow";
-  eyebrow.textContent = "执行计划 · " + "目标 " + roots.length;
   const note = document.createElement("span");
   note.className = "task-tree-bar__note";
   note.textContent = taskPercent(progress) + "% · 已完成 " + done + " / " + steps.length + " 步";
   note.dataset.tip = "各层按权重分配进度，只统计最末级步骤";
-  heading.append(eyebrow, note);
   const closeTree = document.createElement("button");
   closeTree.type = "button";
   closeTree.className = "task-tree-bar__close";
@@ -5349,7 +5410,7 @@ function taskPlanBar(plan, data) {
     ? "等执行结束后关闭计划"
     : "关闭全部任务并保留时间线";
   closeTree.addEventListener("click", () => closeTasks());
-  head.append(heading);
+  head.append(note);
   if (data.can_plan) head.append(closeTree);
   const meter = document.createElement("div");
   meter.className = "task-tree-bar__meter";
@@ -5374,7 +5435,6 @@ function taskPlanBar(plan, data) {
     item.append(dot, label + " " + count);
     stats.append(item);
   };
-  stat("完成", done, "ok");
   stat("进行", active, "live");
   stat("排队", queued, "none");
   stat("可执行", count("pending"), "none");
@@ -5382,7 +5442,8 @@ function taskPlanBar(plan, data) {
   stat("限流", count("rate_limit"), "error");
   stat("待重试", count("failed"), "error");
   stat("取消", count("cancelled"), "none");
-  bar.append(head, meter, stats);
+  bar.append(head, meter);
+  if (stats.childElementCount) bar.append(stats);
   if (data.can_plan && !closeTree.disabled) {
     const actions = document.createElement("div");
     actions.className = "plan-actions";
@@ -5438,7 +5499,7 @@ const TASK_OPS = {
 function renderTimeline(history) {
   const pane = activityPanes.timeline;
   if (!history.length) {
-    renderActivityPlaceholder("timeline", "clock", "暂无变更", "任务的变化会按时间显示在这里。");
+    pane.replaceChildren(activityEmpty("暂无变更"));
     return;
   }
   const details = document.createElement("div");
@@ -5455,7 +5516,7 @@ function renderTimeline(history) {
     const failure = change.op === "release" && change.failure;
     const op = failure ? { cancelled: "取消", rate_limit: "限流", failed: "失败" }[failure.kind] : TASK_OPS[change.op];
     title.innerHTML = markdown.inline((op || "更新") + " · " + change.subject);
-    row.append(meta, title);
+    row.append(title, meta);
     const note = failure?.reason || change.blocked_reason || change.result;
     if (note) row.append(taskMarkdown(note));
     list.append(row);
@@ -5477,12 +5538,7 @@ function renderTasks(data) {
   const { roots } = plan;
   if (roots.length) pane.append(taskPlanBar(plan, data));
   if (!roots.length) {
-    const empty = activityEmpty(
-      "tree", "还没有任务",
-      data.can_plan
-        ? "写下目标，让助手先拆解步骤、依赖和验收标准。确认后再执行。"
-        : "当前会话仅可查看计划。",
-    );
+    const empty = activityEmpty(data.can_plan ? "暂无任务" : "暂无任务，当前会话仅可查看计划");
     if (data.can_plan) empty.append(planAction("制定计划", "/plan 请为以下目标制定计划，等我确认后再执行。\n"));
     pane.append(empty);
     return;
@@ -5570,8 +5626,8 @@ function renderActivity() {
     const scrollTop = body ? body.scrollTop : 0;
     if (data) {
       activityWorkspace.textContent = data.workspace.name;
-      activityWorkspacePath.textContent = data.workspace.path;
-      activityWorkspacePath.dataset.tip = data.workspace.path;
+      activityWorkspacePath.textContent = data.workspace.path || "未提供工作区路径";
+      activityWorkspacePath.parentElement.hidden = false;
       activityProfile.hidden = !data.profile;
       activityProfile.textContent = data.profile;
       activityCounts.subagents.textContent = String(data.subagents.length);
@@ -5583,16 +5639,11 @@ function renderActivity() {
       activityCounts.timeline.textContent = String(data.task_history.length);
       renderTimeline(data.task_history);
     } else {
-      const title = activityError ? "读取失败" : "正在读取…";
-      const bodyText = activityError || "子代理、定时任务、任务树与时间线会出现在这里。";
-      renderActivityPlaceholder("subagents", "users", title, bodyText);
-      renderActivityPlaceholder("schedule", "clock", title, bodyText);
-      renderActivityPlaceholder("tasks", "tree", title, bodyText);
-      activityCounts.subagents.textContent = "0";
-      activityCounts.schedule.textContent = "0";
-      activityCounts.tasks.textContent = "0";
-      activityCounts.timeline.textContent = "0";
-      renderActivityPlaceholder("timeline", "clock", title, bodyText);
+      activityWorkspacePath.parentElement.hidden = true;
+      for (const name of ACTIVITY_TAB_NAMES) {
+        activityPanes[name].replaceChildren(activityEmpty(activityError || "正在读取…"));
+        activityCounts[name].textContent = "0";
+      }
     }
     if (body) body.scrollTop = scrollTop;
   }
@@ -5619,6 +5670,7 @@ let pendingInteraction = null;
 function renderInteraction(item, sessionId, workspace) {
   if (item?.request_id === pendingInteraction?.request_id) return;
   pendingInteraction = item ? { ...item, session_id: sessionId } : null;
+  if (current && toolLines.size) toolPhase(current);
   interactionForm.hidden = !item;
   interactionFields.replaceChildren();
   if (!item) return;
@@ -5867,9 +5919,20 @@ function bindEvents() {
     loadSessions();
   });
   onEvent("message_start", (data) => {
-    if (data.role === "assistant") ensureTurn().nextStep = true;
+    if (data.role !== "assistant") return;
+    const turn = ensureTurn();
+    turn.nextStep = true;
+    turn.generating.clear();
+    startPhase(turn, "waiting", null, Date.now());
+    refreshLiveStatus(turn);
   });
   onEvent("message_update", appendDelta);
+  onEvent("tool_args_progress", ({index, name, bytes}) => {
+    if (!current) return;
+    current.generating.set(index, { name, bytes });
+    startPhase(current, "args", Date.now());
+    refreshLiveStatus(current);
+  });
   onEvent("queue_returned", data => {
     renderQueue(queueItems.filter(item => item.id !== data.id));
     delivery(appendUser(data.text, [], chatEl, true), "failed", "本轮已结束，排队消息未送达");
@@ -5882,6 +5945,9 @@ function bindEvents() {
       delivery(appendUser(text, [], chatEl, true), "sent", "");
     }
     if (data.role === "assistant" && current) {
+      current.generating.clear();
+      startPhase(current, "finishing");
+      refreshLiveStatus(current);
       finishStream(current);
       const text = data.message?.content
         ?.filter(block => block.type === "text")
@@ -5895,11 +5961,15 @@ function bindEvents() {
   onEvent("tool_start", appendTool);
   onEvent("tool_update", (data) => {
     const entry = data.id ? toolLines.get(data.id) : undefined;
-    if (entry && data.text) showToolOutput(entry, data.text);
+    if (entry && data.text) {
+      showToolOutput(entry, data.text);
+      if (current && entry.box.dataset.tool === "grep") refreshLiveStatus(current);
+    }
   });
   onEvent("tool_end", finishTool);
   onEvent("turn_end", data => {
     if (current && data.stop_reason === "aborted") current.stopped = true;
+    if (current && data.stop_reason === "error") current.failed = true;
   });
   onEvent("agent_end", () => {
     finishTurn();
@@ -5911,6 +5981,7 @@ function bindEvents() {
     finishTurn(true);
     showToast(data.message || "运行失败", true);
     setBusy(false);
+    loadSessions();
   });
   onEvent("sessions_updated", loadSessions);
   onEvent("settings_changed", loadSettingsSummary);

@@ -365,6 +365,7 @@ def _history_message(message: Message) -> dict[str, JsonValue] | None:
                 ),
                 "tool_calls": _tool_calls(message),
                 **({"stopped": True} if message.stop_reason == "aborted" else {}),
+                **({"failed": True} if message.stop_reason == "error" else {}),
                 "timestamp": message.timestamp,
             }
         case ToolResultMessage():
@@ -450,7 +451,42 @@ class _Run:
 class _SessionEvents(EventBuffer):
     foreground: EventRelay | None = None
 
+    def __init__(self, size: int) -> None:
+        super().__init__(size)
+        self.phase = ""
+        self.phase_start = self.last_data = 0.0
+        self.generating: dict[int, JsonValue] = {}
+
+    def model_activity(self) -> dict[str, JsonValue]:
+        now = time.monotonic()
+        return {
+            "kind": self.phase,
+            "elapsed_ms": int((now - self.phase_start) * 1000),
+            "idle_ms": int((now - self.last_data) * 1000) if self.last_data else None,
+            "calls": list(self.generating.values()),
+        }
+
     def publish(self, event: WireEvent) -> WireEvent:
+        data = event.data
+        phase = self.phase
+        if event.type == "message_start" and data.get("role") == "assistant":
+            phase = "waiting"
+        elif event.type == "message_update" and (data.get("delta") or data.get("thinking")):
+            phase = "answer" if data.get("delta") else "thinking"
+            self.last_data = time.monotonic()
+        elif event.type == "tool_args_progress":
+            phase = "args"
+            self.last_data = time.monotonic()
+            index = data["index"]
+            if isinstance(index, int):
+                self.generating[index] = data
+        elif event.type in {"agent_start", "message_end", "agent_end", "run_error"}:
+            phase = ""
+            self.last_data = 0.0
+            self.generating.clear()
+        if phase != self.phase:
+            self.phase = phase
+            self.phase_start = time.monotonic()
         assigned = super().publish(event)
         if self.foreground is not None:
             self.foreground.publish(event)
@@ -1403,6 +1439,8 @@ class WebApp:
         session = self._active if target == self._session_file() else self._background.get(target)
         if session and session.turn:
             history["running"] = True
+            if session.events.phase:
+                history["model_activity"] = session.events.model_activity()
             if draft := session.events.draft():
                 history["draft"] = dict(draft)
         return history

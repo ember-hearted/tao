@@ -58,16 +58,13 @@ function historySteps(count) {
 }
 
 test("CoT display collapses extra blank lines without changing stored history", { timeout: 60000 }, async () => {
-  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
   try {
     page = await launchPage({
       url: listen(server),
-      edgePath: browser,
       readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
-      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
 
     const history = await evaluate(page.cdp, `(() => {
@@ -136,16 +133,13 @@ test("CoT display collapses extra blank lines without changing stored history", 
 });
 
 test("expanded steps show the latest three and can reveal earlier ones", { timeout: 60000 }, async () => {
-  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
   try {
     page = await launchPage({
       url: listen(server),
-      edgePath: browser,
       readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
-      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
 
     const three = await evaluate(page.cdp, `(() => {

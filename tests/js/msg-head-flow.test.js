@@ -49,6 +49,35 @@ function listen(server) {
   return `http://127.0.0.1:${address.port}/`;
 }
 
+test("session shimmer follows each running row independently and respects reduced motion", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source !== null" });
+    const motion = value => page.cdp.send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value }],
+    });
+    const rows = (current, running) => evaluate(page.cdp, `(() => {
+      const sessions = ["a", "b", "c"].map(path => ({path, title: path, running: ${JSON.stringify(running)}.includes(path)}));
+      applySessions({current: ${JSON.stringify(current)}, sessions});
+      return [...sessionList.querySelectorAll('.conv')].map(row => {
+        const flow = getComputedStyle(row, '::after');
+        return [row.ariaCurrent, flow.animationName !== 'none', row.querySelector('.conv__meta').textContent === '运行中'];
+      });
+    })()`);
+    await motion("no-preference");
+    assert.deepEqual(await rows("a", "ab"), [["true", true, true], [null, true, true], [null, false, false]]);
+    assert.deepEqual(await rows("c", "a"), [[null, true, true], [null, false, false], ["true", false, false]]);
+    await motion("reduce");
+    assert.deepEqual((await rows("c", "a"))[0], [null, false, true]);
+  } finally {
+    if (page) await page.dispose();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("message head drops the spotlight and keeps a running flow shimmer", () => {
   const css = fs.readFileSync(path.join(ROOT, "style.css"), "utf8");
   const app = fs.readFileSync(path.join(ROOT, "app.js"), "utf8");
@@ -66,16 +95,13 @@ test("message head drops the spotlight and keeps a running flow shimmer", () => 
 });
 
 test("thinking head sits in the message head and shimmers only while running", { timeout: 60000 }, async () => {
-  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
   try {
     page = await launchPage({
       url: listen(server),
-      edgePath: browser,
       readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
-      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
 
     const live = await evaluate(page.cdp, `(() => {
@@ -269,16 +295,13 @@ test("thinking head sits in the message head and shimmers only while running", {
 });
 
 test("clicking the message head toggles thinking once", { timeout: 60000 }, async () => {
-  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
   try {
     page = await launchPage({
       url: listen(server),
-      edgePath: browser,
       readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
-      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
     });
 
     const result = await evaluate(page.cdp, `(() => {

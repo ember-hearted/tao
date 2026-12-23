@@ -14,6 +14,7 @@ import logging
 import random
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from email.message import Message as HeadersMessage
 from email.utils import parsedate_to_datetime
@@ -43,6 +44,7 @@ from ..stream import (
     StreamRequest,
     TextDelta,
     ThinkingDelta,
+    ToolArgsProgress,
     with_input_rule,
 )
 from ..tool import ToolDeclaration
@@ -421,6 +423,28 @@ class _CredentialFilter:
         return text
 
 
+@dataclass(slots=True)
+class _PendingCall:
+    index: int
+    id: str = ""
+    name: str = ""
+    parts: list[str] = field(default_factory=list[str])
+    size: int = 0
+    last: ToolArgsProgress | None = None
+    next_update: float = 0.0
+
+    def progress(self, api_key: str, *, final: bool = False) -> Iterator[ToolArgsProgress]:
+        now = time.monotonic()
+        if not final and now < self.next_update:
+            return
+        name = self.name if final else _CredentialFilter(api_key).feed(self.name)
+        update = ToolArgsProgress(index=self.index, name=name, bytes=self.size)
+        if update != self.last:
+            self.last = update
+            self.next_update = now + 0.1
+            yield update
+
+
 def _parse_sse(
     lines: Iterable[bytes], model: ModelInfo, api_key: str = ""
 ) -> Iterator[StreamChunk]:
@@ -429,11 +453,12 @@ def _parse_sse(
     thought_filter = _CredentialFilter(api_key)
     content_parts: list[str] = []
     thinking_parts: list[str] = []
-    calls: dict[int, dict[str, str]] = {}
+    calls: dict[int, _PendingCall] = {}
+    finish_reason: str | None = None
     stop_reason: StopReason = "stop"
     usage = Usage(input=0, output=0)
     for raw in lines:
-        line = raw.decode("utf-8", "replace").strip()
+        line = raw.decode("utf-8").strip()
         if not line.startswith("data:"):
             continue
         data = line[len("data:") :].strip()
@@ -444,6 +469,8 @@ def _parse_sse(
         except json.JSONDecodeError as error:
             raise ProviderError(f"响应不是合法 JSON: {error.msg}") from error
         chunk = _as_dict(parsed)
+        if chunk.get("error") is not None:
+            raise ProviderError("模型返回流式错误")
         usage = _usage(chunk, usage, model)
         choices = _as_list(chunk.get("choices"))
         if not choices:
@@ -451,6 +478,7 @@ def _parse_sse(
         choice = _as_dict(choices[0])
         finish = choice.get("finish_reason")
         if isinstance(finish, str):
+            finish_reason = finish
             stop_reason = _FINISH_REASONS.get(finish, "stop")
         delta = _as_dict(choice.get("delta") or {})
         thinking = _reasoning_delta(delta, model)
@@ -461,7 +489,13 @@ def _parse_sse(
         if isinstance(text, str) and (text := body_filter.feed(text)):
             content_parts.append(text)
             yield TextDelta(text=text)
-        _merge_tool_calls(delta.get("tool_calls"), calls)
+        for slot in _merge_tool_calls(delta.get("tool_calls"), calls):
+            yield from slot.progress(api_key)
+    else:
+        if calls:
+            raise ProviderError("工具调用流在 [DONE] 之前中断")
+    if calls and finish_reason not in (None, "tool_calls", "stop"):
+        raise ProviderError("工具调用生成未正常结束")
     if thought_filter.pending:
         thinking_parts.append(thought_filter.pending)
         yield ThinkingDelta(text=thought_filter.pending)
@@ -472,6 +506,8 @@ def _parse_sse(
     if api_key and any(api_key in str(call.to_dict()) for call in tools):
         logging.getLogger("tao.security").warning("已拦截工具调用中的凭据")
         raise ProviderError("工具调用包含受保护的凭据")
+    for slot in calls.values():
+        yield from slot.progress(api_key, final=True)
     yield StreamDone(
         content="".join(content_parts),
         tool_calls=tools,
@@ -492,37 +528,42 @@ def _reasoning_delta(delta: dict[str, object], model: ModelInfo) -> str | None:
     return None
 
 
-def _merge_tool_calls(value: object, calls: dict[int, dict[str, str]]) -> None:
+def _merge_tool_calls(value: object, calls: dict[int, _PendingCall]) -> Iterator[_PendingCall]:
     for raw_call in _as_list(value):
         call = _as_dict(raw_call)
-        index = call.get("index")
-        slot = calls.setdefault(
-            index if isinstance(index, int) else 0,
-            {"id": "", "name": "", "arguments": ""},
-        )
+        index = call.get("index", 0)
+        if type(index) is not int or index < 0:
+            raise ProviderError("工具调用序号无效")
+        if index not in calls:
+            calls[index] = _PendingCall(index)
+        slot = calls[index]
         call_id = call.get("id")
         if isinstance(call_id, str) and call_id:
-            slot["id"] = call_id
+            slot.id = call_id
         function = _as_dict(call.get("function") or {})
         name = function.get("name")
         if isinstance(name, str) and name:
-            slot["name"] = slot["name"] + name
+            slot.name += name
         arguments = function.get("arguments")
-        if isinstance(arguments, str):
-            slot["arguments"] = slot["arguments"] + arguments
+        if arguments is not None and not isinstance(arguments, str):
+            raise ProviderError("工具参数分片不是字符串")
+        if arguments:
+            slot.parts.append(arguments)
+            slot.size += len(arguments.encode("utf-8"))
+        yield slot
 
 
-def _tool_calls(calls: dict[int, dict[str, str]]) -> list[ToolCall]:
+def _tool_calls(calls: dict[int, _PendingCall]) -> list[ToolCall]:
     result: list[ToolCall] = []
     for index in sorted(calls):
         slot = calls[index]
-        name = slot["name"]
+        name = slot.name
         if not name:
             continue
-        arguments, error = _arguments(name, slot["arguments"])
+        arguments, error = _arguments(name, "".join(slot.parts))
         result.append(
             ToolCall(
-                id=slot["id"] or f"call_{index}",
+                id=slot.id or f"call_{index}",
                 name=name,
                 arguments=arguments,
                 arguments_error=error,
@@ -532,8 +573,6 @@ def _tool_calls(calls: dict[int, dict[str, str]]) -> list[ToolCall]:
 
 
 def _arguments(name: str, raw: str) -> tuple[dict[str, JsonValue], str | None]:
-    if not raw.strip():
-        return {}, None
     try:
         parsed: object = json.loads(raw)
     except json.JSONDecodeError as error:
