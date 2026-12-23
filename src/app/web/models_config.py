@@ -1,7 +1,7 @@
 """Web 模型配置接口: 读合并后的模型表, 把编辑结果写回用户级 models.json.
 
 只编辑每个模型在界面上给出的几项: id, name, contextWindow, maxTokens, input,
-thinkingLevelMap 是否启用和 compat.reasoningField. 供应商可改 baseUrl/apiKey, 新增或删除
+thinkingLevelMap 是否启用、compat.reasoningField 和 extraBody. 供应商可改 baseUrl/apiKey, 新增或删除
 自定义供应商. 未暴露的 compat、cost、inputLimits 等字段保留原值.
 密钥只写不回显. 删除内置模型写 {"id": ..., "disabled": true} 标记; 删除
 用户新增的模型直接去掉条目.
@@ -27,7 +27,16 @@ from ai.providers.config import (
 )
 
 _MODEL_FIELDS = frozenset(
-    {"id", "name", "context_window", "max_output", "input", "reasoning", "reasoning_field"}
+    {
+        "id",
+        "name",
+        "context_window",
+        "max_output",
+        "input",
+        "reasoning",
+        "reasoning_field",
+        "extra_body",
+    }
 )
 # 只读字段由 catalog 返回; 前端把 catalog 原样回传时忽略它们.
 _PROVIDER_FIELDS = frozenset(
@@ -59,6 +68,8 @@ class _ModelEdit:
     reasoning: bool
     reasoning_field: str | None
     reasoning_field_given: bool
+    extra_body: dict[str, JsonValue] | None
+    extra_body_given: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +103,7 @@ def catalog() -> dict[str, JsonValue]:
                 "input": list(model.input),
                 "reasoning": model.reasoning_efforts is not None,
                 "reasoning_field": model.compat.reasoning_field,
+                "extra_body": _catalog_extra_body(model.extra_body),
             }
             for model in config.models
         ]
@@ -207,9 +219,13 @@ def save(
             replay_changed = model_edit.reasoning_field_given and (
                 base is None or model_edit.reasoning_field != base.compat.reasoning_field
             )
+            extra_changed = model_edit.extra_body_given and (
+                base is None or not _same_extra_body(model_edit.extra_body, base.extra_body)
+            )
             changed = (
                 base is None
                 or replay_changed
+                or extra_changed
                 or model_edit.name != base.name
                 or model_edit.context_window != base.context_window
                 or model_edit.max_output != base.max_output
@@ -230,6 +246,10 @@ def save(
             if replay_changed:
                 compat = _object(entry_for_model.get("compat", {}), f"{where}.models.compat")
                 entry_for_model["compat"] = {**compat, "reasoningField": model_edit.reasoning_field}
+            if extra_changed:
+                entry_for_model["extraBody"] = (
+                    None if model_edit.extra_body is None else dict(model_edit.extra_body)
+                )
             if not model_edit.reasoning:
                 entry_for_model["thinkingLevelMap"] = None
             elif base is None or base.reasoning_efforts is None:
@@ -346,6 +366,8 @@ def _parse_model_edit(raw: object, where: str) -> _ModelEdit:
         raise ProviderError(f"{where}.reasoning: 必须是 true 或 false")
     replay = obj.get("reasoning_field")
     replay_field = None if replay is None else _non_empty_string(replay, f"{where}.reasoning_field")
+    extra_body_given = "extra_body" in obj
+    extra_body = _parse_extra_body_edit(obj.get("extra_body"), f"{where}.extra_body")
     return _ModelEdit(
         id=raw_id.strip(),
         name=name,
@@ -355,7 +377,63 @@ def _parse_model_edit(raw: object, where: str) -> _ModelEdit:
         reasoning=reasoning,
         reasoning_field=replay_field,
         reasoning_field_given="reasoning_field" in obj,
+        extra_body=extra_body,
+        extra_body_given=extra_body_given,
     )
+
+
+def _catalog_extra_body(value: Mapping[str, JsonValue] | None) -> JsonValue:
+    if value is None:
+        return None
+    return _clone_json_object(value)
+
+
+def _same_extra_body(
+    left: Mapping[str, JsonValue] | None,
+    right: Mapping[str, JsonValue] | None,
+) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    return dict(left) == dict(right)
+
+
+def _parse_extra_body_edit(value: object, where: str) -> dict[str, JsonValue] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ProviderError(f"{where}: 必须是对象或 null")
+    parsed: dict[str, JsonValue] = {}
+    for key, item in cast("dict[object, object]", value).items():
+        if not isinstance(key, str):
+            raise ProviderError(f"{where}: 对象的键必须是字符串")
+        parsed[key] = _json_value(item, f"{where}.{key}")
+    return parsed
+
+
+def _json_value(value: object, where: str) -> JsonValue:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, list):
+        return [
+            _json_value(item, f"{where}[{index}]")
+            for index, item in enumerate(cast("list[object]", value))
+        ]
+    if isinstance(value, dict):
+        parsed = _parse_extra_body_edit(cast("dict[object, object]", value), where)
+        return {} if parsed is None else parsed
+    raise ProviderError(f"{where}: 必须是 JSON 值")
+
+
+def _clone_json_object(value: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    return {key: _clone_json(item) for key, item in value.items()}
+
+
+def _clone_json(value: JsonValue) -> JsonValue:
+    if isinstance(value, dict):
+        return {key: _clone_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_json(item) for item in value]
+    return value
 
 
 def _user_model_entries(

@@ -13,7 +13,9 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
+
+from ..message import JsonValue
 
 # 目前只实现了一种协议. 加协议时同时扩这个集合与 registry 的工厂表.
 Protocol = Literal["openai"]
@@ -41,6 +43,7 @@ _MODEL_KEYS = frozenset(
         "inputLimits",
         "compat",
         "disabled",
+        "extraBody",
     }
 )
 _COST_KEYS = frozenset({"input", "output"})
@@ -149,6 +152,8 @@ class ModelInfo:
     # 这一档不写参数 (例如 off).
     reasoning_efforts: Mapping[str, str | None] | None = None
     compat: Compat = field(default_factory=Compat)
+    # 任意请求体字段. 发出前递归合并进 HTTP JSON; None 表示不追加.
+    extra_body: Mapping[str, JsonValue] | None = None
 
     @property
     def supports_image(self) -> bool:
@@ -486,6 +491,16 @@ def _parse_model(
         else (base.input_limits if base is not None else None)
     )
 
+    extra_body = (
+        None if base is None or base.extra_body is None else _clone_json_object(base.extra_body)
+    )
+    if "extraBody" in obj:
+        extra_body = _parse_extra_body(
+            obj["extraBody"],
+            f"{where}.extraBody",
+            extra_body,
+        )
+
     compat_fields = _compat_fields(base.compat) if base is not None else {}
     compat_fields.update(provider_compat)
     if "compat" in obj:
@@ -502,7 +517,104 @@ def _parse_model(
         price_out=price_out,
         reasoning_efforts=reasoning_efforts,
         compat=_build_compat(compat_fields),
+        extra_body=extra_body,
     )
+
+
+def merge_extra_body(
+    body: dict[str, Any],
+    extra_body: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """把模型 extra_body 递归合并进请求体. 两边都是对象时向下合并, 否则覆盖.
+
+    写入的值都是深拷贝, 因此后续改请求体不会碰到 ModelInfo.extra_body.
+    extra_body 为 None 或空对象时原样返回 body.
+    """
+    if not extra_body:
+        return body
+    _merge_mapping(body, extra_body)
+    return body
+
+
+def _parse_extra_body(
+    value: object,
+    where: str,
+    base: Mapping[str, JsonValue] | None,
+) -> dict[str, JsonValue] | None:
+    if value is None:
+        return None
+    parsed = _json_object(value, where)
+    if base is None:
+        return parsed
+    merged = _clone_json_object(base)
+    _merge_json_object(merged, parsed)
+    return merged
+
+
+def _json_object(value: object, where: str) -> dict[str, JsonValue]:
+    if not isinstance(value, dict):
+        raise ProviderError(f"{where}: 必须是对象或 null, 实际是 {type(value).__name__}")
+    parsed: dict[str, JsonValue] = {}
+    for key, item in cast("dict[object, object]", value).items():
+        if not isinstance(key, str):
+            raise ProviderError(f"{where}: 对象的键必须是字符串")
+        parsed[key] = _json_value(item, f"{where}.{key}")
+    return parsed
+
+
+def _json_value(value: object, where: str) -> JsonValue:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, list):
+        return [
+            _json_value(item, f"{where}[{index}]")
+            for index, item in enumerate(cast("list[object]", value))
+        ]
+    if isinstance(value, dict):
+        return _json_object(cast("dict[object, object]", value), where)
+    raise ProviderError(f"{where}: 必须是 JSON 值, 实际是 {type(value).__name__}")
+
+
+def _clone_json_object(value: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    return {key: _clone_json(item) for key, item in value.items()}
+
+
+def _clone_json(value: JsonValue) -> JsonValue:
+    if isinstance(value, dict):
+        return {key: _clone_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_json(item) for item in value]
+    return value
+
+
+def _merge_json_object(body: dict[str, JsonValue], extra: Mapping[str, JsonValue]) -> None:
+    for key, value in extra.items():
+        current = body.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            nested = dict(current)
+            _merge_json_object(nested, value)
+            body[key] = nested
+        else:
+            body[key] = _clone_json(value)
+
+
+def _merge_mapping(body: dict[str, Any], extra: Mapping[str, Any]) -> None:
+    for key, value in extra.items():
+        current = body.get(key)
+        if isinstance(current, dict) and isinstance(value, Mapping):
+            nested = dict(cast("dict[str, Any]", current))
+            _merge_mapping(nested, cast("Mapping[str, Any]", value))
+            body[key] = nested
+        else:
+            body[key] = _clone_any(value)
+
+
+def _clone_any(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {key: _clone_any(item) for key, item in cast("dict[object, Any]", value).items()}
+    if isinstance(value, list):
+        return [_clone_any(item) for item in cast("list[Any]", value)]
+    return value
 
 
 def _parse_input(value: object, where: str) -> tuple[InputModality, ...]:

@@ -1998,6 +1998,7 @@ class ModelsConfigTest(ServerTest):
         self.assertEqual(model["input"], ["text", "image"])
         self.assertTrue(cast(bool, model["reasoning"]))
         self.assertIsNone(model["name"])
+        self.assertIsNone(model["extra_body"])
 
     def test_catalog_includes_provider_metadata_without_leaking_key(self) -> None:
         self.write_models(
@@ -2548,6 +2549,8 @@ class ModelsConfigTest(ServerTest):
                     }
                 ]
             },
+            {"providers": [{"id": "tai-test", "models": [{**model, "extra_body": []}]}]},
+            {"providers": [{"id": "tai-test", "models": [{**model, "extra_body": "x"}]}]},
             *[
                 {"providers": [{"id": "tai-test", "models": [{**model, "reasoning_field": field}]}]}
                 for field in ("role", "content", "tool_calls", " ", True)
@@ -2635,6 +2638,79 @@ class ModelsConfigTest(ServerTest):
         )
         self.assertEqual(status, 200)
         self.assertIsNone(find_model(find_provider("deepseek"), "deepseek-chat").reasoning_efforts)
+
+    def test_extra_body_round_trip_and_omitted_save_preserves_it(self) -> None:
+        extra = {
+            "enable_thinking": True,
+            "seed": 4,
+            "chat_template_kwargs": {"foo": "bar"},
+            "tags": ["a", None],
+        }
+        self.write_models(
+            {
+                "mycompat": {
+                    "baseUrl": "https://api.example.com/v1",
+                    "api": "openai-completions",
+                    "models": [{"id": "m1", "extraBody": extra}],
+                }
+            }
+        )
+        server = self.start(self.runtime(FauxStream([])))
+        providers = self.catalog_providers(server)
+        custom = self.provider_from(providers, "mycompat")
+        models = self.models_from(custom)
+        target = models[0]
+        self.assertEqual(target["id"], "m1")
+        self.assertEqual(target["extra_body"], extra)
+
+        target["name"] = "示例模型"
+        status, saved = self.post_json(
+            server,
+            "/api/models",
+            {"providers": [{"id": "mycompat", "models": models}]},
+        )
+        self.assertEqual(status, 200)
+        saved_custom = next(
+            item
+            for item in cast("list[dict[str, object]]", saved["providers"])
+            if item["id"] == "mycompat"
+        )
+        saved_model = next(
+            item
+            for item in cast("list[dict[str, object]]", saved_custom["models"])
+            if item["id"] == "m1"
+        )
+        self.assertEqual(saved_model["extra_body"], extra)
+        self.assertEqual(find_model(find_provider("mycompat"), "m1").extra_body, extra)
+
+        omitted = dict(saved_model)
+        del omitted["extra_body"]
+        omitted["max_output"] = 2048
+        status, _ = self.post_json(
+            server,
+            "/api/models",
+            {"providers": [{"id": "mycompat", "models": [omitted]}]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(find_model(find_provider("mycompat"), "m1").extra_body, extra)
+
+        omitted["extra_body"] = {"seed": 9}
+        status, _ = self.post_json(
+            server,
+            "/api/models",
+            {"providers": [{"id": "mycompat", "models": [omitted]}]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(find_model(find_provider("mycompat"), "m1").extra_body, {"seed": 9})
+
+        omitted["extra_body"] = None
+        status, _ = self.post_json(
+            server,
+            "/api/models",
+            {"providers": [{"id": "mycompat", "models": [omitted]}]},
+        )
+        self.assertEqual(status, 200)
+        self.assertIsNone(find_model(find_provider("mycompat"), "m1").extra_body)
 
     def test_save_refreshes_current_stream(self) -> None:
         calls: list[tuple[str, str]] = []

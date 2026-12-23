@@ -46,7 +46,7 @@ from ..stream import (
     with_input_rule,
 )
 from ..tool import ToolDeclaration
-from .config import ImageResizeOptions, ModelInfo, ProviderConfig, ProviderError
+from .config import ImageResizeOptions, ModelInfo, ProviderConfig, ProviderError, merge_extra_body
 
 # 上游的结束原因 -> 我们的结束原因. 表里没有的一律当正常停.
 _FINISH_REASONS: dict[str, StopReason] = {
@@ -97,6 +97,7 @@ class OpenAIChatStream:
             replacement = self._on_payload(payload, self._model)
             if replacement is not None:
                 payload = replacement
+        payload = merge_extra_body(payload, self._model.extra_body)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         yield from self._request(request, body)
 
@@ -195,7 +196,7 @@ def _payload(request: StreamRequest, model: ModelInfo) -> dict[str, object]:
             payload[field] = effort
     if tools and model.tools:
         payload["tools"] = [_tool(declaration) for declaration in tools]
-    return payload
+    return merge_extra_body(payload, model.extra_body)
 
 
 def _instruction_role(model: ModelInfo) -> str:

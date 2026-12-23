@@ -27,6 +27,7 @@ from agent.loop import LoopConfig, PendingMessages, TurnContext, TurnDecision, r
 from ai.message import (
     AssistantMessage,
     ImageContent,
+    JsonValue,
     Message,
     SystemMessage,
     TextContent,
@@ -828,6 +829,55 @@ class ProviderTest(unittest.TestCase):
             attempts = len(server.bodies)
         self.assertEqual(attempts, 1)
         self.assertEqual(sleeps, [])
+
+    def test_extra_body_merges_into_request_without_mutating_model(self) -> None:
+        extra: dict[str, JsonValue] = {
+            "seed": 11,
+            "enable_thinking": True,
+            "chat_template_kwargs": {"enable_thinking": True, "foo": "bar"},
+            "stream_options": {"custom": 1},
+        }
+        payloads: list[object] = [
+            {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}
+        ]
+        with fake_server(chunks=sse(payloads)) as server:
+            config = ProviderConfig(
+                id="test",
+                protocol="openai",
+                base_url=server.base_url,
+                key_env=None,
+                models=(
+                    ModelInfo(
+                        id="test-1",
+                        context_window=8_000,
+                        max_output=1_024,
+                        extra_body=extra,
+                    ),
+                ),
+            )
+            stream = OpenAIChatStream(config=config, model=config.models[0], timeout=5)
+            request = request_for([UserMessage(content="嗨", timestamp=1)])
+            list(stream(request))
+            first = dict(server.bodies[0])
+            nested = first["chat_template_kwargs"]
+            assert isinstance(nested, dict)
+            nested["foo"] = "mutated"
+            list(stream(request))
+            second = server.bodies[1]
+
+        self.assertEqual(first["seed"], 11)
+        self.assertIs(first["enable_thinking"], True)
+        self.assertEqual(second["chat_template_kwargs"], {"enable_thinking": True, "foo": "bar"})
+        self.assertEqual(second["stream_options"], {"include_usage": True, "custom": 1})
+        self.assertEqual(
+            extra,
+            {
+                "seed": 11,
+                "enable_thinking": True,
+                "chat_template_kwargs": {"enable_thinking": True, "foo": "bar"},
+                "stream_options": {"custom": 1},
+            },
+        )
 
     def test_on_payload_replaces_and_on_response_sees_retries(self) -> None:
         seen: list[tuple[int, dict[str, str]]] = []
