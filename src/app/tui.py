@@ -13,6 +13,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from importlib import import_module
+from importlib.metadata import PackageNotFoundError, version
 
 from ai.message import JsonValue
 from ai.providers.config import ProviderError
@@ -26,6 +27,12 @@ from .tui_render import Transcript
 from .web import ServeOptions, WebApp, WebRequestError
 from .web.server import build_app
 
+try:
+    _VERSION = "  v" + version("tao")
+except PackageNotFoundError:
+    _VERSION = ""
+
+_BORDER = {"low": "36", "medium": "34", "high": "35"}
 _HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史   Ctrl+U 清空
 发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
 浏览   PgUp/PgDn 翻页   Esc 返回   Ctrl+O 工具详情   Ctrl+T 思考内容
@@ -72,7 +79,7 @@ def _reply(client: Client, session: str, pending: Row, text: str) -> None:
         client.respond(session, request_id, "answer", text)
 
 
-def _usage(stats: Row, *, compact: bool = False) -> str:
+def _usage(stats: Row, *, compact: bool = False, footer: bool = False) -> str:
     used, window = stats.get("context_tokens"), stats.get("context_window")
     parts: list[str] = []
     if isinstance(used, int):
@@ -80,33 +87,57 @@ def _usage(stats: Row, *, compact: bool = False) -> str:
         if compact:
             return f"上下文{percent}" if percent else f"上下文 {used:,}"
         parts.append(f"上下文{percent} {used:,}" + (f"/{window:,}" if percent else ""))
-    if stats.get("total"):
+    if footer and (stats.get("input") or stats.get("output")):
+        parts.append(f"↑{stats.get('input', 0)} ↓{stats.get('output', 0)}")
+    elif stats.get("total"):
         parts.append(f"总计 {stats['total']}")
     if isinstance(speed := stats.get("tokens_per_second"), (int, float)):
         parts.append(f"{speed:.1f} tok/s")
     return "  ".join(parts)
 
 
-def _footer(s: Snapshot, width: int) -> str:
-    model = f"{s.provider}/{s.model}" if s.provider else s.model
-    usage = _usage(s.stats)
-    settings = "  ".join(filter(None, (model, s.thinking, s.approval)))
-    if cells(settings + usage) + 4 > width:
-        settings = s.model
-    if cells(settings + usage) + 4 > width:
-        usage = _usage(s.stats, compact=True)
-    left = clip(settings, max(0, width - cells(usage) - 4))
-    gap = max(2, width - cells(left) - cells(usage) - 2)
-    return clip(" " + left + " " * gap + usage, width)
+def _welcome(width: int, expanded: bool) -> list[str]:
+    brand = paint(clip(" τ tao", width), "1;36")
+    release = paint(clip(_VERSION, width - 6), "90")
+    hints = "Enter 发送 · Ctrl+J 换行 · / 命令 · Ctrl+O 更多 · Ctrl+D 退出"
+    shortcuts = "/resume 继续会话 · /model 选择模型 · /help 查看快捷键"
+    if width < 64:
+        hints = "Enter 发送 · Ctrl+J 换行\n/ 命令 · Ctrl+O 更多"
+        shortcuts = "/resume · /model · /help"
+    return [
+        "",
+        brand + release,
+        *(paint(" " + line, "90") for line in wrap(_HELP if expanded else hints, width - 2)),
+        "",
+        paint(clip(" " + shortcuts, width), "90"),
+    ]
+
+
+def _footer(s: Snapshot, width: int) -> list[str]:
+    mode = clip(s.approval, width)
+    path_width = max(0, width - cells(mode) - (2 if mode else 0))
+    path = clean(s.cwd).replace("\n", " ")
+    if cells(path) > path_width:
+        path = clip("…" + clip(path[::-1], path_width - 1)[::-1], path_width)
+    directory = path + " " * (width - cells(path) - cells(mode)) + mode
+    model = " • ".join(filter(None, (s.model, s.thinking)))
+    usage = _usage(s.stats, footer=True)
+    window = s.stats.get("context_window")
+    if not usage and isinstance(window, int) and window > 0:
+        usage = f"上下文 0% / {window:,}" if not s.messages else f"窗口 {window:,}"
+    if cells(usage + model) + 2 > width:
+        usage = _usage(s.stats, compact=True) or usage
+    if s.provider and cells(usage + model + s.provider) + 5 <= width:
+        model = f"({s.provider}) {model}"
+    left = clip(usage, width)
+    right = clip(model, width - cells(left) - (2 if left else 0))
+    gap = " " * (width - cells(left) - cells(right))
+    return [paint(directory, "90"), paint(left + gap + right, "90")]
 
 
 def _status(s: Snapshot) -> tuple[str, str]:
-    phase = "执行中" if s.running else "就绪"
-    hint = (
-        "Enter 排队   /queue 队列   Ctrl+C 中止"
-        if s.running and s.can_steer
-        else ("Enter 发送   Ctrl+J 换行   ↑↓ 历史   / 命令   /help 帮助")
-    )
+    phase = "执行中" if s.running else ""
+    hint = "Enter 排队   /queue 队列   Ctrl+C 中止" if s.running and s.can_steer else ""
     if s.pending:
         if s.pending["kind"] == "approval":
             phase, hint = "待审批", "/allow 仅允许本次   /deny 拒绝   PgUp 查看参数"
@@ -119,7 +150,7 @@ def _status(s: Snapshot) -> tuple[str, str]:
         phase += f"   任务 {done}/{len(leaves)}"
     if s.queued:
         phase += f"   排队 {len(s.queued)}"
-    return phase, hint
+    return phase.strip(), hint
 
 
 @dataclass
@@ -137,6 +168,7 @@ class _Screen:
     _transcript: Transcript = field(default_factory=Transcript)
     _rows: list[str] = field(default_factory=list[str])
     _width: int = 0
+    _page_size: int = 0
     _commands: list[Row] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -328,7 +360,7 @@ class _Screen:
         elif editor.key(key, [] if self.snapshot.pending else self._commands):
             return
         elif key in ("up", "down", "page-up", "page-down"):
-            step = height if key.startswith("page") else 1
+            step = (self._page_size or height) if key.startswith("page") else 1
             self.scroll = max(0, self.scroll + (step if key.endswith("up") else -step))
         elif key == "\x1b":
             self.scroll = 0
@@ -351,9 +383,10 @@ class _Screen:
         s = self.snapshot
         phase, hint = _status(s)
         editor = self.menu.query if self.menu else self.editor
-        lines, row, col = editor.viewport(width - 2, min(8, max(1, height // 2)))
-        available = height + 1 - len(lines)
-        limit = min(7, max(0, available - 1))
+        footer = _footer(s, width) if height >= 6 else []
+        budget = height - len(footer) - 2
+        lines, row, col = editor.viewport(width - 1, min(8, max(1, budget // 2)))
+        limit = min(5, max(0, budget - len(lines) - 1))
         options: list[str] = []
         if self.menu:
             title = self.menu.target.label if self.menu.target else self.menu.command
@@ -367,33 +400,30 @@ class _Screen:
             if self.editing:
                 hint = "编辑排队消息   Enter 保存   Esc 放弃"
             elif options:
-                hint = "↑↓ 选择   Tab 补全   Esc 收起   Enter 发送原文"
-        available -= len(options)
+                hint = "↑↓ 选择   Tab 补全   Esc 收起"
+        available = budget - len(lines) - len(options)
+        self._page_size = max(1, available)
         history = self._history(width)
         self.scroll = min(self.scroll, max(0, len(history) - available))
-        if self.scroll:
-            hint = f"↑ {self.scroll} 行   Esc 回到底部   " + hint
+        if self.scroll and not self.menu:
+            hint = f"↑ {self.scroll} 行   Esc 回到底部"
         end = len(history) - self.scroll
         visible = history[max(0, end - available) : end]
-        if not visible:
-            visible = [
-                paint(clip("  /resume 继续会话   /model 选择模型   /help 快捷键", width), "90")
-            ]
-        title = f" τ tao   {phase}   {s.cwd}   {s.session_id}"
+        if not history and not s.running:
+            visible = _welcome(width, self.expand_tools)[:available]
+        color = "33" if s.pending or self.editing else _BORDER.get(s.thinking, "90")
+        label = "   ".join(filter(None, (phase, hint)))
+        top = clip(f"─ {label} " if label else "", width)
         layout = [
-            paint(clip(title, width), "1;36"),
             *visible,
             *([""] * (available - len(visible))),
-            paint(_footer(s, width), "36"),
+            paint(top + "─" * (width - cells(top)), color),
+            *(" " + line for line in lines),
+            paint("─" * width, color),
             *options,
-            paint(clip(" " + hint, width), "33" if s.pending or self.editing else "90"),
+            *footer,
         ]
-        cursor = f"\x1b[{len(layout) + row + 1};{col + 3}H"
-        prefix = "? " if self.menu else "> "
-        layout.extend(
-            paint(prefix if i == 0 else "  ", "1;36") + line for i, line in enumerate(lines)
-        )
-        return layout, cursor
+        return layout, f"\x1b[{available + row + 2};{col + 2}H"
 
     def frame(self, width: int, height: int) -> str:
         rows, cursor = self.layout(width, height)
@@ -548,7 +578,7 @@ def _run_screen(client: Client) -> int:
                             dirty = True
                         next_poll = time.monotonic() + (0.35 if screen.snapshot.running else 1)
                     dimensions = shutil.get_terminal_size()
-                    height = max(1, dimensions.lines - 4)
+                    height = max(3, dimensions.lines)
                     if dirty or size != dimensions:
                         if size != dimensions:
                             previous = []

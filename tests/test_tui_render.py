@@ -36,7 +36,7 @@ def test_markdown_and_streamed_thinking(monkeypatch: pytest.MonkeyPatch) -> None
     )
     visible = _view(snapshot)
     assert "保留 **原文**" in visible
-    assert "结果\n    下一行" in visible and "print(123)" in visible
+    assert "结果\n 下一行" in visible and "print(123)" in visible
     assert "```" not in visible and "##" not in visible and "正在回答" in visible
     assert "历史思考" not in visible and "当前思考" not in visible
     assert "思考中" in _view(replace(snapshot, draft=""))
@@ -45,6 +45,20 @@ def test_markdown_and_streamed_thinking(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("NO_COLOR", "1")
     rows = Transcript().render(snapshot, 80, show_thinking=True, expand_tools=True)
     assert "\n".join(rows) == full
+
+
+def test_user_message_wrap_and_reply_are_distinct_without_color(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    snapshot = replace(
+        _EMPTY,
+        messages=[{"role": "user", "text": "查看目录\n列出文件"}],
+        draft="这是结果",
+    )
+    lines = _view(snapshot).splitlines()
+    assert [line.rstrip() for line in lines] == [" > 查看目录", "   列出文件", "", " 这是结果"]
+    assert cells(lines[0]) == cells(lines[1]) == 80
 
 
 def test_compact_tools_pair_by_step_and_show_errors() -> None:

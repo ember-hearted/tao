@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 
 from .client import Client, ClientError, Row, Snapshot
 from .repl import THINKING_LEVELS
-from .tui_cells import clip, paint
+from .tui_cells import cells, clip, paint
 from .tui_editor import Editor
 
 _LOCAL = {
@@ -101,7 +101,14 @@ class Picker:
 
 def option(selected: bool, name: str, description: str, width: int) -> str:
     prefix = "> " if selected else "  "
-    return paint(clip(f"{prefix}{name}  {description}", width), "1;36" if selected else "0")
+    label = clip(prefix + name, width)
+    if not description:
+        return paint(label, "1;36") if selected else label
+    gap = max(2, min(18, width // 2) - cells(label))
+    detail = clip(" " * gap + description, width - cells(label))
+    if selected:
+        return paint(label + detail, "1;36")
+    return label + paint(detail, "90")
 
 
 def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
