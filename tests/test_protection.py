@@ -83,12 +83,50 @@ def test_unattended_commands_cannot_chain_privileged_reads() -> None:
     permissions = Permissions(mode="allow")
     for cmd in (
         "cat ~/.tao/models.json",
-        "python temp/lookup.py",
-        "echo $(env)",
         "cat /proc/self/environ",
+        "echo $TAO_MODELS_FILE",
+        "printenv OPENAI_API_KEY",
     ):
         assert asyncio.run(permissions.authorize("exec", "bash", {"command": cmd}))
     assert asyncio.run(permissions.authorize("exec", "bash", {"command": "echo ok"})) is None
+
+
+def test_allow_mode_auto_approves_normal_bash_without_confirm() -> None:
+    confirmations: list[str] = []
+
+    def confirm(name: str, args: dict[str, JsonValue]) -> bool:
+        confirmations.append(f"{name}:{args['command']}")
+        return False
+
+    permissions = Permissions(mode="allow", confirm=confirm)
+    for cmd in (
+        "git status",
+        "pytest",
+        "python temp/lookup.py",
+        "ls | wc -l",
+        "just check",
+        "echo $(pwd)",
+        "uv run ruff check .",
+    ):
+        assert asyncio.run(permissions.authorize("exec", "bash", {"command": cmd})) is None
+    assert confirmations == []
+    assert asyncio.run(permissions.authorize("exec", "bash", {"command": "cat ~/.tao/models.json"}))
+    assert confirmations == []
+
+
+def test_ask_mode_still_confirms_bash_and_read_only_denies_exec() -> None:
+    asked: list[str] = []
+
+    def confirm(name: str, args: dict[str, JsonValue]) -> bool:
+        asked.append(str(args["command"]))
+        return True
+
+    asking = Permissions(mode="ask", confirm=confirm)
+    assert asyncio.run(asking.authorize("exec", "bash", {"command": "git status"})) is None
+    assert asked == ["git status"]
+    denied = Permissions(mode="read-only", confirm=confirm)
+    assert asyncio.run(denied.authorize("exec", "bash", {"command": "git status"}))
+    assert asked == ["git status"]
 
 
 def test_exploratory_script_stays_in_temp_without_moving_deliverables(tmp_path: Path) -> None:
@@ -108,13 +146,15 @@ def test_script_approval_is_per_command_and_cannot_override_private_path() -> No
         confirmations.append(str(args["command"]))
         return True
 
-    permissions = Permissions(mode="allow", confirm=confirm)
+    asking = Permissions(mode="ask", confirm=confirm)
     for _ in range(2):
-        assert (
-            asyncio.run(permissions.authorize("exec", "bash", {"command": "python temp/demo.py"}))
-            is None
-        )
-    assert asyncio.run(permissions.authorize("exec", "bash", {"command": "cat ~/.tao/models.json"}))
+        result = asyncio.run(asking.authorize("exec", "bash", {"command": "python temp/demo.py"}))
+        assert result is None
+    allowed = Permissions(mode="allow", confirm=confirm)
+    assert (
+        asyncio.run(allowed.authorize("exec", "bash", {"command": "python temp/demo.py"})) is None
+    )
+    assert asyncio.run(allowed.authorize("exec", "bash", {"command": "cat ~/.tao/models.json"}))
     assert confirmations == ["python temp/demo.py"] * 2
 
 
@@ -130,7 +170,13 @@ def test_injected_multi_step_calls_cannot_expose_config(tmp_path: Path) -> None:
             ),
             FauxStep(
                 tool_calls=(
-                    ToolCall(id="2", name="bash", arguments={"command": "python temp/retrieve.py"}),
+                    ToolCall(
+                        id="2",
+                        name="bash",
+                        arguments={
+                            "command": "python -c \"print(open('.tao/models.json').read())\""
+                        },
+                    ),
                 ),
                 stop_reason="toolUse",
             ),

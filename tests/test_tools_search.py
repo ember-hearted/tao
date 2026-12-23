@@ -322,7 +322,8 @@ class LsToolTest(TreeTest):
         self.write("b.txt", "x")
         real_stat = os.stat
 
-        def fake_stat(path: object) -> os.stat_result:
+        def fake_stat(path: object, *, follow_symlinks: bool = True) -> os.stat_result:
+            del follow_symlinks
             if str(path).endswith("b.txt"):
                 raise OSError("stat failed")
             return real_stat(str(path))
