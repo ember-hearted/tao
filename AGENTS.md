@@ -51,17 +51,14 @@
 
 ## 门禁
 
-```powershell
-uv run ruff check .
-uv run ruff format --check .
-uv run pyright
-uv run pytest
-just check
-node --test tests/js/*.js
-just web-test
-```
+提 PR 时按阶段检查，不要把下面的命令全部串行跑一遍。
 
-- `just check` = lint + typecheck + `scripts/check_docs.py` + `scripts/check_comments.py` + pytest. lint 会 `ruff check --fix` 并 `ruff format` (改文件). 只检查用上面两条 ruff
+1. 开发时只跑相关测试，如 `uv run pytest --no-cov tests/test_docs.py`。局部测试不代表全量覆盖率达标。
+2. 改了前端，推送前另跑 `just web-test`，pre-push 不含这项。
+3. 已安装仓库的 pre-push 时，由它跑 `uv run pyright` 和全量 `uv run pytest -q`，推送前不再跑 `just check`。未安装时，提交前跑 `just check` 并复核自动修复。
+4. 后台执行 `git push`，命令超时至少设为 600 秒。用原任务 ID 查询结果，仍在运行时不要重推。超时后先核对远端分支与本地提交，不用 `--no-verify` 绕过门禁。
+
+- `just check` = lint + typecheck + `scripts/check_docs.py` + `scripts/check_comments.py` + pytest. lint 会 `ruff check --fix` 并 `ruff format` (改文件). 只检查用 `uv run ruff check .` 和 `uv run ruff format --check .`
 - `just web-test` = `node --test tests/js/*.js`. pytest 门槛 80%, `pyproject.toml` 的 `--cov-fail-under=80`
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
 - `scripts/check_docs.py` 检查本地链接, 拒绝写死通过数和覆盖率, 只允许白名单内的 `.md`, 且 `README.md` <= 150 行、`AGENTS.md` <= 100 行
