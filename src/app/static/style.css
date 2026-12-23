@@ -768,10 +768,25 @@ svg {
   display: flex;
   flex: none;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: space-between;
   gap: 8px;
   padding: 11px 12px 14px 16px;
   border-top: 1px solid var(--line);
+}
+
+.side-note__label {
+  color: var(--muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.side-note__label:hover {
+  color: var(--ink);
+}
+
+.side-note__label:focus-visible {
+  outline: 1px solid var(--accent, currentColor);
+  outline-offset: 2px;
 }
 
 .sidebar__gear {

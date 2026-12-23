@@ -479,10 +479,9 @@ class StaticTest(ServerTest):
         server = self.start(self.runtime(FauxStream([])))
         status, _, body = self.request(server, "GET", "/")
         self.assertEqual(status, 200)
-        for marker in (b'id="session-list"', b'id="session-new"'):
+        for marker in (b'id="session-list"', b'id="session-new"', b'id="session-current"'):
             self.assertIn(marker, body)
-        self.assertNotIn(b"session-current", body)
-        self.assertNotIn(b"side-note", body)
+        self.assertIn(b"side-note", body)
 
     def test_index_has_model_selects_gear_and_config_dialog(self) -> None:
         server = self.start(self.runtime(FauxStream([])))

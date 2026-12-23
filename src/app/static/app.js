@@ -50,6 +50,7 @@ const sessionsEmpty = byId("sessions-empty");
 const sessionCount = byId("session-count");
 const sessionSearch = byId("session-search");
 const sessionNew = byId("session-new");
+const sessionCurrent = byId("session-current");
 
 const settingsPanel = byId("settings-panel");
 const lightboxEl = byId("image-lightbox");
@@ -1102,6 +1103,18 @@ async function copySessionId(row) {
   const ok = await copyText(id);
   showToast(ok ? "已复制会话 ID：" + id : "复制失败", !ok);
 }
+
+async function copyCurrentSessionPath() {
+  const path = currentPath;
+  if (!path) {
+    showToast("当前还没有会话文件");
+    return;
+  }
+  const ok = await copyText(path);
+  showToast(ok ? "已复制会话文件路径：" + path : "复制失败", !ok);
+}
+
+sessionCurrent.addEventListener("click", copyCurrentSessionPath);
 
 async function openSessionDir(row) {
   try {
