@@ -1505,8 +1505,13 @@ svg {
   overflow-wrap: anywhere;
 }
 
-.msg__head:has(.msg__phase[data-issue]),
-.msg--agent[data-streaming="true"] .msg__head {
+.msg__phase:not([data-issue]) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg__head:has(.msg__phase[data-issue]) {
   flex-wrap: wrap;
   row-gap: 4px;
 }
@@ -1528,7 +1533,7 @@ svg {
 }
 
 .msg__live {
-  flex: 1 1 auto;
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   color: var(--muted);
