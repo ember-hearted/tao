@@ -31,17 +31,9 @@ web-verify url:
 
 
 # ---- 文档一致性 ----
-# A*.md 索引/小节、A0 规范集合数量、README 引用是否存在
+# 本地链接是否存在, 以及说明文档是否写死测试通过数或覆盖率
 docs-check:
     uv --directory . run python scripts/check_docs.py
-
-
-# ---- 提交时文档同步 ----
-# staged 有 src/ 改动但 docs/、README.md、AGENTS.md 都没改时失败, 并给出建议文档.
-# 确不需要改文档: TAO_DOCS_SKIP="原因(至少 5 个字符)" git commit ...
-# 不进 check: 它依赖 staged 状态, 只用于手动预览与 commit 钩子.
-docs-sync-check:
-    uv --directory . run python scripts/check_docs_sync.py
 
 
 # ---- 依赖安全审计 ----

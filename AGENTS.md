@@ -1,6 +1,6 @@
 # AGENTS.md
 
-项目级 agent 入口. 入口只用本文件. 改对应层时同步该文档, 不把变更日志写进阶段单篇. 门禁数字只写在本文件.
+项目级 agent 入口. 入口只用本文件. 门禁数字只写在本文件.
 
 ## 依赖
 
@@ -27,7 +27,7 @@
 - 工具只执行动作. 读工具不挂路径规则, 相对路径相对会话 `PathContext.root` 解析, 绝对路径与根外路径可读. 写路径边界在 `agent.rules`, 不写进工具. 可选沙箱默认关闭, `--sandbox` 或设置 `sandbox` 打开
 - 用户可改设置以 `src/app/settings.py` 的 `UI_SETTINGS` 为清单. Web 设置页与 TUI `/settings` 按 `surfaces` 同步接入, `tests/test_settings_parity.py` 检查两边都接上
 - 扩展按命令行、profile、`~/.tao/extensions`、`<cwd>/.tao/extensions` 收集, 同一解析路径只留第一次
-- `tao`、`tui`、`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个前台会话。切换不会中止后台会话，每个运行中的会话独立维护审批和事件。见 `docs/A8.md`
+- `tao`、`tui`、`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个前台会话。切换不会中止后台会话，每个运行中的会话独立维护审批和事件。
 - TUI 的 `Editor` 保留各会话的输入与历史，审批和提问单独输入。`Transcript` 按消息列表与布局缓存历史行。扩展命令和快捷动作沿用服务端注册表，TUI 将动作返回的消息放入草稿。
 - `run` 与 `serve` 有流工厂时调用 `AgentHost.start`. `print` 构造宿主但不启动. `GET /api/overview` 刷新工作区名、用量和会话概览
 - 一轮最多 4 张图, 单张 5MB, png、jpeg、gif、webp, 请求体 32MB. 常量 `MAX_IMAGES`、`MAX_REQUEST_BYTES` 在 `src/app/web/server.py`
@@ -42,23 +42,11 @@
 
 | 改什么 | 文档 |
 | --- | --- |
-| 消息、工具契约、流、循环事件 | `docs/A0.md` |
-| 异步循环、权限、精简 Agent | `docs/A1.md` |
-| 模型供应商 | `docs/A2.md` |
-| 工作区只读工具 | `docs/A3.md` |
-| 会话、投影、Runtime | `docs/A4.md` |
-| 写工具、命令、上下文裁剪 | `docs/A5.md` |
-| 系统提示 | `docs/A6.md` |
-| 上下文压缩 | `docs/A7.md` |
-| 应用外壳 | `docs/A8.md` |
-| 扩展、技能、MCP | `docs/A9.md` |
-| 子代理与任务板 | `docs/A10.md` |
-| 通用装配、定时任务、IM | `docs/A11.md` |
-| 写或改扩展 | `docs/extensions.md` |
-| 是否在范围内 | `docs/internals/out-of-scope.md` |
 | 模型配置字段 | `docs/providers.md` |
-| 提问与单次审批 | `docs/internals/ask-user.md` |
+| 写或改扩展 | `docs/extensions.md` |
 | 部署、存储、中继、MCP | `docs/deployment.md` |
+| 提问与单次审批 | `docs/internals/ask-user.md` |
+| 是否在范围内 | `docs/internals/out-of-scope.md` |
 | 本机开发流 | `PERSONAL.md` (没有就跳过) |
 
 ## 门禁
@@ -71,20 +59,20 @@ uv run pytest
 just check
 node --test tests/js/*.js
 just web-test
-just docs-sync-check
 ```
 
 - `just check` = lint + typecheck + `scripts/check_docs.py` + pytest. lint 会 `ruff check --fix` 并 `ruff format` (改文件). 只检查用上面两条 ruff
 - `just web-test` = `node --test tests/js/*.js`. pytest 门槛 80%, `pyproject.toml` 的 `--cov-fail-under=80`
-- `just docs-sync-check`: staged 含 `src/` 且 `docs/`、`README.md`、`AGENTS.md` 都没改则失败. `TAO_DOCS_SKIP` 至少 5 个字符. 不进 `just check`
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
-- `scripts/check_docs.py` 拒绝 `README.md`、`docs/README.md`、`docs/plan.md`、`docs/providers.md` 里的 `\d+ passed` 和 `覆盖率 \d+%`
+- `scripts/check_docs.py` 检查 `README.md`、`AGENTS.md` 与 `docs/**/*.md` 的本地链接, 并拒绝 `README.md`、`docs/README.md`、`docs/providers.md` 里的 `\d+ passed` 和 `覆盖率 \d+%`
 
-当前门禁: 1336 passed, 7 skipped, 覆盖率 91.94% (17152 statements, 1382 miss). pyright 无错误. ruff 通过.
+当前门禁: 1329 passed, 5 skipped, 覆盖率 92.15% (17152 statements, 1346 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 
 - `docs/README.md`: 索引
-- `docs/adr/0000-template.md`: 决策记录模板
-- `docs/plan.md`: 能力索引
-- 分层单篇与手册: 见上表
+- `docs/providers.md`: 模型配置
+- `docs/deployment.md`: 部署、存储、中继、MCP
+- `docs/extensions.md`: 扩展开发
+- `docs/internals/ask-user.md`: 提问与单次审批
+- `docs/internals/out-of-scope.md`: 范围外

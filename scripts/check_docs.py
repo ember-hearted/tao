@@ -1,12 +1,8 @@
 """文档一致性检查。
 
-检查六件事:
-1. docs 下每个 AX.md 都出现在 docs/README.md 的索引里。
-2. 每个 AX.md 都有目的、不变量、验证、复用、依赖五个小节。
-3. A0 声明的 MESSAGE_ROLES、EVENT_TYPES、ENTRY_KINDS 数量与代码一致。
-4. docs/README.md 声明的会话 EVENT_TYPES 类数与 agent.entry 一致。
-5. docs/README.md 引用的 docs 下 .md 文件都存在。
-6. 当前门禁数字只在根 AGENTS.md 出现, 其他说明文档不重复写。
+检查两件事:
+1. README.md、AGENTS.md 与 docs/**/*.md 里的本地链接指向存在的文件, 锚点也存在。
+2. 说明文档不写死测试通过数和覆盖率。
 
 跑法:
 
@@ -19,45 +15,31 @@ from __future__ import annotations
 
 import re
 import sys
+from collections import Counter
 from pathlib import Path
-
-from agent.entry import ENTRY_KINDS
-from agent.entry import EVENT_TYPES as RUNTIME_EVENT_TYPES
-from ai.event import EVENT_TYPES
-from ai.message import MESSAGE_ROLES
+from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# 阶段单篇必须有的小节。标题按前缀匹配, 例如 "依赖与下一步" 算 "依赖"。
-REQUIRED_SECTIONS: tuple[str, ...] = ("目的", "不变量", "验证", "复用", "依赖")
-
-# A0 声明的规范集合数量以代码为准。
-COLLECTION_COUNTS: dict[str, int] = {
-    "MESSAGE_ROLES": len(MESSAGE_ROLES),
-    "EVENT_TYPES": len(EVENT_TYPES),
-    "ENTRY_KINDS": len(ENTRY_KINDS),
-}
-
-# README 里非文档页的 .md 名字: AX.md 是阶段单篇的占位名, SKILL.md 是技能格式,
-# AGENTS.md 是全局说明文件, 都不在 docs 下。
-_PLACEHOLDER_NAMES = frozenset({"AX.md", "SKILL.md", "AGENTS.md"})
-
-_HEADING = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
-_MD_REFERENCE = re.compile(
-    r"(?<![A-Za-z0-9_./~-])((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.md)(?![A-Za-z0-9_./-])"
-)
-_DECLARED_COUNT = re.compile(r"`(MESSAGE_ROLES|EVENT_TYPES|ENTRY_KINDS)`\s*\((\d+)\)")
-# docs/README 的会话事件类数声明: "`EVENT_TYPES` 列 18 类".
-_README_RUNTIME_EVENT_COUNT = re.compile(r"`EVENT_TYPES`\s*列\s*(\d+)\s*类")
-
-# 当前门禁数字只放在根 AGENTS.md; 其他说明文档重复写会漂 (曾停在 806 passed).
+# 当前门禁数字只放在根 AGENTS.md; 其他地方出现就报错。
 _STATUS_FILES: tuple[str, ...] = (
     "README.md",
     "docs/README.md",
-    "docs/plan.md",
     "docs/providers.md",
 )
 _GATE_NUMBER = re.compile(r"\d+\s+passed|覆盖率\s*\d+(?:\.\d+)?\s*%")
+
+_FENCE = re.compile(r"```.*?```", re.DOTALL)
+_MD_LINK = re.compile(r"!?\[[^\]]*]\(([^)]+)\)")
+_HTML_REF = re.compile(
+    r"""<(?:img|a)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']""",
+    re.IGNORECASE,
+)
+_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
+_HTML_ID = re.compile(r"""\bid\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+_EXTERNAL = re.compile(r"^(?:[a-z][a-z0-9+.-]*:|//)", re.IGNORECASE)
+# GitHub 标题锚点会去掉的标点; 保留字母、数字、下划线、连字符、空白与 CJK。
+_SLUG_STRIP = re.compile(r"[^\w\s-]", re.UNICODE)
 
 
 def _display(path: Path, root: Path) -> str:
@@ -68,93 +50,95 @@ def _display(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
-def _phase_docs(root: Path) -> list[Path]:
-    """docs 下的阶段单篇, 按文件名排序。"""
+def _strip_fences(text: str) -> str:
+    """去掉围栏代码块, 避免把示例里的链接当成文档引用。"""
+    return _FENCE.sub("", text)
+
+
+def _markdown_files(root: Path) -> list[Path]:
+    """需要检查本地链接的说明文件。"""
+    files = [root / "README.md", root / "AGENTS.md"]
     docs = root / "docs"
-    return sorted(path for path in docs.glob("A*.md") if re.fullmatch(r"A\d+\.md", path.name))
+    if docs.is_dir():
+        files.extend(sorted(docs.rglob("*.md")))
+    return [path for path in files if path.is_file()]
 
 
-def _index_errors(root: Path, phase_docs: list[Path], readme: str) -> list[str]:
-    """每个阶段单篇都必须在 README 里出现过。"""
-    errors: list[str] = []
-    for path in phase_docs:
-        pattern = rf"(?<![\w.-]){re.escape(path.name)}(?![\w.-])"
-        if re.search(pattern, readme) is None:
-            errors.append(f"{_display(path, root)} 未出现在 docs/README.md 的索引里")
-    return errors
-
-
-def _section_errors(root: Path, path: Path, text: str) -> list[str]:
-    """每个阶段单篇都要有五个固定小节。"""
-    headings = [match.group(1) for match in _HEADING.finditer(text)]
-    errors: list[str] = []
-    for name in REQUIRED_SECTIONS:
-        if not any(heading.startswith(name) for heading in headings):
-            errors.append(f"{_display(path, root)} 缺小节: {name}")
-    return errors
-
-
-def _collection_errors(root: Path) -> list[str]:
-    """A0 声明的三个规范集合数量必须和代码一致。"""
-    a0 = root / "docs" / "A0.md"
-    if not a0.is_file():
-        return ["docs/A0.md 不存在"]
-    text = a0.read_text(encoding="utf-8")
-    declared = {name: int(count) for name, count in _DECLARED_COUNT.findall(text)}
-    errors: list[str] = []
-    for name, expected in COLLECTION_COUNTS.items():
-        if name not in declared:
-            errors.append(f"docs/A0.md 未声明 `{name}`(N)")
-        elif declared[name] != expected:
-            errors.append(f"docs/A0.md 声明 {name}={declared[name]}, 代码是 {expected}")
-    return errors
-
-
-def _readme_event_count_errors(root: Path) -> list[str]:
-    """docs/README 声明的会话事件类数必须和 agent.entry.EVENT_TYPES 一致。"""
-    readme_path = root / "docs" / "README.md"
-    if not readme_path.is_file():
-        return []
-    text = readme_path.read_text(encoding="utf-8")
-    match = _README_RUNTIME_EVENT_COUNT.search(text)
-    if match is None:
-        return ["docs/README.md 未声明 `EVENT_TYPES` 列 N 类"]
-    declared = int(match.group(1))
-    expected = len(RUNTIME_EVENT_TYPES)
-    if declared != expected:
-        return [f"docs/README.md 声明会话 EVENT_TYPES={declared}, 代码是 {expected}"]
-    return []
-
-
-def _resolve_reference(root: Path, token: str) -> Path | None:
-    """把 README 里的 .md 引用解析成实际文件, 找不到返回 None。"""
-    if token.startswith("docs/"):
-        candidates = [root / token]
+def _split_target(raw: str) -> tuple[str, str]:
+    """拆出路径与锚点; 丢掉可选 title。"""
+    token = raw.strip()
+    if token.startswith("<") and ">" in token:
+        token = token[1 : token.index(">")]
     else:
-        # 没有 docs/ 前缀时依次按 docs、docs/internals、仓库根解析。
-        candidates = [
-            root / "docs" / token,
-            root / "docs" / "internals" / token,
-            root / token,
-        ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
+        token = token.split()[0] if token else ""
+    token = unquote(token)
+    if "#" in token:
+        path, anchor = token.split("#", 1)
+        return path, anchor
+    return token, ""
 
 
-def _reference_errors(root: Path) -> list[str]:
-    """README 引用的每个 .md 都必须存在。"""
-    readme_path = root / "docs" / "README.md"
-    if not readme_path.is_file():
-        return ["docs/README.md 不存在"]
-    readme = readme_path.read_text(encoding="utf-8")
-    errors: list[str] = []
-    for token in sorted(set(_MD_REFERENCE.findall(readme))):
-        if Path(token).name in _PLACEHOLDER_NAMES:
+def _github_slug(heading: str) -> str:
+    """按 GitHub 标题锚点规则生成 slug。"""
+    text = re.sub(r"<[^>]+>", "", heading)
+    text = re.sub(r"[`*_~]", "", text)
+    text = text.strip().lower()
+    text = _SLUG_STRIP.sub("", text)
+    return re.sub(r"\s+", "-", text)
+
+
+def _anchors(path: Path) -> set[str]:
+    """收集 markdown 标题与 HTML id, 重复标题按 GitHub 规则加后缀。"""
+    if path.suffix.lower() != ".md" or not path.is_file():
+        return set()
+    text = path.read_text(encoding="utf-8")
+    counts: Counter[str] = Counter()
+    found: set[str] = set()
+    for match in _HEADING.finditer(text):
+        slug = _github_slug(match.group(2))
+        if not slug:
             continue
-        if _resolve_reference(root, token) is None:
-            errors.append(f"docs/README.md 引用不存在: {token}")
+        index = counts[slug]
+        counts[slug] += 1
+        found.add(slug if index == 0 else f"{slug}-{index}")
+    found.update(_HTML_ID.findall(text))
+    return found
+
+
+def _iter_targets(text: str) -> list[str]:
+    """取出 markdown 链接与 HTML src/href。"""
+    cleaned = _strip_fences(text)
+    return [*_MD_LINK.findall(cleaned), *_HTML_REF.findall(cleaned)]
+
+
+def _link_errors(root: Path) -> list[str]:
+    """本地链接必须指向存在的文件; 带锚点时锚点也要存在。"""
+    errors: list[str] = []
+    for source in _markdown_files(root):
+        text = source.read_text(encoding="utf-8")
+        rel = _display(source, root)
+        for raw in _iter_targets(text):
+            if _EXTERNAL.match(raw.strip()):
+                continue
+            path_part, anchor = _split_target(raw)
+            if not path_part and not anchor:
+                continue
+            target = source if not path_part else (source.parent / path_part).resolve()
+            try:
+                target.relative_to(root.resolve())
+            except ValueError:
+                errors.append(f"{rel} 链接越出仓库: {raw}")
+                continue
+            if path_part and not target.exists():
+                errors.append(f"{rel} 引用不存在: {path_part}")
+                continue
+            if not anchor:
+                continue
+            check_file = target if target.is_file() else source
+            if check_file.suffix.lower() != ".md":
+                continue
+            if anchor not in _anchors(check_file):
+                errors.append(f"{rel} 锚点不存在: {raw}")
     return errors
 
 
@@ -172,20 +156,10 @@ def _status_number_errors(root: Path) -> list[str]:
 
 def check_repo(root: Path = REPO_ROOT) -> list[str]:
     """检查一个仓库根, 返回错误清单; 空清单表示全过。"""
-    readme_path = root / "docs" / "README.md"
-    if not readme_path.is_file():
-        return ["docs/README.md 不存在"]
-    readme = readme_path.read_text(encoding="utf-8")
-    phase_docs = _phase_docs(root)
-    if not phase_docs:
-        return ["docs 下没有阶段单篇 A*.md"]
     errors: list[str] = []
-    errors.extend(_index_errors(root, phase_docs, readme))
-    for path in phase_docs:
-        errors.extend(_section_errors(root, path, path.read_text(encoding="utf-8")))
-    errors.extend(_collection_errors(root))
-    errors.extend(_readme_event_count_errors(root))
-    errors.extend(_reference_errors(root))
+    if not (root / "docs" / "README.md").is_file():
+        errors.append("docs/README.md 不存在")
+    errors.extend(_link_errors(root))
     errors.extend(_status_number_errors(root))
     return errors
 

@@ -120,7 +120,7 @@ class PromptBuildTest(unittest.TestCase):
         repo = Path(__file__).resolve().parents[1]
         inside = build_default_sections(cwd=str(repo), tools=())
         self.assertEqual(inside["docs"], DEFAULT_DOCS)
-        for path in ("docs/README.md", "docs/A0.md", "docs/A11.md", "docs/internals/"):
+        for path in ("docs/README.md", "docs/internals/"):
             self.assertIn(path, inside["docs"])
         self.assertIn("仓库根", inside["docs"])
 

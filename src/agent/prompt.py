@@ -42,7 +42,7 @@ DEFAULT_DOCS = (
     "<docs>\n"
     "tao 文档 (只在用户问这个 agent 本身时才读, 例如扩展、技能、MCP、会话格式):\n"
     "- 主文档: docs/README.md\n"
-    "- 阶段单篇: docs/A0.md 至 docs/A11.md\n"
+    "- 手册: docs/providers.md、docs/deployment.md、docs/extensions.md\n"
     "- 内部细节: docs/internals/\n"
     "- 这些相对路径都相对仓库根, 不是当前工作目录\n"
     "- 改 tao 之前先完整读相关文档, 并顺着交叉引用继续读\n"
