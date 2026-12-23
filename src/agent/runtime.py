@@ -8,6 +8,7 @@ Agent 只跑循环; 本类把它的消息与事件接到磁盘与工程化能力
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
@@ -145,6 +146,7 @@ def _replay_system_messages(
             continue
         if message.complete:
             complete = True
+            sections.clear()
         for name, value in (message.sections or {}).items():
             if value is None:
                 sections.pop(name, None)
@@ -416,7 +418,7 @@ class Runtime:
         )
         if sections:
             self._sections = sections
-        elif prompt_text:
+        elif prompt_text or self._complete_text is not None:
             self._sections = {}
         else:
             self._sections = build_default_sections(
@@ -436,7 +438,7 @@ class Runtime:
         if complete_section is not None:
             # complete 扩展段独占整份提示, 默认段与已持久化段都让位.
             self._sections = {}
-        else:
+        elif self._complete_text is None:
             if self._tools:
                 self._refresh_tools_section()
             elif restored_tools and not self._sections.get("tools"):
@@ -736,6 +738,32 @@ class Runtime:
             content=text, timestamp=self._now_ms(), sections=None, complete=True
         )
         self._persist(message)
+
+    def remove_prompt_text(self, text: str) -> None:
+        """只清理按提示构建器分隔符注入的完整段落, 不替换其它规则里的子串。"""
+        if not text.strip():
+            return
+        block = re.compile(r"(?:\A|(?<=\n\n))" + re.escape(text.strip()) + r"(?:\n\n|\Z)")
+
+        def remove(value: str) -> str:
+            cleaned, count = block.subn("", value.strip())
+            return cleaned.strip() if count else value
+
+        patch: dict[str, str | None] = {
+            name: cleaned or None
+            for name, value in self._sections.items()
+            if (cleaned := remove(value)) != value
+        }
+        body = self._complete_text
+        if body is not None and (cleaned_body := remove(body)) != body:
+            self._complete_text = cleaned_body
+            state = PromptState(sections=self._sections)
+            for name, value in patch.items():
+                state.set_section(name, value)
+            self._ensure_session_prompt()
+            self._persist(self._current_system_message())
+        elif patch:
+            self.update_prompt(patch)
 
     def update_prompt(self, patch: dict[str, str | None]) -> None:
         """改若干段提示. 追加一条只带变更段的 SystemMessage.

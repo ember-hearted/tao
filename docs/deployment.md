@@ -43,6 +43,10 @@ profile = AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_
 
 Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、SSE 格式和执行沙箱到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。设置为 `allow` 会允许未单独限制的工具写文件和执行普通命令，点名受保护配置或密钥的 bash 仍要确认。写路径默认限制在会话工作区内，由规则层判定。`bypass` 完全放开，不能替代沙箱。可选沙箱默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
 
+输入框右下角的「添加附件」支持多选，也可粘贴或拖入文件。PNG、JPEG、GIF 和 WebP 作为图片块发送，每次最多 4 张，每张最多 5 MB。其他非空文件保存在服务端 `~/.tao/attachments`，消息中附上路径，每次最多 8 个，每个最多 10 MB。编码后整个请求不能超过 32 MB。
+
+技能引用和 `/plan` 可以带附件。文字、文件路径和图片在同一条用户消息中发送，`/plan` 也可仅附参考图。`/help`、`/commands`、`/settings`、`/cmd`、`/compact`、`/quit` 不接收附件，页面会保留草稿。
+
 ## 存储和中继
 
 不需要配置即可使用内存中继和 `~/.tao/sessions/*.jsonl`。旧目录可以用 `--sessions-dir .tao/sessions` 指定，不会搬迁或删除旧记录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL。独立 TUI 按启动目录隔离历史，默认保存在 `~/.tao/sessions/workspaces/<目录标识>/`。`tao run` 和 `tao serve` 的主工作区默认共享历史，需要隔离时分别指定 `--sessions-dir`。

@@ -40,7 +40,7 @@ const sendEl = byId("send");
 const composerEl = document.querySelector(".composer");
 const attachmentsEl = byId("attachments");
 const attachButton = byId("attach-button");
-const imageInput = byId("image-input");
+const attachmentInput = byId("attachment-input");
 const composerHint = byId("composer-hint");
 const slashButton = byId("slash-button");
 const menuEl = byId("slash-menu");
@@ -150,8 +150,9 @@ let modelMenuSaving = false;
 let modelMenuState = { provider: "", model: "", thinking: "", groups: [] };
 let modelMenuActiveProvider = "";
 let modelMenuQuery = "";
-// 待发送的图片: {data: base64, mime_type, name}. 顺序就是用户选择或粘贴的顺序.
+// 草稿附件按选择顺序保存，发送时按 kind 拆成 images 与 files。
 let attachments = [];
+let readingAttachments = false;
 let activityData = null;
 let activityError = "";
 let activityTab = "subagents";
@@ -168,6 +169,9 @@ const toolLines = new Map();
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_IMAGES = 4;
 const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const MAX_FILES = 8;
+const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 
 function readCollapsed() {
   try {
@@ -419,6 +423,7 @@ function normalizeQuickActions(raw) {
       description: [
         typeof item.description === "string" ? item.description : "",
         item.at_loop_end === true ? "主代理在收尾时统一改写回答" : "",
+        item.clear_prompt_on_disable === false ? "开启一次后，关掉开关仍保留提示词" : "",
       ].filter(Boolean).join(" · "),
       icon: typeof item.icon === "string" ? item.icon : "",
       kind: item.kind,
@@ -1042,6 +1047,7 @@ async function copyText(text) {
   }
   const area = document.createElement("textarea");
   area.value = text;
+  area.spellcheck = false;
   area.setAttribute("readonly", "");
   area.style.position = "fixed";
   area.style.opacity = "0";
@@ -1124,6 +1130,7 @@ function startRename(item, row) {
   input.className = "conv__rename";
   input.type = "text";
   input.autocomplete = "off";
+  input.spellcheck = false;
   input.maxLength = 60;
   input.value = sessionName(row.path).replace(/\.jsonl$/, "");
   input.setAttribute("aria-label", "会话名");
@@ -1322,6 +1329,7 @@ function showSession(path, { reloadCurrent = false } = {}) {
   scheduleActivityRefresh(0);
   const next = typeof path === "string" ? path : "";
   setBusy(false);
+  if (next !== viewPath) clearAttachments();
   viewPath = next;
   currentPath = next;
   historySeq += 1;
@@ -1685,6 +1693,7 @@ function editMessage(row, text, saveLabel, save) {
   editor.className = "message-edit";
   const field = document.createElement("textarea");
   field.value = text;
+  field.spellcheck = false;
   field.setAttribute("aria-label", "编辑消息");
   const submit = messageButton(saveLabel, async () => {
     submit.disabled = true;
@@ -1700,7 +1709,7 @@ function editMessage(row, text, saveLabel, save) {
   field.focus();
 }
 
-function appendUser(text, images = [], thread = chatEl, sending = false) {
+function appendUser(text, images = [], thread = chatEl, sending = false, files = []) {
   const kind = injectionKind(text);
   if (kind && !sending) {
     appendInjection(text, kind, thread);
@@ -1715,6 +1724,7 @@ function appendUser(text, images = [], thread = chatEl, sending = false) {
     box.append(who);
   }
   appendMessageImages(box, images);
+  appendMessageFiles(box, files);
   if (text) {
     const body = document.createElement("div");
     body.className = "msg__body";
@@ -1731,9 +1741,9 @@ function appendUser(text, images = [], thread = chatEl, sending = false) {
     actions.append(
       status,
       messageIconButton("edit", "重新编辑", () => {
-        editMessage(box, text, "发送", value => submitMessage(value, images));
+        editMessage(box, text, "发送", value => submitMessage(value, images, files));
       }),
-      messageIconButton("resend", "重新发送", () => submitMessage(text, images)),
+      messageIconButton("resend", "重新发送", () => submitMessage(text, images, files)),
     );
     box.dataset.delivery = sending ? "sending" : "sent";
     box.append(actions);
@@ -1769,6 +1779,22 @@ function appendMessageImages(box, images) {
     });
     box.append(strip);
   }
+}
+
+function appendMessageFiles(box, files) {
+  const picked = Array.isArray(files)
+    ? files.filter((item) => item && typeof item.name === "string" && item.name)
+    : [];
+  if (picked.length === 0) return;
+  const strip = document.createElement("div");
+  strip.className = "msg__files";
+  picked.forEach((item) => {
+    const chip = document.createElement("span");
+    chip.className = "msg__file";
+    chip.append(icon("paperclip"), item.name);
+    strip.append(chip);
+  });
+  box.append(strip);
 }
 
 const THINKING_KEY = "tao.thinking";
@@ -3059,13 +3085,13 @@ function autoGrow() {
   syncSkillMirror();
 }
 
-/* 图片附件: 粘贴, 拖拽与文件选择三个入口都汇到 addImages. */
+/* 附件: 图片与其它文件都进同一张列表, 粘贴、拖拽与文件选择三个入口都汇到 addAttachments. */
 
-function readImageFile(file) {
+function readFileData(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ""));
-    reader.onerror = () => reject(reader.error || new Error("读取图片失败"));
+    reader.onerror = () => reject(reader.error || new Error("读取附件失败"));
     reader.readAsDataURL(file);
   });
 }
@@ -3075,21 +3101,30 @@ function renderAttachments() {
   attachmentsEl.hidden = attachments.length === 0;
   attachments.forEach((item, index) => {
     const wrap = document.createElement("div");
-    wrap.className = "attachment";
-    const pic = document.createElement("img");
-    pic.src = imageDataUrl(item);
-    pic.alt = item.name || "图片";
+    wrap.className = item.kind === "image" ? "attachment" : "attachment attachment--file";
+    if (item.kind === "image") {
+      const pic = document.createElement("img");
+      pic.src = imageDataUrl(item);
+      pic.alt = item.name || "图片";
+      wrap.append(pic);
+    } else {
+      const name = document.createElement("span");
+      name.className = "attachment__name";
+      name.textContent = item.name || "附件";
+      name.dataset.tip = item.name || "附件";
+      wrap.append(icon("paperclip"), name);
+    }
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "attachment__remove";
-    remove.setAttribute("aria-label", "移除图片");
+    remove.setAttribute("aria-label", item.kind === "image" ? "移除图片" : "移除附件");
     remove.textContent = "×";
     remove.addEventListener("click", () => {
       attachments.splice(index, 1);
       renderAttachments();
       inputEl.focus();
     });
-    wrap.append(pic, remove);
+    wrap.append(remove);
     attachmentsEl.append(wrap);
   });
 }
@@ -3099,40 +3134,52 @@ function clearAttachments() {
   renderAttachments();
 }
 
-async function addImages(files) {
-  const picked = Array.from(files || []);
-  for (const file of picked) {
-    if (!file || !IMAGE_MIMES.has(file.type)) {
-      showToast("只支持 PNG、JPEG、GIF 或 WebP 图片", true);
-      continue;
+async function addAttachments(files) {
+  if (readingAttachments) return showToast("附件读取中，请稍后再添加", true);
+  const draft = attachments;
+  readingAttachments = true;
+  attachButton.disabled = true;
+  attachButton.setAttribute("aria-busy", "true");
+  try {
+    for (const file of Array.from(files || [])) {
+      const image = IMAGE_MIMES.has(file.type);
+      const kind = image ? "image" : "file";
+      if (!file.size) {
+        showToast(`${file.name} 是空文件，请重新选择`, true);
+        continue;
+      }
+      if (file.size > (image ? MAX_IMAGE_BYTES : MAX_FILE_BYTES)) {
+        showToast(image ? "单张图片不能超过 5MB" : "单个附件不能超过 10MB", true);
+        continue;
+      }
+      if (draft.filter(item => item.kind === kind).length >= (image ? MAX_IMAGES : MAX_FILES)) {
+        showToast(image ? "一次最多 4 张图片" : "一次最多 8 个文件", true);
+        continue;
+      }
+      const encoded = draft.reduce((sum, item) => sum + item.data.length, 0);
+      if (encoded + 4 * Math.ceil(file.size / 3) >= MAX_REQUEST_BYTES) {
+        showToast(`${file.name} 加入后超过单次发送上限，请分开发送`, true);
+        continue;
+      }
+      try {
+        const url = await readFileData(file);
+        if (draft !== attachments) return;
+        draft.push({
+          kind,
+          data: url.slice(url.indexOf(",") + 1),
+          mime_type: file.type || "application/octet-stream",
+          name: file.name || (image ? "图片" : "附件"),
+        });
+        renderAttachments();
+      } catch {
+        showToast(`读取 ${file.name} 失败，请重新选择`, true);
+      }
     }
-    if (file.size > MAX_IMAGE_BYTES) {
-      showToast("单张图片不能超过 5MB", true);
-      continue;
-    }
-    if (attachments.length >= MAX_IMAGES) {
-      showToast("一次最多 4 张图片", true);
-      break;
-    }
-    let url = "";
-    try {
-      url = await readImageFile(file);
-    } catch {
-      showToast("读取图片失败", true);
-      continue;
-    }
-    const comma = url.indexOf(",");
-    if (comma < 0) {
-      showToast("读取图片失败", true);
-      continue;
-    }
-    attachments.push({
-      data: url.slice(comma + 1),
-      mime_type: file.type,
-      name: file.name || "图片",
-    });
+  } finally {
+    readingAttachments = false;
+    attachButton.disabled = false;
+    attachButton.removeAttribute("aria-busy");
   }
-  renderAttachments();
 }
 
 async function loadCommands() {
@@ -3253,12 +3300,25 @@ function applyEntry(entry) {
 
 async function sendCurrent() {
   if (agentView || modeSaving || briefSaving || approvalSaving) return;
+  if (readingAttachments) return showToast("附件读取中，请稍后发送", true);
   const text = inputEl.value.trim();
-  const images = attachments.map(({ data, mime_type }) => ({ data, mime_type }));
-  if (!text && images.length === 0) return;
+  const images = attachments
+    .filter((item) => item.kind !== "file")
+    .map(({ data, mime_type }) => ({ data, mime_type }));
+  const files = attachments
+    .filter((item) => item.kind === "file")
+    .map(({ data, mime_type, name }) => ({ data, mime_type, name }));
+  const attached = images.length + files.length;
+  if (!text && attached === 0) return;
+  if (attached && /^\/(?:help|commands|quit|settings|cmd|compact)(?:\s|$)/.test(text)) {
+    hideMenu();
+    showToast(`${text.split(/\s/, 1)[0]} 不接收附件，请移除附件或另发消息`, true);
+    inputEl.focus();
+    return;
+  }
   if (/^\/compact(?:\s|$)/.test(text)) {
     hideMenu();
-    if (busy || images.length || text !== "/compact") {
+    if (busy || text !== "/compact") {
       showToast("请在本轮结束后单独发送 /compact", true);
       return;
     }
@@ -3276,25 +3336,25 @@ async function sendCurrent() {
     }
     return;
   }
-  if (/^\/plan(?:\s|$)/.test(text) && (busy || images.length || text === "/plan")) {
-    showToast(busy ? "等本轮结束后再规划" : images.length ? "规划命令只支持文字" : "请在 /plan 后写下目标", true);
+  if (/^\/plan(?:\s|$)/.test(text) && (busy || (!attached && text === "/plan"))) {
+    showToast(busy ? "等本轮结束后再规划" : "请在 /plan 后写下目标或添加附件", true);
     inputEl.focus();
     return;
   }
   hideMenu();
-  if (images.length === 0 && (text === "/settings" || text.startsWith("/settings "))) {
+  if (text === "/settings" || text.startsWith("/settings ")) {
     inputEl.value = "";
     autoGrow();
     await openSettings();
     return;
   }
 
-  if (busy && images.length) return showToast("图片要等这一轮结束后再发", true);
+  if (busy && attached) return showToast("附件要等这一轮结束后再发", true);
   inputEl.value = "";
   autoGrow();
   clearAttachments();
   inputEl.focus();
-  await submitMessage(text, images);
+  await submitMessage(text, images, files);
 }
 
 const queueBox = byId("queue");
@@ -3351,21 +3411,22 @@ function delivery(box, state, text) {
   box.querySelector('[role="status"]').textContent = state === "sent" ? "" : text;
 }
 
-async function submitMessage(text, images = []) {
-  if (agentView || (!text && !images.length)) return false;
-  if (busy && (images.length || /^\/plan(?:\s|$)/.test(text))) {
-    showToast("图片和规划命令请等本轮结束后再发", true);
+async function submitMessage(text, images = [], files = []) {
+  if (agentView || (!text && !images.length && !files.length)) return false;
+  if (busy && (images.length || files.length || /^\/plan(?:\s|$)/.test(text))) {
+    showToast("图片、附件和规划命令请等本轮结束后再发", true);
     return false;
   }
   const seq = historySeq;
   const wasBusy = busy;
   const steer = wasBusy && !/^\/(?:cmd(?:\s|$)|(?:help|commands|quit)$)/.test(text);
-  const box = appendUser(text, images, chatEl, true);
+  const box = appendUser(text, images, chatEl, true, files);
   if (!wasBusy) setBusy(true);
   const version = queueVersion;
   try {
     const payload = steer ? { text } : { text, interactive: true };
     if (images.length) payload.images = images;
+    if (files.length) payload.files = files;
     const data = await postJson(steer ? "/api/steer" : "/api/chat", payload, AbortSignal.timeout(15000));
     if (data?.ok !== true) throw new Error("未收到发送确认");
     if (seq !== historySeq) return true;
@@ -5577,6 +5638,7 @@ function renderInteraction(item, sessionId, workspace) {
     } else {
       const answer = document.createElement("textarea");
       answer.name = "answer";
+      answer.spellcheck = false;
       answer.setAttribute("aria-labelledby", question.id);
       interactionFields.append(answer);
     }
@@ -5905,20 +5967,18 @@ slashButton.addEventListener("click", async () => {
   inputEl.focus();
 });
 attachButton.addEventListener("click", () => {
-  imageInput.click();
+  attachmentInput.click();
 });
-imageInput.addEventListener("change", () => {
-  addImages(imageInput.files);
-  imageInput.value = "";
+attachmentInput.addEventListener("change", () => {
+  addAttachments(attachmentInput.files);
+  attachmentInput.value = "";
 });
 inputEl.addEventListener("paste", (event) => {
   const data = event.clipboardData;
-  const files = Array.from((data && data.files) || []).filter(
-    (file) => file && file.type.startsWith("image/"),
-  );
+  const files = Array.from((data && data.files) || []);
   if (files.length === 0) return;
   event.preventDefault();
-  addImages(files);
+  addAttachments(files);
 });
 composerEl.addEventListener("dragover", (event) => {
   const types = event.dataTransfer && event.dataTransfer.types;
@@ -5935,7 +5995,7 @@ composerEl.addEventListener("drop", (event) => {
   const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
   if (files.length === 0) return;
   event.preventDefault();
-  addImages(files);
+  addAttachments(files);
 });
 sessionNew.addEventListener("click", createSession);
 byId("sessions-heading").addEventListener("click", () => selectSessionList(false));

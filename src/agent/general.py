@@ -343,22 +343,16 @@ class GeneralAgent(Runtime):
                 ),
                 False,
             )
+        # 未操作过的开关不入表, 区别于开启后关闭但保留提示的开关。
         self._quick_active: dict[str, bool] = {}
-        for action_id, action in registry.quick_actions().items() if registry is not None else ():
-            if action.kind != "switch":
-                continue
-            active = False
-            if session is not None:
-                active = next(
-                    (
-                        entry.data is True
-                        for entry in reversed(session.branch())
-                        if isinstance(entry, CustomEntry)
-                        and entry.custom_kind == _QUICK_PREFIX + action_id
-                    ),
-                    False,
-                )
-            self._quick_active[action_id] = active
+        if session is not None and registry is not None:
+            actions = registry.quick_actions()
+            for entry in session.branch():
+                if isinstance(entry, CustomEntry) and entry.custom_kind.startswith(_QUICK_PREFIX):
+                    action_id = entry.custom_kind.removeprefix(_QUICK_PREFIX)
+                    action = actions.get(action_id)
+                    if action and action.kind == "switch":
+                        self._quick_active[action_id] = entry.data is True
 
         if profile.subagents and session is not None:
             manager.restore_descriptors()
@@ -418,6 +412,8 @@ class GeneralAgent(Runtime):
         self._ensure_session_prompt()
         self._require_session().append_custom(_QUICK_PREFIX + action_id, enabled)
         self._quick_active[action_id] = enabled
+        if not enabled and action.clear_prompt_on_disable:
+            self.remove_prompt_text(action.prompt)
         self._mode_changed(_QUICK_PREFIX + action_id, f"快捷模式「{action.label}」", enabled)
 
     def _active_quick_prompts(self, *, at_loop_end: bool) -> list[str]:
@@ -426,7 +422,9 @@ class GeneralAgent(Runtime):
             actions.extend(
                 action
                 for action in self.extensions.quick_actions().values()
-                if action.kind == "switch" and self.quick_action_active(action.id)
+                if action.kind == "switch"
+                and action.id in self._quick_active
+                and (self._quick_active[action.id] or not action.clear_prompt_on_disable)
             )
         return [
             action.prompt
@@ -460,6 +458,8 @@ class GeneralAgent(Runtime):
             self._ensure_session_prompt()
             self._require_session().append_custom(_MANAGEMENT, enabled)
             self._management = enabled
+            if not enabled:
+                self.remove_prompt_text(_LEAD_PROMPT)
             self._mode_changed(_MANAGEMENT, "超管模式", enabled)
 
     def set_brief(self, enabled: bool) -> None:
@@ -467,6 +467,8 @@ class GeneralAgent(Runtime):
             self._ensure_session_prompt()
             self._require_session().append_custom(_BRIEF, enabled)
             self._brief = enabled
+            if not enabled and _BRIEF_ACTION.clear_prompt_on_disable:
+                self.remove_prompt_text(_BRIEF_ACTION.prompt)
             self._mode_changed(_BRIEF, "人话模式", enabled)
 
     def _mode_changed(self, key: str, name: str, enabled: bool) -> None:
@@ -646,12 +648,17 @@ class GeneralAgent(Runtime):
             if isinstance(user_text, UserMessage)
             else user_text
         )
-        planning = isinstance(prompt, str) and prompt.split(maxsplit=1)[:1] == ["/plan"]
+        text = (
+            prompt
+            if isinstance(prompt, str) or prompt is None
+            else "".join(block.text for block in prompt if isinstance(block, TextContent))
+        )
+        planning = isinstance(text, str) and text.split(maxsplit=1)[:1] == ["/plan"]
         if self._planning or (planning and self.is_streaming):
             raise RuntimeError("请等当前轮次结束再规划")
         self._planning = planning
         self._resuming = prompt is None or (
-            isinstance(prompt, str) and prompt.strip().rstrip("。! ") == "继续"
+            isinstance(text, str) and text.strip().rstrip("。! ") == "继续"
         )
         self._retries = (
             {t.id for t in self.team_board.list() if t.failure and t.failure.kind != "cancelled"}

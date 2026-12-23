@@ -404,19 +404,6 @@ def _history_messages(
     return rows
 
 
-def _turn_content(
-    text: str, images: Sequence[ImageContent]
-) -> str | list[TextContent | ImageContent]:
-    """一轮用户内容. 文本块在前, 图片块按用户选择的顺序在后."""
-    if not images:
-        return text
-    blocks: list[TextContent | ImageContent] = []
-    if text:
-        blocks.append(TextContent(text=text))
-    blocks.extend(images)
-    return blocks
-
-
 def _model_image_input(provider: str, model: str) -> bool | None:
     """供应商表里该模型的输入模态是否含图片. 未登记时返回 None (无法确认)."""
     try:
@@ -432,6 +419,23 @@ _SKILL_REFERENCE = re.compile(
     rf"(?:(?:^|(?<=[{_SKILL_BOUNDARY}\uff08]))/(?P<explicit>skill:)?|^(?P<legacy>skill:))"
     rf"(?P<name>[a-z0-9]+(?:-[a-z0-9]+)*)?(?=$|[{_SKILL_BOUNDARY}\uff09])"
 )
+
+
+@dataclass(frozen=True, slots=True)
+class FileUpload:
+    """已在 HTTP 边界解码并校验大小的非图片附件。"""
+
+    name: str
+    data: bytes
+
+    def __post_init__(self) -> None:
+        if self.name in ("", ".", "..") or re.search(r'[\x00-\x1f<>:"/\\|?*]', self.name):
+            raise WebRequestError(400, "附件文件名无效, 请重命名后重试")
+
+
+def attachments_dir() -> Path:
+    """附件落盘目录, 会话历史里的附件路径从这里可读."""
+    return Path.home() / ".tao" / "attachments"
 
 
 @dataclass(slots=True)
@@ -1515,47 +1519,41 @@ class WebApp:
         return "\n\n".join([*bodies.values(), text]) if bodies else None
 
     def chat(
-        self, text: str, images: Sequence[ImageContent] = (), *, interactive: bool = False
+        self,
+        text: str,
+        images: Sequence[ImageContent] = (),
+        *,
+        interactive: bool = False,
+        files: Sequence[FileUpload] = (),
     ) -> dict[str, JsonValue]:
-        return self._submit(self._chat(text, images, interactive))
+        return self._submit(self._chat(text, images, interactive, files))
 
     async def _chat(
-        self, text: str, images: Sequence[ImageContent], interactive: bool
+        self,
+        text: str,
+        images: Sequence[ImageContent],
+        interactive: bool,
+        files: Sequence[FileUpload] = (),
     ) -> dict[str, JsonValue]:
-        """处理一条输入: 内置命令, 扩展命令或技能展开后开一轮.
-
-        带图时只走普通一轮: 文本块在前, 图片块随后. 已登记为只收文本的模型直接
-        回 400, 不在适配器里静默换成一句占位文本.
-        """
+        """本地命令不提交模型。技能和规划与普通消息共用附件组装路径。"""
         message = text.strip()
-        if message.split(maxsplit=1)[:1] == ["/compact"]:
-            if images or message != "/compact":
-                raise WebRequestError(400, "用法: /compact, 不带参数或图片")
+        command = message.split(maxsplit=1)[0] if message else ""
+        attached = bool(images or files)
+        if attached and command in {"/help", "/commands", "/quit", "/settings", "/cmd", "/compact"}:
+            raise WebRequestError(400, f"{command} 不接收附件, 请移除附件或另发消息")
+        if command == "/compact":
+            if message != "/compact":
+                raise WebRequestError(400, "用法: /compact, 不带参数")
             if self._active.busy or self._switching:
                 raise WebRequestError(409, "请在本轮结束后压缩上下文")
             compressed = self.runtime.compact()
             return {"ok": True, "output": "已压缩历史上下文" if compressed else "暂无可压缩的历史"}
-        if message.split(maxsplit=1)[:1] == ["/plan"]:
-            if images or message == "/plan":
-                raise WebRequestError(400, "用法: /plan <目标或调整要求>, 不带图片")
+        if command == "/plan":
+            if message == "/plan" and not attached:
+                raise WebRequestError(400, "用法: /plan <目标或调整要求>")
             if not isinstance(self.runtime, GeneralAgent) or not self.runtime.can_plan:
                 raise WebRequestError(403, "当前会话未启用计划编辑")
-        if images:
-            if (
-                message in ("/help", "/commands", "/quit", "/settings", "/cmd")
-                or message.startswith(("/settings ", "/cmd ", "/skill:", "skill:"))
-                or self._expand_skill(message) is not None
-            ):
-                raise WebRequestError(400, "图片只能随普通消息发送, 斜杠命令不带图")
-            if _model_image_input(self.provider, self.model) is False:
-                raise WebRequestError(
-                    400,
-                    f"当前模型 {self.provider}/{self.model} 不支持图片输入; "
-                    "换一个支持图片输入的模型, 或去掉图片",
-                )
-            self._start_turn(_turn_content(message, images), interactive)
-            return {"ok": True}
-        if message.split(maxsplit=1)[:1] == ["/settings"]:
+        if command == "/settings":
             parts = message.split(maxsplit=2)
             if len(parts) > 1:
                 match parts:
@@ -1584,12 +1582,17 @@ class WebApp:
             return {"ok": True, "output": self._builtin_output(message)}
         if message == "/cmd" or message.startswith("/cmd "):
             return {"ok": True, "output": await self._run_command(message)}
-        if message.rstrip("。! ") == "继续":
+        if not attached and message.rstrip("。! ") == "继续":
             result = await self._resume_task()
             if result:
                 return {"ok": True, "output": result}
-        prompt = self._input_message(message)
-        self._start_turn(prompt if prompt.source_text else message, interactive)
+        if images and _model_image_input(self.provider, self.model) is False:
+            raise WebRequestError(
+                400,
+                f"当前模型 {self.provider}/{self.model} 不支持图片输入; "
+                "换一个支持图片输入的模型, 或去掉图片",
+            )
+        self._start_turn(message, interactive, images=images, files=files)
         return {"ok": True}
 
     async def _resume_task(self) -> str | None:
@@ -1647,9 +1650,12 @@ class WebApp:
 
     def _start_turn(
         self,
-        prompt: str | list[TextContent | ImageContent] | UserMessage | None,
+        text: str | None,
         interactive: bool,
         session: _Session | None = None,
+        *,
+        images: Sequence[ImageContent] = (),
+        files: Sequence[FileUpload] = (),
     ) -> None:
         if session is None and self._switching:
             raise WebRequestError(409, "会话正在切换")
@@ -1660,6 +1666,11 @@ class WebApp:
             raise WebRequestError(409, "审批模式切换中, 请等待后台任务结束")
         if session.pending_sandbox is not None:
             raise WebRequestError(409, "沙箱切换中, 请等待后台任务结束")
+        prompt: str | UserMessage | None = text
+        if text is not None:
+            item = self._input_message(text, images=images, files=files)
+            if images or files or item.source_text:
+                prompt = item
         session.interaction.enabled = interactive
         session.latest = _Run(session.events.latest_id)
         session.turn = asyncio.create_task(self._drive(session, prompt))
@@ -1732,16 +1743,51 @@ class WebApp:
         except ValueError as error:
             raise WebRequestError(400, str(error)) from error
 
-    def _input_message(self, text: str, queue_id: str | None = None) -> UserMessage:
+    def _input_message(
+        self,
+        text: str,
+        queue_id: str | None = None,
+        *,
+        images: Sequence[ImageContent] = (),
+        files: Sequence[FileUpload] = (),
+    ) -> UserMessage:
         if text.split(maxsplit=1)[:1] == ["/compact"]:
             raise WebRequestError(409, "请在本轮结束后压缩上下文")
         expanded = self._expand_skill(text)
+        stored = self._store_files(files)
+        body = "\n\n".join(filter(None, (expanded or text, stored)))
+        content: str | list[TextContent | ImageContent] = body
+        if images or files:
+            content = [TextContent(text=body)] if body else []
+            content.extend(images)
         return UserMessage(
-            content=expanded or text,
-            source_text=text if expanded else None,
+            content=content,
+            source_text="\n\n".join(filter(None, (text, stored))) if expanded else None,
             queue_id=queue_id,
             timestamp=time.time_ns() // 1_000_000,
         )
+
+    def _store_files(self, files: Sequence[FileUpload]) -> str:
+        """把非图片附件写到用户目录, 返回给模型看的路径清单."""
+        if not files:
+            return ""
+        root = attachments_dir()
+        created: list[Path] = []
+        lines: list[str] = []
+        try:
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            for upload in files:
+                path = root / f"{uuid4().hex}-{upload.name}"
+                with path.open("xb") as target:
+                    created.append(path)
+                    target.write(upload.data)
+                lines.append(f"- {upload.name}: {path}")
+        except (OSError, ValueError) as error:
+            for path in created:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            raise WebRequestError(400, f"保存附件失败: {error}") from error
+        return "<attachments>\n" + "\n".join(lines) + "\n</attachments>"
 
     def _queued_row(self, item: UserMessage, mode: str) -> dict[str, JsonValue] | None:
         if not item.queue_id or not isinstance(item.content, str):
@@ -1909,6 +1955,7 @@ class WebApp:
                     "icon": action.icon,
                     "kind": action.kind,
                     "at_loop_end": action.at_loop_end,
+                    "clear_prompt_on_disable": action.clear_prompt_on_disable,
                     "active": active,
                 }
             )
@@ -2257,6 +2304,7 @@ __all__ = (
     "HELP_TEXT",
     "HOST",
     "CommandEntry",
+    "FileUpload",
     "ServeOptions",
     "SessionBuilder",
     "SessionSwitch",
