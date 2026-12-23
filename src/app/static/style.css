@@ -49,8 +49,9 @@
   --menu-bg: #2a2925;
   --sheet-bg: #262624;
   --scrim: rgb(0 0 0 / 62%);
-  --scroll-thumb: rgb(245 244 239 / 16%);
-  --scroll-thumb-hover: rgb(245 244 239 / 28%);
+  --scrollbar-thumb: rgb(245 244 239 / 10%);
+  --scrollbar-thumb-hover: rgb(245 244 239 / 22%);
+  --scrollbar-track: transparent;
   --shadow-composer: 0 1px 2px rgb(0 0 0 / 30%), 0 6px 20px rgb(0 0 0 / 16%);
   --shadow-menu: 0 12px 32px rgb(0 0 0 / 45%);
   --shadow-sheet: 0 24px 64px rgb(0 0 0 / 55%);
@@ -124,8 +125,9 @@
   --menu-bg: #fffdf8;
   --sheet-bg: #fffdf8;
   --scrim: rgb(38 36 31 / 38%);
-  --scroll-thumb: rgb(38 36 31 / 18%);
-  --scroll-thumb-hover: rgb(38 36 31 / 30%);
+  --scrollbar-thumb: rgb(38 36 31 / 12%);
+  --scrollbar-thumb-hover: rgb(38 36 31 / 24%);
+  --scrollbar-track: transparent;
   --shadow-composer: 0 1px 2px rgb(27 26 22 / 8%), 0 8px 24px rgb(27 26 22 / 6%);
   --shadow-menu: 0 14px 36px rgb(27 26 22 / 16%);
   --shadow-sheet: 0 24px 64px rgb(27 26 22 / 22%);
@@ -235,24 +237,39 @@ svg {
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: var(--scroll-thumb) transparent;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
 }
 
-::-webkit-scrollbar-thumb {
-  border: 3px solid transparent;
-  border-radius: 8px;
-  background: var(--scroll-thumb);
+*::-webkit-scrollbar-track {
+  background: var(--scrollbar-track);
+}
+
+*::-webkit-scrollbar-thumb {
+  border: 1px solid transparent;
+  border-radius: var(--r-pill);
+  background: var(--scrollbar-thumb);
   background-clip: padding-box;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: var(--scroll-thumb-hover);
+*::-webkit-scrollbar-thumb:hover,
+*::-webkit-scrollbar-thumb:active {
+  background: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
+}
+
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
 }
 
 /* ---------- shell ---------- */

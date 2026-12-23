@@ -71,6 +71,10 @@
   mask-image: linear-gradient(transparent, #000 var(--fade-top), #000 calc(100% - var(--fade-bottom)), transparent);
 }
 
+.message-nav__list::-webkit-scrollbar {
+  display: none;
+}
+
 .message-nav__list.fade-top { --fade-top: 24px; }
 .message-nav__list.fade-bottom { --fade-bottom: 24px; }
 
@@ -186,7 +190,7 @@
   width: 2px;
   height: 44px;
   border-radius: 2px;
-  background: var(--scroll-thumb-hover);
+  background: var(--scrollbar-thumb-hover);
   transform: translate(-50%, -50%);
   pointer-events: none;
   content: "";
