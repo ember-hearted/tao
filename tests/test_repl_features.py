@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
+import os
 import textwrap
+import threading
 import unittest
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -26,13 +30,14 @@ from ai.message import (
 )
 from ai.providers.config import ProviderError
 from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamFn
+from ai.stream import StreamChunk, StreamFn, StreamRequest
 from app.main import main
 from app.repl import (
     ReplOptions,
     _InputEvent,
     _InputPump,
     _Line,
+    live_stream_factory,
     repl_prompt,
     run_repl,
 )
@@ -388,7 +393,7 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertNotIn("[confirm]", err)
         self.assertIn("[tool] write ok", err)
 
-    def test_read_only_hides_core_write_tools_and_denies_extension_writes(self) -> None:
+    def test_read_only_hides_core_and_extension_write_tools(self) -> None:
         target = self.root / "readonly.txt"
         write_call = ToolCall(
             id="c1", name="write", arguments={"path": str(target), "content": "内容"}
@@ -406,9 +411,8 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertNotIn("[confirm]", err)
         self.assertIn("[tool] write error", err)
         names = {declaration.name for declaration in stream.requests[0].tools}
-        self.assertFalse(names & {"write", "edit", "bash"})
+        self.assertFalse(names & {"write", "edit", "bash", "extwrite"})
         self.assertTrue({"read", "grep", "find", "ls"} <= names)
-        # 扩展注册的写工具仍在声明里, 由权限层拒绝.
         results = tool_results(stream.requests[1].messages)
         texts = [
             block.text
@@ -417,7 +421,7 @@ class ReplFeaturesTest(unittest.TestCase):
             if isinstance(block, TextContent)
         ]
         self.assertIn("没有名为 write 的工具", texts)
-        self.assertIn("权限不足: 写操作未被授权", texts)
+        self.assertIn("没有名为 extwrite 的工具", texts)
         # 第二轮读取在 EOF 处收尾, 所以 prompt 读到两次.
         self.assertEqual(prompts, [repl_prompt()] * 2)
 
@@ -684,6 +688,89 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertEqual([r.thinking_level for r in stream.requests], ["low", "high"])
         self.assertNotIn("运行中不能改设置", err)
 
+    def test_production_streams_switch_off_loop_during_turn(self) -> None:
+        call = ToolCall(id="c1", name="slow", arguments={})
+        first = FauxStream([FauxStep(text="开始", tool_calls=(call,), stop_reason="toolUse")])
+        second = FauxStream([FauxStep(text="完成")])
+        threads: list[int] = []
+
+        def source(stream: FauxStream) -> StreamFn:
+            def read(request: StreamRequest) -> Iterator[StreamChunk]:
+                threads.append(threading.get_ident())
+                yield from stream(request)
+
+            return read
+
+        def adapter(*, model: str, **kwargs: object) -> StreamFn:
+            return source(first if model == "faux-1" else second)
+
+        with mock.patch("app.repl.create_stream", side_effect=adapter):
+            code, out, err, _ = self.execute(
+                self.options(approval="allow", thinking="low"),
+                ["问", "/settings model faux/faux-2", "/settings thinking high"],
+                None,
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("完成", out)
+        self.assertEqual(first.requests[0].thinking_level, "low")
+        self.assertEqual(second.requests[0].thinking_level, "high")
+        self.assertIn("model: faux/faux-2", out)
+        self.assertNotIn(threading.get_ident(), threads)
+
+    def test_selected_stream_reads_model_changes_before_each_request(self) -> None:
+        from tests.test_provider import fake_server, sse
+
+        path = self.root / "models.json"
+        chunks = sse([{"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}])
+        with (
+            fake_server(chunks=chunks) as server,
+            mock.patch.dict(os.environ, {"TAO_MODELS_FILE": str(path)}),
+        ):
+
+            def configure(seed: int) -> None:
+                model = {"id": "qwen3", "extraBody": {"seed": seed}}
+                provider = {"baseUrl": server.base_url, "models": [model]}
+                path.write_text(json.dumps({"providers": {"ollama": provider}}), encoding="utf-8")
+
+            configure(1)
+            stream = live_stream_factory({}, 5, require_key=True)("ollama", "qwen3")
+            request = StreamRequest(messages=[UserMessage(content="问", timestamp=0)], tools=[])
+            list(stream(request))
+            configure(2)
+            list(stream(request))
+            self.assertEqual([body["seed"] for body in server.bodies], [1, 2])
+
+    def test_running_settings_report_active_and_pending_values(self) -> None:
+        call = ToolCall(id="c1", name="slow", arguments={})
+        stream = FauxStream(
+            [
+                FauxStep(text="开始", tool_calls=(call,), stop_reason="toolUse"),
+                FauxStep(text="完成"),
+            ]
+        )
+        with mock.patch("app.repl.save_defaults"):
+            code, out, err, _ = self.execute(
+                self.options(approval="allow"),
+                ["问", "/settings approval read-only", "/settings sandbox on", "/settings"],
+                stream,
+            )
+        self.assertEqual(code, 0, err)
+        self.assertIn("approval: allow (待生效: read-only)", out)
+        self.assertIn("sandbox: 关 (待生效: 开)", out)
+        self.assertIn("write", {tool.name for tool in stream.requests[1].tools})
+
+    def test_locked_approval_does_not_change_defaults(self) -> None:
+        with mock.patch("app.repl.save_defaults") as save:
+            code, out, err, _ = self.execute(
+                replace(self.options(approval="read-only"), approval_locked=True),
+                ["/settings approval full-access", "/settings", "/quit"],
+                FauxStream([]),
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("锁定", err)
+        self.assertIn("approval: read-only", out)
+        save.assert_not_called()
+
     def test_settings_restores_thinking_from_the_session(self) -> None:
         path = self.root / "settings.jsonl"
         first = self.execute(
@@ -731,6 +818,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(len(captured), 1)
         self.assertEqual(captured[0].approval, "allow")
+        self.assertTrue(captured[0].approval_locked)
 
     def test_run_asks_by_default(self) -> None:
         captured: list[ReplOptions] = []

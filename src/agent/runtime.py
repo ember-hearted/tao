@@ -395,6 +395,11 @@ class Runtime:
             _merge_tools(tools, self._extensions, self._skills), self._tool_order
         )
 
+        if self._permissions.mode == "read-only":
+            self._tools = {
+                name: tool for name, tool in self._tools.items() if tool.category == "read"
+            }
+
         history = _project_messages(session.events(), session.leaf) if session is not None else []
         # 上一条项目上下文提醒的指纹. 重开会话时直接沿用, 首个 run 只有变化才注入.
         self._project_context_hash = _last_project_context_hash(history)
@@ -785,6 +790,8 @@ class Runtime:
     def update_tools(self, tools: Mapping[str, Tool]) -> None:
         """替换工具集. 追加一条只带工具增删的 SystemMessage."""
         old_names = set(self._tools)
+        if self.approval_mode == "read-only":
+            tools = {name: tool for name, tool in tools.items() if tool.category == "read"}
         new_tools = _ordered_tools(dict(tools), self._tool_order)
         declarations = tool_declarations(new_tools)
         added = [
@@ -875,7 +882,10 @@ class Runtime:
         self._persist(UserMessage(content=content, timestamp=self._now_ms()))
 
     async def run(
-        self, user_text: str | list[TextContent | ImageContent] | UserMessage | None = None
+        self,
+        user_text: str | list[TextContent | ImageContent] | UserMessage | None = None,
+        *,
+        trusted_input: bool = True,
     ) -> AsyncIterator[AgentEvent]:
         """跑一次 run. 给了用户内容就先记一条用户消息, 有会话就同时落盘.
 
@@ -885,12 +895,26 @@ class Runtime:
         """
         self._ensure_session_prompt()
         self._refresh_project_context()
+        # 只在输入边界提取授权。项目提示、摘要、工具通知也可能是 user 角色。
+        review_input = "" if trusted_input else None
         if user_text is not None:
-            self._persist(
+            message = (
                 user_text
                 if isinstance(user_text, UserMessage)
                 else UserMessage(content=user_text, timestamp=self._now_ms())
             )
+            if (
+                trusted_input
+                and not message.settings_notice
+                and self.approval_mode == "auto-review"
+            ):
+                source = message.source_text if message.source_text is not None else message.content
+                review_input = (
+                    source
+                    if isinstance(source, str)
+                    else "\n".join(block.text for block in source if isinstance(block, TextContent))
+                )
+            self._persist(message)
         # 每轮先折叠一次窗外历史. 工具循环只需处理窗口内新增的插话.
         snapshot = self._request_context(self.messages)
         if self._auto_compact(snapshot):
@@ -901,7 +925,9 @@ class Runtime:
         # 传投影后的 list 快照: Agent 内部追加只改快照, 不改 Runtime 的权威状态.
         self._agent.messages = snapshot
         self._sync_session_id()
-        async for event in self._agent.run(None, thinking_level=self._thinking_level):
+        async for event in self._agent.run(
+            thinking_level=self._thinking_level, review_input=review_input
+        ):
             if isinstance(event, MessageEnd):
                 self._persist(event.message)
                 if self._session is not None and isinstance(event.message, AssistantMessage):

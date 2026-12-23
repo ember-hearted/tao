@@ -126,6 +126,22 @@ class PrintModeTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("[tool] read error\n", err)
 
+    def test_review_denial_is_visible_without_confirmation_channel(self) -> None:
+        target = self.root / "blocked.txt"
+        call = ToolCall(id="w", name="write", arguments={"path": str(target), "content": "no"})
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=(call,), stop_reason="toolUse"),
+                FauxStep(text="DENY"),
+                FauxStep(text="未写入"),
+            ]
+        )
+        code, out, err = self.run_print(self.options(approval="auto-review"), stream)
+        self.assertEqual(code, 0)
+        self.assertIn("AUTO_REVIEW_DENIED", err)
+        self.assertNotIn("DENY", out)
+        self.assertFalse(target.exists())
+
     def test_read_only_hides_write_and_exec_tools(self) -> None:
         target = self.root / "created.txt"
         call = ToolCall(

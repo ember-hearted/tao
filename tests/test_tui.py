@@ -281,7 +281,7 @@ def test_completions_quick_action_and_multiline_submission() -> None:
 
 
 def test_selectors_filter_keep_draft_and_submit_only_on_enter() -> None:
-    service = Interactive(replace(IDLE, thinking="medium"))
+    service = Interactive(replace(IDLE, thinking="medium", running=True, can_steer=True))
     screen = _Screen(service.current)
     for key in ("paste:草稿", "\x0c", "b", "\r", "backtab", "\x0c", "z", "\r"):
         screen.key(service, key, 8)
@@ -296,6 +296,20 @@ def test_selectors_filter_keep_draft_and_submit_only_on_enter() -> None:
     for key in ("\r", "up", "\r"):
         screen.key(service, key, 8)
     assert service.requests[-1] == ("existing", "/settings thinking low")
+
+
+def test_approval_picker_keeps_current_legacy_value_and_submits_standard_mode() -> None:
+    service = Interactive(replace(IDLE, approval="ask", running=True, can_steer=True))
+    screen = _Screen(service.current)
+    screen._submit(service, "/approval")
+    frame = screen.frame(90, 12)
+    for mode in ("read-only", "workspace-write", "full-access", "auto-review", "> ask"):
+        assert mode in frame
+    assert "实验" in frame and "误放行" in frame
+    assert "bypass" not in frame
+    for key in ("up", "\r"):
+        screen.key(service, key, 12)
+    assert service.requests == [("existing", "/settings approval auto-review")]
 
 
 def test_resume_fork_and_invalidation_on_external_session_switch() -> None:

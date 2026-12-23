@@ -1453,12 +1453,14 @@ class WebApp:
         level = self.runtime.thinking_level
         thinking = level if level is not None else "未指定"
         sandbox = "开" if self._sandbox else "关"
-        pending = ""
+        approval = str(self.runtime.approval_mode)
+        if self._active.pending_approval is not None:
+            approval += f" (待生效: {self._active.pending_approval})"
         if self._active.pending_sandbox is not None:
-            pending = " (待生效)"
+            sandbox += f" (待生效: {'开' if self._active.pending_sandbox else '关'})"
         return (
             f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}\n"
-            f"approval: {self.runtime.approval_mode}\nsandbox: {sandbox}{pending}"
+            f"approval: {approval}\nsandbox: {sandbox}"
         )
 
     def _builtin_output(self, text: str) -> str:
@@ -1576,7 +1578,6 @@ class WebApp:
                             "用法: /settings thinking <档位>、/settings model <供应商>/<模型>、"
                             "/settings approval <模式> 或 /settings sandbox <on|off>",
                         )
-                self._publish(WireEvent(type="settings_changed", data={}))
             return {"ok": True, "output": self._settings_output()}
         if message in ("/help", "/commands", "/quit"):
             return {"ok": True, "output": self._builtin_output(message)}
@@ -1762,7 +1763,7 @@ class WebApp:
             content.extend(images)
         return UserMessage(
             content=content,
-            source_text="\n\n".join(filter(None, (text, stored))) if expanded else None,
+            source_text=text if expanded or stored else None,
             queue_id=queue_id,
             timestamp=time.time_ns() // 1_000_000,
         )
@@ -1910,7 +1911,9 @@ class WebApp:
             stream = factory(self.provider, self.model)
         except Exception:  # 工厂是外部实现; 配置已存盘, 这里不把保存变成失败
             return
+        self.runtime.set_model(self.provider, self.model)
         self.runtime.set_stream(stream)
+        self._publish(WireEvent(type="settings_changed", data={}))
 
     def settings(self) -> dict[str, JsonValue]:
         return {
@@ -1974,6 +1977,8 @@ class WebApp:
         try:
             await self._apply_approval(session, session.pending_approval)
         except WebRequestError as error:
+            session.pending_approval = None
+            session.events.publish(WireEvent(type="settings_changed", data={}))
             session.events.publish(WireEvent(type="run_error", data={"message": str(error)}))
 
     async def _wait_for_idle(self, session: _Session) -> None:
@@ -2011,6 +2016,8 @@ class WebApp:
         try:
             await self._apply_sandbox(session, session.pending_sandbox)
         except WebRequestError as error:
+            session.pending_sandbox = None
+            session.events.publish(WireEvent(type="settings_changed", data={}))
             session.events.publish(WireEvent(type="run_error", data={"message": str(error)}))
 
     async def _wait_for_sandbox_idle(self, session: _Session) -> None:
@@ -2069,9 +2076,11 @@ class WebApp:
             return
         if enabled == self._sandbox:
             self._active.pending_sandbox = None
+            self._publish(WireEvent(type="settings_changed", data={}))
             return
         if self._active.executing:
             self._active.pending_sandbox = enabled
+            self._publish(WireEvent(type="settings_changed", data={}))
             if not self.running:
                 await self._finish_sandbox(self._active)
             return
@@ -2101,9 +2110,11 @@ class WebApp:
                     raise WebRequestError(400, "当前会话审批模式需要单独提交")
                 if mode == self.runtime.approval_mode:
                     self._active.pending_approval = None
+                    self._publish(WireEvent(type="settings_changed", data={}))
                     return self.settings()
                 if self._active.executing:
                     self._active.pending_approval = mode
+                    self._publish(WireEvent(type="settings_changed", data={}))
                     if not self.running:
                         await self._finish_approval(self._active)
                 else:
@@ -2177,6 +2188,8 @@ class WebApp:
             self._active.provider, self._active.model = target
         if level is not None:
             self.runtime.set_thinking_level(level)
+        if stream is not None or level is not None:
+            self._publish(WireEvent(type="settings_changed", data={}))
         return self.settings()
 
     def run_quick_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
@@ -2239,6 +2252,7 @@ class WebApp:
                 runtime.set_model(target_provider, target_model)
                 runtime.set_stream(stream)
                 session.provider, session.model = target_provider, target_model
+                session.events.publish(WireEvent(type="settings_changed", data={}))
                 if ctx is not None:
                     ctx.provider, ctx.model = target_provider, target_model
 

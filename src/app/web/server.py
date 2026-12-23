@@ -15,7 +15,7 @@ import contextlib
 import json
 import os
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from copy import copy
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,15 +26,13 @@ from urllib.parse import parse_qs, urlsplit
 from agent.loop import ThreadedStream
 from agent.runtime import Runtime
 from ai.message import ImageContent, JsonValue
-from ai.providers.config import ProviderError, find_model, find_provider
-from ai.providers.registry import create_stream
-from ai.stream import StreamChunk, StreamFn, StreamRequest
+from ai.providers.config import ProviderError
+from ai.stream import StreamFn
 from workspace.tools.read import MAX_IMAGE_BYTES
 
 from ..agents import resolve_agent_skills, resolve_profile, write_extension_errors
-from ..credentials import credentials_env
 from ..host import AgentHost
-from ..repl import StreamFactory, _build_runtime, _session_path
+from ..repl import StreamFactory, _build_runtime, _session_path, live_stream_factory
 from .handlers import HOST, FileUpload, ServeOptions, SessionSwitch, WebApp, WebRequestError
 from .interactions import WebInteraction
 from .sse import dispatch
@@ -418,22 +416,6 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def _web_stream_factory(env: Mapping[str, str] | None, timeout: float) -> StreamFactory:
-    """先校验模型名, 每次实际请求再读取最新配置和密钥."""
-
-    def factory(provider: str, model: str) -> StreamFn:
-        find_model(find_provider(provider), model)
-
-        def stream(request: StreamRequest) -> Iterator[StreamChunk]:
-            source = env if env is not None else credentials_env(required=False)
-            adapter = create_stream(provider=provider, model=model, env=source, timeout=timeout)
-            return adapter(request)
-
-        return ThreadedStream(stream)
-
-    return factory
-
-
 def run_web(
     options: ServeOptions,
     *,
@@ -492,7 +474,7 @@ def build_app(
 ) -> WebApp:
     factory: StreamFactory | None = None
     if stream is None:
-        factory = _web_stream_factory(env, options.timeout)
+        factory = live_stream_factory(env, options.timeout)
         stream = factory(options.provider, options.model)
     else:
         stream = ThreadedStream(stream)

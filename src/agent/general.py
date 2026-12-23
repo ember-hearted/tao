@@ -641,7 +641,10 @@ class GeneralAgent(Runtime):
         )
 
     async def run(
-        self, user_text: str | list[TextContent | ImageContent] | UserMessage | None = None
+        self,
+        user_text: str | list[TextContent | ImageContent] | UserMessage | None = None,
+        *,
+        trusted_input: bool = True,
     ) -> AsyncIterator[AgentEvent]:
         prompt = (
             user_text.source_text or user_text.content
@@ -668,7 +671,7 @@ class GeneralAgent(Runtime):
         try:
             if self._planning and not self.can_plan:
                 raise ValueError("当前会话未启用计划编辑")
-            async for event in super().run(user_text):
+            async for event in super().run(user_text, trusted_input=trusted_input):
                 self.relay.publish(self._encoder.encode(event, self.session_id))
                 yield event
         finally:

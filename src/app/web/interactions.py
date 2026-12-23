@@ -7,6 +7,7 @@ import secrets
 from dataclasses import dataclass
 
 from agent.ask_user import Question
+from agent.permissions import ConfirmationUnavailable
 from ai.message import JsonValue
 
 
@@ -68,7 +69,7 @@ class WebInteraction:
 
     async def _wait(self, request: Question | Approval) -> str | None:
         if not self.enabled:
-            raise RuntimeError("当前外壳没有确认通道")
+            raise ConfirmationUnavailable("当前外壳没有确认通道")
         if self.pending is not None:
             raise RuntimeError("已有等待回答的请求")
         pending = Pending(

@@ -20,6 +20,7 @@ from .client import Client, ClientError
 from .print_mode import PrintOptions, run_print
 from .repl import THINKING_LEVELS, ReplOptions, run_repl
 from .settings import (
+    APPROVAL_WARNING,
     approval_mode,
     configure_tools,
     event_relay,
@@ -104,9 +105,9 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         choices=APPROVAL_MODES,
         default=None,
         help=(
-            "写与执行的审批方式: ask 询问后执行, allow 直接执行, "
-            "bypass 完全放开, read-only 只给只读工具. "
-            "没有交互式确认通道时, ask 会拒绝调用"
+            "read-only 只读, workspace-write 允许工作区写入, "
+            f"{APPROVAL_WARNING} 显式指定将锁定审批模式。"
+            "兼容 ask (默认)、allow、bypass 和 danger-full-access。"
         ),
     )
     parser.add_argument(
@@ -230,6 +231,7 @@ def _repl_options(args: _ShellArgs) -> ReplOptions:
     """run 子命令的参数转成一次 REPL 输入."""
     return ReplOptions(
         agent=args.agent,
+        approval_locked=args.approval_locked,
         provider=args.provider,
         model=args.model,
         session_path=args.session,

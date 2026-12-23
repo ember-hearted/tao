@@ -2119,6 +2119,27 @@ class SettingsTest(ServerTest):
         self.assertEqual(payload["thinking"], "high")
         self.post_json(server, "/api/abort")
 
+    def test_switch_during_tool_routes_next_request(self) -> None:
+        runtime, old = self.slow_runtime(delay=0.5)
+        new = FauxStream([FauxStep(text="来自新流")])
+        server = self.start(runtime, stream_factory=lambda p, m: new)
+        events = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(events.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "问"})[0], 200)
+        events.wait("tool_start")
+        target = {"provider": "other", "model": "next", "thinking": "high"}
+        self.assertEqual(self.post_json(server, "/api/settings", target)[0], 200)
+        events.wait("settings_changed")
+        events.wait("agent_end")
+        self.assertEqual(len(old.requests), 1)
+        self.assertEqual(len(new.requests), 1)
+        self.assertEqual(new.requests[0].thinking_level, "high")
+        self.assertTrue(any(isinstance(m, ToolResultMessage) for m in new.requests[0].messages))
+        routes = [
+            (m.provider, m.model) for m in runtime.messages if isinstance(m, AssistantMessage)
+        ]
+        self.assertEqual(routes, [("faux", "faux-1"), ("other", "next")])
+
     def test_brief_requires_general_agent(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
         payload = self.post_json(server, "/api/settings", {})[1]
@@ -2908,7 +2929,8 @@ class ModelsConfigTest(ServerTest):
             calls.append((provider, model))
             return FauxStream([])
 
-        runtime = Runtime(
+        runtime = GeneralAgent(
+            profile=build_profile(),
             stream=FauxStream([]),
             provider="tai-test",
             model="deepseek-v4.1-flash-1017",
@@ -2938,6 +2960,7 @@ class ModelsConfigTest(ServerTest):
 
         self.assertEqual(status, 200)
         self.assertEqual(calls, [("tai-test", "deepseek-v4.1-flash-1017")])
+        self.assertEqual(runtime.context_window, 500_000)
 
     def test_validate_models_while_running(self) -> None:
         runtime, _ = self.slow_runtime(delay=0.2, answer="不该出现")
@@ -4720,18 +4743,28 @@ class RunWebTest(ServerTest):
     def test_approval_switch_controls_real_write_calls(self) -> None:
         target = self.root / "approved.txt"
         steps: list[FauxStep] = []
-        for mode in ("ask", "allow", "bypass", "read-only"):
+        modes = (
+            "ask",
+            "allow",
+            "bypass",
+            "workspace-write",
+            "full-access",
+            "auto-review",
+            "read-only",
+        )
+        for mode in modes:
             call = ToolCall(id=mode, name="write", arguments={"path": str(target), "content": mode})
-            steps.extend(
-                [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")]
-            )
+            steps.append(FauxStep(tool_calls=(call,), stop_reason="toolUse"))
+            if mode == "auto-review":
+                steps.append(FauxStep(text="APPROVE"))
+            steps.append(FauxStep(text="done"))
         stream = FauxStream(steps)
         options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
         with mock.patch("app.web.server.WebServer", KeepOpenServer):
             self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
         server = self.start_app(KeepOpenServer.instances[-1].app)
         cursor = "0"
-        for mode in ("ask", "allow", "bypass", "read-only"):
+        for mode in modes:
             self.assertEqual(self.post_json(server, "/api/settings", {"approval": mode})[0], 200)
             events = EventStream(server, f"/api/events?format=tao/v1&since={cursor}")
             self.addCleanup(events.close)
@@ -4739,7 +4772,9 @@ class RunWebTest(ServerTest):
             cursor = str(events.wait("agent_end")["id"])
             if mode == "ask":
                 self.assertFalse(target.exists())
-            elif mode != "read-only":
+            elif mode == "read-only":
+                self.assertEqual(target.read_text(encoding="utf-8"), "auto-review")
+            else:
                 self.assertEqual(target.read_text(encoding="utf-8"), mode)
 
     def test_explicit_approval_locks_web_and_config_supplies_default(self) -> None:
