@@ -6485,7 +6485,7 @@ async function start() {
 }
 
 const reviews = createReviewBoard({
-  getJson, isAgentNotice,
+  getJson,
   session: () => ({ path: viewPath, seq: historySeq, busy }),
   prepare() {
     if (pendingInteraction) {
@@ -6503,6 +6503,9 @@ const reviews = createReviewBoard({
     inputEl.dispatchEvent(new Event("input", { bubbles: true }));
     inputEl.focus();
     showToast("已加入会话草稿，请核对后发送");
+  },
+  generate() {
+    runQuickAction("changeset-generate");
   },
 });
 

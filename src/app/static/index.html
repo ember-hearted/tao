@@ -404,12 +404,9 @@
                 <button type="button" value="worktree" aria-pressed="true">工作区变更</button>
                 <button type="button" value="branch" aria-pressed="false">分支提交</button>
                 <button type="button" value="pr" aria-pressed="false">PR</button>
-                <button type="button" value="report" aria-pressed="false" hidden>评审报告</button>
               </div>
               <button id="review-refresh" type="button">刷新</button>
-              <button id="review-generate" type="button">让 Agent 生成报告</button>
-              <button id="review-import" type="button">导入 PR / MR 报告</button>
-              <input id="review-file" type="file" accept=".json,application/json" hidden />
+              <button id="review-generate" type="button">生成变更说明</button>
             </div>
             <div id="review-status" role="status"></div>
             <div id="review-content"></div>
