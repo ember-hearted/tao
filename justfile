@@ -110,6 +110,19 @@ serve:
 serve-continue:
     uv run python -m app.main serve --port 8000 --continue
 
+# ---- 开发流: 推送 ----
+# git push 在 pre-push 前已连上远端, 全量检查约 3 分钟, 用 SSH 保活避免空闲断线.
+# 钩子按公共 git 目录检测, linked worktree 中 .git 是文件, 不能直接看 .git/hooks.
+push *args:
+    #!/usr/bin/env sh
+    set -eu
+    hooks="$(git rev-parse --git-path hooks)"
+    if [ ! -x "$hooks/pre-push" ]; then
+        just check
+    fi
+    export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o ServerAliveInterval=30 -o ServerAliveCountMax=20"
+    git push {{args}}
+
 # ---- 开发流: 分支模式 (不用 worktree) ----
 # 在主工作区开分支 -> 开发 -> 提 PR; 偏好正本见 PERSONAL.md
 branch name:
