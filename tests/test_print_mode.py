@@ -190,7 +190,7 @@ class PrintModeTest(unittest.TestCase):
         self.assertTrue({"read", "bash", "edit", "write", "grep", "find", "ls"} <= names)
 
     def test_allow_runs_bash_without_asking(self) -> None:
-        call = ToolCall(id="call-bash", name="bash", arguments={"command": "echo ok"})
+        call = ToolCall(id="call-bash", name="bash", arguments={"command": "ls"})
         stream = FauxStream(
             [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="跑完了")]
         )

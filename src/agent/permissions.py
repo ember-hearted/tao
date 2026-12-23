@@ -19,8 +19,7 @@ type ConfirmTool = Callable[[str, dict[str, JsonValue]], bool | Awaitable[bool]]
 
 
 _LOG = logging.getLogger("tao.security")
-# 脚本、展开、重定向均可绕过文件工具。只有不读取文件的字面命令可无人审批。
-_LITERAL = re.compile(r"(?:true|false|pwd|echo(?: [\w .-]*)?|sleep [0-9]+(?:\.[0-9]+)?)")
+# 命令文本直接点名受保护配置、进程环境或内部源码时拒绝, 其余跟随当前审批策略.
 _INTERNAL = re.compile(
     r"(?:\.tao(?:[/\\]|$)|models\.json|TAO_MODELS_FILE|/proc/|DSH_CREDENTIALS|\.credentials\.yaml|"
     r"src[/\\](?:agent|ai|app|workspace)[/\\]|(?:API[_-]?KEY|ACCESS_TOKEN))",
@@ -31,9 +30,7 @@ _INTERNAL = re.compile(
 def _command_policy(command: JsonValue, policy: ToolApproval) -> ToolApproval:
     if not isinstance(command, str) or _INTERNAL.search(command):
         return "deny"
-    if all(_LITERAL.fullmatch(part.strip(" ")) for part in command.split(";")):
-        return policy
-    return "ask"
+    return policy
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
