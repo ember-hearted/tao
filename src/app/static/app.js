@@ -359,6 +359,38 @@ const modeMore = byId("mode-more");
 const modeMoreMenu = byId("mode-more-menu");
 const mobileRailQuery = window.matchMedia("(max-width: 640px)");
 let modeMoreOpen = false;
+const branchLabel = byId("git-branch");
+const worktreeSwitch = byId("worktree-mode");
+const worktreeNote = byId("worktree-note");
+let worktreeSession = null;
+let creatingWorktree = false;
+let gitVersion = 0;
+
+function selectWorktree(enabled) {
+  worktreeSwitch.setAttribute("aria-checked", String(enabled));
+  worktreeNote.hidden = !enabled;
+}
+
+bindSwitchGesture(worktreeSwitch, selectWorktree);
+
+function renderGit(git) {
+  const branch = git?.branch || "";
+  branchLabel.hidden = !branch;
+  branchLabel.querySelector("bdi").textContent = branch;
+  branchLabel.dataset.tip = `${git?.worktree ? "Worktree" : "Git"} · ${branch} · ${git?.cwd || ""}`;
+  const session = branch && git.can_create ? git.session : null;
+  if (session === worktreeSession) return;
+  worktreeSession = session;
+  selectWorktree(false);
+  worktreeSwitch.hidden = !session;
+  layoutModeRail();
+}
+
+function setCreatingWorktree(pending) {
+  creatingWorktree = pending;
+  worktreeSwitch.disabled = sendEl.disabled = pending;
+  worktreeNote.textContent = pending ? "正在创建 Worktree…" : worktreeSwitch.dataset.tip;
+}
 
 function setModeMoreOpen(open) {
   modeMoreOpen = open;
@@ -372,7 +404,8 @@ function railItems() {
 }
 
 function layoutModeRail() {
-  const limit = mobileRailQuery.matches ? 3 : 5;
+  const mobile = mobileRailQuery.matches;
+  const limit = worktreeSwitch.hidden ? (mobile ? 3 : 5) : (mobile ? 1 : 4);
   const items = railItems();
   for (const [index, item] of items.entries()) {
     if (index < limit) modeRail.insertBefore(item, modeMoreWrap);
@@ -1341,6 +1374,8 @@ function showSession(path, { reloadCurrent = false } = {}) {
   viewPath = next;
   currentPath = next;
   historySeq += 1;
+  setCreatingWorktree(false);
+  renderGit(null);
   childDialog.close();
   approvalLocked = true;
   approvalPicker.disabled = true;
@@ -1396,6 +1431,7 @@ async function switchSession(path) {
 async function createSession() {
   try {
     const data = await postJson("/api/sessions/new", {});
+    selectWorktree(false);
     afterSwitch(data);
     inputEl.focus();
   } catch (error) {
@@ -3378,7 +3414,7 @@ function applyEntry(entry) {
 }
 
 async function sendCurrent() {
-  if (agentView || modeSaving || briefSaving || approvalSaving) return;
+  if (creatingWorktree || agentView || modeSaving || briefSaving || approvalSaving) return;
   if (readingAttachments) return showToast("附件读取中，请稍后发送", true);
   const text = inputEl.value.trim();
   const images = attachments
@@ -3429,11 +3465,19 @@ async function sendCurrent() {
   }
 
   if (busy && attached) return showToast("附件要等这一轮结束后再发", true);
+  const draft = worktreeSwitch.ariaChecked === "true" && !busy
+    ? { text: inputEl.value, attachments, seq: historySeq } : null;
   inputEl.value = "";
   autoGrow();
   clearAttachments();
   inputEl.focus();
-  await submitMessage(text, images, files);
+  const sent = await submitMessage(text, images, files);
+  if (!sent && draft && draft.seq === historySeq && !inputEl.value && !attachments.length && !readingAttachments) {
+    inputEl.value = draft.text;
+    attachments = draft.attachments;
+    renderAttachments();
+    autoGrow();
+  }
 }
 
 const queueBox = byId("queue");
@@ -3491,7 +3535,7 @@ function delivery(box, state, text) {
 }
 
 async function submitMessage(text, images = [], files = []) {
-  if (agentView || (!text && !images.length && !files.length)) return false;
+  if (creatingWorktree || agentView || (!text && !images.length && !files.length)) return false;
   if (busy && (images.length || files.length || /^\/plan(?:\s|$)/.test(text))) {
     showToast("图片、附件和规划命令请等本轮结束后再发", true);
     return false;
@@ -3499,6 +3543,7 @@ async function submitMessage(text, images = [], files = []) {
   const seq = historySeq;
   const wasBusy = busy;
   const steer = wasBusy && !/^\/(?:cmd(?:\s|$)|(?:help|commands|quit)$)/.test(text);
+  const session = !wasBusy && worktreeSwitch.ariaChecked === "true" ? worktreeSession : null;
   const box = appendUser(text, images, chatEl, true, files);
   if (!wasBusy) setBusy(true);
   const version = queueVersion;
@@ -3506,7 +3551,14 @@ async function submitMessage(text, images = [], files = []) {
     const payload = steer ? { text } : { text, interactive: true };
     if (images.length) payload.images = images;
     if (files.length) payload.files = files;
-    const data = await postJson(steer ? "/api/steer" : "/api/chat", payload, AbortSignal.timeout(15000));
+    if (session) {
+      payload.worktree = true;
+      payload.worktree_session = session;
+      setCreatingWorktree(true);
+      delivery(box, "sending", "正在创建 Worktree…");
+    }
+    const timeout = AbortSignal.timeout(session ? 90000 : 15000);
+    const data = await postJson(steer ? "/api/steer" : "/api/chat", payload, timeout);
     if (data?.ok !== true) throw new Error("未收到发送确认");
     if (seq !== historySeq) return true;
     if (steer) {
@@ -3518,6 +3570,10 @@ async function submitMessage(text, images = [], files = []) {
       if (data.output !== undefined) {
         if (data.output) appendCommandOutput(data.output);
         if (!wasBusy) setBusy(false);
+      } else if (!wasBusy) {
+        gitVersion++;
+        if (worktreeSession) renderGit(null);
+        scheduleActivityRefresh(0);
       }
     }
     return true;
@@ -3530,6 +3586,8 @@ async function submitMessage(text, images = [], files = []) {
     showToast(message, true);
     if (!wasBusy && !current) setBusy(false);
     return false;
+  } finally {
+    if (session && seq === historySeq) setCreatingWorktree(false);
   }
 }
 
@@ -5756,8 +5814,10 @@ async function refreshActivity() {
   try {
     const seq = historySeq;
     const version = queueVersion;
+    const gitRequest = gitVersion;
     const raw = await getJson("/api/overview");
-    if (seq !== historySeq) return scheduleActivityRefresh(0);
+    if (seq !== historySeq || gitRequest !== gitVersion) return scheduleActivityRefresh(0);
+    renderGit(raw.git);
     renderStats(raw.stats);
     if (version === queueVersion) renderQueue(raw.queued_messages || []);
     const workspaceName = raw.workspace?.name || "工作区";
@@ -5765,7 +5825,7 @@ async function refreshActivity() {
     byId("workspace-switch").setAttribute("aria-label", "切换或添加工作区，当前 " + workspaceName);
     document.head.querySelector("title").textContent = workspaceName + " · tao";
     byId("workspace-switch").dataset.tip = "切换或添加工作区 · " + (raw.workspace?.path || "");
-    renderInteraction(raw.pending_interaction, raw.session_id, raw.workspace?.path);
+    renderInteraction(raw.pending_interaction, raw.session_id, raw.git?.cwd || raw.workspace?.path);
     activityData = normalizeActivity(raw);
     renderPlanDock(activityData.plan);
     if (agentView && !agentView.timer) {
@@ -5991,6 +6051,8 @@ function bindEvents() {
     if (next && next !== viewPath) {
       showSession(next);
     } else {
+      gitVersion++;
+      renderGit(null);
       currentPath = next || currentPath;
       updateHeader(currentPath);
     }

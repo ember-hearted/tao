@@ -341,6 +341,10 @@
             <button type="button" id="back-to-lead" hidden aria-label="返回主会话" data-tip="返回主会话 (Esc)">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>主会话
             </button>
+            <span id="git-branch" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-fork" /></svg>
+              <bdi></bdi>
+            </span>
           </div>
           <div class="stage__head-right">
             <button
@@ -427,7 +431,12 @@
                 <button class="mode-more" id="mode-more" type="button" aria-expanded="false" aria-controls="mode-more-menu" data-tip="更多快捷模式">…</button>
                 <div class="mode-more__menu" id="mode-more-menu" hidden></div>
               </div>
+              <button class="mode-switch" id="worktree-mode" type="button" role="switch" aria-checked="false" hidden
+                data-tip="首次发送时基于 HEAD 创建独立新分支，不带未提交的修改" aria-describedby="worktree-note">
+                <span class="mode-switch__track" aria-hidden="true"></span>Worktree
+              </button>
             </div>
+            <div id="worktree-note" role="status" hidden>首次发送时基于 HEAD 创建独立新分支，不带未提交的修改</div>
             <div class="composer__box">
               <label class="visually-hidden" for="input">消息</label>
               <div id="skill-mirror" aria-hidden="true"></div>
