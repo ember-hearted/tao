@@ -534,6 +534,14 @@ class Runtime:
         return {name: tool.label for name, tool in self._tools.items() if tool.label != name}
 
     @property
+    def cwd(self) -> str:
+        return self._cwd
+
+    @property
+    def session_empty(self) -> bool:
+        return self._session is not None and self._session.is_empty()
+
+    @property
     def approval_mode(self) -> ApprovalMode:
         return self._permissions.mode
 
