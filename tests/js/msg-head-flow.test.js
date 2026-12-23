@@ -97,6 +97,7 @@ test("thinking head sits in the message head and shimmers only while running", {
       const after = getComputedStyle(head, "::after");
       const rail = getComputedStyle(head, "::before");
       const preview = turn.querySelector(".turn__body > .thinking__reasoning, .turn__body > .tool");
+      const liveSlot = head.querySelector(".msg__live");
       const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
       return {
         streaming: turn.dataset.streaming,
@@ -109,9 +110,13 @@ test("thinking head sits in the message head and shimmers only while running", {
         hairline: rail.height,
         border: getComputedStyle(head).borderTopWidth,
         radius: getComputedStyle(head).borderRadius,
-        guide: preview ? getComputedStyle(preview).borderLeftWidth : "0px",
-        previewLeft: preview ? preview.getBoundingClientRect().left : 0,
-        brandLeft: head.querySelector(".msg__avatar").getBoundingClientRect().left,
+        previewHidden: preview ? !preview.checkVisibility() : true,
+        liveActive: liveSlot?.dataset.active,
+        liveText: liveSlot?.textContent.trim() || "",
+        liveBetween: liveSlot
+          ? liveSlot.getBoundingClientRect().left >= head.querySelector(".msg__brand").getBoundingClientRect().right - 1
+            && liveSlot.getBoundingClientRect().right <= toggle.getBoundingClientRect().left + 1
+          : false,
         reduced,
         thinkingHidden: turn.querySelector(".thinking").hidden,
       };
@@ -125,8 +130,10 @@ test("thinking head sits in the message head and shimmers only while running", {
     assert.equal(live.border, "0px");
     assert.equal(live.radius, "0px");
     assert.equal(live.hairline, "1px");
-    assert.equal(live.guide, "0px");
-    assert.equal(Math.abs(live.previewLeft - live.brandLeft) < 2, true);
+    assert.equal(live.previewHidden, true);
+    assert.equal(live.liveActive, "true");
+    assert.equal(live.liveText, "再搜一次");
+    assert.equal(live.liveBetween, true);
     if (live.reduced) {
       assert.equal(live.animation === "none" || live.duration === "0s" || live.duration === "0.001ms", true);
     } else {

@@ -1835,6 +1835,54 @@ function setProcessStat(node, text) {
   node.hidden = !text;
 }
 
+function liveActivityText(turn) {
+  const running = [...turn.body.querySelectorAll(":scope > .tool")].find(
+    (box) => box.dataset.status === "running",
+  );
+  if (running) {
+    const name = running.querySelector(".tool__name")?.textContent?.trim() || "";
+    const summary = running.querySelector(".tool__summary");
+    const detail = summary && !summary.hidden ? summary.textContent.trim() : "";
+    if (running.dataset.tool === "bash") return detail ? "执行 " + detail : "执行命令";
+    return [name, detail].filter(Boolean).join(" ") || name || "正在执行";
+  }
+  if (turn.reasoningSegment) {
+    return turn.reasoningSegment.line.textContent.trim() || "正在思考";
+  }
+  return "正在思考";
+}
+
+function refreshLiveStatus(turn) {
+  const slot = turn.liveStatus;
+  if (!slot) return;
+  const running = turn.box.dataset.streaming === "true";
+  const expanded = !turn.thinking.hidden && turn.thinking.dataset.open === "true";
+  const show = running && !expanded;
+  if (show) {
+    if (turn.liveClear) {
+      window.clearTimeout(turn.liveClear);
+      turn.liveClear = 0;
+    }
+    slot.hidden = false;
+    slot.textContent = liveActivityText(turn);
+    slot.dataset.active = "true";
+    return;
+  }
+  slot.dataset.active = "false";
+  if (!slot.textContent) return;
+  const clear = () => {
+    if (slot.dataset.active === "true") return;
+    slot.textContent = "";
+    turn.liveClear = 0;
+  };
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    clear();
+    return;
+  }
+  if (turn.liveClear) window.clearTimeout(turn.liveClear);
+  turn.liveClear = window.setTimeout(clear, 180);
+}
+
 function refreshProcessHead(turn) {
   const steps = processStepCount(turn);
   const tools = turn.entries.length;
@@ -1853,6 +1901,7 @@ function refreshProcessHead(turn) {
     turn.thinkingHead.removeAttribute("aria-expanded");
     turn.thinkingHead.removeAttribute("aria-controls");
   }
+  refreshLiveStatus(turn);
 }
 
 function archiveStep(turn) {
@@ -1941,6 +1990,9 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     tag.textContent = "agent";
     brand.append(tag);
   }
+  const liveStatus = document.createElement("span");
+  liveStatus.className = "msg__live";
+  liveStatus.dataset.active = "false";
 
   const thinking = document.createElement("div");
   thinking.className = "thinking";
@@ -1966,7 +2018,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   meta.append(tools, time);
   const chev = icon("chevron");
   thinkingHead.append(mark, line, meta, chev);
-  head.append(brand, thinkingHead);
+  head.append(brand, liveStatus, thinkingHead);
 
   const wrap = document.createElement("div");
   wrap.className = "thinking__wrap";
@@ -1986,6 +2038,8 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     thinkingLine: line,
     thinkingTools: tools,
     thinkingTime: time,
+    liveStatus,
+    liveClear: 0,
     body,
     nextStep: false,
     text: null,
@@ -2010,11 +2064,13 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     wrap.hidden = open;
     thinkingHead.setAttribute("aria-expanded", String(!open));
     saveThinkingOpen(turn, !open);
+    refreshLiveStatus(turn);
     if (pinned) process.scrollIntoView({ block: "start" });
   });
 
   box.append(process, body);
   appendChatBox(thread, box);
+  refreshLiveStatus(turn);
   return turn;
 }
 
@@ -2412,6 +2468,7 @@ function finishTool(data) {
   }
   settleTool(entry, data);
   if (data.id) toolLines.delete(data.id);
+  if (current) refreshLiveStatus(current);
   scrollToEnd();
 }
 
@@ -2428,6 +2485,7 @@ function finishTurn(failed = false) {
   toolLines.clear();
   finishProcess(current);
   current.box.dataset.streaming = "false";
+  refreshLiveStatus(current);
   if (!current.body.childElementCount && current.thinking.hidden) {
     current.box.remove();
   }
@@ -2547,6 +2605,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
       finishProcess(made);
     }
     made.box.dataset.streaming = String(made === live);
+    refreshLiveStatus(made);
   });
 
   if (thread !== chatEl) return;

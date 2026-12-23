@@ -1396,9 +1396,35 @@ svg {
 .msg__brand {
   display: flex;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: none;
   align-items: center;
   gap: 8px;
+}
+
+.msg__live {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 180ms var(--ease);
+}
+
+.msg__live[data-active="true"] {
+  opacity: 1;
+}
+
+.msg--agent[data-streaming="true"]:not(:has(.thinking[data-open="true"]:not([hidden])))
+  > .turn__body
+  > .thinking__reasoning,
+.msg--agent[data-streaming="true"]:not(:has(.thinking[data-open="true"]:not([hidden])))
+  > .turn__body
+  > .tool {
+  display: none;
 }
 
 .msg__head .msg__name,
@@ -2427,6 +2453,10 @@ svg {
   .msg__head .thinking__head {
     max-width: min(78%, 100%);
     gap: 4px;
+  }
+
+  .msg__live {
+    font-size: 11.5px;
   }
 }
 
