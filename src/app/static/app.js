@@ -1907,6 +1907,7 @@ function refreshProcessHead(turn) {
     turn.thinkingHead.removeAttribute("aria-controls");
   }
   refreshLiveStatus(turn);
+  turn.box.querySelector(".msg__head")?.classList.toggle("is-expandable", expandable);
 }
 
 const STEP_WINDOW = 3;
@@ -2123,7 +2124,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   const process = document.createElement("div");
   process.className = "turn__process";
   process.append(head, thinking);
-  thinkingHead.addEventListener("click", () => {
+  head.addEventListener("click", () => {
     if (thinking.hidden) return;
     const open = thinking.dataset.open === "true";
     const pinned = open && process.getBoundingClientRect().top < threadScroll.getBoundingClientRect().top;

@@ -1393,6 +1393,17 @@ svg {
   border: 0;
   border-radius: 0;
   background: transparent;
+  cursor: default;
+}
+
+.msg__head.is-expandable {
+  cursor: pointer;
+}
+
+.msg__head.is-expandable:hover .msg__name,
+.msg__head.is-expandable:hover .msg__live,
+.msg__head.is-expandable:hover .thinking__head {
+  color: var(--ink);
 }
 
 .msg__head::before {
@@ -1759,6 +1770,10 @@ svg {
 
 .msg__head .thinking__head.is-static {
   cursor: default;
+}
+
+.msg__head.is-expandable .thinking__head {
+  cursor: pointer;
 }
 
 .thinking__head:hover,
@@ -2876,6 +2891,8 @@ svg {
 
 .send.is-stop .send__stop {
   display: block;
+  width: 20px;
+  height: 20px;
 }
 
 .send.is-stop:hover {
