@@ -9,6 +9,7 @@
     agent_start
       turn_start(1)
         message_start(assistant)
+          run_issue x N               等待重试或请求失败
           message_update x N          文字与思考逐个到达
           tool_args_progress x N      可与文字、思考交错
         message_end(assistant)
@@ -32,6 +33,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .message import AssistantMessage, JsonValue, Message, ToolResultMessage
+from .stream import RunIssue as RunIssue
 from .stream import ToolArgsProgress as ToolArgsProgress
 from .tool import ToolResult
 
@@ -40,6 +42,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "agent_start",
     "turn_start",
     "message_start",
+    "run_issue",
     "message_update",
     "tool_args_progress",
     "message_end",
@@ -151,6 +154,7 @@ type AgentEvent = (
     AgentStart
     | TurnStart
     | MessageStart
+    | RunIssue
     | MessageUpdate
     | ToolArgsProgress
     | MessageEnd

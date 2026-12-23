@@ -22,7 +22,7 @@ from .client import Client, ClientError, Row, Snapshot
 from .repl import THINKING_LEVELS
 from .tui_cells import cells, clean, clip, paint, wrap
 from .tui_editor import Editor
-from .tui_menu import Picker, catalog, option, picker, queue_actions
+from .tui_menu import Picker, catalog, option, picker, queue_actions, session_label
 from .tui_render import Transcript
 from .web import ServeOptions, WebApp, WebRequestError
 from .web.server import build_app
@@ -144,6 +144,8 @@ def _status(s: Snapshot) -> tuple[str, str]:
             phase, hint = "待审批", "/allow 仅允许本次   /deny 拒绝   PgUp 查看参数"
         else:
             phase, hint = "待回答", "输入回答或选项编号   /skip 跳过"
+    elif s.running and s.issue and s.issue.get("phase") == "retrying":
+        phase = str(s.issue.get("description") or s.issue.get("message") or "重试中")
     parents = {str(t["parent_id"]) for t in s.tasks if t.get("parent_id")}
     leaves = [t for t in s.tasks if t.get("id") not in parents]
     if leaves:
@@ -286,7 +288,7 @@ class _Screen:
             self.ids = [str(row["id"]) for row in sessions]
             return (
                 "\n".join(
-                    f"{index}. {row.get('title') or '未命名'}  {row['id']}"
+                    f"{index}. {session_label(row)}  {row['id']}"
                     for index, row in enumerate(sessions, 1)
                 )
                 + "\n输入 /load 编号或ID 切换"
@@ -414,6 +416,12 @@ class _Screen:
             elif options:
                 hint = "↑↓ 选择   Tab 补全   Esc 收起"
         available = budget - len(lines) - len(options)
+        status: list[str] = []
+        if s.running and s.issue and not s.pending and cells(phase) + 3 > width:
+            status = wrap(phase, width)[: max(0, available - 1)]
+            if status:
+                phase = ""
+                available -= len(status)
         self._page_size = max(1, available)
         history = self._history(width)
         self.scroll = min(self.scroll, max(0, len(history) - available))
@@ -429,13 +437,14 @@ class _Screen:
         layout = [
             *visible,
             *([""] * (available - len(visible))),
+            *(paint(line, "33") for line in status),
             paint(top + "─" * (width - cells(top)), color),
             *(" " + line for line in lines),
             paint("─" * width, color),
             *options,
             *footer,
         ]
-        return layout, f"\x1b[{available + row + 2};{col + 2}H"
+        return layout, f"\x1b[{available + len(status) + row + 2};{col + 2}H"
 
     def frame(self, width: int, height: int) -> str:
         rows, cursor = self.layout(width, height)

@@ -14,11 +14,13 @@ import logging
 import random
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from email.message import Message as HeadersMessage
 from email.utils import parsedate_to_datetime
 from html import escape
+from http.client import HTTPException, IncompleteRead, InvalidURL
+from ssl import SSLCertVerificationError
 from typing import cast
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -29,6 +31,7 @@ from ..message import (
     ImageContent,
     JsonValue,
     Message,
+    RunIssue,
     StopReason,
     SystemMessage,
     TextContent,
@@ -57,11 +60,21 @@ _FINISH_REASONS: dict[str, StopReason] = {
     "tool_calls": "toolUse",
 }
 
-# 只对 429 与 5xx 重试.
+DEFAULT_MAX_RETRIES = 3
 _MAX_RETRY_DELAY = 60.0
+_TRANSIENT = {"TIMEOUT", "TRANSPORT", "RATE_LIMIT", "SERVER", "EMPTY_RESPONSE"}
 
 PayloadHook = Callable[[dict[str, object], ModelInfo], dict[str, object] | None]
 ResponseHook = Callable[[int, Mapping[str, str]], None]
+
+
+@dataclass(slots=True)
+class _Progress:
+    started: bool = False
+
+
+def _failure(code: str, message: str) -> ProviderError:
+    return ProviderError(message, issue=RunIssue(phase="failed", code=code, message=message))
 
 
 class OpenAIChatStream:
@@ -74,11 +87,11 @@ class OpenAIChatStream:
         model: ModelInfo,
         api_key: str = "",
         timeout: float = 60.0,
-        max_retries: int = 2,
+        max_retries: int = DEFAULT_MAX_RETRIES,
         max_retry_delay: float = _MAX_RETRY_DELAY,
         on_payload: PayloadHook | None = None,
         on_response: ResponseHook | None = None,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] | None = None,
         jitter: Callable[[], float] = random.random,
     ) -> None:
         self._config = config
@@ -89,7 +102,7 @@ class OpenAIChatStream:
         self._max_retry_delay = max_retry_delay
         self._on_payload = on_payload
         self._on_response = on_response
-        self._sleep = sleep
+        self._sleep = None if sleep is time.sleep else sleep
         self._jitter = jitter
         self._url = f"{config.base_url.rstrip('/')}/chat/completions"
 
@@ -107,47 +120,78 @@ class OpenAIChatStream:
         # 密钥优先用请求里的, 没有则退回构造时解析好的值(显式传参、模型配置或环境变量).
         api_key = request.api_key or self._api_key
         attempt = 0
-        while True:
-            http_request = Request(
-                self._url,
-                data=body,
-                headers=self._headers(api_key),
-                method="POST",
-            )
+        while not request.cancelled():
+            progress = _Progress()
             try:
+                http_request = Request(
+                    self._url, data=body, headers=self._headers(api_key), method="POST"
+                )
                 with urlopen(http_request, timeout=self._timeout) as response:
                     self._notify(response.status, _response_headers(response.headers))
-                    yield from _parse_sse(response, self._model, api_key)
+                    yield from _parse_sse(response, self._model, api_key, progress)
                 return
             except HTTPError as error:
                 status = error.code
                 headers = _response_headers(error.headers)
-                self._notify(status, headers)
-                detail = _error_body(error, api_key)
-                if attempt >= self._max_retries or not _retryable(status):
-                    raise ProviderError(
-                        f"{self._config.id} 返回 HTTP {status}: {detail}",
-                        status=status,
-                        body=detail,
-                        retry_after=_retry_after(headers),
-                    ) from error
-                delay = _retry_delay(headers, attempt, self._jitter)
-                if delay > self._max_retry_delay:
-                    raise ProviderError(
-                        f"{self._config.id} 服务端要求等待 {delay:.1f}s, "
-                        f"超过上限 {self._max_retry_delay:.0f}s: {detail}",
-                        status=status,
-                        body=detail,
-                        retry_after=delay,
-                    ) from error
-                self._sleep(delay)
-                attempt += 1
-            except URLError as error:
+                with error:
+                    self._notify(status, headers)
+                    detail = _error_body(error, api_key)
+                failure = ProviderError(
+                    f"模型服务返回 HTTP {status}",
+                    status=status,
+                    body=detail,
+                    retry_after=_retry_after(headers),
+                )
+            except ProviderError as error:
+                failure = error
+            except (OSError, EOFError, IncompleteRead) as error:
+                reason = error.reason if isinstance(error, URLError) else error
+                if isinstance(reason, TimeoutError):
+                    failure = _failure("TIMEOUT", "模型请求超时")
+                elif isinstance(
+                    reason, (SSLCertVerificationError, PermissionError, FileNotFoundError)
+                ):
+                    failure = _failure("CONFIG", "无法验证模型服务或访问被拒绝")
+                else:
+                    failure = _failure("TRANSPORT", "模型服务连接中断")
+            except (InvalidURL, UnicodeEncodeError):
+                failure = _failure("CONFIG", "模型服务地址或请求头无效")
+            except (ValueError, HTTPException):
+                failure = _failure("PROTOCOL", "模型响应格式异常")
+
+            if request.cancelled():
+                return
+            failure.issue = replace(failure.issue, attempt=attempt, max_retries=self._max_retries)
+            if (
+                progress.started
+                or failure.issue.code not in _TRANSIENT
+                or attempt >= self._max_retries
+            ):
+                raise failure
+            delay = _retry_delay(failure.retry_after, attempt, self._jitter)
+            if delay > self._max_retry_delay:
                 raise ProviderError(
-                    f"{self._config.id} 连不上 {self._url}: {error.reason}"
-                ) from error
-            except OSError as error:
-                raise ProviderError(f"{self._config.id} 读流失败: {error}") from error
+                    f"重试等待 {delay:.1f}s, 超过上限 {self._max_retry_delay:.1f}s",
+                    status=failure.status,
+                    body=failure.body,
+                    retry_after=delay,
+                    issue=replace(failure.issue, message="重试等待时间超过上限"),
+                )
+            attempt += 1
+            yield replace(
+                failure.issue, phase="retrying", attempt=attempt, delay_ms=round(delay * 1000)
+            )
+            if request.cancelled():
+                return
+            if self._sleep is not None:
+                self._sleep(delay)
+                continue
+            while delay > 0:
+                interval = min(delay, 0.1)
+                time.sleep(interval)
+                if request.cancelled():
+                    return
+                delay -= interval
 
     def _notify(self, status: int, headers: Mapping[str, str]) -> None:
         if self._on_response is not None:
@@ -446,7 +490,7 @@ class _PendingCall:
 
 
 def _parse_sse(
-    lines: Iterable[bytes], model: ModelInfo, api_key: str = ""
+    lines: Iterable[bytes], model: ModelInfo, api_key: str, progress: _Progress
 ) -> Iterator[StreamChunk]:
     """把 SSE 行流翻译成我们的片段. 工具调用参数与思考增量都在这里拼完整."""
     body_filter = _CredentialFilter(api_key)
@@ -466,11 +510,11 @@ def _parse_sse(
             break
         try:
             parsed: object = json.loads(data)
-        except json.JSONDecodeError as error:
-            raise ProviderError(f"响应不是合法 JSON: {error.msg}") from error
+        except json.JSONDecodeError:
+            raise _failure("PROTOCOL", "模型响应不是合法 JSON") from None
         chunk = _as_dict(parsed)
         if chunk.get("error") is not None:
-            raise ProviderError("模型返回流式错误")
+            raise _failure("PROTOCOL", "模型返回流式错误")
         usage = _usage(chunk, usage, model)
         choices = _as_list(chunk.get("choices"))
         if not choices:
@@ -482,20 +526,29 @@ def _parse_sse(
             stop_reason = _FINISH_REASONS.get(finish, "stop")
         delta = _as_dict(choice.get("delta") or {})
         thinking = _reasoning_delta(delta, model)
+        text = delta.get("content")
+        # 以收到的原始分片为准, 凭据过滤器可能尚未放行任何增量。
+        if (
+            thinking
+            or text
+            or delta.get("tool_calls")
+            or delta.get("reasoning_content")
+            or delta.get("reasoning")
+        ):
+            progress.started = True
         if thinking and (thinking := thought_filter.feed(thinking)):
             thinking_parts.append(thinking)
             yield ThinkingDelta(text=thinking)
-        text = delta.get("content")
         if isinstance(text, str) and (text := body_filter.feed(text)):
             content_parts.append(text)
             yield TextDelta(text=text)
         for slot in _merge_tool_calls(delta.get("tool_calls"), calls):
             yield from slot.progress(api_key)
     else:
-        if calls:
-            raise ProviderError("工具调用流在 [DONE] 之前中断")
+        if calls or not finish_reason:
+            raise _failure("TRANSPORT", "模型响应完成前连接已断开")
     if calls and finish_reason not in (None, "tool_calls", "stop"):
-        raise ProviderError("工具调用生成未正常结束")
+        raise _failure("PROTOCOL", "工具调用生成未正常结束")
     if thought_filter.pending:
         thinking_parts.append(thought_filter.pending)
         yield ThinkingDelta(text=thought_filter.pending)
@@ -503,9 +556,13 @@ def _parse_sse(
         content_parts.append(body_filter.pending)
         yield TextDelta(text=body_filter.pending)
     tools = _tool_calls(calls)
+    if not (content_parts or thinking_parts or tools):
+        if finish_reason not in (None, "stop"):
+            raise _failure("REQUEST", "模型提前结束且没有返回内容")
+        raise _failure("EMPTY_RESPONSE", "模型返回了空响应")
     if api_key and any(api_key in str(call.to_dict()) for call in tools):
         logging.getLogger("tao.security").warning("已拦截工具调用中的凭据")
-        raise ProviderError("工具调用包含受保护的凭据")
+        raise _failure("PROTOCOL", "工具调用包含受保护的凭据")
     for slot in calls.values():
         yield from slot.progress(api_key, final=True)
     yield StreamDone(
@@ -533,7 +590,7 @@ def _merge_tool_calls(value: object, calls: dict[int, _PendingCall]) -> Iterator
         call = _as_dict(raw_call)
         index = call.get("index", 0)
         if type(index) is not int or index < 0:
-            raise ProviderError("工具调用序号无效")
+            raise _failure("PROTOCOL", "工具调用序号无效")
         if index not in calls:
             calls[index] = _PendingCall(index)
         slot = calls[index]
@@ -546,7 +603,7 @@ def _merge_tool_calls(value: object, calls: dict[int, _PendingCall]) -> Iterator
             slot.name += name
         arguments = function.get("arguments")
         if arguments is not None and not isinstance(arguments, str):
-            raise ProviderError("工具参数分片不是字符串")
+            raise _failure("PROTOCOL", "工具参数分片不是字符串")
         if arguments:
             slot.parts.append(arguments)
             slot.size += len(arguments.encode("utf-8"))
@@ -651,7 +708,7 @@ def _as_int(value: object) -> int | None:
 
 def _as_dict(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
-        raise ProviderError(f"响应里该是对象的位置出现了 {type(value).__name__}")
+        raise _failure("PROTOCOL", "模型响应字段不是对象")
     return cast("dict[str, object]", value)
 
 
@@ -659,7 +716,7 @@ def _as_list(value: object) -> list[object]:
     if value is None:
         return []
     if not isinstance(value, list):
-        raise ProviderError(f"响应里该是数组的位置出现了 {type(value).__name__}")
+        raise _failure("PROTOCOL", "模型响应字段不是数组")
     return cast("list[object]", value)
 
 
@@ -672,7 +729,7 @@ def _response_headers(headers: HeadersMessage | None) -> dict[str, str]:
 def _error_body(error: HTTPError, api_key: str) -> str:
     try:
         raw = error.read()
-    except OSError:
+    except (OSError, HTTPException, EOFError):
         return ""
     detail = raw.decode("utf-8", "replace")
     if api_key:
@@ -680,16 +737,11 @@ def _error_body(error: HTTPError, api_key: str) -> str:
     return detail[:400]
 
 
-def _retryable(status: int) -> bool:
-    return status == 429 or 500 <= status <= 599
-
-
 def _retry_delay(
-    headers: Mapping[str, str],
+    after: float | None,
     attempt: int,
     jitter: Callable[[], float],
 ) -> float:
-    after = _retry_after(headers)
     if after is not None:
         return after
     delay = min(0.5 * 2**attempt, 8.0)

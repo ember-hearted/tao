@@ -55,7 +55,7 @@ from ai.providers.openai import (
     ResponseHook,
 )
 from ai.providers.registry import create_stream, list_providers
-from ai.stream import StreamChunk, StreamDone, StreamRequest, TextDelta, ThinkingDelta
+from ai.stream import RunIssue, StreamChunk, StreamDone, StreamRequest, TextDelta, ThinkingDelta
 from ai.tool import AbortHandle, JsonSchemaObject, ToolDeclaration
 
 
@@ -110,7 +110,7 @@ def fake_server(
     statuses: list[int] | None = None,
     retry_after: str | None = None,
 ) -> Generator[FakeServer]:
-    FakeOpenAI.chunks = list(chunks or [])
+    FakeOpenAI.chunks = list(chunks or ['{"choices":[{"delta":{"content":"ok"}}]}'])
     FakeOpenAI.statuses = list(statuses or [])
     FakeOpenAI.retry_after = retry_after
     FakeOpenAI.bodies.clear()
@@ -757,6 +757,10 @@ class ProviderTest(unittest.TestCase):
             attempts = len(server.bodies)
         self.assertEqual(attempts, 2)
         self.assertEqual(sleeps, [0.0])
+        issue = result[0]
+        assert isinstance(issue, RunIssue)
+        self.assertEqual((issue.code, issue.status, issue.delay_ms), ("RATE_LIMIT", 429, 0))
+        self.assertNotIn("boom", repr(issue))
         done = result[-1]
         assert isinstance(done, StreamDone)
         self.assertEqual(done.content, "ok")
@@ -789,6 +793,8 @@ class ProviderTest(unittest.TestCase):
         error = caught.exception
         self.assertEqual(error.status, 500)
         self.assertIn("boom", error.body)
+        self.assertNotIn("boom", repr(error.issue))
+        self.assertEqual((error.issue.code, error.issue.attempt), ("SERVER", 2))
         self.assertIn("500", str(error))
         self.assertEqual(attempts, 3)
         self.assertEqual(len(sleeps), 2)
@@ -1022,6 +1028,7 @@ class ProviderTest(unittest.TestCase):
         with self.assertRaises(ProviderError) as caught:
             create_stream(provider="deepseek", model="deepseek-chat", env={})
         self.assertIn("DEEPSEEK_API_KEY", str(caught.exception))
+        self.assertEqual(caught.exception.issue.code, "CONFIG")
         self.assertNotIsInstance(caught.exception.__cause__, KeyError)
 
     def test_unknown_provider_and_model_raise(self) -> None:

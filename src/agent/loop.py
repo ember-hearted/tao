@@ -35,6 +35,7 @@ from ai.event import (
     MessageEnd,
     MessageStart,
     MessageUpdate,
+    RunIssue,
     ToolArgsProgress,
     ToolExecutionEnd,
     ToolExecutionStart,
@@ -476,6 +477,9 @@ async def _run_loop(
         messages.append(assistant)
         produced.append(assistant)
 
+        if assistant.stop_reason == "error":
+            yield TurnEnd(turn=turn, message=assistant, tool_results=[])
+            break
         if final_request is not None:
             yield TurnEnd(turn=turn, message=assistant, tool_results=[])
             if config.signal.aborted:
@@ -675,6 +679,7 @@ async def _stream_turn(
         thinking_level=config.thinking_level,
         session_id=config.session_id,
         api_key=api_key,
+        cancelled=lambda: config.signal.aborted,
     )
     partial = AssistantMessage(
         content=[],
@@ -722,6 +727,16 @@ async def _stream_turn(
                 if first_token_ms is None and chunk.text:
                     first_token_ms = max(0, partial.timestamp - started)
                 yield MessageUpdate(message=partial, delta=chunk.text)
+            case RunIssue(phase="retrying"):
+                yield chunk
+            case RunIssue():
+                yield chunk
+                final = replace(
+                    partial, stop_reason="error", issue=chunk, error_message=chunk.message
+                )
+                yield MessageEnd(message=final)
+                state.assistant = final
+                return
             case ToolArgsProgress():
                 if tools is not None:
                     yield chunk
@@ -734,12 +749,18 @@ async def _stream_turn(
                 if tools is not None and chunk.stop_reason in ("stop", "toolUse"):
                     content.extend(chunk.tool_calls)
                 completed = config.now_ms()
+                issue = None
+                if chunk.stop_reason == "error":
+                    issue = RunIssue(phase="failed", code="REQUEST", message="模型请求失败")
+                    yield issue
                 final = AssistantMessage(
                     content=content,
                     provider=config.provider,
                     model=model,
                     usage=chunk.usage,
                     stop_reason=chunk.stop_reason,
+                    issue=issue,
+                    error_message=issue.message if issue else None,
                     timestamp=completed,
                     duration_ms=max(0, completed - started),
                     first_token_ms=first_token_ms,

@@ -288,6 +288,29 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
     })()`);
     assert.deepEqual(preview, {draftOpened:true, kept:true, removed:true, sentOpened:true});
 
+    const badge = await evaluate(page.cdp, `(() => {
+      const row = { path: 'test.jsonl', title: '长标题'.repeat(30), bytes: 200, running: true };
+      const url = 'https://github.com/example/test-repo/pull/42';
+      const item = sessionRow({ ...row, pr_url: url });
+      sessionList.append(item);
+      const link = item.querySelector('a');
+      return {
+        text: link?.textContent,
+        href: link?.href,
+        label: link?.getAttribute('aria-label'),
+        separate: link?.closest('button') === null,
+        titleKept: item.querySelector('.conv__title').textContent === row.title,
+        running: item.querySelector('.conv__meta').textContent,
+        plain: sessionRow(row).querySelector('a') === null,
+        invalid: sessionRow({ ...row, pr_url: 'javascript:alert(1)' }).querySelector('a') === null,
+      };
+    })()`);
+    assert.deepEqual(badge, {
+      text: 'PR #42', href: 'https://github.com/example/test-repo/pull/42',
+      label: '打开已提交的 PR #42', separate: true, titleKept: true, running: '运行中',
+      plain: true, invalid: true,
+    });
+
     const nativeTitles = await evaluate(page.cdp, `document.body.querySelectorAll("[title]").length`);
     assert.equal(nativeTitles, 0);
   } finally {

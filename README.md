@@ -73,7 +73,7 @@ uv tool install --python 3.13 --editable ".[server]"
 
 运行中用 `/settings model 供应商/模型` 或 `/settings thinking high`。下一次模型请求就会使用新设置，不打断当前输出。全屏终端还可以按 Ctrl+L 选模型，用 `/approval` 选审批模式。
 
-常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|full-access|auto-review`、`--sandbox`。未配置审批时沿用 `ask`。自动审查是实验功能，可能误放行。详见[审批与提问](docs/internals/ask-user.md)。
+常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|bypass|auto-review`、`--sandbox`。未配置审批时沿用 `ask`。自动审查是实验功能，可能误放行。详见[审批与提问](docs/internals/ask-user.md)。
 
 </details>
 

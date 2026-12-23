@@ -19,6 +19,35 @@ def _view(snapshot: Snapshot, *, thinking: bool = False, tools: bool = False) ->
     return _SGR.sub("", "\n".join(rows))
 
 
+def test_failed_assistant_keeps_partial_text_and_reports_once() -> None:
+    snapshot = replace(
+        _EMPTY,
+        messages=[
+            {"role": "assistant", "error": "旧错误"},
+            {
+                "role": "assistant",
+                "text": "部分回答",
+                "error": "原始错误",
+                "issue": {"phase": "failed", "description": "超时。请稍后重试。"},
+            },
+        ],
+        error="原始错误",
+    )
+    visible = _view(snapshot)
+    assert visible.index("旧错误") < visible.index("部分回答") < visible.index("超时")
+    assert visible.count("超时。请稍后重试。") == 1 and "原始错误" not in visible
+    assert "服务错误" in _view(replace(_EMPTY, error="服务错误"))
+
+
+def test_stopped_assistant_does_not_report_failure() -> None:
+    stopped = replace(
+        _EMPTY,
+        messages=[{"role": "assistant", "stopped": True, "error": "请求失败"}],
+        error="请求失败",
+    )
+    assert _view(stopped).strip() == "已中止"
+
+
 def test_markdown_and_streamed_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
     snapshot = replace(
         _EMPTY,

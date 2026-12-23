@@ -22,7 +22,7 @@
 - 领域 agent 只声明 `AgentProfile`. 业务面是 `system`、`tools`、`approvals`. 可选 `skills`、`extensions`、`subagents`、`team`、`schedule`、`im`、`mcp`、`jobs`、`context_mode`、`window_size`
 - 外部文件提供 `build_profile()` 或 `profile = AgentProfile(...)`. 目录入口按 `agent.py`、`profile.py` 查找
 - 内置 `default` 在 `src/app/profiles/default.py`. 也可放 `cwd/.agents/agents/<名字>.py` 与 `~/.agents/agents/<名字>.py`
-- `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 主选项为 `read-only`、`workspace-write`、`full-access`、`auto-review`. 兼容 `ask`（默认）、`allow`、`bypass`、`danger-full-access`
+- `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 主选项为 `read-only`、`workspace-write`、`bypass`、`auto-review`. 兼容 `ask`（默认）、`allow`; 旧值 `full-access`、`danger-full-access` 并入 `bypass`
 - `read-only` 只留 `category == "read"`. 点名 `deny` 始终拒绝. `auto-review` 只用真实用户原文授权，拒绝或异常回退人工，无通道则拒绝. 模型和思考档位从下一请求生效，不改变已发出的请求和工具批
 - 工具只执行动作. `agent.rules` 按会话 `PathContext.root` 判断边界. `workspace-write` 下越界读写、敏感或范围不明的命令需确认. 沙箱独立且默认关闭, `--sandbox` 或设置 `sandbox` 打开
 - 用户可改设置以 `src/app/settings.py` 的 `UI_SETTINGS` 为清单. Web 设置页与 TUI `/settings` 按 `surfaces` 同步接入, `tests/test_settings_parity.py` 检查两边都接上
@@ -51,23 +51,20 @@
 
 ## 门禁
 
-```powershell
-uv run ruff check .
-uv run ruff format --check .
-uv run pyright
-uv run pytest
-just check
-node --test tests/js/*.js
-just web-test
-```
+提 PR 时按阶段检查，不要把下面的命令全部串行跑一遍。
 
-- `just check` = lint + typecheck + `scripts/check_docs.py` + `scripts/check_comments.py` + pytest. lint 会 `ruff check --fix` 并 `ruff format` (改文件). 只检查用上面两条 ruff
+1. 开发时只跑相关测试，如 `uv run pytest --no-cov tests/test_docs.py`。局部测试不代表全量覆盖率达标。
+2. 改了前端，推送前另跑 `just web-test`，pre-push 不含这项。
+3. 已安装仓库的 pre-push 时，由它跑 `uv run pyright` 和全量 `uv run pytest -q`，推送前不再跑 `just check`。未安装时，提交前跑 `just check` 并复核自动修复。
+4. 后台执行 `git push`，命令超时至少设为 600 秒。用原任务 ID 查询结果，仍在运行时不要重推。超时后先核对远端分支与本地提交，不用 `--no-verify` 绕过门禁。
+
+- `just check` = lint + typecheck + `scripts/check_docs.py` + `scripts/check_comments.py` + pytest. lint 会 `ruff check --fix` 并 `ruff format` (改文件). 只检查用 `uv run ruff check .` 和 `uv run ruff format --check .`
 - `just web-test` = `node --test tests/js/*.js`. pytest 门槛 80%, `pyproject.toml` 的 `--cov-fail-under=80`
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
 - `scripts/check_docs.py` 检查本地链接, 拒绝写死通过数和覆盖率, 只允许白名单内的 `.md`, 且 `README.md` <= 150 行、`AGENTS.md` <= 100 行
 - `scripts/check_comments.py` 扫描 `src/` 的 `.py`/`.js`/`.css`: 禁止装饰分隔注释, 非空行不少于 30 的文件纯注释密度不超过 20%
 
-当前门禁: 1337 passed, 7 skipped, 覆盖率 91.94% (17154 statements, 1382 miss). pyright 无错误. ruff 通过.
+当前门禁: 1451 passed, 7 skipped, 覆盖率 92.57% (17639 statements, 1311 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 
