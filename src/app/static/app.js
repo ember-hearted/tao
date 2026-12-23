@@ -1073,6 +1073,7 @@ function sessionRow(row) {
   const date = rowDate(row);
   const item = document.createElement("div");
   item.className = viewingArchive ? "conv is-archived" : "conv";
+  if (row.running && !viewingArchive) item.classList.add("is-running");
   item.dataset.path = row.path;
   if (row.current || row.path === currentPath) item.setAttribute("aria-current", "true");
 
@@ -1081,7 +1082,8 @@ function sessionRow(row) {
   open.className = "conv__open";
   open.dataset.tip = `${sessionName(row.path)}\n${groupLabel(date)} ${timeLabel(date)} · ${sizeLabel(row.bytes)}`;
   const verb = viewingArchive ? "预览归档会话" : "打开会话";
-  open.setAttribute("aria-label", `${verb} ${sessionTitleText(row)}`);
+  const status = row.running ? `，${sessionMetaText(row, date)}` : "";
+  open.setAttribute("aria-label", `${verb} ${sessionTitleText(row)}${status}`);
   // aria-current 落在按钮上, 读屏才会念"当前"; 外层 div 的那份留给样式.
   if (row.current || row.path === currentPath) open.setAttribute("aria-current", "true");
 
@@ -1293,11 +1295,15 @@ function applySessions(data) {
   updateHeader(currentPath);
 }
 
+let sessionsRequest = 0;
 async function loadSessions() {
+  const request = ++sessionsRequest;
   try {
     const response = await fetch(apiUrl("/api/sessions"));
     if (!response.ok) return;
-    applySessions(await response.json());
+    const data = await response.json();
+    if (request !== sessionsRequest) return;
+    applySessions(data);
     if (!initialised) {
       initialised = true;
       if (currentPath && currentPath !== viewPath) showSession(currentPath);
@@ -1358,6 +1364,7 @@ function showSession(path, { reloadCurrent = false } = {}) {
 }
 
 function afterSwitch(data) {
+  sessionsRequest += 1;
   if (viewingArchive) selectSessionList(false);
   applySessions(data);
   if ((data.current || "") !== viewPath) showSession(data.current || "");
@@ -5918,6 +5925,7 @@ function bindEvents() {
     finishTurn(true);
     showToast(data.message || "运行失败", true);
     setBusy(false);
+    loadSessions();
   });
   onEvent("sessions_updated", loadSessions);
   onEvent("settings_changed", loadSettingsSummary);

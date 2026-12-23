@@ -549,6 +549,30 @@ svg {
     border-color 160ms var(--ease);
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .conv.is-running {
+    isolation: isolate;
+  }
+
+  .conv.is-running::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    pointer-events: none;
+    background: linear-gradient(105deg, transparent 32%, var(--flow-core) 50%, transparent 68%)
+      100% 0 / 340% 100% no-repeat;
+    opacity: 0.18;
+    animation: session-flow 2.8s linear infinite;
+  }
+}
+
+@keyframes session-flow {
+  from { background-position-x: 100%; }
+  to { background-position-x: 0%; }
+}
+
 .conv__open {
   display: flex;
   flex: 1;
