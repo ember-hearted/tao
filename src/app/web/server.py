@@ -226,6 +226,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if worktree_chat or path in (
             "/api/files/open",
             "/api/files/preview",
+            "/api/sessions/open-dir",
             "/api/client",
             "/api/interactions/respond",
             "/api/workspaces",
@@ -239,7 +240,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 or (origin is not None and origin not in (f"http://{host}", f"https://{host}"))
             ):
                 raise WebRequestError(403, "只能通过同源 JSON 请求操作")
-            if path in ("/api/files/preview", "/api/files/open"):
+            if path in ("/api/files/preview", "/api/files/open", "/api/sessions/open-dir"):
                 port = cast(WebServer, self.server).port
                 if self.client_address[0] != "127.0.0.1" or host not in (
                     f"127.0.0.1:{port}",
@@ -249,6 +250,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                     raise WebRequestError(403, f"{label}只允许本机连接")
                 if path == "/api/files/preview":
                     return self.app.preview_file(payload)
+                if path == "/api/sessions/open-dir":
+                    return self.app.open_session_dir(payload)
                 return self.app.open_file(payload)
             if path == "/api/client":
                 if (

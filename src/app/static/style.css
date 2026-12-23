@@ -768,15 +768,10 @@ svg {
   display: flex;
   flex: none;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 8px;
   padding: 11px 12px 14px 16px;
   border-top: 1px solid var(--line);
-}
-
-.side-note {
-  min-width: 0;
-  flex: 1;
 }
 
 .sidebar__gear {
@@ -787,32 +782,6 @@ svg {
 
 .sidebar__gear:hover {
   color: var(--ink);
-}
-
-.side-note__label {
-  display: block;
-  color: var(--muted);
-  font-size: 10.5px;
-}
-
-.side-note__path {
-  display: block;
-  overflow: hidden;
-  margin-top: 2px;
-  color: var(--faint);
-  font: 10.5px/1.5 var(--font-mono);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.side-note__path:hover {
-  color: var(--ink);
-}
-
-.side-note__path:focus-visible {
-  outline: 1px solid var(--accent, currentColor);
-  outline-offset: 2px;
 }
 
 .scrim {

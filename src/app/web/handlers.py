@@ -1024,6 +1024,17 @@ class WebApp:
             raise WebRequestError(409, "会话已切换")
         return {"ok": True}
 
+    def open_session_dir(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return self._submit(self._open_session_dir(payload))
+
+    async def _open_session_dir(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        path = self._session_path_from(payload, allow_archived=True)
+        try:
+            await asyncio.to_thread(open_with_system, path.parent)
+        except OSError:
+            raise WebRequestError(400, "系统无法打开会话目录") from None
+        return {"ok": True}
+
     def client_request(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._client_request(payload))
 

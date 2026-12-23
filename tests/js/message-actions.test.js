@@ -336,11 +336,26 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
       }
       return snapshots;
     })()`);
-    const common = ['复制会话 ID', '重命名会话'];
+    const common = ['复制会话 ID', '打开会话文件', '重命名会话'].sort();
     assert.deepEqual(menus, [
       { trigger: true, closed: [], open: [...common, '归档会话'].sort(), afterClose: [] },
       { trigger: true, closed: [], open: common, afterClose: [] },
     ]);
+
+    const openDir = await evaluate(page.cdp, `(async () => {
+      const row = { path: 'C:/sessions/test.jsonl', title: '测试', bytes: 200 };
+      const item = sessionRow(row);
+      sessionList.replaceChildren(item);
+      const calls = [];
+      const original = postJson;
+      postJson = async (url, payload) => { calls.push([url, payload]); };
+      item.querySelector('button[aria-label="更多操作"]').click();
+      item.querySelector('button[aria-label="打开会话文件"]').click();
+      await Promise.resolve();
+      postJson = original;
+      return calls;
+    })()`);
+    assert.deepEqual(openDir, [['/api/sessions/open-dir', { path: 'C:/sessions/test.jsonl' }]]);
 
     const files = await evaluate(page.cdp, `(async () => {
       resetChat();
