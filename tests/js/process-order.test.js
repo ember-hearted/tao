@@ -324,16 +324,29 @@ test("keeps the latest step visible and folds older steps in output order", { ti
       copyText = async text => { sent.push(text); return true; };
       const text = "**正文**";
       const clickBoth = async () => {
-        const buttons = chatEl.querySelectorAll(".turn__body .message-actions button");
+        const buttons = chatEl.querySelectorAll(".turn .message-actions button");
         buttons.forEach(button => button.click());
         await Promise.resolve();
       };
       try {
-        renderHistory([{ role:"assistant", entry_id:"reply-1", text, thinking:"不复制思考" }]);
+        renderHistory([
+          { role:"assistant", entry_id:"step-1", text:"阶段说明" },
+          { role:"assistant", entry_id:"step-2", text:"读取文件", tool_calls:[{id:"t", name:"read"}] },
+          { role:"tool", tool_call_id:"t", name:"read", text:"ok" },
+          { role:"assistant", entry_id:"reply-1", text, thinking:"不复制思考" },
+        ]);
         await clickBoth();
         resetChat();
         const send = (name, data) => source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
         send("agent_start", {});
+        send("message_start", {role:"assistant"});
+        send("message_update", {delta:"读取文件"});
+        send("message_end", {role:"assistant", entry_id:"step-3", message:{
+          stop_reason:"toolUse", content:[{type:"text", text:"读取文件"}, {type:"toolCall", id:"r", name:"read"}],
+        }});
+        send("tool_start", {id:"r", name:"read", args:{path:"a.txt"}});
+        await clickBoth();
+        send("tool_end", {id:"r", name:"read", status:"ok", text:"ok"});
         send("message_start", {role:"assistant"});
         send("message_update", {delta:text});
         send("message_end", {role:"assistant", entry_id:"reply-2", message:{content:[{type:"text", text}]}});
