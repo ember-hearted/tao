@@ -19,7 +19,7 @@ from collections.abc import Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, Protocol, TypeVar, cast
+from typing import Any, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from agent.agents import AgentRegistryError
@@ -68,7 +68,7 @@ from ..repl import (
     _run_extension_command,
     _session_is_empty,
 )
-from ..settings import approval_mode, save_defaults
+from ..settings import approval_mode, sandbox_choice, sandbox_flag, save_defaults
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
@@ -87,7 +87,7 @@ HELP_TEXT = (
     "  /plan <目标>         只规划或调整任务树, 本轮不执行\n"
     "  /compact            立即压缩历史上下文\n"
     "  /help               显示这段帮助\n"
-    "  /settings           打开设置面板; 改 provider/model/thinking\n"
+    "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /<技能名> [要求]    可在消息中途插入技能, 保留完整原文\n"
@@ -120,7 +120,11 @@ class CommandEntry:
 BUILTIN_COMMANDS: tuple[CommandEntry, ...] = (
     CommandEntry(name="/compact", description="立即压缩历史上下文", kind="builtin"),
     CommandEntry(name="/help", description="显示帮助", kind="builtin"),
-    CommandEntry(name="/settings", description="查看或改 provider/model/thinking", kind="builtin"),
+    CommandEntry(
+        name="/settings",
+        description="查看或改 provider/model/thinking/approval/sandbox",
+        kind="builtin",
+    ),
     CommandEntry(name="/commands", description="列出命令与技能", kind="builtin"),
     CommandEntry(name="/quit", description="结束会话 (关闭页面)", kind="builtin"),
 )
@@ -187,6 +191,7 @@ class SessionSwitch:
     thinking: str | None
     skills: SkillCatalog | None
     approval: ApprovalMode = "ask"
+    sandbox: bool = False
     interaction: WebInteraction = field(default_factory=WebInteraction)
 
 
@@ -464,7 +469,9 @@ class _Session:
     turn: asyncio.Task[None] | None = None
     wake_pending: bool = False
     pending_approval: ApprovalMode | None = None
+    pending_sandbox: bool | None = None
     approval_waiter: asyncio.Task[None] | None = None
+    sandbox_waiter: asyncio.Task[None] | None = None
 
     def __post_init__(self) -> None:
         self.client_id = (
@@ -473,7 +480,9 @@ class _Session:
 
     @property
     def busy(self) -> bool:
-        return self.pending_approval is not None or self.executing
+        return (
+            self.pending_approval is not None or self.pending_sandbox is not None or self.executing
+        )
 
     @property
     def executing(self) -> bool:
@@ -513,6 +522,7 @@ class WebApp:
         session_path: str | None = None,
         session_builder: SessionBuilder | None = None,
         approval_locked: bool = False,
+        sandbox: bool = False,
         session_backend: SessionBackend | None = None,
         services: BackgroundServices | None = None,
         interaction: WebInteraction | None = None,
@@ -544,6 +554,8 @@ class WebApp:
         self._session_builder = session_builder
         self._default_approval: ApprovalMode = runtime.approval_mode
         self._approval_locked = approval_locked or session_builder is None
+        self._sandbox = sandbox
+        self._default_sandbox = sandbox
         self._services = services
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -728,7 +740,7 @@ class WebApp:
         run = self._active.latest
         revision = (
             f"{self._active.client_id}:{self.runtime.projection_leaf or ''}:"
-            f"{self.runtime.context_window}:{self.runtime.approval_mode}"
+            f"{self.runtime.context_window}:{self.runtime.approval_mode}:{int(self._sandbox)}"
         )
         messages = None
         stats = None
@@ -753,6 +765,7 @@ class WebApp:
             "provider": self.provider,
             "thinking": self.runtime.thinking_level or "",
             "approval": self.runtime.approval_mode,
+            "sandbox": self._sandbox,
             "commands": commands,
             "stats": stats,
             "queued": self._queued_messages(),
@@ -1264,6 +1277,7 @@ class WebApp:
             thinking=origin.runtime.thinking_level,
             skills=origin.runtime.skills,
             approval=approval or self._default_approval,
+            sandbox=self._sandbox,
         )
         try:
             runtime = builder(switch)
@@ -1444,7 +1458,14 @@ class WebApp:
     def _settings_output(self) -> str:
         level = self.runtime.thinking_level
         thinking = level if level is not None else "未指定"
-        return f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}"
+        sandbox = "开" if self._sandbox else "关"
+        pending = ""
+        if self._active.pending_sandbox is not None:
+            pending = " (待生效)"
+        return (
+            f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}\n"
+            f"approval: {self.runtime.approval_mode}\nsandbox: {sandbox}{pending}"
+        )
 
     def _builtin_output(self, text: str) -> str:
         if text == "/help":
@@ -1555,10 +1576,19 @@ class WebApp:
                     case [_, "model", target] if "/" in target:
                         provider, model = target.split("/", 1)
                         await self._update_settings({"provider": provider, "model": model})
+                    case [_, "approval", mode]:
+                        await self._update_settings({"approval": mode})
+                    case [_, "sandbox", choice]:
+                        try:
+                            enabled = sandbox_choice(choice)
+                        except ValueError as error:
+                            raise WebRequestError(400, str(error)) from error
+                        await self._update_settings({"sandbox": enabled})
                     case _:
                         raise WebRequestError(
                             400,
-                            "用法: /settings thinking <档位> 或 /settings model <供应商>/<模型>",
+                            "用法: /settings thinking <档位>、/settings model <供应商>/<模型>、"
+                            "/settings approval <模式> 或 /settings sandbox <on|off>",
                         )
                 self._publish(WireEvent(type="settings_changed", data={}))
             return {"ok": True, "output": self._settings_output()}
@@ -1617,7 +1647,13 @@ class WebApp:
 
     def _start_wake(self, session: _Session) -> None:
         session.wake_pending = False
-        if self._closed or session.turn or session.events.closed or session.pending_approval:
+        if (
+            self._closed
+            or session.turn
+            or session.events.closed
+            or session.pending_approval
+            or session.pending_sandbox is not None
+        ):
             return
         self._start_turn(None, False, session)
 
@@ -1634,6 +1670,8 @@ class WebApp:
             raise WebRequestError(409, "已有运行中的轮次; 用 /api/steer 插话")
         if session.pending_approval:
             raise WebRequestError(409, "审批模式切换中, 请等待后台任务结束")
+        if session.pending_sandbox is not None:
+            raise WebRequestError(409, "沙箱切换中, 请等待后台任务结束")
         session.interaction.enabled = interactive
         session.latest = _Run(session.events.latest_id)
         session.turn = asyncio.create_task(self._drive(session, prompt))
@@ -1675,6 +1713,8 @@ class WebApp:
             self._completed.append((session.client_id, run, events))
             if not self._closed and session.pending_approval:
                 await self._finish_approval(session)
+            if not self._closed and session.pending_sandbox is not None:
+                await self._finish_sandbox(session)
             if session is not self._active:
                 self._publish(WireEvent(type="sessions_updated", data={}))
 
@@ -1834,6 +1874,9 @@ class WebApp:
             "pending_approval": self._active.pending_approval,
             "default_approval": self._default_approval,
             "approval_locked": self._approval_locked,
+            "sandbox": self._sandbox,
+            "pending_sandbox": self._active.pending_sandbox,
+            "default_sandbox": self._default_sandbox,
             "tool_labels": dict(self.runtime.tool_labels),
             "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
             "management_available": isinstance(self.runtime, GeneralAgent)
@@ -1908,9 +1951,93 @@ class WebApp:
             previous.set_idle_results_hook(None)
             await previous.close()
 
+    async def _finish_sandbox(self, session: _Session) -> None:
+        if session.executing:
+            if session.sandbox_waiter is None:
+                session.sandbox_waiter = asyncio.create_task(self._wait_for_sandbox_idle(session))
+            return
+        if session.pending_sandbox is None:
+            return
+        try:
+            await self._apply_sandbox(session, session.pending_sandbox)
+        except WebRequestError as error:
+            session.events.publish(WireEvent(type="run_error", data={"message": str(error)}))
+
+    async def _wait_for_sandbox_idle(self, session: _Session) -> None:
+        try:
+            while not self._closed and session.pending_sandbox is not None and session.executing:
+                await asyncio.sleep(0.2)
+            if not self._closed and session.pending_sandbox is not None:
+                await self._finish_sandbox(session)
+        finally:
+            session.sandbox_waiter = None
+
+    async def _apply_sandbox(self, session: _Session, enabled: bool) -> None:
+        previous_flag = self._sandbox
+        self._sandbox = enabled
+        self._sync_host_sandbox(enabled)
+        if session.path is None or self._session_builder is None:
+            session.pending_sandbox = None
+            session.events.publish(WireEvent(type="settings_changed", data={}))
+            return
+        try:
+            fresh = self._build_session(
+                session.path,
+                failure="切换沙箱失败",
+                approval=session.runtime.approval_mode,
+                source=session,
+            )
+        except WebRequestError:
+            self._sandbox = previous_flag
+            self._sync_host_sandbox(previous_flag)
+            raise
+        previous = session.runtime
+        session.runtime = fresh.runtime
+        session.interaction = fresh.interaction
+        session.pending_sandbox = None
+        self._bind(session)
+        session.events.publish(WireEvent(type="settings_changed", data={}))
+        if isinstance(previous, GeneralAgent):
+            previous.set_idle_results_hook(None)
+            await previous.close()
+
+    def _sync_host_sandbox(self, enabled: bool) -> None:
+        services = self._services
+        if services is None:
+            return
+        current = getattr(services, "sandbox", None)
+        if isinstance(current, bool):
+            cast(Any, services).sandbox = enabled
+
+    async def _set_sandbox(self, enabled: bool) -> None:
+        try:
+            save_defaults(sandbox=enabled)
+        except (OSError, ValueError) as error:
+            raise WebRequestError(400, str(error)) from error
+        self._default_sandbox = enabled
+        if enabled == self._sandbox and self._active.pending_sandbox is None:
+            return
+        if enabled == self._sandbox:
+            self._active.pending_sandbox = None
+            return
+        if self._active.executing:
+            self._active.pending_sandbox = enabled
+            if not self.running:
+                await self._finish_sandbox(self._active)
+            return
+        await self._apply_sandbox(self._active, enabled)
+
     async def _update_settings(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         if not payload:
             return self.settings()
+        if "sandbox" in payload:
+            try:
+                enabled = sandbox_flag(payload["sandbox"])
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+            if len(payload) == 1:
+                await self._set_sandbox(enabled)
+                return self.settings()
         if "approval" in payload or "default_approval" in payload:
             if self._approval_locked:
                 raise WebRequestError(403, "审批模式已由启动配置锁定")
@@ -1992,6 +2119,8 @@ class WebApp:
             self._default_approval = default
             if change_format:
                 self.default_format = create_format(wire)
+        if "sandbox" in payload:
+            await self._set_sandbox(sandbox_flag(payload["sandbox"]))
         if target is not None and stream is not None:
             self.runtime.set_model(*target)
             self.runtime.set_stream(stream)

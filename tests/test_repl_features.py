@@ -552,7 +552,10 @@ class ReplFeaturesTest(unittest.TestCase):
             self.options(thinking="medium"), ["/settings", "/quit"], FauxStream([])
         )
         self.assertEqual(code, 0)
-        self.assertEqual(out, "provider: faux\nmodel: faux-1\nthinking: medium\n")
+        self.assertEqual(
+            out,
+            "provider: faux\nmodel: faux-1\nthinking: medium\napproval: ask\nsandbox: 关\n",
+        )
         self.assertEqual(err, "")
 
         code, out, _, _ = self.execute(self.options(), ["/settings", "/quit"], FauxStream([]))
