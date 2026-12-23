@@ -3,27 +3,32 @@
 from __future__ import annotations
 
 import codecs
-import json
 import os
 import re
 import select
 import shutil
 import sys
 import time
-import unicodedata
 from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib import import_module
 
 from .client import Client, ClientError, Row, Snapshot
+from .repl import THINKING_LEVELS
+from .tui_cells import cells, clean, clip, paint, wrap
+from .tui_editor import Editor
+from .tui_menu import Picker, catalog, option, picker, queue_actions
+from .tui_render import Transcript
 
-_HELP = """会话   /new 新建   /sessions 列表   /load 编号或ID 切换   /compact 压缩历史
-配置   /settings model 供应商/模型   /settings thinking 档位
-执行   /cancel 中止本轮   /allow 仅允许本次   /deny 拒绝   /skip 跳过问题
-输入   ← → 移动   Ctrl+A/E 首尾   Ctrl+U 清空   Enter 发送
-浏览   ↑ ↓ 滚动   PgUp/PgDn 翻页   Esc 回到底部
-离开   /quit 或 Ctrl+D 断开连接, 服务继续运行"""
+_HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史   Ctrl+U 清空
+发送   Enter 发送或插话   Ctrl+J / Shift+Enter 换行   /queue 管理队列
+浏览   PgUp/PgDn 翻页   Esc 返回   Ctrl+O 工具详情   Ctrl+T 思考内容
+会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
+模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置
+扩展   /actions 快捷动作   /cmd 名字   /skill:名字   /commands 查看目录
+执行   /tasks 任务   /allow 仅允许本次   /deny 拒绝   /skip 跳过问题
+离开   Ctrl+C 中止当前轮次   Ctrl+D 或 /quit 断开连接"""
 _NAV = {
     "A": "up",
     "B": "down",
@@ -36,64 +41,13 @@ _NAV = {
     "F": "end",
     "1~": "home",
     "4~": "end",
+    "Z": "backtab",
+    "13;2u": "\n",
+    "13;5u": "\n",
+    "27;2;13~": "\n",
+    "27;5;13~": "\n",
 }
 _CSI = re.compile(r"\x1b(?:\[|O)([0-9;]*[~A-Za-z])")
-
-
-def _width(char: str) -> int:
-    if unicodedata.combining(char):
-        return 0
-    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
-
-
-def _clean(text: str) -> str:
-    return "".join(c if c.isprintable() or c == "\n" else " " for c in text)
-
-
-def _lines(text: str, width: int) -> Iterator[str]:
-    line = ""
-    used = 0
-    for char in _clean(text):
-        cells = _width(char)
-        if char == "\n" or used + cells > width:
-            yield line
-            line, used = "", 0
-        if char != "\n":
-            line += char
-            used += cells
-    yield line
-
-
-def _transcript(snapshot: Snapshot) -> Iterator[tuple[str, str]]:
-    for message in snapshot.messages:
-        text = str(message.get("text") or "")
-        if message.get("role") == "tool":
-            state = "失败" if message.get("is_error") else "完成"
-            yield "33" if message.get("is_error") else "90", f"  {message.get('name')} · {state}"
-        elif message.get("role") == "user":
-            yield "1;36", "你  " + (text or "[图片]")
-        else:
-            if text:
-                yield "0", "τ   " + text
-            calls = message.get("tool_calls")
-            if isinstance(calls, list):
-                for call in calls:
-                    if isinstance(call, dict):
-                        yield "90", f"  调用 {call.get('name')}"
-    if snapshot.draft:
-        yield "0", "τ   " + snapshot.draft
-    if snapshot.error:
-        yield "31", snapshot.error
-    if pending := snapshot.pending:
-        if pending.get("kind") == "approval":
-            args = json.dumps(pending.get("arguments"), ensure_ascii=False, indent=2)
-            yield "33", f"请求执行 {pending.get('tool')}\n{args}"
-        else:
-            yield "33", str(pending.get("question"))
-            options = pending.get("options")
-            if isinstance(options, list):
-                for i, option in enumerate(options, 1):
-                    yield "33", f"{i}. {option}"
 
 
 def _reply(client: Client, session: str, pending: Row, text: str) -> None:
@@ -113,49 +67,172 @@ def _reply(client: Client, session: str, pending: Row, text: str) -> None:
         client.respond(session, request_id, "answer", text)
 
 
+def _usage(stats: Row, *, compact: bool = False) -> str:
+    used, window = stats.get("context_tokens"), stats.get("context_window")
+    parts: list[str] = []
+    if isinstance(used, int):
+        percent = f" {used / window:.0%}" if isinstance(window, int) and window > 0 else ""
+        if compact:
+            return f"上下文{percent}" if percent else f"上下文 {used:,}"
+        parts.append(f"上下文{percent} {used:,}" + (f"/{window:,}" if percent else ""))
+    if stats.get("total"):
+        parts.append(f"总计 {stats['total']}")
+    if isinstance(speed := stats.get("tokens_per_second"), (int, float)):
+        parts.append(f"{speed:.1f} tok/s")
+    return "  ".join(parts)
+
+
+def _footer(s: Snapshot, width: int) -> str:
+    model = f"{s.provider}/{s.model}" if s.provider else s.model
+    usage = _usage(s.stats)
+    settings = "  ".join(filter(None, (model, s.thinking, s.approval)))
+    if cells(settings + usage) + 4 > width:
+        settings = s.model
+    if cells(settings + usage) + 4 > width:
+        usage = _usage(s.stats, compact=True)
+    left = clip(settings, max(0, width - cells(usage) - 4))
+    gap = max(2, width - cells(left) - cells(usage) - 2)
+    return clip(" " + left + " " * gap + usage, width)
+
+
+def _status(s: Snapshot) -> tuple[str, str]:
+    phase = "执行中" if s.running else "就绪"
+    hint = (
+        "Enter 插话   /queue 队列   Ctrl+C 中止"
+        if s.running and s.can_steer
+        else ("Enter 发送   Ctrl+J 换行   ↑↓ 历史   / 命令   /help 帮助")
+    )
+    if s.pending:
+        if s.pending["kind"] == "approval":
+            phase, hint = "待审批", "/allow 仅允许本次   /deny 拒绝   PgUp 查看参数"
+        else:
+            phase, hint = "待回答", "输入回答或选项编号   /skip 跳过"
+    parents = {str(t["parent_id"]) for t in s.tasks if t.get("parent_id")}
+    leaves = [t for t in s.tasks if t.get("id") not in parents]
+    if leaves:
+        done = sum(t.get("status") == "completed" for t in leaves)
+        phase += f"   任务 {done}/{len(leaves)}"
+    if s.queued:
+        phase += f"   排队 {len(s.queued)}"
+    return phase, hint
+
+
 @dataclass
 class _Screen:
     snapshot: Snapshot
-    text: str = ""
-    cursor: int = 0
     scroll: int = 0
     notice: str = ""
     ids: list[str] = field(default_factory=list[str])
+    drafts: dict[str, Editor] = field(default_factory=dict[str, Editor])
+    reply: Editor = field(default_factory=Editor)
+    menu: Picker | None = None
+    editing: str = ""
+    show_thinking: bool = False
+    expand_tools: bool = False
+    _transcript: Transcript = field(default_factory=Transcript)
+    _rows: list[str] = field(default_factory=list[str])
+    _width: int = 0
+    _commands: list[Row] = field(init=False)
+
+    def __post_init__(self) -> None:
+        self._commands = catalog(self.snapshot.commands)
+
+    @property
+    def editor(self) -> Editor:
+        if self.editing or self.snapshot.pending:
+            return self.reply
+        return self.drafts.setdefault(self.snapshot.session_id, Editor())
 
     def update(self, snapshot: Snapshot) -> None:
         old = self.snapshot
+        if old == snapshot:
+            return
         self.snapshot = snapshot
+        self._width = 0
+        if old.commands is not snapshot.commands:
+            self._commands = catalog(snapshot.commands)
         if old.session_id != snapshot.session_id or (old.pending or {}).get("request_id") != (
             snapshot.pending or {}
         ).get("request_id"):
             self.scroll = 0
             self.notice = ""
-            if self.text:
-                self.text = ""
-                self.cursor = 0
-                self.notice = "会话或交互请求已改变, 请重新输入"
+            self.reply.clear()
+            self.editing = ""
+            self.menu = None
+        elif old.turn_id != snapshot.turn_id and self.menu and self.menu.command == "/queue":
+            self.menu = None
+
+    def _select(self, client: Client, menu: Picker) -> str:
+        s = self.snapshot
+        item = menu.selected()
+        self.menu = None
+        if menu.command == "/resume":
+            self.update(client.load(item.value))
+        elif menu.command == "/fork":
+            self.update(client.fork(s.session_id, item.value))
+        elif menu.command == "/actions":
+            result = client.action(s.session_id, item.value)
+            send = result.get("send")
+            if isinstance(send, list) and send:
+                self.editor.set_text("\n".join(str(part) for part in send))
+            return str(result.get("output") or "已执行快捷动作")
+        elif menu.command == "/queue":
+            if not menu.target:
+                self.menu = queue_actions(item)
+            elif item.value == "edit":
+                self.editing = menu.target.value
+                self.reply.set_text(menu.target.label)
+            else:
+                client.queue(s.session_id, s.turn_id, menu.target.value, item.value)
+                return "已" + item.label
+        else:
+            return self._configure(client, menu.command[1:], item.value)
+        return ""
+
+    def _configure(self, client: Client, key: str, value: str) -> str:
+        client.start(self.snapshot.session_id, f"/settings {key} {value}")
+        return "已选择 " + value
 
     def _submit(self, client: Client, text: str) -> str:
-        snapshot = self.snapshot
-        if text == "/help":
+        s = self.snapshot
+        command = text.split(maxsplit=1)[0]
+        if self.editing:
+            client.queue(s.session_id, s.turn_id, self.editing, "edit", text)
+            self.editing = ""
+            return "已修改排队消息"
+        if text in ("/help", "/hotkeys"):
             return _HELP
         if text == "/cancel":
-            if not snapshot.running:
+            if not s.running:
                 return "当前没有正在运行的轮次"
-            client.cancel(snapshot.session_id, snapshot.turn_id)
+            client.cancel(s.session_id, s.turn_id)
             return "已请求中止"
-        if snapshot.pending and text.split(maxsplit=1)[0] not in (
-            "/compact",
-            "/sessions",
-            "/new",
-            "/load",
-            "/settings",
-        ):
-            _reply(client, snapshot.session_id, snapshot.pending, text)
+        if s.pending and command not in ("/sessions", "/new", "/load", "/resume", "/settings"):
+            _reply(client, s.session_id, s.pending, text)
             return ""
         if text in ("/allow", "/deny", "/skip"):
             raise ClientError("当前没有待处理的请求")
-        if text == "/sessions":
+        if text in ("/resume", "/model", "/thinking", "/fork", "/queue", "/actions"):
+            self.menu = picker(client, s, text)
+        elif text == "/commands":
+            return "\n".join(
+                ("/cmd " if item["kind"] == "extension" else "")
+                + f"{item['name']}   {item.get('description') or ''}"
+                for item in self._commands
+            )
+        elif text == "/session":
+            stats = s.stats
+            return (
+                f"{s.session_id}\n{s.cwd}\n{s.provider}/{s.model}  {s.thinking}  {s.approval}\n"
+                f"{_usage(stats)}\n输入 {stats.get('input', 0)}   输出 {stats.get('output', 0)}"
+                f"   缓存读取 {stats.get('cache_read', 0)}   写入 {stats.get('cache_write', 0)}"
+            )
+        elif text == "/tasks":
+            return (
+                "\n".join(f"{t.get('status')} · {t.get('subject') or t.get('id')}" for t in s.tasks)
+                or "暂无任务"
+            )
+        elif text == "/sessions":
             sessions = client.sessions()
             self.ids = [str(row["id"]) for row in sessions]
             return (
@@ -165,109 +242,166 @@ class _Screen:
                 )
                 + "\n输入 /load 编号或ID 切换"
             )
-        if text == "/new":
+        elif text == "/new":
             self.update(client.new())
-        elif text.split(maxsplit=1)[0] == "/load":
+        elif command == "/load":
             target = text[5:].strip()
             if target.isdecimal() and len(target) <= 6 and 1 <= int(target) <= len(self.ids):
                 target = self.ids[int(target) - 1]
             if not target:
                 raise ClientError("用法 /load 编号或ID")
             self.update(client.load(target))
+        elif (
+            s.running
+            and s.can_steer
+            and command not in ("/settings", "/compact", "/cmd", "/plan", "/commands")
+        ):
+            client.steer(s.session_id, s.turn_id, text)
+            return "已加入队列"
         else:
-            return client.start(snapshot.session_id, text).output or ""
+            return client.start(s.session_id, text).output or ""
         return ""
 
     def key(self, client: Client, key: str, height: int) -> bool:
         if key == "\x04":
             return False
-        if key == "\x03" or key in ("\r", "\n"):
-            text = "/cancel" if key == "\x03" else self.text.strip()
-            if text in ("/quit", "/exit"):
-                return False
+        if not key:
+            return True
+        if (
+            key == "\r"
+            and not self.menu
+            and not self.editing
+            and self.editor.text.strip() in ("/quit", "/exit")
+        ):
+            return False
+        try:
+            self._handle(client, key, height)
+        except ClientError as error:
+            self.notice = str(error)
+        return True
+
+    def _handle(self, client: Client, key: str, height: int) -> None:
+        editor = self.editor
+        if self.menu:
+            if key in ("\x1b", "\x03"):
+                self.menu = None
+                self.notice = ""
+            elif key == "\r":
+                self.notice = self._select(client, self.menu)
+            else:
+                self.menu.key(key)
+            return
+        if key == "\x0f":
+            self.expand_tools = not self.expand_tools
+            self._width = 0
+        elif key == "\x14":
+            self.show_thinking = not self.show_thinking
+            self._width = 0
+        elif key == "\x0c":
+            self.menu = picker(client, self.snapshot, "/model")
+        elif key == "backtab":
+            level = self.snapshot.thinking
+            idx = THINKING_LEVELS.index(level) + 1 if level in THINKING_LEVELS else 0
+            self.notice = self._configure(
+                client, "thinking", THINKING_LEVELS[idx % len(THINKING_LEVELS)]
+            )
+        elif self.editing and key in ("\x1b", "\x03"):
+            self.editing = ""
+            self.reply.clear()
+            self.notice = ""
+        elif key in ("\r", "\x03"):
+            text = "/cancel" if key == "\x03" else editor.text.strip()
             if text:
                 self.scroll = 0
-                try:
-                    self.notice = self._submit(client, text)
-                except ClientError as error:
-                    self.notice = str(error)
-                else:
-                    self.text = ""
-                    self.cursor = 0
+                remember = editor is not self.reply and key == "\r"
+                self.notice = self._submit(client, text)
+                if remember:
+                    editor.remember(text)
+                editor.clear()
+        elif key.startswith("paste:") and (self.snapshot.pending or {}).get("kind") == "approval":
+            self.notice = "请手动输入 /allow 或 /deny"
+        elif editor.key(key, [] if self.snapshot.pending else self._commands):
+            return
         elif key in ("up", "down", "page-up", "page-down"):
             step = height if key.startswith("page") else 1
             self.scroll = max(0, self.scroll + (step if key.endswith("up") else -step))
         elif key == "\x1b":
             self.scroll = 0
             self.notice = ""
-        elif key in ("home", "\x01"):
-            self.cursor = 0
-        elif key in ("end", "\x05"):
-            self.cursor = len(self.text)
-        elif key == "left":
-            self.cursor = max(0, self.cursor - 1)
-        elif key == "right":
-            self.cursor = min(len(self.text), self.cursor + 1)
-        elif key == "\x15":
-            self.cursor = 0
-            self.text = ""
-        elif key in ("\x08", "\x7f") and self.cursor:
-            self.text = self.text[: self.cursor - 1] + self.text[self.cursor :]
-            self.cursor -= 1
-        elif key == "delete":
-            self.text = self.text[: self.cursor] + self.text[self.cursor + 1 :]
-        elif (len(key) == 1 and key.isprintable()) or key.startswith("paste:"):
-            value = key.removeprefix("paste:")
-            self.text = self.text[: self.cursor] + value + self.text[self.cursor :]
-            self.cursor += len(value)
-        return True
 
-    def frame(self, width: int, height: int) -> str:
-        snapshot = self.snapshot
-        phase = "执行中" if snapshot.running else "就绪"
-        hint = "Enter 发送   ↑↓ 滚动   /help 帮助   Ctrl+C 中止   Ctrl+D 离开"
-        if snapshot.pending:
-            if snapshot.pending["kind"] == "approval":
-                phase = "待审批"
-                hint = "/allow 仅允许本次   /deny 拒绝   ↑↓ 查看参数"
-            else:
-                phase = "待回答"
-                hint = "输入回答或选项编号   /skip 跳过"
-        groups = {
-            parent for task in snapshot.tasks if isinstance(parent := task.get("parent_id"), str)
-        }
-        leaves = [task for task in snapshot.tasks if task.get("id") not in groups]
-        done = sum(task.get("status") == "completed" for task in leaves)
-        tasks = f"   任务 {done}/{len(leaves)}" if leaves else ""
-        title = f" τ tao   {phase}{tasks}   {snapshot.model}"
-        subtitle = f" {snapshot.cwd}   {snapshot.session_id}"
+    def _history(self, width: int) -> list[str]:
+        if self._width != width:
+            self._rows = self._transcript.render(
+                self.snapshot,
+                width,
+                show_thinking=self.show_thinking,
+                expand_tools=self.expand_tools,
+            )
+            self._width = width
+        if self.notice:
+            return self._rows + [paint(line, "33") for line in wrap(self.notice, width)]
+        return self._rows
+
+    def layout(self, width: int, height: int) -> tuple[list[str], str]:
+        s = self.snapshot
+        phase, hint = _status(s)
+        editor = self.menu.query if self.menu else self.editor
+        lines, row, col = editor.viewport(width - 2, min(8, max(1, height // 2)))
+        available = height + 1 - len(lines)
+        limit = min(7, max(0, available - 1))
+        options: list[str] = []
+        if self.menu:
+            title = self.menu.target.label if self.menu.target else self.menu.command
+            hint = f"{title}   ↑↓ 选择   Enter 确认   Esc 返回"
+            options = self.menu.lines(width, limit)
+        elif not s.pending:
+            options = [
+                option(active, name, desc, width)
+                for active, name, desc in editor.suggestions(self._commands, limit)
+            ]
+            if self.editing:
+                hint = "编辑排队消息   Enter 保存   Esc 放弃"
+            elif options:
+                hint = "↑↓ 选择   Tab 补全   Esc 收起   Enter 发送原文"
+        available -= len(options)
+        history = self._history(width)
+        self.scroll = min(self.scroll, max(0, len(history) - available))
         if self.scroll:
             hint = f"↑ {self.scroll} 行   Esc 回到底部   " + hint
-        rows = [
-            (color, line) for color, text in _transcript(snapshot) for line in _lines(text, width)
-        ]
-        if self.notice:
-            rows.extend(("33", line) for line in _lines(self.notice, width))
-        self.scroll = min(self.scroll, max(0, len(rows) - height))
-        end = len(rows) - self.scroll
-        visible = rows[max(0, end - height) : end]
+        end = len(history) - self.scroll
+        visible = history[max(0, end - available) : end]
         if not visible:
-            visible = [("90", "发送消息开始对话, 或用 /sessions 查看会话")]
-        before = self.text[: self.cursor].replace("\n", "↵")
-        after = self.text[self.cursor :].replace("\n", "↵")
-        cells = sum(map(_width, before))
-        start = 0
-        while cells > width - 4:
-            cells -= _width(before[start])
-            start += 1
-        line = "> " + before[start:] + after
-        layout = [("1;36", title), ("90", subtitle), *visible]
-        layout.extend([("0", "")] * (height - len(visible)))
-        layout.extend([("33" if snapshot.pending else "90", hint), ("0", line)])
-        body = "\r\n".join(
-            f"\x1b[2K\x1b[{color}m{next(_lines(value, width))}\x1b[0m" for color, value in layout
+            visible = [
+                paint(clip("  /resume 继续会话   /model 选择模型   /help 快捷键", width), "90")
+            ]
+        title = f" τ tao   {phase}   {s.cwd}   {s.session_id}"
+        layout = [
+            paint(clip(title, width), "1;36"),
+            *visible,
+            *([""] * (available - len(visible))),
+            paint(_footer(s, width), "36"),
+            *options,
+            paint(clip(" " + hint, width), "33" if s.pending or self.editing else "90"),
+        ]
+        cursor = f"\x1b[{len(layout) + row + 1};{col + 3}H"
+        prefix = "? " if self.menu else "> "
+        layout.extend(
+            paint(prefix if i == 0 else "  ", "1;36") + line for i, line in enumerate(lines)
         )
-        return f"\x1b[H{body}\x1b[{height + 4};{cells + 3}H"
+        return layout, cursor
+
+    def frame(self, width: int, height: int) -> str:
+        rows, cursor = self.layout(width, height)
+        return _redraw([], rows, cursor)
+
+
+def _redraw(previous: list[str], rows: list[str], cursor: str) -> str:
+    changed = "".join(
+        f"\x1b[{i + 1};1H\x1b[2K{row}"
+        for i, row in enumerate(rows)
+        if i >= len(previous) or previous[i] != row
+    )
+    return "\x1b[?2026h\x1b[?25l" + changed + "\x1b[?25h\x1b[?2026l" + cursor
 
 
 @contextmanager
@@ -341,7 +475,10 @@ def _keys(read: Callable[[], str]) -> Iterator[str]:
                 if not marker:
                     break
                 buffer = tail
-                yield "paste:" + _clean(value.replace("\r\n", "\n").replace("\r", "\n"))
+                yield "paste:" + clean(value.replace("\r\n", "\n").replace("\r", "\n"))
+            elif buffer.startswith(("\x1b\r", "\x1b\n")):
+                buffer = buffer[2:]
+                yield "\n"
             elif result := _CSI.match(buffer):
                 buffer = buffer[result.end() :]
                 yield _NAV.get(result[1], "")
@@ -363,7 +500,9 @@ def run_tui(client: Client) -> int:
             sys.stdout.write("\x1b[?1049h\x1b[?2004h")
             try:
                 next_poll = time.monotonic() + 0.5
-                previous = ""
+                previous: list[str] = []
+                position = ""
+                disconnected = ""
                 size = None
                 dirty = True
                 keys = _keys(read)
@@ -371,32 +510,38 @@ def run_tui(client: Client) -> int:
                     if time.monotonic() >= next_poll:
                         try:
                             snapshot = client.snapshot(screen.snapshot)
+                            if disconnected and screen.notice == disconnected:
+                                screen.notice = ""
+                                dirty = True
+                            disconnected = ""
                             dirty |= screen.snapshot != snapshot
                             screen.update(snapshot)
                         except ClientError as error:
-                            screen.notice = str(error)
+                            disconnected = screen.notice = str(error)
                             dirty = True
                         next_poll = time.monotonic() + (0.35 if screen.snapshot.running else 1)
                     dimensions = shutil.get_terminal_size()
                     height = max(1, dimensions.lines - 4)
                     if dirty or size != dimensions:
-                        size = dimensions
-                        frame = screen.frame(max(8, size.columns - 1), height)
-                        if frame != previous:
-                            sys.stdout.write(frame)
+                        if size != dimensions:
+                            previous = []
+                            size = dimensions
+                        rows, cursor = screen.layout(max(8, dimensions.columns - 1), height)
+                        if rows != previous or cursor != position:
+                            sys.stdout.write(_redraw(previous, rows, cursor))
                             sys.stdout.flush()
-                            previous = frame
+                            previous, position = rows, cursor
                     key = next(keys)
                     dirty = bool(key)
                     if not screen.key(client, key, height):
                         return 0
-                    if key in ("\r", "\n", "\x03"):
+                    if key in ("\r", "backtab", "\x03"):
                         next_poll = 0
             finally:
-                sys.stdout.write("\x1b[?2004l\x1b[?1049l")
+                sys.stdout.write("\x1b[?2026l\x1b[?25h\x1b[?2004l\x1b[?1049l")
                 sys.stdout.flush()
     except (EOFError, KeyboardInterrupt):
         return 0
     except (OSError, ClientError) as error:
-        print(_clean(str(error)), file=sys.stderr)
+        print(clean(str(error)), file=sys.stderr)
         return 2

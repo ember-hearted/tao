@@ -133,7 +133,7 @@ def activate(api: ExtensionAPI) -> None:
 | `register_tool(tool)` | 注册一个 `ai.tool.Tool` |
 | `register_command(command)` | 注册一个 `RegisteredCommand` |
 | `register_section(section)` | 注册一个 `RegisteredSection` |
-| `register_quick_action(action)` | 注册一个 Web 快捷槽里的 `QuickAction` |
+| `register_quick_action(action)` | 注册一个在 Web 快捷槽和 TUI 的 `/actions` 中可用的 `QuickAction` |
 | `send_message(text)` | 记录一条扩展消息 |
 | `on(hook, handler)` | 给循环钩子挂一个处理器 |
 
@@ -221,6 +221,8 @@ def activate(api: ExtensionAPI) -> None:
 - `/cmd` 没有名字时输出 `用法: /cmd <名字> [参数]`; 名字不存在时输出 `未知命令: <名字>`.
 - 处理器抛异常时输出 `命令 <名字> 失败: <错误>`, 会话继续运行.
 
+TUI 的 `/commands` 列出扩展命令。输入 `/cmd` 和空格，再按 Tab 补全命令名，Enter 执行。
+
 Web 外壳的 `/api/commands` 包含扩展命令, 类型标为 `extension`; `/commands` 的文本列表也会列出它们. 网页输入框补全把它们显示为 `/cmd <名字>` 并标注「扩展」. 输入 `/cmd` 调用同一个处理函数, 输出放进 Web 响应.
 
 ## 提示段
@@ -264,7 +266,7 @@ def activate(api: ExtensionAPI) -> None:
 
 ## 快捷动作
 
-快捷动作通过 `api.register_quick_action` 注册, 显示在 Web 输入框上方的快捷槽里, 排在超管模式与人话模式之后. 每个快捷动作要么是点击触发一次的按钮, 要么是按会话保存状态的开关. 快捷动作只在 Web 外壳显示与触发, `print` 与 `run` 不显示快捷槽.
+快捷动作通过 `api.register_quick_action` 注册, 显示在 Web 输入框上方的快捷槽里, 排在超管模式与人话模式之后. 每个快捷动作要么是点击触发一次的按钮, 要么是按会话保存状态的开关. TUI 通过 `/actions` 选择并执行动作，开关旁显示当前状态。`print` 与 `run` 不显示快捷槽。
 
 | 字段 | 说明 |
 | --- | --- |
@@ -288,7 +290,7 @@ def activate(api: ExtensionAPI) -> None:
 | `provider`、`model` | 调用开始时的供应商与模型; `set_model` 成功后会同步更新 |
 | `await ctx.run_command(name, args="")` | 调用一条已注册的扩展命令, 返回命令输出文本或 `None`. 未知命令抛异常 |
 | `await ctx.set_model(provider, model)` | 切换当前会话的供应商与模型. 走 Web 的流工厂验证, 失败保留原模型 |
-| `ctx.send_message(text)` | 把一条文本排到本次动作之后, 由前端按普通用户消息提交. 文本会去掉首尾空白, 空文本抛异常 |
+| `ctx.send_message(text)` | 网页按普通用户消息提交。TUI 将多条文本按换行拼入草稿，用户可编辑后按 Enter 发送。文本会去掉首尾空白，空文本抛异常 |
 
 `switch` 的状态按会话保存为自定义条目 `tao.quick.<id>`, 重开会话或切换回来时恢复; 提示仅作用于主代理。 `button` 没有保存的状态. 状态在 `handler` 成功返回后写入; `handler` 抛异常时状态不变. 运行中也能触发快捷动作。开关状态改变时，模型会在下一次请求中收到变更提醒。若异步处理器执行期间切换会话，原处理器不能再修改新会话的模型或开关。
 
@@ -438,8 +440,8 @@ def activate(api: ExtensionAPI) -> None:
 - **`/commands` 没有扩展命令或 `/cmd` 报 `未知命令`**: 命令没有注册, 或扩展加载失败. 检查扩展文件的 `activate` 与启动 stderr.
 - **提示段没有出现**: 空文本段不渲染; 同名段被后注册的覆盖; 有 complete 段时其它段都不渲染. 名为 `tools` 的段会被当前工具集重新生成覆盖.
 - **`send_message` 没有输出**: 这是预期行为. 外壳不显示这些消息, 嵌入方读 `runtime.extensions.messages`.
-- **快捷槽没有自定义按钮**: 快捷动作只在 Web 外壳显示, 且扩展必须加载成功并调用 `api.register_quick_action`; 检查启动 stderr 与 `/api/settings` 返回的 `quick_actions`. 重复 id 会让后加载的扩展整体被拒绝.
-- **点击快捷按钮返回 409**: 当前有轮次在运行. 等这一轮结束后再点.
+- **快捷槽没有自定义按钮**: 扩展必须加载成功并调用 `api.register_quick_action`; 检查启动 stderr 与 `/api/settings` 返回的 `quick_actions`. 重复 id 会让后加载的扩展整体被拒绝.
+- **快捷动作返回 409**：确认网页和终端的当前会话，重新打开动作列表。
 
 ## 相关文档
 

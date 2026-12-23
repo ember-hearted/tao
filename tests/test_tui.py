@@ -191,3 +191,176 @@ def test_noninteractive_rejected_before_network() -> None:
     with patch("app.tui.sys.stdin", StringIO()), patch("app.tui.sys.stderr", StringIO()) as err:
         assert run_tui(Client()) == 2
         assert "交互式终端" in err.getvalue()
+
+
+class Interactive(Service):
+    def __init__(self, current: Snapshot = IDLE) -> None:
+        super().__init__(current)
+        self.requests: list[tuple[str, ...]] = []
+
+    def start(self, session_id: str, text: str) -> Turn:
+        self.requests.append((session_id, text))
+        return Turn(session_id, "", 0, "完成")
+
+    def models(self, session_id: str) -> list[str]:
+        return ["local/a", "local/b"]
+
+    def quick_actions(self, session_id: str) -> list[Row]:
+        return [{"id": "check", "label": "校验", "kind": "switch", "active": True}]
+
+    def action(self, session_id: str, ident: str, enabled: bool | None = None) -> Row:
+        self.requests.append((session_id, ident))
+        return {"output": "已准备", "send": ["文本", "下一行"]}
+
+    def fork(self, session_id: str, entry_id: str) -> Snapshot:
+        self.requests.append((session_id, entry_id))
+        return replace(IDLE, session_id="branch")
+
+    def steer(self, session_id: str, turn_id: str, text: str) -> None:
+        self.requests.append((session_id, turn_id, text))
+
+    def queue(
+        self, session_id: str, turn_id: str, ident: str, action: str, text: str | None = None
+    ) -> None:
+        self.requests.append((session_id, turn_id, ident, action, text or ""))
+
+
+def test_completions_quick_action_and_multiline_submission() -> None:
+    service = Interactive(
+        replace(
+            IDLE,
+            commands=[
+                {"name": "/model", "kind": "skill"},
+                {"name": "ping", "kind": "extension"},
+                {"name": "/help", "kind": "builtin"},
+            ],
+        )
+    )
+    output = run(
+        service,
+        "请用/skill:mo\t测试\r",
+        "/cmd pi\t参数\r",
+        "第一行\x1b[13;2u下一行\n继续\r",
+        "/actions\r",
+        "\r",
+        "\x04",
+    )
+    assert "校验 开" in output and "已准备" in output and "下一行" in output
+    assert service.requests == [
+        ("existing", "请用/skill:model 测试"),
+        ("existing", "/cmd ping 参数"),
+        ("existing", "第一行\n下一行\n继续"),
+        ("existing", "check"),
+    ]
+
+
+def test_selectors_filter_keep_draft_and_submit_only_on_enter() -> None:
+    service = Interactive(replace(IDLE, thinking="medium"))
+    screen = _Screen(service.current)
+    for key in ("paste:草稿", "\x0c", "b", "\r", "backtab", "\x0c", "z", "\r"):
+        screen.key(service, key, 8)
+    assert "没有匹配项" in screen.frame(60, 8)
+    screen.key(service, "\x1b", 8)
+    assert screen.editor.text == "草稿"
+    assert service.requests == [
+        ("existing", "/settings model local/b"),
+        ("existing", "/settings thinking high"),
+    ]
+    screen.editor.set_text("/thinking")
+    for key in ("\r", "up", "\r"):
+        screen.key(service, key, 8)
+    assert service.requests[-1] == ("existing", "/settings thinking low")
+
+
+def test_resume_fork_and_invalidation_on_external_session_switch() -> None:
+    service = Interactive()
+    screen = _Screen(replace(IDLE, session_id="second"))
+    screen.editor.set_text("保留")
+    screen.update(IDLE)
+    screen.editor.set_text("/resume")
+    screen.key(service, "\r", 10)
+    screen.update(replace(IDLE, session_id="second"))
+    assert screen.menu is None and screen.editor.text == "保留"
+    for key in ("paste:内容", "\x15", "paste:/resume", "\r", "之", "\r"):
+        screen.key(service, key, 10)
+    assert screen.snapshot.session_id == "existing"
+    screen.update(
+        replace(
+            IDLE,
+            messages=[
+                {"role": "user", "text": "输入"},
+                {"role": "assistant", "text": "早期", "entry_id": "a"},
+                {"role": "assistant", "text": "最近", "entry_id": "b"},
+            ],
+        )
+    )
+    for key in ("paste:/fork", "\r", "早", "\r"):
+        screen.key(service, key, 10)
+    assert service.requests == [("existing", "a")]
+    assert screen.snapshot.session_id == "branch"
+
+
+def test_steer_and_manage_specific_queue_item() -> None:
+    service = Interactive(
+        replace(
+            IDLE,
+            running=True,
+            turn_id="t",
+            can_steer=True,
+            queued=[{"id": "q", "text": "先做"}],
+        )
+    )
+    output = run(
+        service,
+        "补充\r",
+        "/queue\r\r\r",
+        "这个\r",
+        "/queue\r\r\x1b[B\r",
+        "/queue\r\r\x1b[A\r",
+        "\x04",
+    )
+    assert "编辑排队消息" in output and "排队 1" in output
+    assert service.requests == [
+        ("existing", "t", "补充"),
+        ("existing", "t", "q", "edit", "先做这个"),
+        ("existing", "t", "q", "promote", ""),
+        ("existing", "t", "q", "remove", ""),
+    ]
+
+
+def test_approval_isolated_from_drafts_history_and_paste() -> None:
+    service = Interactive()
+    screen = _Screen(IDLE)
+    screen.editor.set_text("草稿")
+    screen.update(replace(IDLE, pending={"kind": "approval", "request_id": "a"}))
+    for key in ("up", "paste:/allow", "\r"):
+        screen.key(service, key, 10)
+    assert not service.actions and not service.requests
+    assert "手动输入" in screen.notice
+    screen.update(IDLE)
+    assert screen.editor.text == "草稿"
+
+
+def test_incremental_redraw_toggles_and_narrow_footer() -> None:
+    service = Interactive(
+        replace(
+            IDLE,
+            provider="locally-hosted",
+            model="very-long-model-name-for-test",
+            stats={"context_tokens": 1500, "context_window": 6000, "total": 2800},
+            messages=[
+                {"role": "assistant", "text": "正文", "thinking": "思考段落"},
+                {"role": "tool", "name": "ls", "text": "文件详情"},
+            ],
+        )
+    )
+    screen = _Screen(service.current)
+    frame = screen.frame(34, 10)
+    assert "上下文 25%" in frame and "思考段落" not in frame and "文件详情" not in frame
+    for key in ("\x14", "\x0f"):
+        screen.key(service, key, 10)
+    frame = screen.frame(80, 10)
+    assert "思考段落" in frame and "文件详情" in frame and "1,500/6,000" in frame
+    output = run(service, "增量输入", "\x04")
+    assert output.count("正文") == 1
+    assert output.count("\x1b[?2026h") >= 2

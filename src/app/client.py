@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import HTTPConnection, HTTPException
 from typing import cast
 from urllib.parse import urlencode, urlsplit
@@ -32,6 +32,14 @@ class Snapshot:
     tasks: list[Row]
     error: str
     revision: str = ""
+    provider: str = ""
+    thinking: str = ""
+    approval: str = ""
+    stats: Row = field(default_factory=dict[str, JsonValue])
+    draft_thinking: str = ""
+    queued: list[Row] = field(default_factory=list[Row])
+    can_steer: bool = False
+    commands: list[Row] = field(default_factory=list[Row])
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,8 +68,8 @@ def _rows(value: JsonValue) -> list[Row]:
     return [_row(item) for item in value]
 
 
-def _string(row: Row, key: str) -> str:
-    value = row.get(key)
+def _string(row: Row, key: str, default: str | None = None) -> str:
+    value = row.get(key, default)
     if not isinstance(value, str):
         raise ClientError(f"服务响应缺少文本字段 {key}")
     return value
@@ -119,23 +127,27 @@ class Client:
         row = self._call(method, **params)
         pending = row.get("pending")
         revision = _string(row, "revision")
-        messages = (
-            previous.messages
-            if previous is not None and previous.revision == revision
-            else _rows(row.get("messages"))
-        )
+        cached = previous if previous is not None and previous.revision == revision else None
         return Snapshot(
             session_id=_string(row, "session_id"),
             cwd=_string(row, "cwd"),
             model=_string(row, "model"),
             running=row.get("running") is True,
             turn_id=_string(row, "turn_id"),
-            messages=messages,
+            messages=cached.messages if cached else _rows(row.get("messages")),
             revision=revision,
             draft=_string(row, "draft"),
             pending=None if pending is None else _row(pending),
             tasks=_rows(row.get("tasks")),
             error=_string(row, "error"),
+            provider=_string(row, "provider", ""),
+            thinking=_string(row, "thinking", ""),
+            approval=_string(row, "approval", ""),
+            stats=cached.stats if cached else _row(row.get("stats", {})),
+            draft_thinking=_string(row, "draft_thinking", ""),
+            queued=_rows(row.get("queued", [])),
+            can_steer="queued" in row,
+            commands=cached.commands if cached else _rows(row.get("commands", [])),
         )
 
     def snapshot(self, previous: Snapshot | None = None) -> Snapshot:
@@ -149,6 +161,21 @@ class Client:
 
     def load(self, session_id: str) -> Snapshot:
         return self._snapshot("load", session_id=session_id)
+
+    def fork(self, session_id: str, entry_id: str) -> Snapshot:
+        return self._snapshot("fork", session_id=session_id, entry_id=entry_id)
+
+    def models(self, session_id: str) -> list[str]:
+        values = self._call("models", session_id=session_id).get("models")
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise ClientError("服务返回了无效模型列表")
+        return cast(list[str], values)
+
+    def quick_actions(self, session_id: str) -> list[Row]:
+        return _rows(self._call("actions", session_id=session_id).get("actions"))
+
+    def action(self, session_id: str, ident: str, enabled: bool | None = None) -> Row:
+        return self._call("action", session_id=session_id, id=ident, enabled=enabled)
 
     def start(self, session_id: str, text: str) -> Turn:
         row = self._call("start", session_id=session_id, text=text)
@@ -186,6 +213,16 @@ class Client:
 
     def cancel(self, session_id: str, turn_id: str) -> None:
         self._call("cancel", session_id=session_id, turn_id=turn_id)
+
+    def steer(self, session_id: str, turn_id: str, text: str) -> None:
+        self._call("steer", session_id=session_id, turn_id=turn_id, text=text)
+
+    def queue(
+        self, session_id: str, turn_id: str, ident: str, action: str, text: str | None = None
+    ) -> None:
+        self._call(
+            "queue", session_id=session_id, turn_id=turn_id, id=ident, action=action, text=text
+        )
 
     def respond(
         self, session_id: str, request_id: str, action: str, answer: str | None = None

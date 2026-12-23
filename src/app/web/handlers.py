@@ -51,7 +51,7 @@ from ai.message import (
     ToolResultMessage,
     UserMessage,
 )
-from ai.providers.config import ProviderError, find_model, find_provider
+from ai.providers.config import ProviderError, find_model, find_provider, load_providers
 from ai.relay import RelayEncoder, tool_metrics
 from ai.sse import DEFAULT_BUFFER_SIZE, EventBuffer, EventRelay, WireEvent
 from ai.stream import StreamFn
@@ -724,10 +724,17 @@ class WebApp:
 
     def _client_snapshot(self, previous: JsonValue = None) -> dict[str, JsonValue]:
         run = self._active.latest
-        revision = f"{self._active.client_id}:{self.runtime.projection_leaf or ''}"
+        revision = (
+            f"{self._active.client_id}:{self.runtime.projection_leaf or ''}:"
+            f"{self.runtime.context_window}:{self.runtime.approval_mode}"
+        )
         messages = None
+        stats = None
+        commands: list[JsonValue] | None = None
         if previous != revision:
             view = self.runtime.history()
+            stats = session_stats(self.runtime.branch_messages(), self.runtime.context_window)
+            commands = [entry.to_dict() for entry in self.commands()]
             messages = _history_messages(
                 view.messages, self._legacy_skill_source, entry_ids=view.message_ids
             )
@@ -737,9 +744,16 @@ class WebApp:
         tasks: list[JsonValue] = []
         if isinstance(self.runtime, GeneralAgent):
             tasks.extend(t.to_payload() for t in self.runtime.team_board.list())
+        draft = self._active.events.draft() if self.running else {}
         return {
             "session_id": self._active.client_id,
             "model": self.model,
+            "provider": self.provider,
+            "thinking": self.runtime.thinking_level or "",
+            "approval": self.runtime.approval_mode,
+            "commands": commands,
+            "stats": stats,
+            "queued": self._queued_messages(),
             "cwd": str(Path(self.cwd).resolve()),
             "running": self.running,
             "turn_id": run.id if run else "",
@@ -747,7 +761,8 @@ class WebApp:
             "messages": messages,
             "tasks": tasks,
             "error": run.error if run else "",
-            "draft": self._active.events.draft().get("text", "") if self.running else "",
+            "draft": draft.get("text", ""),
+            "draft_thinking": draft.get("thinking", ""),
             "pending": self._active.pending(),
         }
 
@@ -794,6 +809,31 @@ class WebApp:
             if method not in ("events", "respond", "cancel") or not detached:
                 raise WebRequestError(409, "会话已切换, 请重新加载")
             session = detached
+        if method == "models":
+            try:
+                providers = load_providers()
+            except ProviderError as error:
+                raise WebRequestError(400, str(error)) from error
+            return {
+                "models": [
+                    f"{provider.id}/{model.id}"
+                    for provider in providers.values()
+                    for model in provider.models
+                ]
+            }
+        if method == "actions":
+            return {"actions": self._quick_actions_payload()}
+        if method == "action":
+            result = await self._run_quick_action(
+                {"id": payload.get("id"), "enabled": payload.get("enabled")}
+            )
+            return {"output": result["output"], "send": result["send"]}
+        if method == "fork":
+            source = self._session_file()
+            if source is None:
+                raise WebRequestError(400, "未绑定会话文件")
+            await self._fork_session({"path": str(source), "entry_id": payload.get("entry_id")})
+            return self._client_snapshot()
         if method == "respond":
             await self._respond(
                 {
@@ -821,6 +861,13 @@ class WebApp:
         run = session.latest
         if run is None or run.id != payload.get("turn_id"):
             raise WebRequestError(409, "轮次已失效, 请重新加载")
+        if method == "steer":
+            text = payload.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise WebRequestError(400, "需要消息文本")
+            return await self._steer(text.strip())
+        if method == "queue":
+            return await self._queue_action(payload)
         if method == "cancel":
             if run.end is None:
                 await self._abort(session)

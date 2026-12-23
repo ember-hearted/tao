@@ -24,7 +24,7 @@ git config commit.template .gitmessage
 pre-commit install --hook-type pre-commit --hook-type pre-push --hook-type commit-msg
 ```
 
-- 运行依赖 pillow. Windows 另有 pywin32
+- 运行依赖 Pillow 和 Rich。Windows 另需 pywin32。
 - 装到 `~/.local/bin`, 用当前仓库代码. 工作区是启动目录. 未安装用 `tao.cmd`
 - `uv tool update-shell` 把 `~/.local/bin` 加进 PATH. 后两条在克隆或换机器时执行
 
@@ -55,6 +55,8 @@ just serve
 1. 在项目目录运行 `tao serve`，保持服务运行。打开 <http://127.0.0.1:8000>。
 2. 在另一个终端运行 `tao`。输入 `/sessions` 查看会话，输入 `/load 1` 载入列表第一项。按 Ctrl+D 断开终端，任务会继续执行。
 3. 在支持 ACP 的编辑器中打开同一目录。把代理命令设为 `tao`，参数设为 `["acp"]`。选择加载已有会话即可接续对话。如果编辑器发起新会话，网页和终端也会切换过去。
+
+在终端输入 `/` 查看命令和技能，按 Tab 补全。Ctrl+J 换行，Enter 发送。用 `/resume` 搜索会话，Ctrl+L 选择模型，Ctrl+O 展开工具结果。更多操作见[终端快捷键](docs/A8.md#终端)。
 
 服务端口或工作区不同，可用 `tao tui --url http://127.0.0.1:9000 --workspace main`。`tao acp` 接受相同参数。详见[客户端与会话](docs/A8.md#客户端与会话)。
 

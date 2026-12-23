@@ -15,14 +15,20 @@ from unittest.mock import PropertyMock, patch
 
 import pytest
 
-from agent.extensions import ExtensionDraft, ExtensionRegistry, QuickAction, QuickActionContext
+from agent.extensions import (
+    ExtensionDraft,
+    ExtensionRegistry,
+    QuickAction,
+    QuickActionContext,
+    RegisteredCommand,
+)
 from agent.jobs import JobManager
 from agent.loop import ThreadedStream
 from agent.runtime import Runtime
 from agent.session import JsonlBackend
 from ai.message import JsonObject, ToolCall, Usage
 from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest, TextDelta
+from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest, TextDelta, ThinkingDelta
 from app.client import Client, ClientError
 from app.web import ServeOptions, WebRequestError, WebServer
 from app.web.server import _build_web_app
@@ -119,6 +125,105 @@ def test_new_client_sessions_have_distinct_ids_even_when_empty(tmp_path: Path) -
         assert client.load(second.session_id).session_id == second.session_id
 
 
+def test_terminal_session_catalog_stats_and_fork(tmp_path: Path) -> None:
+    stream = FauxStream([FauxStep(text="first"), FauxStep(text="second")])
+    with serve(tmp_path, stream) as server:
+        client = Client(server.url)
+        start = client.snapshot()
+        session = start.session_id
+        assert (start.provider, start.model, start.approval) == ("faux", "faux-1", "ask")
+        assert start.can_steer
+        assert any(item["name"] == "/compact" for item in start.commands)
+        assert "tai-test/deepseek-v4.1-flash-1017" in client.models(session)
+        for text in ("one", "two"):
+            assert list(client.events(client.start(session, text)))[-1].type == "done"
+        current = client.snapshot(start)
+        assert current.stats == web(server, "overview")["stats"]
+        assert current.stats["turns"] == 2
+        cached = client.snapshot(current)
+        assert cached.stats == current.stats and cached.commands == current.commands
+        with pytest.raises(ClientError, match="助手回复"):
+            client.fork(session, "../invalid.jsonl")
+        entry = str(current.messages[1]["entry_id"])
+        branch = client.fork(session, entry)
+        assert branch.session_id != session
+        assert [m["text"] for m in branch.messages] == ["one", "first"]
+        with pytest.raises(ClientError, match="会话已切换"):
+            client.fork(session, entry)
+        assert client.load(session).messages == current.messages
+
+
+def test_terminal_draft_and_queue_are_bound_to_one_turn(tmp_path: Path) -> None:
+    hold = Signal()
+
+    def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+        yield ThinkingDelta(text="planning")
+        hold.wait(5)
+        yield StreamDone(content="ok", stop_reason="stop", tool_calls=[], usage=Usage())
+
+    with serve(tmp_path, slow) as server:
+        try:
+            client = Client(server.url)
+            session = client.snapshot().session_id
+            turn = client.start(session, "one")
+            assert next(client.events(turn)).data["thinking"] == "planning"
+            draft = client.snapshot()
+            assert draft.draft_thinking == "planning" and not draft.draft
+            with pytest.raises(ClientError, match="轮次已失效"):
+                client.steer(session, "stale", "wrong")
+            client.steer(session, turn.turn_id, "second")
+            client.steer(session, turn.turn_id, "third")
+            queued = client.snapshot(draft).queued
+            assert [item["text"] for item in queued] == ["second", "third"]
+            item = str(queued[1]["id"])
+            with pytest.raises(ClientError, match="轮次已失效"):
+                client.queue(session, "stale", item, "remove")
+            client.queue(session, turn.turn_id, item, "edit", "priority")
+            client.queue(session, turn.turn_id, item, "promote")
+            assert [item["text"] for item in client.snapshot().queued] == ["priority", "second"]
+            client.queue(session, turn.turn_id, item, "remove")
+            assert client.snapshot().queued == queued[:1]
+            with pytest.raises(ClientError, match="取走或移除"):
+                client.queue(session, turn.turn_id, item, "remove")
+            hold.set()
+            assert list(client.events(turn))[-1].type == "done"
+            completed = client.snapshot()
+            assert not completed.queued and not completed.draft_thinking
+            assert [m["text"] for m in completed.messages if m["role"] == "user"] == [
+                "one",
+                "second",
+            ]
+        finally:
+            hold.set()
+
+
+def test_terminal_extension_commands_and_quick_actions(tmp_path: Path) -> None:
+    def prepare(ctx: QuickActionContext) -> str:
+        ctx.send_message("review")
+        return "ready"
+
+    registry = ExtensionRegistry()
+    draft = ExtensionDraft()
+    draft.register_command(RegisteredCommand(name="echo", handler=lambda args: args))
+    draft.register_quick_action(QuickAction(id="prepare", label="准备", handler=prepare))
+    registry.commit(draft)
+    with (
+        serve(tmp_path, FauxStream([])) as server,
+        patch.object(Runtime, "extensions", new_callable=PropertyMock, return_value=registry),
+    ):
+        client = Client(server.url)
+        snap = client.snapshot()
+        assert any(c["name"] == "echo" and c["kind"] == "extension" for c in snap.commands)
+        assert client.start(snap.session_id, "/cmd echo text").output == "text"
+        assert client.quick_actions(snap.session_id)[0]["label"] == "准备"
+        result = client.action(snap.session_id, "prepare")
+        assert result == {"output": "ready", "send": ["review"]}
+        assert not client.snapshot().messages
+        client.new()
+        with pytest.raises(ClientError, match="会话已切换"):
+            client.action(snap.session_id, "prepare")
+
+
 def test_web_approval_answered_once_from_another_client(tmp_path: Path) -> None:
     call = ToolCall(id="w", name="write", arguments={"path": "proof.txt", "content": "approved"})
     stream = FauxStream(
@@ -163,7 +268,8 @@ def test_cross_client_cancel_stops_waiting_for_next_token(tmp_path: Path) -> Non
             assert b.snapshot().draft == "partial"
             result = b.start(session, "/settings thinking low")
             assert result.output and "thinking: low" in result.output
-            assert b.snapshot().running
+            updated = b.snapshot()
+            assert updated.running and updated.thinking == "low"
             assert web(server, "settings", {})["thinking"] == "low"
             with pytest.raises(ClientError):
                 b.start(session, "other")
