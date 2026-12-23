@@ -252,6 +252,19 @@ test("keeps the latest step visible and folds older steps in output order", { ti
     })()`);
     assert.deepEqual(sticky, { pinned: true, clickable: true, collapsed: true });
 
+    const spotlight = await evaluate(page.cdp, `(() => {
+      const head = chatEl.querySelector(".msg__head");
+      const style = getComputedStyle(head);
+      return {
+        radius: style.borderRadius,
+        hasGlow: style.backgroundImage.includes("radial-gradient"),
+        overflow: style.overflow,
+      };
+    })()`);
+    assert.equal(spotlight.radius, "10px");
+    assert.equal(spotlight.hasGlow, true);
+    assert.equal(spotlight.overflow, "hidden");
+
     const actions = await evaluate(page.cdp, `(async () => {
       resetChat();
       viewPath = "/sessions/test.jsonl";

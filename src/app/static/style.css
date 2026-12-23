@@ -1333,7 +1333,7 @@ svg {
 }
 
 .turn__process {
-  --head-height: 30px;
+  --head-height: 34px;
   min-width: 0;
 }
 
@@ -1341,12 +1341,18 @@ svg {
 .thinking[data-open="true"] .thinking__head {
   position: sticky;
   z-index: 1;
+}
+
+.thinking[data-open="true"] .thinking__head {
   background: var(--stage-bg);
 }
 
 .turn__process:has(.thinking[data-open="true"]:not([hidden])) .msg__head {
   top: 0;
-  height: var(--head-height);
+  min-height: var(--head-height);
+  box-shadow:
+    0 12px 16px var(--stage-bg),
+    0 0 22px var(--accent-soft);
 }
 
 .thinking[data-open="true"] .thinking__head {
@@ -1358,10 +1364,37 @@ svg {
 }
 
 .msg__head {
+  --spot-x: 18%;
+  --spot-y: 0%;
   display: flex;
   min-width: 0;
+  min-height: var(--head-height, 34px);
   align-items: center;
   gap: 8px;
+  padding: 5px 10px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background:
+    radial-gradient(
+      140px circle at var(--spot-x) var(--spot-y),
+      var(--accent-tint),
+      transparent 68%
+    ),
+    var(--card-bg);
+  box-shadow: 0 0 18px var(--accent-soft);
+}
+
+.msg__head .msg__name,
+.msg__head .thinking__meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg__head .thinking__meta {
+  margin-left: auto;
 }
 
 .msg__avatar {

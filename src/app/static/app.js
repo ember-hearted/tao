@@ -1838,6 +1838,19 @@ function appendThinking(turn, value) {
   segment.line.textContent = latestThinkingLine(segment.content.data.slice(-240)) || "思考中…";
 }
 
+function bindHeadSpotlight(head) {
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  head.addEventListener("pointermove", (event) => {
+    const rect = head.getBoundingClientRect();
+    head.style.setProperty("--spot-x", `${event.clientX - rect.left}px`);
+    head.style.setProperty("--spot-y", `${event.clientY - rect.top}px`);
+  });
+  head.addEventListener("pointerleave", () => {
+    head.style.removeProperty("--spot-x");
+    head.style.removeProperty("--spot-y");
+  });
+}
+
 function createTurn(streaming = true, index = null, thread = chatEl) {
   const turnIndex = index === null ? thread.querySelectorAll(".turn").length : index;
   const key = thread === agentChat ? agentView.name + "#" + turnIndex : turnIndex;
@@ -1864,6 +1877,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     tag.textContent = "agent";
     head.append(tag);
   }
+  bindHeadSpotlight(head);
 
   const thinking = document.createElement("div");
   thinking.className = "thinking";
