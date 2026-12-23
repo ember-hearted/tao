@@ -11,13 +11,16 @@ from typing import Any, Literal, cast
 
 from agent.jobs import seconds
 from agent.mcp import McpServer
-from agent.permissions import APPROVAL_MODES, ApprovalMode
+from agent.permissions import APPROVAL_MODES, PRIMARY_MODES, ApprovalMode
 from agent.profile import AgentProfile
 from agent.session import JsonlBackend, SessionBackend
 from agent.sql_sessions import PostgresBackend, SQLiteBackend
 from ai.redis_relay import RedisRelay
 from ai.sse import EventRelay
 from workspace.tools.bash import BashTool
+
+APPROVAL_USAGE = "<" + "|".join(PRIMARY_MODES) + ">"
+APPROVAL_WARNING = "full-access 跳过审批; auto-review 自动审查为实验功能, 可能误放行危险操作。"
 
 SettingKind = Literal["select", "toggle"]
 SettingSurface = Literal["web", "tui"]
@@ -64,7 +67,7 @@ def load_settings() -> dict[str, Any]:
 
 def approval_mode(value: object) -> ApprovalMode:
     if value not in APPROVAL_MODES:
-        raise ValueError("审批模式应为 ask、read-only、allow 或 bypass")
+        raise ValueError(f"审批模式应为 {APPROVAL_USAGE}。{APPROVAL_WARNING}")
     return value
 
 

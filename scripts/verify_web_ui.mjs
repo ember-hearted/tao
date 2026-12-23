@@ -2721,13 +2721,25 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
           await sendCurrent();
           after.busy = inputEl.value;
           busy = false;
-          attachments = [{data: "", mime_type: "image/png"}];
+          inputEl.value = "/plan";
+          attachments = [];
           await sendCurrent();
-          after.images = inputEl.value;
+          after.emptyPlan = inputEl.value;
+          inputEl.value = "/help";
+          await addAttachments([
+            new File(["abc"], "example.txt", {type: "text/plain"}),
+            new File(["abc"], "example.png", {type: "image/png"}),
+          ]);
+          await sendCurrent();
+          after.kept = inputEl.value === "/help" && attachmentsEl.childElementCount === 2;
+          attachmentsEl.querySelector(".attachment--file button").click();
+          after.removed = attachments.length === 1 && attachments[0].kind === "image";
+          after.spellingOff = [...document.querySelectorAll("input, textarea")].every(el => !el.spellcheck);
         } finally {
           inputEl.value = draft;
           busy = prevBusy;
           attachments = prevAttachments;
+          renderAttachments();
           autoGrow();
         }
         return { closeCalls, groupLabels, scheduleNote, before, planned, after };
@@ -2781,9 +2793,11 @@ async function checkTaskTreeAndScheduleScope(cdp, checks) {
     result.after.history?.includes("关闭 · 任务一") &&
     result.after.create.startsWith("/plan ") && result.after.create.includes("支持离线登录"),
     JSON.stringify(result.after));
-  pushCheck(checks, "规划命令自动留空格，忙碌或带图时保留草稿",
+  pushCheck(checks, "规划命令自动留空格，忙碌或缺少目标时保留草稿",
     result.after.command === "/plan " && result.after.busy === "/plan 保留草稿" &&
-    result.after.images === result.after.busy, JSON.stringify(result.after));
+    result.after.emptyPlan === "/plan", JSON.stringify(result.after));
+  pushCheck(checks, "纯命令保留混合附件，支持单独移除文件，输入框不检查拼写",
+    result.after.kept && result.after.removed && result.after.spellingOff, JSON.stringify(result.after));
   pushCheck(
     checks,
     "完成任务树一次关闭整棵树",

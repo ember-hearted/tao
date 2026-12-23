@@ -12,6 +12,7 @@ import math
 import re
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import replace
 
 from ai.event import (
     AgentEnd,
@@ -248,7 +249,11 @@ class Agent:
         self._session_id = session_id
 
     async def run(
-        self, user_text: str | None = None, *, thinking_level: str | None = None
+        self,
+        user_text: str | None = None,
+        *,
+        thinking_level: str | None = None,
+        review_input: str | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """跑一次 run. 给了 user_text 就只往消息列表追加, 不落盘.
 
@@ -270,6 +275,10 @@ class Agent:
             self._abort.reset()
             self._abort_handled = False
         config = self._build_config()
+        if self._permissions.mode == "auto-review":
+            config = replace(
+                config, review_input=user_text if user_text is not None else review_input
+            )
         produced: list[Message] = []
         try:
             async for event in run_loop(

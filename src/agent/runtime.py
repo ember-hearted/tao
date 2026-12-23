@@ -8,6 +8,7 @@ Agent 只跑循环; 本类把它的消息与事件接到磁盘与工程化能力
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
@@ -145,6 +146,7 @@ def _replay_system_messages(
             continue
         if message.complete:
             complete = True
+            sections.clear()
         for name, value in (message.sections or {}).items():
             if value is None:
                 sections.pop(name, None)
@@ -393,6 +395,11 @@ class Runtime:
             _merge_tools(tools, self._extensions, self._skills), self._tool_order
         )
 
+        if self._permissions.mode == "read-only":
+            self._tools = {
+                name: tool for name, tool in self._tools.items() if tool.category == "read"
+            }
+
         history = _project_messages(session.events(), session.leaf) if session is not None else []
         # 上一条项目上下文提醒的指纹. 重开会话时直接沿用, 首个 run 只有变化才注入.
         self._project_context_hash = _last_project_context_hash(history)
@@ -416,7 +423,7 @@ class Runtime:
         )
         if sections:
             self._sections = sections
-        elif prompt_text:
+        elif prompt_text or self._complete_text is not None:
             self._sections = {}
         else:
             self._sections = build_default_sections(
@@ -436,7 +443,7 @@ class Runtime:
         if complete_section is not None:
             # complete 扩展段独占整份提示, 默认段与已持久化段都让位.
             self._sections = {}
-        else:
+        elif self._complete_text is None:
             if self._tools:
                 self._refresh_tools_section()
             elif restored_tools and not self._sections.get("tools"):
@@ -737,6 +744,32 @@ class Runtime:
         )
         self._persist(message)
 
+    def remove_prompt_text(self, text: str) -> None:
+        """只清理按提示构建器分隔符注入的完整段落, 不替换其它规则里的子串。"""
+        if not text.strip():
+            return
+        block = re.compile(r"(?:\A|(?<=\n\n))" + re.escape(text.strip()) + r"(?:\n\n|\Z)")
+
+        def remove(value: str) -> str:
+            cleaned, count = block.subn("", value.strip())
+            return cleaned.strip() if count else value
+
+        patch: dict[str, str | None] = {
+            name: cleaned or None
+            for name, value in self._sections.items()
+            if (cleaned := remove(value)) != value
+        }
+        body = self._complete_text
+        if body is not None and (cleaned_body := remove(body)) != body:
+            self._complete_text = cleaned_body
+            state = PromptState(sections=self._sections)
+            for name, value in patch.items():
+                state.set_section(name, value)
+            self._ensure_session_prompt()
+            self._persist(self._current_system_message())
+        elif patch:
+            self.update_prompt(patch)
+
     def update_prompt(self, patch: dict[str, str | None]) -> None:
         """改若干段提示. 追加一条只带变更段的 SystemMessage.
 
@@ -757,6 +790,8 @@ class Runtime:
     def update_tools(self, tools: Mapping[str, Tool]) -> None:
         """替换工具集. 追加一条只带工具增删的 SystemMessage."""
         old_names = set(self._tools)
+        if self.approval_mode == "read-only":
+            tools = {name: tool for name, tool in tools.items() if tool.category == "read"}
         new_tools = _ordered_tools(dict(tools), self._tool_order)
         declarations = tool_declarations(new_tools)
         added = [
@@ -847,7 +882,10 @@ class Runtime:
         self._persist(UserMessage(content=content, timestamp=self._now_ms()))
 
     async def run(
-        self, user_text: str | list[TextContent | ImageContent] | UserMessage | None = None
+        self,
+        user_text: str | list[TextContent | ImageContent] | UserMessage | None = None,
+        *,
+        trusted_input: bool = True,
     ) -> AsyncIterator[AgentEvent]:
         """跑一次 run. 给了用户内容就先记一条用户消息, 有会话就同时落盘.
 
@@ -857,12 +895,26 @@ class Runtime:
         """
         self._ensure_session_prompt()
         self._refresh_project_context()
+        # 只在输入边界提取授权。项目提示、摘要、工具通知也可能是 user 角色。
+        review_input = "" if trusted_input else None
         if user_text is not None:
-            self._persist(
+            message = (
                 user_text
                 if isinstance(user_text, UserMessage)
                 else UserMessage(content=user_text, timestamp=self._now_ms())
             )
+            if (
+                trusted_input
+                and not message.settings_notice
+                and self.approval_mode == "auto-review"
+            ):
+                source = message.source_text if message.source_text is not None else message.content
+                review_input = (
+                    source
+                    if isinstance(source, str)
+                    else "\n".join(block.text for block in source if isinstance(block, TextContent))
+                )
+            self._persist(message)
         # 每轮先折叠一次窗外历史. 工具循环只需处理窗口内新增的插话.
         snapshot = self._request_context(self.messages)
         if self._auto_compact(snapshot):
@@ -873,7 +925,9 @@ class Runtime:
         # 传投影后的 list 快照: Agent 内部追加只改快照, 不改 Runtime 的权威状态.
         self._agent.messages = snapshot
         self._sync_session_id()
-        async for event in self._agent.run(None, thinking_level=self._thinking_level):
+        async for event in self._agent.run(
+            thinking_level=self._thinking_level, review_input=review_input
+        ):
             if isinstance(event, MessageEnd):
                 self._persist(event.message)
                 if self._session is not None and isinstance(event.message, AssistantMessage):

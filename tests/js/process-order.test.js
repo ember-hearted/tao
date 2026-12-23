@@ -363,25 +363,40 @@ test("keeps the latest step visible and folds older steps in output order", { ti
       renderHistory([
         { role: "assistant", thinking: "开头", tool_calls: [{id:"t",name:"read"}] },
         { role: "tool", tool_call_id: "t", name: "read", text: "file" },
-        { role: "assistant", thinking: "最后", tool_calls: [{id:"g",name:"grep"}] },
+        { role: "assistant", thinking: "最后", tool_calls: [{id:"g",name:"grep"}, {id:"r",name:"read"}] },
       ], chatEl, true);
       const live = chatEl.querySelector(".msg__live");
       const visible = live.dataset.active === "true" && live.textContent.includes("搜索")
         && !chatEl.querySelector(".turn__body .tool").checkVisibility();
       finishTool({id: "g", status: "ok", text: "result"});
       const ended = chatEl.querySelector(".turn__body .tool").dataset.status;
+      finishTool({id: "r", status: "ok", text: "file"});
+      const measure = group => [...group.querySelectorAll(".thinking__reasoning summary, .tool__head")].map(row => {
+        const {top, height} = row.getBoundingClientRect();
+        return {center: top + height / 2, height};
+      });
+      chatEl.querySelector(".thinking__head").click();
+      const streaming = measure(chatEl.querySelector(".turn__body"));
       appendDelta({thinking:"新思考"});
       finishTurn();
-      chatEl.querySelector(".thinking__head").click();
+      const archived = measure(chatEl.querySelector('[data-tool="grep"]').closest(".process-group"));
       const last = [...chatEl.querySelectorAll(".thinking .thinking__reasoning summary")].at(-1).textContent;
       chatEl.querySelector(".thinking__head").click();
-      return { visible, ended,
+      return { streaming, archived, visible, ended,
         steps: [...chatEl.querySelectorAll(".thinking .tool")].map(el => el.dataset.tool),
         last,
         bodyCot: Boolean(chatEl.querySelector(".turn__body .thinking__reasoning, .turn__body .tool")),
       };
     })()`);
-    assert.deepEqual(resumed, {visible: true, ended: "ok", steps: ["read", "grep"], last: "新思考", bodyCot: false});
+    const { streaming, archived, ...state } = resumed;
+    assert.deepEqual(state, {visible: true, ended: "ok", steps: ["read", "grep", "read"], last: "新思考", bodyCot: false});
+    const distances = [streaming, archived].flatMap(rows => {
+      assert.equal(rows.length, 3);
+      assert.ok(rows.every(row => row.height >= 24), JSON.stringify(rows));
+      return [rows[1].center - rows[0].center, rows[2].center - rows[1].center];
+    });
+    assert.ok(distances.every(d => d > 0 && d < 34), `center distances: ${distances}`);
+    assert.ok(Math.max(...distances) - Math.min(...distances) < 1, `center distances: ${distances}`);
 
     const narrow = await evaluate(page.cdp, `(() => {
       localStorage.removeItem("tao.thinking");

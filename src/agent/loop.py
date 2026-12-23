@@ -69,6 +69,7 @@ from ai.stream import (
 from ai.tool import AbortHandle, Tool, ToolContext, ToolResult
 
 from .permissions import Permissions
+from .review import review_action
 
 # 工具进度的节流窗口. 第一个部分结果立即发, 之后至少隔这么久.
 TOOL_UPDATE_THROTTLE_MS = 100
@@ -246,6 +247,7 @@ class LoopConfig:
     now_ms: Callable[[], int]
     tools: Mapping[str, Tool]
     request_config: Callable[[], LoopConfig] | None = None
+    review_input: str | None = None
     final_prompt: Callable[[], str] | None = None
     on_final_request: Callable[[str, str, SystemMessage], None] | None = None
     # 活的字段: 请求消息里没有 SystemMessage 时用它补一条前置提示.
@@ -288,6 +290,7 @@ class _StreamState:
     """流式助手消息的定稿结果. 生成器不能直接返回值, 用它带出来."""
 
     assistant: AssistantMessage | None = None
+    stream: StreamFn | None = None
 
 
 @dataclass(slots=True)
@@ -391,6 +394,7 @@ async def _run_loop(
 ) -> AsyncIterator[AgentEvent]:
     produced: list[Message] = []
     model = config.model
+    review_input = config.review_input
     tools = dict(config.tools)
     yield AgentStart()
     turn = 0
@@ -414,6 +418,8 @@ async def _run_loop(
             # 带排队标识的用户输入在实际采用时落盘, 钩子返回的内部通知已经落盘。
             for item in injected:
                 if isinstance(item, UserMessage) and item.queue_id:
+                    if review_input is not None and isinstance(item.content, str):
+                        review_input = item.source_text or item.content
                     yield MessageStart(message=item)
                     yield MessageEnd(message=item)
             injected = []
@@ -451,6 +457,8 @@ async def _run_loop(
                 await _maybe_await((config.to_llm or _identity)(request_messages)),
             )
             request_messages = _with_fallback_system(config, request_messages)
+            if config.permissions.mode == "read-only":
+                tools = {name: tool for name, tool in tools.items() if tool.category == "read"}
             request_tools = tools
         else:
             request_messages = final_request
@@ -488,7 +496,12 @@ async def _run_loop(
 
         calls = [block for block in assistant.content if isinstance(block, ToolCall)]
         if calls:
-            async for event in _run_tools(config, calls, tools, messages, model, batch):
+            tool_config = config
+            if config.permissions.mode == "auto-review":
+                tool_config = replace(
+                    config, review_input=review_input, stream=stream_state.stream or config.stream
+                )
+            async for event in _run_tools(tool_config, calls, tools, messages, model, batch):
                 yield event
             messages.extend(batch.messages)
 
@@ -652,6 +665,7 @@ async def _stream_turn(
         )
         if resolved is not None:
             stream = resolved
+    state.stream = stream
     request = StreamRequest(
         messages=messages,
         tools=tool_declarations(tools) if tools is not None else [],
@@ -983,15 +997,31 @@ async def _prepare_tool_call(
     tool = tools.get(call.name)
     if tool is None:
         return _Finalized(call=call, result=_error_result(f"没有名为 {call.name} 的工具"))
-    reviewing = (
+    bind_args = config.permissions.mode in {"auto-review", "workspace-write"} or (
         config.permissions.confirm is not None
         and config.permissions.policy_for(call.name, call.arguments) == "ask"
     )
-    snapshot = deepcopy(call.arguments) if reviewing else None
+    snapshot = deepcopy(call.arguments) if bind_args else call.arguments
     path = PathContext.from_cwd(config.cwd)
+
+    async def review() -> bool:
+        return await review_action(
+            stream=config.stream,
+            instruction=config.review_input or "",
+            name=call.name,
+            args=snapshot,
+            cwd=path.root,
+            signal=config.signal,
+        )
+
     try:
         denied = await config.permissions.authorize(
-            tool.category, call.name, call.arguments, path=path
+            tool.category,
+            call.name,
+            call.arguments,
+            path=path,
+            review=review,
+            cancelled=lambda: config.signal.aborted or call.id in config.cancelled_tool_call_ids,
         )
     except Exception as error:
         denied = f"工具审批失败: {error}"
@@ -1006,7 +1036,10 @@ async def _prepare_tool_call(
             call=call, result=ToolResult(content=[], details={"code": "TOOL_ABORTED"})
         )
     if denied is not None:
-        return _Finalized(call=call, result=_error_result(f"权限不足: {denied}"))
+        result = _error_result(f"权限不足: {denied}")
+        if denied.startswith("AUTO_REVIEW_DENIED:"):
+            result = replace(result, details={"code": "AUTO_REVIEW_DENIED"})
+        return _Finalized(call=call, result=result)
     if config.before_tool_call is not None:
         context = BeforeToolCallContext(
             tool_call=call,
@@ -1030,11 +1063,9 @@ async def _prepare_tool_call(
                     terminate=outcome.terminate,
                 ),
             )
-    if snapshot is not None:
-        if snapshot != call.arguments:
-            return _Finalized(call=call, result=_error_result("审批后参数已改变, 请重新调用"))
-        call = replace(call, arguments=snapshot)
-    return _Prepared(call=call, tool=tool)
+    if snapshot != call.arguments:
+        return _Finalized(call=call, result=_error_result("审批后参数已改变, 请重新调用"))
+    return _Prepared(call=replace(call, arguments=snapshot), tool=tool)
 
 
 async def _execute_tool(
