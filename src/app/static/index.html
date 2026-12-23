@@ -605,13 +605,23 @@
             </div>
             <div class="field">
               <label for="default-approval">默认审批模式</label>
-              <button id="default-approval" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+              <button id="default-approval" data-setting="approval" role="combobox" type="button" class="picker" aria-expanded="false"></button>
               <p class="field__note" id="approval-note"></p>
             </div>
             <div class="field">
               <label for="sse-format">默认 SSE 格式</label>
-              <button id="sse-format" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+              <button id="sse-format" data-setting="format" role="combobox" type="button" class="picker" aria-expanded="false"></button>
               <p class="field__note">用于新接入的客户端。此网页始终使用 tao/v1。</p>
+            </div>
+            <div class="field field--toggle">
+              <div class="field__toggle">
+                <label for="sandbox">执行沙箱</label>
+                <label class="switch">
+                  <input id="sandbox" data-setting="sandbox" type="checkbox" />
+                  <span class="switch__track" aria-hidden="true"></span>
+                </label>
+              </div>
+              <p class="field__note">默认关闭。开启后用 bwrap 隔离命令执行，并限制工作区外写入。</p>
             </div>
           </section>
 
@@ -628,16 +638,16 @@
               <div class="settings__pair">
                 <div class="field">
                   <label for="provider">provider</label>
-                  <button id="provider" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  <button id="provider" data-setting="provider" role="combobox" type="button" class="picker" aria-expanded="false"></button>
                 </div>
                 <div class="field">
                   <label for="model">model</label>
-                  <button id="model" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  <button id="model" data-setting="model" role="combobox" type="button" class="picker" aria-expanded="false"></button>
                 </div>
               </div>
               <div class="field">
                 <label for="thinking">思考档位</label>
-                <button id="thinking" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                <button id="thinking" data-setting="thinking" role="combobox" type="button" class="picker" aria-expanded="false"></button>
                 <p class="field__note">off 关闭思考，low / medium / high 逐级加深。</p>
               </div>
             </div>

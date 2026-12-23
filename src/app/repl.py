@@ -3,8 +3,9 @@
 运行中继续收输入: 助手开始出字后, 普通行作为 steering 插话交给 Runtime; 运行中
 的 /quit 先中止当前轮再退出. 写与执行类工具执行前问一次 [y/N], 默认拒绝, 回答
 与插话共用同一条输入队列. 扩展命令用 /commands 列出, /cmd <名字> [参数] 执行.
-/settings 显示当前 provider/model/thinking, 并可在空闲时换档位或换模型; 运行中
-不接受改设置. 缺省每次新建 ~/.tao/sessions/YYYYMMDD-HHMMSS-<会话 id>.jsonl;
+/settings 显示当前 provider/model/thinking/approval/sandbox, 并可换档位、模型、
+审批或沙箱; 沙箱与审批在空闲时重建会话, 运行中等本轮结束再生效.
+缺省每次新建 ~/.tao/sessions/YYYYMMDD-HHMMSS-<会话 id>.jsonl;
 --continue 续最近一个会话文件, --session 用显式路径, --new 也是新建.
 EOF 退出.
 """
@@ -17,7 +18,7 @@ import json
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, TextIO
@@ -53,6 +54,7 @@ from .agents import (
 from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _ThinkingLine, _write_event
+from .settings import approval_mode, sandbox_choice, save_defaults
 
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
 # 会话文件名: 时间戳, 可选完整会话 id (新文件必有), 旧文件同秒重名还有 -1, -2 后缀.
@@ -101,11 +103,15 @@ _HELP = (
     "命令:\n"
     "  /compact            立即压缩历史上下文\n"
     "  /help               显示这段帮助\n"
-    "  /settings           显示当前 provider/model/thinking\n"
+    "  /settings           显示当前 provider/model/thinking/approval/sandbox\n"
     "  /settings thinking <off|low|medium|high>\n"
     "                      换思考档位, 下一轮生效\n"
     "  /settings model <provider>/<model>\n"
     "                      换模型, 下一轮生效\n"
+    "  /settings approval <ask|read-only|allow|bypass>\n"
+    "                      换审批模式\n"
+    "  /settings sandbox <on|off>\n"
+    "                      开关执行沙箱, 默认关闭\n"
     "  /commands           列出扩展命令\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /quit               退出; /exit 与 exit 同效\n"
@@ -141,11 +147,22 @@ type _Dispatch = Literal["quit", "handled", "text"]
 
 @dataclass(slots=True)
 class _Settings:
-    """REPL 当前生效的供应商与模型. 只有 /settings model 成功时才改它."""
+    """REPL 当前生效的供应商、模型、审批与沙箱."""
 
     provider: str
     model: str
     factory: StreamFactory | None = None
+    approval: ApprovalMode = "ask"
+    sandbox: bool = False
+    session_path: str | None = None
+    stream: StreamFn | None = None
+    options: ReplOptions | None = None
+    host: AgentHost | None = None
+    profile: AgentProfile | None = None
+    skills: SkillCatalog | None = None
+    gate: Interaction | None = None
+    pending_sandbox: bool | None = None
+    pending_approval: ApprovalMode | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -340,10 +357,15 @@ async def _run_extension_command(runtime: Runtime, text: str, out: TextIO, err: 
 
 
 def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
-    """打印当前 provider/model/thinking. 档位没指定时写一行说明."""
+    """打印当前 provider/model/thinking/approval/sandbox. 档位没指定时写一行说明."""
     level = runtime.thinking_level
     thinking = level if level is not None else "未指定"
-    out.write(f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n")
+    sandbox = "开" if settings.sandbox else "关"
+    pending = " (待生效)" if settings.pending_sandbox is not None else ""
+    out.write(
+        f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n"
+        f"approval: {settings.approval}\nsandbox: {sandbox}{pending}\n"
+    )
     out.flush()
 
 
@@ -387,34 +409,154 @@ def _change_model(
     runtime.set_stream(stream)
     settings.provider = provider
     settings.model = model
+    settings.stream = stream
     out.write(f"model: {provider}/{model}\n")
     out.flush()
 
 
-def _handle_settings(
-    text: str, runtime: Runtime, settings: _Settings, out: TextIO, err: TextIO
-) -> None:
+async def _rebuild_runtime(runtime: Runtime, settings: _Settings) -> GeneralAgent:
+    """按当前审批与沙箱重建 Runtime, 保留会话、模型和思考档位."""
+    options = settings.options
+    stream = settings.stream
+    if options is None or stream is None or settings.session_path is None:
+        raise RuntimeError("当前 REPL 不能重建会话")
+    thinking = runtime.thinking_level
+    if not isinstance(runtime, GeneralAgent):
+        raise RuntimeError("当前 REPL 不能重建会话")
+    await runtime.close()
+    rebuilt = replace(
+        options,
+        provider=settings.provider,
+        model=settings.model,
+        thinking=thinking,
+        approval=settings.approval,
+        sandbox=settings.sandbox,
+        session_path=settings.session_path,
+    )
+    return _build_runtime(
+        rebuilt,
+        stream,
+        interaction=settings.gate,
+        stream_factory=settings.factory,
+        schedule=settings.host.schedule if settings.host is not None else None,
+        im=settings.host.im if settings.host is not None else None,
+        profile=settings.profile,
+        resolved_skills=settings.skills,
+    )
+
+
+async def _apply_pending_runtime(runtime: Runtime, settings: _Settings) -> Runtime:
+    if settings.pending_approval is None and settings.pending_sandbox is None:
+        return runtime
+    if settings.pending_approval is not None:
+        settings.approval = settings.pending_approval
+        settings.pending_approval = None
+        if settings.host is not None:
+            settings.host.approval = settings.approval
+    if settings.pending_sandbox is not None:
+        settings.sandbox = settings.pending_sandbox
+        settings.pending_sandbox = None
+        if settings.host is not None:
+            settings.host.sandbox = settings.sandbox
+    return await _rebuild_runtime(runtime, settings)
+
+
+async def _handle_settings(
+    text: str,
+    runtime: Runtime,
+    settings: _Settings,
+    out: TextIO,
+    err: TextIO,
+    *,
+    running: bool = False,
+) -> GeneralAgent:
+    if not isinstance(runtime, GeneralAgent):
+        raise RuntimeError("REPL 需要 GeneralAgent")
     body = text[len("/settings") :].strip()
     if not body:
         _write_settings(settings, runtime, out)
-        return
+        return runtime
     name, _, argument = body.partition(" ")
     argument = argument.strip()
     if name == "thinking":
         _change_thinking(runtime, argument, out, err)
-    elif name == "model":
+        return runtime
+    if name == "model":
         _change_model(runtime, settings, argument, out, err)
-    else:
-        err.write("用法: /settings [thinking <off|low|medium|high> | model <provider>/<model>]\n")
-        err.flush()
+        return runtime
+    if name == "approval":
+        try:
+            mode = approval_mode(argument)
+        except ValueError:
+            err.write("用法: /settings approval <ask|read-only|allow|bypass>\n")
+            err.flush()
+            return runtime
+        try:
+            save_defaults(approval=mode)
+        except (OSError, ValueError) as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        if running:
+            settings.pending_approval = mode
+            out.write(f"approval: {mode} (待生效)\n")
+            out.flush()
+            return runtime
+        settings.approval = mode
+        if settings.host is not None:
+            settings.host.approval = mode
+        runtime = await _rebuild_runtime(runtime, settings)
+        out.write(f"approval: {mode}\n")
+        out.flush()
+        return runtime
+    if name == "sandbox":
+        try:
+            enabled = sandbox_choice(argument)
+        except ValueError as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        try:
+            save_defaults(sandbox=enabled)
+        except (OSError, ValueError) as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        if running:
+            settings.pending_sandbox = enabled
+            out.write(f"sandbox: {'开' if enabled else '关'} (待生效)\n")
+            out.flush()
+            return runtime
+        settings.sandbox = enabled
+        settings.pending_sandbox = None
+        if settings.host is not None:
+            settings.host.sandbox = enabled
+        runtime = await _rebuild_runtime(runtime, settings)
+        out.write(f"sandbox: {'开' if enabled else '关'}\n")
+        out.flush()
+        return runtime
+    err.write(
+        "用法: /settings [thinking <off|low|medium|high> | model <provider>/<model> | "
+        "approval <ask|read-only|allow|bypass> | sandbox <on|off>]\n"
+    )
+    err.flush()
+    return runtime
 
 
 async def _dispatch(
-    text: str, runtime: Runtime, settings: _Settings, out: TextIO, err: TextIO
-) -> _Dispatch:
+    text: str,
+    runtime: Runtime,
+    settings: _Settings,
+    out: TextIO,
+    err: TextIO,
+    *,
+    running: bool = False,
+) -> tuple[_Dispatch, GeneralAgent]:
     """内建命令与扩展命令的分派; text 表示这不是命令, 该跑一轮."""
+    if not isinstance(runtime, GeneralAgent):
+        raise RuntimeError("REPL 需要 GeneralAgent")
     if text in _QUIT:
-        return "quit"
+        return "quit", runtime
     if text.split(maxsplit=1)[:1] == ["/compact"]:
         if text != "/compact":
             err.write("用法: /compact\n")
@@ -422,21 +564,21 @@ async def _dispatch(
         else:
             out.write("已压缩历史上下文\n" if runtime.compact() else "暂无可压缩的历史\n")
             out.flush()
-        return "handled"
+        return "handled", runtime
     if text == "/help":
         out.write(_HELP)
         out.flush()
-        return "handled"
+        return "handled", runtime
     if text == "/settings" or text.startswith("/settings "):
-        _handle_settings(text, runtime, settings, out, err)
-        return "handled"
+        rebuilt = await _handle_settings(text, runtime, settings, out, err, running=running)
+        return "handled", rebuilt
     if text == "/commands":
         _describe_commands(runtime, out)
-        return "handled"
+        return "handled", runtime
     if text == "/cmd" or text.startswith("/cmd "):
         await _run_extension_command(runtime, text, out, err)
-        return "handled"
-    return "text"
+        return "handled", runtime
+    return "text", runtime
 
 
 def _shows_text(event: AgentEvent) -> bool:
@@ -536,7 +678,7 @@ async def _supervise(
             continue
         if not text:
             continue
-        action = await _dispatch(text, runtime, settings, out, err)
+        action, runtime = await _dispatch(text, runtime, settings, out, err, running=True)
         if action == "quit":
             gate.deny()
             await runtime.abort()
@@ -709,7 +851,18 @@ async def run_repl(
             err.flush()
             return 2
 
-    settings = _Settings(provider=options.provider, model=options.model, factory=factory)
+    session_path = _session_path(options)
+    options = replace(options, session_path=session_path)
+    settings = _Settings(
+        provider=options.provider,
+        model=options.model,
+        factory=factory,
+        approval=options.approval,
+        sandbox=options.sandbox,
+        session_path=session_path,
+        stream=stream,
+        options=options,
+    )
     gate = _ConfirmGate(err, options.cwd)
     profile = resolve_profile(options.agent, options.cwd)
     skills = resolve_agent_skills(profile, options.skills, cwd=options.cwd)
@@ -721,11 +874,16 @@ async def run_repl(
         cwd=options.cwd,
         system=options.system,
         approval=options.approval,
+        sandbox=options.sandbox,
         extensions=options.extensions,
         skills=skills,
         thinking=options.thinking,
         stream_factory=factory,
     )
+    settings.host = host
+    settings.profile = profile
+    settings.skills = skills
+    settings.gate = gate
     runtime = _build_runtime(
         options,
         stream,
@@ -760,7 +918,7 @@ async def run_repl(
             text = event.text.strip()
             if not text:
                 continue
-            action = await _dispatch(text, runtime, settings, out, err)
+            action, runtime = await _dispatch(text, runtime, settings, out, err)
             if action == "quit":
                 break
             if action == "handled":
@@ -784,6 +942,10 @@ async def run_repl(
             if not outcome.reported and runtime.error_message is not None:
                 err.write(f"{runtime.error_message}\n")
                 err.flush()
+            pending = await _apply_pending_runtime(runtime, settings)
+            if not isinstance(pending, GeneralAgent):
+                raise RuntimeError("REPL 需要 GeneralAgent")
+            runtime = pending
             if outcome.exit:
                 break
     finally:

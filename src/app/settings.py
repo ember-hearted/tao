@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from agent.jobs import seconds
 from agent.mcp import McpServer
@@ -18,6 +18,31 @@ from agent.sql_sessions import PostgresBackend, SQLiteBackend
 from ai.redis_relay import RedisRelay
 from ai.sse import EventRelay
 from workspace.tools.bash import BashTool
+
+SettingKind = Literal["select", "toggle"]
+SettingSurface = Literal["web", "tui"]
+
+
+@dataclass(frozen=True, slots=True)
+class SettingSpec:
+    """一条用户可改的设置. surfaces 列出必须同步出现的界面."""
+
+    key: str
+    label: str
+    kind: SettingKind
+    surfaces: tuple[SettingSurface, ...]
+    default: object
+
+
+# Web 设置弹窗与 TUI /settings 共用这一份清单. 新增设置先加到这里, 再接到各界面.
+UI_SETTINGS: tuple[SettingSpec, ...] = (
+    SettingSpec("approval", "默认审批模式", "select", ("web", "tui"), "ask"),
+    SettingSpec("sandbox", "执行沙箱", "toggle", ("web", "tui"), False),
+    SettingSpec("format", "默认 SSE 格式", "select", ("web",), "ag-ui"),
+    SettingSpec("thinking", "思考档位", "select", ("web", "tui"), None),
+    SettingSpec("provider", "provider", "select", ("web", "tui"), ""),
+    SettingSpec("model", "model", "select", ("web", "tui"), ""),
+)
 
 
 def settings_file() -> Path:
@@ -43,12 +68,34 @@ def approval_mode(value: object) -> ApprovalMode:
     return value
 
 
-def save_defaults(*, wire: str | None = None, approval: ApprovalMode | None = None) -> None:
+def sandbox_flag(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("sandbox 应为 true 或 false")
+    return value
+
+
+def sandbox_choice(value: str) -> bool:
+    token = value.strip().lower()
+    if token in {"on", "true", "1", "开"}:
+        return True
+    if token in {"off", "false", "0", "关"}:
+        return False
+    raise ValueError("用法: /settings sandbox <on|off>")
+
+
+def save_defaults(
+    *,
+    wire: str | None = None,
+    approval: ApprovalMode | None = None,
+    sandbox: bool | None = None,
+) -> None:
     data = load_settings()
     if wire is not None:
         data["format"] = wire
     if approval is not None:
         data["approval"] = approval
+    if sandbox is not None:
+        data["sandbox"] = sandbox_flag(sandbox)
     path = settings_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)

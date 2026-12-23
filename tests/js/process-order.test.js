@@ -188,10 +188,12 @@ test("keeps the latest step visible and folds older steps in output order", { ti
         const fold = box.querySelector(".thinking");
         const read = box.querySelector(".tool");
         const preview = box.querySelector(".thinking__reasoning summary");
-        const visible = fold.hidden && preview.checkVisibility() && read.checkVisibility();
+        const live = box.querySelector(".msg__live");
+        const visible = fold.hidden && live.dataset.active === "true" && live.textContent.includes("读取")
+          && !preview.checkVisibility() && !read.checkVisibility();
         send("tool_end", { id: "first", status: "ok", text: "file" });
         send("message_start", { role: "assistant" });
-        const waiting = preview.checkVisibility() && read.checkVisibility();
+        const waiting = live.dataset.active === "true" && !preview.checkVisibility() && !read.checkVisibility();
         send("message_update", { thinking: "思考二" });
         send("message_end", { role: "assistant", message: { stop_reason: "toolUse" } });
         send("tool_start", { id: "second", name: "grep", args: { pattern: "x" } });
@@ -360,7 +362,9 @@ test("keeps the latest step visible and folds older steps in output order", { ti
         { role: "tool", tool_call_id: "t", name: "read", text: "file" },
         { role: "assistant", thinking: "最后", tool_calls: [{id:"g",name:"grep"}] },
       ], chatEl, true);
-      const visible = chatEl.querySelector(".turn__body .tool").checkVisibility();
+      const live = chatEl.querySelector(".msg__live");
+      const visible = live.dataset.active === "true" && live.textContent.includes("搜索")
+        && !chatEl.querySelector(".turn__body .tool").checkVisibility();
       finishTool({id: "g", status: "ok", text: "result"});
       const ended = chatEl.querySelector(".turn__body .tool").dataset.status;
       appendDelta({thinking:"新思考"});

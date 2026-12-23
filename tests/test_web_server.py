@@ -469,11 +469,12 @@ class StaticTest(ServerTest):
         status, _, body = self.request(server, "GET", "/")
         self.assertEqual(status, 200)
         for marker in (
-            b'id="provider" role="combobox"',
-            b'id="model" role="combobox"',
-            b'id="thinking" role="combobox"',
-            b'id="sse-format" role="combobox"',
-            b'id="default-approval" role="combobox"',
+            b'id="provider" data-setting="provider" role="combobox"',
+            b'id="model" data-setting="model" role="combobox"',
+            b'id="thinking" data-setting="thinking" role="combobox"',
+            b'id="sse-format" data-setting="format" role="combobox"',
+            b'id="default-approval" data-setting="approval" role="combobox"',
+            b'id="sandbox" data-setting="sandbox"',
             b'id="models-settings-button"',
             b'href="#i-gear"',
             b'id="settings-button"',

@@ -177,6 +177,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/models":
             self._send_json(200, self.app.models())
             return
+        if path == "/api/settings":
+            self._send_json(200, self.app.settings())
+            return
         if path == "/api/overview":
             self._send_json(200, self.app.overview())
             return
@@ -269,11 +272,13 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/abort":
             return self.app.abort()
         if path == "/api/settings":
-            if ("approval" in payload or "default_approval" in payload) and (
+            if (
+                "approval" in payload or "default_approval" in payload or "sandbox" in payload
+            ) and (
                 self.headers.get_content_type() != "application/json"
                 or self.headers.get("Sec-Fetch-Site") == "cross-site"
             ):
-                raise WebRequestError(403, "审批模式只能通过同源 JSON 请求修改")
+                raise WebRequestError(403, "审批模式与沙箱只能通过同源 JSON 请求修改")
             return self.app.update_settings(payload)
         if path == "/api/quick-actions":
             return self.app.run_quick_action(payload)
@@ -496,6 +501,7 @@ def _build_web_app(
             model=target.model,
             thinking=target.thinking,
             approval=target.approval,
+            sandbox=target.sandbox,
             skills=target.skills,
             session_path=target.path,
         )
@@ -522,6 +528,7 @@ def _build_web_app(
         session_builder=build_session,
         interaction=interaction,
         approval_locked=options.approval_locked,
+        sandbox=options.sandbox,
         session_backend=settings.session_backend,
         services=host if factory is not None and host.can_start else None,
     )
