@@ -102,7 +102,7 @@ just web-test
 
 `just check` 跑 lint、类型检查、`scripts/check_docs.py`、`scripts/check_comments.py` 和 pytest。`just web-test` 跑 `node --test tests/js/*.js`。
 
-提交说明用 `.gitmessage`。PR 用 `.github/pull_request_template.md`。本机开发流见 [PERSONAL.md](PERSONAL.md)。任务入口是 `justfile`。
+提交说明用 `.gitmessage`。PR 用 `.github/pull_request_template.md`。本机开发偏好可写在 `PERSONAL.md`，该文件不入库。任务入口是 `justfile`。
 
 </details>
 
