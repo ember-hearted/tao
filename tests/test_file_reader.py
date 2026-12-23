@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.web.file_reader import Preview, PreviewError, read_preview
+from app.web.file_reader import Preview, PreviewError, read_preview, resolve_file
 
 
 class FileReaderTest(unittest.TestCase):
@@ -75,6 +75,30 @@ class FileReaderTest(unittest.TestCase):
                 read_preview(self.root, path)
             self.assertNotIn(path, str(caught.exception))
             self.assertNotIn(str(self.root), str(caught.exception))
+
+    def test_resolve_file_boundary(self) -> None:
+        self.file.write_bytes(b"hello")
+        target, relative = resolve_file(self.root, self.file.name)
+        self.assertEqual((target, relative), (self.file.resolve(), self.file.name))
+        self.file.unlink()
+        self.file.mkdir()
+        with self.assertRaises(PreviewError):
+            resolve_file(self.root, self.file.name)
+        for path in ("../outside", ".tao/private", "missing"):
+            with self.assertRaises(PreviewError) as caught:
+                resolve_file(self.root, path)
+            self.assertNotIn(path, str(caught.exception))
+            self.assertNotIn(str(self.root), str(caught.exception))
+
+    def test_resolve_file_rejects_symlink(self) -> None:
+        self.file.write_bytes(b"hello")
+        link = self.root / "link.txt"
+        try:
+            link.symlink_to(self.file)
+        except OSError:
+            self.skipTest("无法创建符号链接")
+        with self.assertRaises(PreviewError):
+            resolve_file(self.root, link.name)
 
     def test_link_escape(self) -> None:
         outside = self.root.parent / "outside"

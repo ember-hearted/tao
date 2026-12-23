@@ -79,13 +79,14 @@ from ..repl import (
 from ..settings import approval_mode, sandbox_choice, sandbox_flag, save_defaults
 from ..worktrees import branch_status, create_worktree, rollback_worktree
 from .attachments import Attachment, manifest, restore, store
-from .file_reader import PreviewError, read_preview
+from .file_reader import PreviewError, read_preview, resolve_file
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
 from .models_config import save as save_models_config
 from .review import review_pr, review_scope
 from .stats import session_stats
+from .system_open import open_with_system
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -924,6 +925,18 @@ class WebApp:
     def preview_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._preview_file(payload))
 
+    def _file_source(self, payload: dict[str, JsonValue]) -> tuple[Path, str, Attachment | None]:
+        """预览与系统打开共用: 从当前会话的附件或会话根目录解析出文件位置."""
+        path, ident = payload.get("path"), payload.get("attachment")
+        if isinstance(ident, str) and "path" not in payload:
+            ref = self._active.attachments.get(ident)
+            if ref is None:
+                raise WebRequestError(404, "当前会话没有这个附件")
+            return attachments_dir(), ref.filename, ref
+        if isinstance(path, str) and "attachment" not in payload:
+            return Path(self._session_cwd), path, None
+        raise WebRequestError(400, "请指定文件路径或附件 ID")
+
     async def _preview_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         session = self._active
         if self._switching or payload.get("session_id") != session.client_id:
@@ -931,16 +944,7 @@ class WebApp:
         offset, line = payload.get("offset", 0), payload.get("line", 1)
         if type(offset) is not int or type(line) is not int:
             raise WebRequestError(400, "无效的预览位置")
-        path, ident = payload.get("path"), payload.get("attachment")
-        if isinstance(ident, str) and "path" not in payload:
-            ref = session.attachments.get(ident)
-            if ref is None:
-                raise WebRequestError(404, "当前会话没有这个附件")
-            root, path = attachments_dir(), ref.filename
-        elif isinstance(path, str) and "attachment" not in payload:
-            root, ref = Path(self.cwd), None
-        else:
-            raise WebRequestError(400, "请指定文件路径或附件 ID")
+        root, path, ref = self._file_source(payload)
         try:
             page = await asyncio.to_thread(read_preview, root, path, offset=offset, line=line)
         except PreviewError as error:
@@ -957,6 +961,25 @@ class WebApp:
             "next_offset": page.next_offset,
             "size": page.size,
         }
+
+    def open_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return self._submit(self._open_file(payload))
+
+    async def _open_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        session = self._active
+        if self._switching or payload.get("session_id") != session.client_id:
+            raise WebRequestError(409, "会话已变化, 请刷新后再打开文件")
+        root, path, _ = self._file_source(payload)
+        try:
+            target, _ = await asyncio.to_thread(resolve_file, root, path)
+            await asyncio.to_thread(open_with_system, target)
+        except PreviewError as error:
+            raise WebRequestError(400, str(error)) from error
+        except OSError:
+            raise WebRequestError(400, "系统无法打开这个文件") from None
+        if session is not self._active:
+            raise WebRequestError(409, "会话已切换")
+        return {"ok": True}
 
     def client_request(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._client_request(payload))
