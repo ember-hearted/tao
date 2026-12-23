@@ -23,6 +23,7 @@ from typing import Any, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from agent.agents import AgentRegistryError
+from agent.entry import MessageEntry, SessionEntry
 from agent.extensions import QuickActionContext
 from agent.general import GeneralAgent
 from agent.permissions import ApprovalMode
@@ -38,7 +39,7 @@ from agent.session import (
 )
 from agent.skills import SkillCatalog
 from agent.team import TeamBoardError
-from agent.titles import session_title, title_from_entries
+from agent.titles import title_from_entries
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -277,28 +278,78 @@ def _session_file_name(raw: JsonValue) -> str:
     return name + _SESSION_SUFFIX
 
 
-def _session_list_title(path: Path, backend: SessionBackend) -> str | None:
-    """会话列表标题。手动改名后的文件名优先, 时间戳文件再看会话内容。"""
-    if _STAMP_NAME.fullmatch(path.name) is None:
-        return path.stem
-    title = (
-        session_title(path)
-        if isinstance(backend, JsonlBackend)
-        else title_from_entries(SessionStore(path, cwd=str(path.parent), backend=backend).entries())
-    )
-    return None if title is None else title.text
+_PR_CREATE = re.compile(
+    r"(?:^|&&|[;\n])\s*gh(?:\.exe)?\s+(?:(?:-R|--repo)\s+\S+\s+)?pr\s+create(?:\s|$)"
+)
+_PR_URL = re.compile(r"https://github\.com/[\w-]+/[\w.-]+/pull/[1-9][0-9]*", re.ASCII)
+_JOB_HEADER = re.compile(r"\[job_id=([0-9a-f]+) status=(running|completed)\]")
 
 
-def _session_list_id(path: Path, backend: SessionBackend) -> str | None:
-    """会话列表 ID: 文件名尾段有会话 id 就直接用, 改名或旧文件读文件头。"""
-    ident = session_id_from_path(path)
-    if ident is not None:
-        return ident
+def _created_pr(entries: Sequence[SessionEntry]) -> str | None:
+    """按调用 ID 匹配创建命令与成功结果, 排除聊天和查看 PR 的链接。"""
+    calls: set[str] = set()
+    jobs: set[str] = set()
+    latest = None
+    for entry in entries:
+        if not isinstance(entry, MessageEntry):
+            continue
+        message = entry.message
+        if isinstance(message, AssistantMessage):
+            for block in message.content:
+                if not isinstance(block, ToolCall) or block.name != "bash":
+                    continue
+                command = block.arguments.get("command")
+                if (
+                    isinstance(command, str)
+                    and _PR_CREATE.search(command)
+                    and "--dry-run" not in command
+                    and "||" not in command
+                ):
+                    calls.add(block.id)
+        if not isinstance(message, ToolResultMessage):
+            continue
+        if message.tool_name == "bash" and message.tool_call_id in calls:
+            calls.remove(message.tool_call_id)
+            if message.is_error:
+                continue
+            output = _joined_text(message.content)
+            if (job := _JOB_HEADER.match(output)) and job[2] == "running":
+                jobs.add(job[1])
+                continue
+        elif message.tool_name == "job_output" and jobs and not message.is_error:
+            output = _joined_text(message.content)
+            job = _JOB_HEADER.match(output)
+            if not job or job[1] not in jobs or job[2] != "completed":
+                continue
+            jobs.remove(job[1])
+        else:
+            continue
+        for line in output.splitlines():
+            if _PR_URL.fullmatch(line.strip()):
+                latest = line.strip()
+    return latest
+
+
+def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]:
+    """同一次读取派生列表字段, 手动改名仍优先于内容标题。"""
+    fields: dict[str, JsonValue] = {
+        "id": session_id_from_path(path),
+        "title": None if _STAMP_NAME.fullmatch(path.name) else path.stem,
+        "empty": False,
+    }
+    store = SessionStore(path, cwd=str(path.parent), backend=backend)
     try:
-        header = SessionStore(path, cwd=str(path.parent), backend=backend).header
-    except (OSError, SessionError):
-        return None
-    return None if header is None else header.id
+        entries = store.entries()
+    except (OSError, SessionError, ValueError):
+        return fields
+    if fields["id"] is None and store.header:
+        fields["id"] = store.header.id
+    if fields["title"] is None and (title := title_from_entries(entries)):
+        fields["title"] = title.text
+    fields["empty"] = store.is_empty()
+    if url := _created_pr(entries):
+        fields["pr_url"] = url
+    return fields
 
 
 class WebRequestError(Exception):
@@ -753,11 +804,9 @@ class WebApp:
                 {
                     "path": str(path),
                     "name": name,
-                    "id": _session_list_id(path, self.session_backend),
-                    "title": _session_list_title(path, self.session_backend),
+                    **_session_fields(path, self.session_backend),
                     "updated_at": stamp,
                     "bytes": size,
-                    "empty": _session_is_empty(path, self.session_backend, self.cwd),
                     "current": current_path is not None and path == current_path,
                 }
             )
@@ -844,7 +893,11 @@ class WebApp:
         if method == "sessions":
             return {
                 "sessions": [
-                    {"id": key, "title": row["title"] or row["name"]}
+                    {
+                        "id": key,
+                        "title": row["title"] or row["name"],
+                        **({"pr_url": row["pr_url"]} if "pr_url" in row else {}),
+                    }
                     for key, row in self._client_sessions().items()
                 ]
             }

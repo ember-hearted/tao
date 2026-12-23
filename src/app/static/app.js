@@ -1119,7 +1119,20 @@ function sessionRow(row) {
     acts.append(...actions);
   }
 
-  item.append(open, acts);
+  item.append(open);
+  const pr = /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/([1-9]\d*)$/.exec(row.pr_url);
+  if (pr) {
+    const link = document.createElement("a");
+    link.className = "conv__pr";
+    link.href = pr[0];
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = `PR #${pr[1]}`;
+    link.dataset.tip = `打开已提交的 ${link.textContent}`;
+    link.setAttribute("aria-label", link.dataset.tip);
+    item.append(link);
+  }
+  item.append(acts);
   return item;
 }
 
