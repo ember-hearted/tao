@@ -82,6 +82,7 @@ from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
 from .models_config import save as save_models_config
+from .review import review_scope
 from .stats import session_stats
 
 HOST = "127.0.0.1"
@@ -837,6 +838,21 @@ class WebApp:
     @property
     def _session_cwd(self) -> str:
         return self.runtime.cwd if isinstance(self.runtime, GeneralAgent) else self.cwd
+
+    def review(self, base: str) -> dict[str, JsonValue]:
+        if base not in {"worktree", "branch"}:
+            raise WebRequestError(400, "无效的评审范围")
+        return self._submit(self._review(base))
+
+    async def _review(self, base: str) -> dict[str, JsonValue]:
+        session = self._active
+        cwd = Path(self._session_cwd).resolve()
+        result = await asyncio.to_thread(review_scope, cwd, base)
+        if session is not self._active or cwd != Path(self._session_cwd).resolve():
+            raise WebRequestError(409, "会话已变化, 请刷新评审")
+        result["session_id"] = session.client_id
+        result["path"] = session.path
+        return result
 
     def _can_create_worktree(self) -> bool:
         return (
