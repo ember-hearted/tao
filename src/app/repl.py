@@ -859,6 +859,7 @@ def _build_runtime(
     profile: AgentProfile | None = None,
     resolved_skills: SkillCatalog | None = None,
     default_thinking: str | None = None,
+    session: SessionStore | None = None,
 ) -> GeneralAgent:
     """组装领域 agent 与默认会话; 通用能力由 GeneralAgent 统一接管."""
     profile = profile if profile is not None else resolve_profile(options.agent, options.cwd)
@@ -867,7 +868,10 @@ def _build_runtime(
         if resolved_skills is not None
         else resolve_agent_skills(profile, options.skills, cwd=options.cwd)
     )
-    session = SessionStore(_session_path(options), cwd=options.cwd, backend=options.session_backend)
+    if session is None:
+        session = SessionStore(
+            _session_path(options), cwd=options.cwd, backend=options.session_backend
+        )
     thinking = options.thinking
     if thinking is None and default_thinking is not None:
         thinking = session.last_thinking_level() or default_thinking

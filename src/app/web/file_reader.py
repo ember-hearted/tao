@@ -59,7 +59,7 @@ def _check_parts(relative: Path) -> None:
             or ":" in part
             or ntpath.isreserved(part)
         ):
-            raise PreviewError("不允许预览此路径")
+            raise PreviewError("不允许访问此路径")
 
 
 def _target(root: Path, path: str) -> tuple[Path, str]:
@@ -76,11 +76,24 @@ def _target(root: Path, path: str) -> tuple[Path, str]:
     for part in relative.parts:
         target /= part
         if target.is_symlink() or target.is_junction():
-            raise PreviewError("不支持预览链接")
+            raise PreviewError("不支持访问链接")
     target = target.resolve(strict=True)
     relative = target.relative_to(root)
     _check_parts(relative)
     return target, relative.as_posix()
+
+
+def resolve_file(root: Path, path: str) -> tuple[Path, str]:
+    """预览与系统打开共用: 会话根内的普通文件, 禁敏感路径、链接与特殊文件."""
+    try:
+        target, relative = _target(root, path)
+        if not stat.S_ISREG(target.stat().st_mode):
+            raise PreviewError("只能打开普通文件")
+        return target, relative
+    except PreviewError:
+        raise
+    except (OSError, ValueError, RuntimeError):
+        raise PreviewError("文件不存在或无法访问") from None
 
 
 def _line_start(stream: BinaryIO, line: int, size: int) -> int:
@@ -165,11 +178,9 @@ def read_preview(root: Path, path: str, *, offset: int = 0, line: int | None = N
     """首次按行定位。续读时带上行号和字节偏移量, 不再扫描前文。"""
     if offset < 0 or (line is not None and line < 1):
         raise PreviewError("无效的偏移量或行号")
+    target, relative = resolve_file(root, path)
     try:
-        target, relative = _target(root, path)
         info = target.stat()
-        if not stat.S_ISREG(info.st_mode):
-            raise PreviewError("只能预览普通文件")
         with target.open("rb") as stream:
             opened = os.fstat(stream.fileno())
             if not os.path.samestat(info, opened) or not stat.S_ISREG(opened.st_mode):

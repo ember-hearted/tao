@@ -55,8 +55,8 @@
 
 1. 开发时只跑相关测试，如 `uv run pytest --no-cov tests/test_docs.py`。局部测试不代表全量覆盖率达标。
 2. 改了前端，推送前另跑 `just web-test`，pre-push 不含这项。
-3. 已安装仓库的 pre-push 时，由它跑 `uv run pyright` 和全量 `uv run pytest -q`，推送前不再跑 `just check`。未安装时，提交前跑 `just check` 并复核自动修复。
-4. 后台执行 `git push`，命令超时至少设为 600 秒。用原任务 ID 查询结果，仍在运行时不要重推。超时后先核对远端分支与本地提交，不用 `--no-verify` 绕过门禁。
+3. 推送用 `just push`。它用 `test -x "$(git rev-parse --git-path hooks)/pre-push"` 识别仓库钩子，在 linked worktree 中同样有效：已安装时由 pre-push 跑 `uv run pyright` 和全量 `uv run pytest -q`，不再手动跑 `just check`。未安装时先跑 `just check` 并复核自动修复。`just push` 会为长检查期间的 SSH 连接保活，避免连接被远端断开。
+4. 后台执行 `just push`，命令超时至少设为 600 秒。用原任务 ID 查询结果，仍在运行时不要重推。连接中断后先核对远端分支与本地提交再重推，不用 `--no-verify` 绕过门禁。
 
 - `just check` = lint + typecheck + `scripts/check_docs.py` + `scripts/check_comments.py` + pytest. lint 会 `ruff check --fix` 并 `ruff format` (改文件). 只检查用 `uv run ruff check .` 和 `uv run ruff format --check .`
 - `just web-test` = `node --test tests/js/*.js`. pytest 门槛 80%, `pyproject.toml` 的 `--cov-fail-under=80`

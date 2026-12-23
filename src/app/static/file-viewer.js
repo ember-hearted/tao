@@ -1,9 +1,145 @@
 "use strict";
 
-function createFileViewer({ container, request, markdown, copyText, openImageLightbox }) {
+function createFileViewer({ container, request, markdown, copyText, openImageLightbox, open: openWithSystem }) {
   let active = null;
+  let menuTrigger = null;
+  let menuScroll = { top: 0, left: 0 };
+  let hideTimer = 0;
+  let successTimer = 0;
+  let openSeq = 0;
+  let ignoreFocus = null;
+
+  const menu = document.createElement("span");
+  menu.className = "file-open-menu";
+  menu.hidden = true;
+  menu.setAttribute("role", "toolbar");
+  menu.setAttribute("aria-label", "文件操作");
+  const openApp = document.createElement("button");
+  openApp.type = "button";
+  openApp.textContent = "用系统应用打开";
+  const openStatus = document.createElement("span");
+  openStatus.className = "file-open-status";
+  openStatus.setAttribute("role", "status");
+  menu.append(openApp, openStatus);
+  document.body.append(menu);
+
+  function cancelHide() {
+    window.clearTimeout(hideTimer);
+    hideTimer = 0;
+  }
+
+  function resetMenuButton() {
+    openApp.disabled = false;
+    openApp.textContent = "用系统应用打开";
+    openStatus.textContent = "";
+    openStatus.classList.remove("error");
+  }
+
+  function hideMenu() {
+    cancelHide();
+    window.clearTimeout(successTimer);
+    successTimer = 0;
+    openSeq += 1;
+    menuTrigger = null;
+    menu.hidden = true;
+    resetMenuButton();
+    if (menu.parentNode !== document.body) document.body.append(menu);
+  }
+
+  function scheduleHide() {
+    cancelHide();
+    hideTimer = window.setTimeout(() => {
+      hideTimer = 0;
+      hideMenu();
+    }, 180);
+  }
+
+  function triggerFor(node) {
+    if (!(node instanceof Element)) return null;
+    const trigger = node.closest("button[data-file-path],button[data-attachment]");
+    return trigger && container.contains(trigger) && !trigger.disabled ? trigger : null;
+  }
+
+  function placeMenu() {
+    const trigger = menuTrigger;
+    if (!trigger || !trigger.isConnected) {
+      hideMenu();
+      return;
+    }
+    const rect = trigger.getBoundingClientRect();
+    const width = menu.offsetWidth;
+    const height = menu.offsetHeight;
+    const gap = 6;
+    const margin = 4;
+    const left = Math.min(Math.max(margin, rect.left), Math.max(margin, window.innerWidth - width - margin));
+    let top = rect.bottom + gap;
+    if (top + height > window.innerHeight - margin) {
+      top = Math.max(margin, rect.top - height - gap);
+    }
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+    const placed = menu.getBoundingClientRect();
+    const dx = left - placed.left;
+    const dy = top - placed.top;
+    if (dx || dy) {
+      menu.style.left = `${left + dx}px`;
+      menu.style.top = `${top + dy}px`;
+    }
+  }
+
+  function showMenu(trigger) {
+    if (trigger === menuTrigger && !menu.hidden) {
+      cancelHide();
+      return;
+    }
+    hideMenu();
+    menuTrigger = trigger;
+    menu.hidden = false;
+    placeMenu();
+    menuScroll = { top: container.scrollTop, left: container.scrollLeft };
+  }
+
+  function insideMenu(node) {
+    return !!node && menu.contains(node);
+  }
+
+  function keptOpen(next) {
+    return !!next && (insideMenu(next) || next === menuTrigger || menuTrigger.contains(next));
+  }
+
+  openApp.onclick = async () => {
+    const trigger = menuTrigger;
+    if (!trigger || openApp.disabled) return;
+    const ref = trigger.dataset.attachment
+      ? { attachment: trigger.dataset.attachment }
+      : { path: trigger.dataset.filePath };
+    const seq = (openSeq += 1);
+    openStatus.textContent = "";
+    openStatus.classList.remove("error");
+    openApp.disabled = true;
+    openApp.textContent = "正在打开…";
+    placeMenu();
+    try {
+      await openWithSystem(ref);
+      if (seq !== openSeq) return;
+      openApp.textContent = "已打开";
+      placeMenu();
+      successTimer = window.setTimeout(() => {
+        successTimer = 0;
+        hideMenu();
+      }, 600);
+    } catch (error) {
+      if (seq !== openSeq) return;
+      openApp.disabled = false;
+      openApp.textContent = "重试";
+      openStatus.classList.add("error");
+      openStatus.textContent = (error && error.message) || "打开失败";
+      placeMenu();
+    }
+  };
 
   function close(restore = false) {
+    hideMenu();
     if (!active) return;
     const { controller, panel, trigger } = active;
     active = null;
@@ -13,6 +149,7 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
   }
 
   function open(trigger) {
+    hideMenu();
     close();
     const { filePath, attachment, line, column } = trigger.dataset;
     const ref = attachment ? { attachment } : { path: filePath };
@@ -152,8 +289,67 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
     const trigger = event.target.closest("button[data-file-path],button[data-attachment]");
     if (trigger && !trigger.disabled) open(trigger);
   });
+  container.addEventListener("pointerover", event => {
+    const trigger = triggerFor(event.target);
+    if (trigger) showMenu(trigger);
+  });
+  container.addEventListener("pointerout", event => {
+    if (!menuTrigger || keptOpen(event.relatedTarget)) return;
+    scheduleHide();
+  });
+  menu.addEventListener("pointerover", cancelHide);
+  menu.addEventListener("pointerout", event => {
+    if (!menuTrigger || keptOpen(event.relatedTarget)) return;
+    scheduleHide();
+  });
+  container.addEventListener("focusin", event => {
+    const trigger = triggerFor(event.target);
+    if (trigger === ignoreFocus) {
+      ignoreFocus = null;
+      return;
+    }
+    if (trigger) showMenu(trigger);
+  });
+  container.addEventListener("focusout", event => {
+    if (!menuTrigger || keptOpen(event.relatedTarget)) return;
+    scheduleHide();
+  });
+  menu.addEventListener("focusin", cancelHide);
+  menu.addEventListener("focusout", event => {
+    if (!menuTrigger || keptOpen(event.relatedTarget)) return;
+    scheduleHide();
+  });
+  container.addEventListener("keydown", event => {
+    if (event.key !== "Tab" || event.shiftKey || menu.hidden || document.activeElement !== menuTrigger) return;
+    event.preventDefault();
+    openApp.focus({ preventScroll: true });
+  });
+  menu.addEventListener("keydown", event => {
+    if (event.key !== "Tab" || !event.shiftKey || document.activeElement !== openApp) return;
+    event.preventDefault();
+    menuTrigger?.focus({ preventScroll: true });
+  });
+  container.addEventListener("scroll", event => {
+    if (!menuTrigger || menu.hidden) return;
+    if (event.target === container && container.scrollTop === menuScroll.top && container.scrollLeft === menuScroll.left) return;
+    hideMenu();
+  }, { capture: true, passive: true });
+  window.addEventListener("scroll", hideMenu, { passive: true });
   document.addEventListener("keydown", event => {
-    if (!active || event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+    if (event.key !== "Escape") return;
+    if (!menu.hidden) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      const trigger = menuTrigger;
+      const restore = insideMenu(document.activeElement);
+      hideMenu();
+      if (restore && trigger) {
+        ignoreFocus = trigger;
+        trigger.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (!active || document.querySelector("dialog[open]")) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     close(true);

@@ -34,6 +34,7 @@ from agent.extensions import QuickActionContext
 from agent.general import GeneralAgent
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
+from agent.projection import RequestHeader
 from agent.runtime import Runtime
 from agent.schedule import ScheduleTarget
 from agent.session import (
@@ -88,13 +89,14 @@ from ..settings import (
 )
 from ..worktrees import branch_status, create_worktree, rollback_worktree
 from .attachments import Attachment, manifest, restore, store
-from .file_reader import PreviewError, read_preview
+from .file_reader import PreviewError, read_preview, resolve_file
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
 from .models_config import save as save_models_config
 from .review import review_pr, review_scope
 from .stats import session_stats
+from .system_open import open_with_system
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -201,7 +203,7 @@ class ServeOptions:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SessionSwitch:
-    """切换会话时交给装配器的输入: 目标文件与当前生效的设置.
+    """切换会话时交给装配器的输入: 目标文件与目标会话的设置.
 
     skills 传当前已加载的目录, 让新 Runtime 原样复用; None 表示仍按默认根发现.
     """
@@ -214,6 +216,28 @@ class SessionSwitch:
     approval: ApprovalMode = "ask"
     sandbox: bool = False
     interaction: WebInteraction = field(default_factory=WebInteraction)
+    store: SessionStore | None = None
+
+
+def _session_model(store: SessionStore, origin: _Session) -> tuple[str, str, str | None]:
+    # 显式选择可能比最后一次请求更新。没改过的设置则从普通请求恢复, 不用收尾模型。
+    route = store.last_model()
+    thinking = store.last_thinking_level()
+    if route is None or thinking is None:
+        for event in reversed(store.events()):
+            if event.type == "request/header" and event.payload.get("phase") != "final_rewrite":
+                header = RequestHeader.from_dict(event.payload)
+                route = route or (header.provider, header.model)
+                thinking = thinking or header.thinking_level
+                break
+    # 早期会话和从回复创建的分支可能没有请求头。
+    if route is None:
+        for entry in reversed(store.branch()):
+            if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage):
+                route = entry.message.provider, entry.message.model
+                break
+    provider, model = route or (origin.provider, origin.model)
+    return provider, model, thinking or origin.runtime.thinking_level
 
 
 # 按 (provider, model, thinking, skills, path) 重建一个 Runtime; 由 run_web 提供.
@@ -938,6 +962,18 @@ class WebApp:
     def preview_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._preview_file(payload))
 
+    def _file_source(self, payload: dict[str, JsonValue]) -> tuple[Path, str, Attachment | None]:
+        """预览与系统打开共用: 从当前会话的附件或会话根目录解析出文件位置."""
+        path, ident = payload.get("path"), payload.get("attachment")
+        if isinstance(ident, str) and "path" not in payload:
+            ref = self._active.attachments.get(ident)
+            if ref is None:
+                raise WebRequestError(404, "当前会话没有这个附件")
+            return attachments_dir(), ref.filename, ref
+        if isinstance(path, str) and "attachment" not in payload:
+            return Path(self._session_cwd), path, None
+        raise WebRequestError(400, "请指定文件路径或附件 ID")
+
     async def _preview_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         session = self._active
         if self._switching or payload.get("session_id") != session.client_id:
@@ -945,16 +981,7 @@ class WebApp:
         offset, line = payload.get("offset", 0), payload.get("line", 1)
         if type(offset) is not int or type(line) is not int:
             raise WebRequestError(400, "无效的预览位置")
-        path, ident = payload.get("path"), payload.get("attachment")
-        if isinstance(ident, str) and "path" not in payload:
-            ref = session.attachments.get(ident)
-            if ref is None:
-                raise WebRequestError(404, "当前会话没有这个附件")
-            root, path = attachments_dir(), ref.filename
-        elif isinstance(path, str) and "attachment" not in payload:
-            root, ref = Path(self.cwd), None
-        else:
-            raise WebRequestError(400, "请指定文件路径或附件 ID")
+        root, path, ref = self._file_source(payload)
         try:
             page = await asyncio.to_thread(read_preview, root, path, offset=offset, line=line)
         except PreviewError as error:
@@ -971,6 +998,25 @@ class WebApp:
             "next_offset": page.next_offset,
             "size": page.size,
         }
+
+    def open_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        return self._submit(self._open_file(payload))
+
+    async def _open_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        session = self._active
+        if self._switching or payload.get("session_id") != session.client_id:
+            raise WebRequestError(409, "会话已变化, 请刷新后再打开文件")
+        root, path, _ = self._file_source(payload)
+        try:
+            target, _ = await asyncio.to_thread(resolve_file, root, path)
+            await asyncio.to_thread(open_with_system, target)
+        except PreviewError as error:
+            raise WebRequestError(400, str(error)) from error
+        except OSError:
+            raise WebRequestError(400, "系统无法打开这个文件") from None
+        if session is not self._active:
+            raise WebRequestError(409, "会话已切换")
+        return {"ok": True}
 
     def client_request(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._client_request(payload))
@@ -1510,29 +1556,37 @@ class WebApp:
         failure: str,
         approval: ApprovalMode | None = None,
         source: _Session | None = None,
+        resume: bool = False,
     ) -> _Session:
         origin = source or self._active
         builder = self._session_builder
         if builder is None:
             raise WebRequestError(400, "没有可用的会话装配器, 不能切换会话")
-        switch = SessionSwitch(
-            path=path,
-            provider=origin.provider,
-            model=origin.model,
-            thinking=origin.runtime.thinking_level,
-            skills=origin.runtime.skills,
-            approval=approval or self._default_approval,
-            sandbox=self._sandbox,
-        )
+        provider, model = origin.provider, origin.model
+        thinking = origin.runtime.thinking_level
+        store = None
         try:
+            if resume:
+                store = SessionStore(path, cwd=self.cwd, backend=self.session_backend)
+                provider, model, thinking = _session_model(store, origin)
+            switch = SessionSwitch(
+                path=path,
+                provider=provider,
+                model=model,
+                thinking=thinking,
+                skills=origin.runtime.skills,
+                approval=approval or self._default_approval,
+                sandbox=self._sandbox,
+                store=store,
+            )
             runtime = builder(switch)
         except Exception as error:
             raise WebRequestError(400, f"{failure}: {error}") from error
         session = _Session(
             runtime,
             path,
-            origin.provider,
-            origin.model,
+            switch.provider,
+            switch.model,
             switch.interaction,
             _SessionEvents(self._buffer_size),
         )
@@ -1583,7 +1637,9 @@ class WebApp:
         if new and cached is not None:
             await self._retire(cached)
             cached = None
-        await self._activate(cached or self._build_session(target, failure="切换会话失败"))
+        await self._activate(
+            cached or self._build_session(target, failure="切换会话失败", resume=not new)
+        )
         if new:
             self.session_backend.touch(Path(target))
         if not keep_empty:
