@@ -72,7 +72,7 @@ const READ_TURN = `(() => {
     .filter(Boolean);
   return {
     open: thinking.dataset.open,
-    aria: thinking.querySelector(".thinking__head").getAttribute("aria-expanded"),
+    aria: turn.querySelector(".thinking__head").getAttribute("aria-expanded"),
     wrapHidden: wrap.hidden,
     reasoningOpen: [...thinking.querySelectorAll(".thinking__reasoning")].map((node) => node.open),
     groups,
@@ -201,9 +201,9 @@ test("keeps the latest step visible and folds older steps in output order", { ti
         const tool = body.querySelector(".tool");
         const line = body.querySelector(".thinking__reasoning summary");
         const folded = !preview.checkVisibility() && !read.checkVisibility();
-        fold.querySelector(".thinking__head").click();
+        box.querySelector(".thinking__head").click();
         const expanded = preview.checkVisibility() && read.checkVisibility();
-        fold.querySelector(".thinking__head").click();
+        box.querySelector(".thinking__head").click();
         return {
           visible, waiting, folded, expanded,
           first: preview.textContent.trim(),
@@ -246,42 +246,62 @@ test("keeps the latest step visible and folds older steps in output order", { ti
       const head = chatEl.querySelector(".msg__head").getBoundingClientRect();
       const toggle = group.getBoundingClientRect();
       const hit = document.elementFromPoint(toggle.left + 10, toggle.top + 10);
-      const pinned = Math.abs(head.top - top) < 1 && head.bottom <= toggle.top && toggle.top - top < 60;
+      const pinned = Math.abs(head.top - top) < 1 && toggle.top >= head.top - 1 && toggle.bottom <= head.bottom + 1;
       group.click();
       return { pinned, clickable: group.contains(hit), collapsed: chatEl.querySelector(".thinking__wrap").hidden };
     })()`);
     assert.deepEqual(sticky, { pinned: true, clickable: true, collapsed: true });
 
-    const spotlight = await evaluate(page.cdp, `(() => {
-      const head = chatEl.querySelector(".msg__head");
-      const style = getComputedStyle(head);
-      const rect = head.getBoundingClientRect();
-      head.dispatchEvent(new PointerEvent("pointermove", {
-        bubbles: true,
-        clientX: rect.left + 20,
-        clientY: rect.top + rect.height / 2,
-        pointerType: "mouse",
-      }));
-      const left = getComputedStyle(head).backgroundImage;
-      head.dispatchEvent(new PointerEvent("pointermove", {
-        bubbles: true,
-        clientX: rect.right - 20,
-        clientY: rect.top + rect.height / 2,
-        pointerType: "mouse",
-      }));
-      const right = getComputedStyle(head).backgroundImage;
+    const header = await evaluate(page.cdp, `(() => {
+      resetChat();
+      renderHistory([
+        { role: "user", text: "问题", timestamp: 10 },
+        {
+          role: "assistant",
+          thinking: "思考一",
+          tool_calls: [{ id: "read-1", name: "read", arguments: { path: "a.txt" } }],
+          timestamp: 20,
+        },
+        { role: "tool", tool_call_id: "read-1", name: "read", text: "FILE", duration_ms: 12, timestamp: 40 },
+        { role: "assistant", text: "阶段说明", timestamp: 50 },
+        {
+          role: "assistant",
+          thinking: "思考二",
+          tool_calls: [{ id: "grep-1", name: "grep", arguments: { pattern: "p" } }],
+          timestamp: 60,
+        },
+        { role: "tool", tool_call_id: "grep-1", name: "grep", text: "hit", duration_ms: 20, timestamp: 80 },
+        { role: "assistant", text: "最终回答", timestamp: 120 },
+      ]);
+      const turn = chatEl.querySelector(".turn");
+      const head = turn.querySelector(".msg__head");
+      const toggle = head.querySelector(".thinking__head");
+      const brand = head.querySelector(".msg__name");
+      const stats = [...toggle.querySelectorAll(".thinking__stat")].map((node) => node.textContent.trim());
+      const headBox = head.getBoundingClientRect();
+      const brandBox = brand.getBoundingClientRect();
+      const toggleBox = toggle.getBoundingClientRect();
       return {
-        radius: style.borderRadius,
-        hasGlow: style.backgroundImage.includes("radial-gradient"),
-        overflow: style.overflow,
-        moved: left !== right,
-        reduced: matchMedia("(prefers-reduced-motion: reduce)").matches,
+        inside: head.contains(toggle),
+        thinkingHasHead: !!turn.querySelector(".thinking > .thinking__head"),
+        right: toggleBox.left >= brandBox.right - 1,
+        aligned: Math.abs((toggleBox.top + toggleBox.bottom) / 2 - (headBox.top + headBox.bottom) / 2) < 4,
+        stats,
+        order: stats.join(" "),
+        streaming: turn.dataset.streaming,
+        animation: getComputedStyle(head, "::after").animationName,
       };
     })()`);
-    assert.equal(spotlight.radius, "10px");
-    assert.equal(spotlight.hasGlow, true);
-    assert.equal(spotlight.overflow, "hidden");
-    assert.equal(spotlight.moved || spotlight.reduced, true);
+    assert.equal(header.inside, true);
+    assert.equal(header.thinkingHasHead, false);
+    assert.equal(header.right, true);
+    assert.equal(header.aligned, true);
+    assert.equal(header.stats.length, 3);
+    assert.match(header.stats[0], /步$/);
+    assert.match(header.stats[1], /工具$/);
+    assert.match(header.stats[2], /秒|毫秒$/);
+    assert.equal(header.streaming, "false");
+    assert.equal(header.animation === "none" || header.animation === "", true);
 
     const actions = await evaluate(page.cdp, `(async () => {
       resetChat();

@@ -1777,6 +1777,42 @@ function elapsed(ms) {
   return ms < 1000 ? Math.round(ms) + " 毫秒" : (ms / 1000).toFixed(1) + " 秒";
 }
 
+function processStepCount(turn) {
+  const archived = turn.steps.childElementCount;
+  const liveProcess = Boolean(
+    turn.reasoningSegment ||
+      turn.body.querySelector(".tool, .thinking__reasoning") ||
+      (archived && turn.body.childElementCount),
+  );
+  if (archived) return archived + (liveProcess ? 1 : 0);
+  return liveProcess || turn.entries.length ? 1 : 0;
+}
+
+function setProcessStat(node, text) {
+  node.textContent = text;
+  node.hidden = !text;
+}
+
+function refreshProcessHead(turn) {
+  const steps = processStepCount(turn);
+  const tools = turn.entries.length;
+  const time = elapsed(turn.duration);
+  setProcessStat(turn.thinkingLine, steps ? steps + " 步" : "");
+  setProcessStat(turn.thinkingTools, tools ? tools + " 工具" : "");
+  setProcessStat(turn.thinkingTime, time);
+  const expandable = !turn.thinking.hidden;
+  const visible = expandable || steps > 0 || tools > 0 || Boolean(time);
+  turn.thinkingHead.hidden = !visible;
+  turn.thinkingHead.classList.toggle("is-static", !expandable);
+  if (expandable) {
+    turn.thinkingHead.setAttribute("aria-expanded", turn.thinking.dataset.open);
+    turn.thinkingHead.setAttribute("aria-controls", turn.thinking.id);
+  } else {
+    turn.thinkingHead.removeAttribute("aria-expanded");
+    turn.thinkingHead.removeAttribute("aria-controls");
+  }
+}
+
 function archiveStep(turn) {
   turn.nextStep = false;
   if (!turn.body.childElementCount) return;
@@ -1792,8 +1828,7 @@ function archiveStep(turn) {
   turn.text = null;
   turn.reasoningSegment = null;
   turn.thinking.hidden = false;
-  turn.thinkingLine.textContent = "前 " + step + " 步";
-  turn.thinkingMeta.textContent = turn.entries.length ? "工具 " + turn.entries.length + " 次" : "";
+  refreshProcessHead(turn);
 }
 
 function finishProcess(turn) {
@@ -1802,13 +1837,10 @@ function finishProcess(turn) {
   const stopped = turn.stopped || last?.box.dataset.status === "stopped";
   const failed = turn.failed || last?.box.dataset.status === "error";
   const state = stopped ? "aborted" : failed ? "failed" : "completed";
-  turn.mark.replaceWith(stateMark(state));
-  const parts = [elapsed(turn.duration)];
-  if (turn.entries.length) parts.push("工具 " + turn.entries.length + " 次");
-  turn.thinkingMeta.textContent = parts.filter(Boolean).join(" · ");
-  if (turn.thinking.hidden && (turn.reasoningSegment || turn.entries.length)) {
-    turn.box.querySelector(".msg__head").append(turn.thinkingMeta);
-  }
+  const mark = stateMark(state);
+  turn.mark.replaceWith(mark);
+  turn.mark = mark;
+  refreshProcessHead(turn);
 }
 
 function createReasoningSegment(turn) {
@@ -1836,21 +1868,7 @@ function appendThinking(turn, value) {
   const segment = turn.reasoningSegment ??= createReasoningSegment(turn);
   segment.content.appendData(value);
   segment.line.textContent = latestThinkingLine(segment.content.data.slice(-240)) || "思考中…";
-}
-
-function bindHeadSpotlight(head) {
-  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  const follow = (event) => {
-    const rect = head.getBoundingClientRect();
-    head.style.setProperty("--spot-x", `${event.clientX - rect.left}px`);
-    head.style.setProperty("--spot-y", `${event.clientY - rect.top}px`);
-  };
-  head.addEventListener("pointerenter", follow);
-  head.addEventListener("pointermove", follow);
-  head.addEventListener("pointerleave", () => {
-    head.style.removeProperty("--spot-x");
-    head.style.removeProperty("--spot-y");
-  });
+  refreshProcessHead(turn);
 }
 
 function createTurn(streaming = true, index = null, thread = chatEl) {
@@ -1862,6 +1880,8 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
 
   const head = document.createElement("div");
   head.className = "msg__head";
+  const brand = document.createElement("div");
+  brand.className = "msg__brand";
   const avatar = document.createElement("span");
   avatar.className = "msg__avatar";
   avatar.setAttribute("aria-hidden", "true");
@@ -1872,32 +1892,39 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   const name = document.createElement("span");
   name.className = "msg__name";
   name.textContent = thread === agentChat ? agentView.name : "τ";
-  head.append(avatar, name);
+  brand.append(avatar, name);
   if (thread === agentChat) {
     const tag = document.createElement("span");
     tag.className = "msg__tag";
     tag.textContent = "agent";
-    head.append(tag);
+    brand.append(tag);
   }
-  bindHeadSpotlight(head);
 
   const thinking = document.createElement("div");
   thinking.className = "thinking";
   thinking.dataset.open = String(thinkingIsOpen(key));
   thinking.dataset.state = streaming ? "running" : "done";
   thinking.hidden = true;
+  thinking.id = "thinking-" + String(key).replace(/[^a-zA-Z0-9_-]+/g, "-");
 
   const thinkingHead = document.createElement("button");
   thinkingHead.type = "button";
-  thinkingHead.className = "thinking__head";
-  thinkingHead.setAttribute("aria-expanded", thinking.dataset.open);
+  thinkingHead.className = "thinking__head is-static";
+  thinkingHead.hidden = true;
+  thinkingHead.setAttribute("aria-controls", thinking.id);
   const mark = stateMark(streaming ? "running" : "completed");
   const line = document.createElement("span");
-  line.className = "thinking__label";
+  line.className = "thinking__label thinking__stat";
   const meta = document.createElement("span");
   meta.className = "thinking__meta";
+  const tools = document.createElement("span");
+  tools.className = "thinking__stat";
+  const time = document.createElement("span");
+  time.className = "thinking__stat";
+  meta.append(tools, time);
   const chev = icon("chevron");
   thinkingHead.append(mark, line, meta, chev);
+  head.append(brand, thinkingHead);
 
   const wrap = document.createElement("div");
   wrap.className = "thinking__wrap";
@@ -1905,7 +1932,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   const steps = document.createElement("div");
   steps.className = "thinking__steps";
   wrap.append(steps);
-  thinking.append(thinkingHead, wrap);
+  thinking.append(wrap);
 
   const body = document.createElement("div");
   body.className = "turn__body";
@@ -1913,8 +1940,10 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   const turn = {
     box,
     thinking,
+    thinkingHead,
     thinkingLine: line,
-    thinkingMeta: meta,
+    thinkingTools: tools,
+    thinkingTime: time,
     body,
     nextStep: false,
     text: null,
@@ -1932,6 +1961,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
   process.className = "turn__process";
   process.append(head, thinking);
   thinkingHead.addEventListener("click", () => {
+    if (thinking.hidden) return;
     const open = thinking.dataset.open === "true";
     const pinned = open && process.getBoundingClientRect().top < threadScroll.getBoundingClientRect().top;
     thinking.dataset.open = String(!open);
@@ -1963,6 +1993,7 @@ function newTextBlock(turn) {
 // 平滑出字: 网络到的增量先进队列, 每帧按积压量放一批, 避免一阵一阵地跳.
 function appendText(turn, delta) {
   if (!turn.text) newTextBlock(turn);
+  refreshProcessHead(turn);
   if (!turn.stream) {
     turn.stream = {
       queue: "",
@@ -2282,6 +2313,7 @@ function appendToolTo(turn, data, { track = true } = {}) {
   turn.entries.push(entry);
   turn.body.append(entry.box);
   if (track && data.id) toolLines.set(data.id, entry);
+  refreshProcessHead(turn);
   return entry;
 }
 
