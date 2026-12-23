@@ -40,6 +40,12 @@ class MarkdownRenderTest(unittest.TestCase):
             index.index("/app.js"),
             "渲染器要先于 app.js 加载",
         )
+        self.assertIn("/cot.js", index)
+        self.assertLess(
+            index.index("/cot.js"),
+            index.index("/app.js"),
+            "思考空白整理要先于 app.js 加载",
+        )
         self.assertIn("/slash-menu.js", index)
         self.assertLess(
             index.index("/slash-menu.js"),

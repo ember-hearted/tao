@@ -243,6 +243,8 @@ test("keeps the latest step visible and folds older steps in output order", { ti
       renderHistory(Array.from({ length: 80 }, (_, i) => ({role:"assistant", text:"步骤 " + i})));
       const group = chatEl.querySelector(".thinking__head");
       group.click();
+      const earlier = chatEl.querySelector(".thinking__earlier");
+      if (earlier && !earlier.hidden) earlier.click();
       threadScroll.scrollTop = 950;
       const top = threadScroll.getBoundingClientRect().top;
       const head = chatEl.querySelector(".msg__head").getBoundingClientRect();
