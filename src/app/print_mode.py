@@ -20,7 +20,7 @@ from agent.profile import AgentProfile
 from agent.session import JsonlBackend, SessionBackend, SessionStore
 from agent.skills import SkillCatalog
 from ai.event import AgentEvent, MessageEnd, MessageUpdate, ToolExecutionEnd, ToolExecutionStart
-from ai.message import AssistantMessage
+from ai.message import AssistantMessage, TextContent
 from ai.providers.config import ProviderError
 from ai.providers.registry import create_stream
 from ai.stream import StreamFn
@@ -98,6 +98,10 @@ def _write_event(event: AgentEvent, out: TextIO, err: TextIO, thinking: _Thinkin
     elif isinstance(event, ToolExecutionEnd):
         status = "error" if event.result.is_error else "ok"
         err.write(f"[tool] {event.tool_name} {status}\n")
+        if event.result.details == {"code": "AUTO_REVIEW_DENIED"}:
+            for part in event.result.content:
+                if isinstance(part, TextContent):
+                    err.write(f"{part.text}\n")
         err.flush()
 
 

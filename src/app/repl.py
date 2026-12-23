@@ -1,6 +1,6 @@
 """行式 REPL. 同一进程连续对话: 读一行, 跑一轮, 文本写 out, 思考与工具状态写 err.
 
-运行中继续收输入: 助手开始出字后, 普通行作为 follow-up 排队, 等本轮结束再交给 Runtime; 运行中
+运行中继续收输入: 普通行作为 follow-up 排队, 等本轮结束再交给 Runtime; 运行中
 的 /quit 先中止当前轮再退出. 写与执行类工具执行前问一次 [y/N], 默认拒绝, 回答
 与插话共用同一条输入队列. 扩展命令用 /commands 列出, /cmd <名字> [参数] 执行.
 /settings 显示当前 provider/model/thinking/approval/sandbox, 并可换档位、模型、
@@ -17,7 +17,7 @@ import inspect
 import json
 import re
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +26,7 @@ from typing import Literal, TextIO
 from agent.ask_user import Interaction, Question
 from agent.general import GeneralAgent
 from agent.im import ImService
+from agent.loop import ThreadedStream
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
@@ -40,10 +41,10 @@ from agent.session import (
 )
 from agent.skills import SkillCatalog
 from ai.event import AgentEvent, MessageUpdate
-from ai.message import JsonValue
-from ai.providers.config import ProviderError
+from ai.message import JsonValue, UserMessage
+from ai.providers.config import ProviderError, find_model, find_provider
 from ai.providers.registry import create_stream
-from ai.stream import StreamFn
+from ai.stream import StreamChunk, StreamFn, StreamRequest
 
 from .agents import (
     build_general_agent,
@@ -54,7 +55,7 @@ from .agents import (
 from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _ThinkingLine, _write_event
-from .settings import approval_mode, sandbox_choice, save_defaults
+from .settings import APPROVAL_USAGE, APPROVAL_WARNING, approval_mode, sandbox_choice, save_defaults
 
 _STAMP_FORMAT = "%Y%m%d-%H%M%S"
 # 会话文件名: 时间戳, 可选完整会话 id (新文件必有), 旧文件同秒重名还有 -1, -2 后缀.
@@ -105,11 +106,12 @@ _HELP = (
     "  /help               显示这段帮助\n"
     "  /settings           显示当前 provider/model/thinking/approval/sandbox\n"
     "  /settings thinking <off|low|medium|high>\n"
-    "                      换思考档位, 下一轮生效\n"
+    "                      换思考档位, 下一次模型请求生效\n"
     "  /settings model <provider>/<model>\n"
-    "                      换模型, 下一轮生效\n"
-    "  /settings approval <ask|read-only|allow|bypass>\n"
-    "                      换审批模式\n"
+    "                      换模型, 下一次模型请求生效\n"
+    f"  /settings approval {APPROVAL_USAGE}\n"
+    f"                      {APPROVAL_WARNING}\n"
+    "                      兼容 ask (默认)、allow、bypass、danger-full-access\n"
     "  /settings sandbox <on|off>\n"
     "                      开关执行沙箱, 默认关闭\n"
     "  /commands           列出扩展命令\n"
@@ -119,7 +121,7 @@ _HELP = (
     "空行忽略; 输入一行文字即发送一轮.\n"
     "运行中输入会排队, 本轮结束后再发送; 提问时输入回答或 /skip 跳过。\n"
     "需要审批时会问 [y/N], 输入 y 仅允许本次, 回车拒绝。\n"
-    "运行中不接受 /settings, 等这一轮结束再改.\n"
+    "运行中可用 /settings; 审批与沙箱在本轮结束后生效。\n"
 )
 
 
@@ -182,8 +184,8 @@ class ReplOptions:
     system: str = ""
     # 思考档位. None 表示不指定, 由供应商默认值决定.
     thinking: str | None = None
-    # 写与执行的审批方式: ask 逐个问 [y/N], allow 不问, bypass 完全放开, read-only 只给只读工具.
     approval: ApprovalMode = "ask"
+    approval_locked: bool = False
     sandbox: bool = False
     extensions: tuple[str, ...] = ()
     # 已加载的技能目录, 技能根目录序列, 或 None 表示按默认根发现.
@@ -359,10 +361,16 @@ def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
     level = runtime.thinking_level
     thinking = level if level is not None else "未指定"
     sandbox = "开" if settings.sandbox else "关"
-    pending = " (待生效)" if settings.pending_sandbox is not None else ""
+    approval = str(settings.approval)
+    if settings.options and settings.options.approval_locked:
+        approval += " (启动配置已锁定)"
+    if settings.pending_approval is not None:
+        approval += f" (待生效: {settings.pending_approval})"
+    if settings.pending_sandbox is not None:
+        sandbox += f" (待生效: {'开' if settings.pending_sandbox else '关'})"
     out.write(
         f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n"
-        f"approval: {settings.approval}\nsandbox: {sandbox}{pending}\n"
+        f"approval: {approval}\nsandbox: {sandbox}\n"
     )
     out.flush()
 
@@ -483,10 +491,14 @@ async def _handle_settings(
         _change_model(runtime, settings, argument, out, err)
         return runtime
     if name == "approval":
+        if settings.options and settings.options.approval_locked:
+            err.write("审批模式已由启动配置锁定\n")
+            err.flush()
+            return runtime
         try:
             mode = approval_mode(argument)
         except ValueError:
-            err.write("用法: /settings approval <ask|read-only|allow|bypass>\n")
+            err.write(f"用法: /settings approval {APPROVAL_USAGE}。{APPROVAL_WARNING}\n")
             err.flush()
             return runtime
         try:
@@ -535,7 +547,7 @@ async def _handle_settings(
         return runtime
     err.write(
         "用法: /settings [thinking <off|low|medium|high> | model <provider>/<model> | "
-        "approval <ask|read-only|allow|bypass> | sandbox <on|off>]\n"
+        f"approval {APPROVAL_USAGE} | sandbox <on|off>]\n"
     )
     err.flush()
     return runtime
@@ -580,7 +592,7 @@ async def _dispatch(
 
 
 def _shows_text(event: AgentEvent) -> bool:
-    """助手开始出字. 用户看得见文字时 REPL 才开始读下一行."""
+    """管道输入等助手出字后再读, 避免提前消费审批回答."""
     return isinstance(event, MessageUpdate) and bool(event.delta)
 
 
@@ -671,7 +683,7 @@ async def _supervise(
             await run_task
             return _finished(False, interrupted=interrupted, err=err)
         text = event.text.strip()
-        if gate.pending and text not in _QUIT:
+        if gate.pending and text not in _QUIT and text.split(maxsplit=1)[:1] != ["/settings"]:
             gate.answer(text)
             continue
         if not text:
@@ -683,7 +695,13 @@ async def _supervise(
             await run_task
             return _TurnOutcome(interrupted=interrupted, exit=True, reported=False)
         if action == "text":
-            await runtime.follow_up(text)
+            runtime.pending.follow_up.append(
+                UserMessage(
+                    content=text,
+                    timestamp=int(datetime.now().timestamp() * 1000),
+                    queue_id=new_session_id(),
+                )
+            )
             err.write(f"(queued) {text}\n")
             err.flush()
 
@@ -817,11 +835,25 @@ def _build_runtime(
     )
 
 
-def _create_stream_factory(env: Mapping[str, str], timeout: float) -> StreamFactory:
-    """缺省流工厂: create_stream 加上进程凭据. 换模型沿用同一份 env, 不再读文件."""
+def live_stream_factory(
+    env: Mapping[str, str] | None, timeout: float, *, require_key: bool = False
+) -> StreamFactory:
+    """选择时校验目标, 每次请求在工作线程重新读取模型与凭据。Web 允许无密钥启动。"""
 
     def create(provider: str, model: str) -> StreamFn:
-        return create_stream(provider=provider, model=model, env=env, timeout=timeout)
+        def adapter() -> StreamFn:
+            source = env if env is not None else credentials_env(required=False)
+            return create_stream(provider=provider, model=model, env=source, timeout=timeout)
+
+        if require_key:
+            adapter()
+        else:
+            find_model(find_provider(provider), model)
+
+        def stream(request: StreamRequest) -> Iterator[StreamChunk]:
+            return adapter()(request)
+
+        return ThreadedStream(stream)
 
     return create
 
@@ -839,9 +871,7 @@ async def run_repl(
     factory = options.stream_factory
     if stream is None:
         if factory is None:
-            if env is None:
-                env = credentials_env(required=False)
-            factory = _create_stream_factory(env, options.timeout)
+            factory = live_stream_factory(env, options.timeout, require_key=True)
         try:
             stream = factory(options.provider, options.model)
         except ProviderError as error:
@@ -922,6 +952,8 @@ async def run_repl(
             if action == "handled":
                 continue
             started: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            if isinstance(settings.stream, ThreadedStream) and sys.stdin.isatty():
+                started.set_result(None)
             run_task: asyncio.Task[bool] = asyncio.create_task(
                 _run_turn(runtime, text, out, err, started)
             )
@@ -957,6 +989,7 @@ __all__ = (
     "THINKING_LEVELS",
     "ReplOptions",
     "StreamFactory",
+    "live_stream_factory",
     "repl_banner",
     "repl_prompt",
     "run_repl",

@@ -22,9 +22,9 @@
 - 领域 agent 只声明 `AgentProfile`. 业务面是 `system`、`tools`、`approvals`. 可选 `skills`、`extensions`、`subagents`、`team`、`schedule`、`im`、`mcp`、`jobs`、`context_mode`、`window_size`
 - 外部文件提供 `build_profile()` 或 `profile = AgentProfile(...)`. 目录入口按 `agent.py`、`profile.py` 查找
 - 内置 `default` 在 `src/app/profiles/default.py`. 也可放 `cwd/.agents/agents/<名字>.py` 与 `~/.agents/agents/<名字>.py`
-- `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 为 `ask`、`allow`、`bypass`、`read-only`
-- `read-only` 只留 `category == "read"`. 按工具名 `deny` 直接拒绝. `ask` 无确认通道则拒绝. `allow` 自动执行普通命令, 点名受保护配置或密钥的 bash 仍要确认. `bypass` 完全放开, 不询问也不拦截这类命令
-- 工具只执行动作. 读工具不挂路径规则, 相对路径相对会话 `PathContext.root` 解析, 绝对路径与根外路径可读. 写路径边界在 `agent.rules`, 不写进工具. 可选沙箱默认关闭, `--sandbox` 或设置 `sandbox` 打开
+- `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 主选项为 `read-only`、`workspace-write`、`full-access`、`auto-review`. 兼容 `ask`（默认）、`allow`、`bypass`、`danger-full-access`
+- `read-only` 只留 `category == "read"`. 点名 `deny` 始终拒绝. `auto-review` 只用真实用户原文授权，拒绝或异常回退人工，无通道则拒绝. 模型和思考档位从下一请求生效，不改变已发出的请求和工具批
+- 工具只执行动作. `agent.rules` 按会话 `PathContext.root` 判断边界. `workspace-write` 下越界读写、敏感或范围不明的命令需确认. 沙箱独立且默认关闭, `--sandbox` 或设置 `sandbox` 打开
 - 用户可改设置以 `src/app/settings.py` 的 `UI_SETTINGS` 为清单. Web 设置页与 TUI `/settings` 按 `surfaces` 同步接入, `tests/test_settings_parity.py` 检查两边都接上
 - 扩展按命令行、profile、`~/.tao/extensions`、`<cwd>/.tao/extensions` 收集, 同一解析路径只留第一次
 - `tao` 和 `tui` 在启动目录独立运行，按目录隔离会话，不监听端口。`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个前台会话。切换不会中止后台会话，每个运行中的会话独立维护审批和事件。

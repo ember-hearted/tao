@@ -38,6 +38,7 @@ _HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史   Ct
 浏览   PgUp/PgDn 翻页   Esc 返回   Ctrl+O 工具详情   Ctrl+T 思考内容
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
+审批   /approval 选择模式   /settings approval <模式>   运行中审批和沙箱等本轮结束后生效
 扩展   /actions 快捷动作   /cmd 名字   /skill:名字   /commands 查看目录
 执行   /tasks 任务   /allow 仅允许本次   /deny 拒绝   /skip 跳过问题
 离开   Ctrl+C 中止当前轮次   Ctrl+D 或 /quit 退出终端"""
@@ -227,7 +228,9 @@ class _Screen:
         return ""
 
     def _configure(self, client: Client, key: str, value: str) -> str:
-        client.start(self.snapshot.session_id, f"/settings {key} {value}")
+        result = client.start(self.snapshot.session_id, f"/settings {key} {value}")
+        if key == "approval":
+            return result.output or f"已提交审批模式 {value}"
         return "已选择 " + value
 
     def _submit(self, client: Client, text: str) -> str:
@@ -244,12 +247,21 @@ class _Screen:
                 return "当前没有正在运行的轮次"
             client.cancel(s.session_id, s.turn_id)
             return "已请求中止"
-        if s.pending and command not in ("/sessions", "/new", "/load", "/resume", "/settings"):
+        if s.pending and command not in (
+            "/sessions",
+            "/new",
+            "/load",
+            "/resume",
+            "/settings",
+            "/approval",
+            "/model",
+            "/thinking",
+        ):
             _reply(client, s.session_id, s.pending, text)
             return ""
         if text in ("/allow", "/deny", "/skip"):
             raise ClientError("当前没有待处理的请求")
-        if text in ("/resume", "/model", "/thinking", "/fork", "/queue", "/actions"):
+        if text in ("/resume", "/model", "/thinking", "/approval", "/fork", "/queue", "/actions"):
             self.menu = picker(client, s, text)
         elif text == "/commands":
             return "\n".join(

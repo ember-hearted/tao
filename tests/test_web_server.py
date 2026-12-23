@@ -62,6 +62,7 @@ from app.profiles.default import build_profile
 from app.repl import StreamFactory
 from app.web import (
     DEFAULT_FORMAT,
+    MAX_FILES,
     MAX_IMAGES,
     MAX_REQUEST_BYTES,
     ServeOptions,
@@ -438,6 +439,22 @@ class StaticTest(ServerTest):
         self.assertIn("text/html", headers["Content-Type"])
         self.assertIn(b'id="chat"', body)
         self.assertIn(b"/app.js", body)
+
+    def test_every_text_field_turns_off_spellcheck(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        status, _, body = self.request(server, "GET", "/")
+        self.assertEqual(status, 200)
+        html = body.decode()
+        self.assertIn('<body spellcheck="false">', html)
+        for tag in re.findall(r"<(?:input|textarea)\b[^>]*>", html):
+            if re.search(r'type="(?:checkbox|radio|file)"', tag):
+                continue
+            self.assertIn('spellcheck="false"', tag)
+        self.assertIn('id="attachment-input"', html)
+        self.assertIn("添加附件".encode(), body)
+        script = self.request(server, "GET", "/app.js")[2].decode()
+        self.assertIn("addAttachments", script)
+        self.assertNotIn('id="image-input"', script)
 
     def test_index_uses_folder_picker_and_stats_popover(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -1543,21 +1560,30 @@ class ChatImagesTest(ServerTest):
 
     def test_slash_command_with_images_is_a_400(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
-        for command in ("/help", "/cmd", "/settings"):
+        for command in ("/help", "/commands", "/settings", "/cmd"):
             status, payload = self.post_json(
                 server, "/api/chat", {"text": command, "images": [self.image()]}
             )
             self.assertEqual(status, 400, command)
-            self.assertIn("不带图", cast(str, payload["error"]))
+            self.assertIn("附件", cast(str, payload["error"]))
 
-    def test_skill_slash_with_images_is_a_400(self) -> None:
-        server = self.start(self.runtime(FauxStream([]), skills=(self.write_skill(),)))
-        for command in ("/demo", "/demo 请看", "/skill:demo 请看", "请用 /demo 看图"):
+    def test_skill_slash_with_images_expands_with_images(self) -> None:
+        skills = (self.write_skill(),)
+        for command in ("/demo", "/skill:demo 请看", "skill:demo 看图", "请用 /demo 看图"):
+            stream = FauxStream([FauxStep(text="好")])
+            server = self.start(self.runtime(stream, skills=skills))
+            events = EventStream(server)
+            self.addCleanup(events.close)
             status, payload = self.post_json(
                 server, "/api/chat", {"text": command, "images": [self.image()]}
             )
-            self.assertEqual(status, 400, command)
-            self.assertIn("不带图", cast(str, payload["error"]))
+            self.assertEqual(status, 200, (command, payload))
+            events.wait("agent_end")
+            blocks = cast(list[TextContent | ImageContent], self.last_user(stream).content)
+            self.assertEqual(blocks[0].type, "text")
+            text = cast(TextContent, blocks[0]).text
+            self.assertIn("先做这个", text)
+            self.assertEqual(blocks[-1], ImageContent(data=PNG_ABC, mime_type="image/png"))
 
     def test_unknown_slash_with_images_stays_a_message(self) -> None:
         stream = FauxStream([FauxStep(text="好")])
@@ -1573,6 +1599,169 @@ class ChatImagesTest(ServerTest):
         self.assertIsInstance(content, list)
         blocks = cast(list[TextContent | ImageContent], content)
         self.assertEqual(blocks[0], TextContent(text="/missing"))
+
+
+class AttachmentsTest(ServerTest):
+    """非图片附件落盘后在文本里给出路径; 图片仍走图片块."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.attachments = self.root / "attachments"
+        self.enterContext(
+            mock.patch("app.web.handlers.attachments_dir", return_value=self.attachments)
+        )
+
+    def file(self, data: bytes = b"hello", name: str = "notes.txt") -> dict[str, JsonValue]:
+        return {
+            "name": name,
+            "mime_type": "text/plain",
+            "data": base64.b64encode(data).decode("ascii"),
+        }
+
+    def last_user(self, stream: FauxStream) -> UserMessage:
+        message = stream.requests[-1].messages[-1]
+        self.assertIsInstance(message, UserMessage)
+        return cast(UserMessage, message)
+
+    def test_file_is_stored_and_referenced_in_text(self) -> None:
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, payload = self.post_json(
+            server, "/api/chat", {"text": "读附件", "files": [self.file()]}
+        )
+        self.assertEqual(status, 200, payload)
+        events.wait("agent_end")
+        blocks = cast(list[TextContent | ImageContent], self.last_user(stream).content)
+        self.assertEqual(blocks[0].type, "text")
+        text = cast(TextContent, blocks[0]).text
+        self.assertIn("读附件", text)
+        self.assertIn("<attachments>", text)
+        self.assertIn("notes.txt", text)
+        stored = list(self.attachments.iterdir())
+        self.assertEqual(len(stored), 1)
+        self.assertTrue(stored[0].name.endswith("-notes.txt"))
+        self.assertEqual(stored[0].read_bytes(), b"hello")
+        self.assertIn(str(stored[0]), text)
+
+    def test_text_then_images_then_file_reference(self) -> None:
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        image = {"mime_type": "image/png", "data": PNG_ABC}
+        status, _ = self.post_json(
+            server, "/api/chat", {"text": "看图", "images": [image], "files": [self.file()]}
+        )
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        blocks = cast(list[TextContent | ImageContent], self.last_user(stream).content)
+        self.assertEqual(len(blocks), 2)
+        text = cast(TextContent, blocks[0]).text
+        self.assertIn("看图", text)
+        self.assertIn("notes.txt", text)
+        self.assertEqual(blocks[1], ImageContent(data=PNG_ABC, mime_type="image/png"))
+
+    def test_file_without_text_is_allowed(self) -> None:
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(server, "/api/chat", {"text": "", "files": [self.file()]})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        blocks = cast(list[TextContent | ImageContent], self.last_user(stream).content)
+        self.assertIn("notes.txt", cast(TextContent, blocks[0]).text)
+
+    def test_text_only_model_accepts_files(self) -> None:
+        stream = FauxStream([FauxStep(text="好")])
+        app = WebApp(self.runtime(stream), provider="moonshot", model="kimi-k2")
+        self.addCleanup(app.close)
+        server = self.start_app(app)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, payload = self.post_json(
+            server, "/api/chat", {"text": "读", "files": [self.file()]}
+        )
+        self.assertEqual(status, 200, payload)
+        events.wait("agent_end")
+
+    def test_path_like_name_stays_under_attachments_dir(self) -> None:
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(
+            server, "/api/chat", {"text": "读", "files": [self.file(name="../../evil.txt")]}
+        )
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        stored = list(self.attachments.iterdir())
+        self.assertEqual(len(stored), 1)
+        self.assertTrue(stored[0].name.endswith("-evil.txt"))
+        self.assertFalse((self.root / "evil.txt").exists())
+
+    def test_slash_command_with_files_is_a_400(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        for command in ("/help", "/commands", "/settings", "/cmd"):
+            status, payload = self.post_json(
+                server, "/api/chat", {"text": command, "files": [self.file()]}
+            )
+            self.assertEqual(status, 400, command)
+            self.assertIn("附件", cast(str, payload["error"]))
+            self.assertFalse(self.attachments.exists())
+
+    def test_busy_turn_does_not_store_rejected_files(self) -> None:
+        runtime, _ = self.slow_runtime(delay=0.5, answer="好")
+        server = self.start(runtime)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "第一问"})[0], 200)
+        status, _ = self.post_json(server, "/api/chat", {"text": "第二问", "files": [self.file()]})
+        self.assertEqual(status, 409)
+        self.assertFalse(self.attachments.exists())
+        self.post_json(server, "/api/abort")
+
+    def test_skill_slash_with_files_is_allowed(self) -> None:
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream, skills=(self.write_skill(),)))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, payload = self.post_json(
+            server, "/api/chat", {"text": "/skill:demo 请看", "files": [self.file()]}
+        )
+        self.assertEqual(status, 200, payload)
+        events.wait("agent_end")
+        blocks = cast(list[TextContent | ImageContent], self.last_user(stream).content)
+        text = cast(TextContent, blocks[0]).text
+        self.assertIn("先做这个", text)
+        self.assertIn("notes.txt", text)
+        self.assertNotIn("先做这个", self.last_user(stream).source_text or "")
+
+    def test_file_validation_rejects_bad_payloads(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        bad: list[dict[str, JsonValue]] = [
+            {"text": "问", "files": {}},
+            {"text": "问", "files": [3]},
+            {"text": "问", "files": [{**self.file(), "name": " "}]},
+            {"text": "问", "files": [self.file(), self.file(name="bad\nname")]},
+            {"text": "问", "files": [self.file(name="bad:stream")]},
+            {"text": "问", "files": [self.file(data=b"")]},
+            {"text": "问", "files": [{**self.file(), "data": "!!!!"}]},
+        ]
+        for payload in bad:
+            status, _ = self.post_json(server, "/api/chat", payload)
+            self.assertEqual(status, 400, payload)
+            self.assertFalse(self.attachments.exists())
+        too_many = [self.file() for _ in range(MAX_FILES + 1)]
+        self.assertEqual(
+            self.post_json(server, "/api/chat", {"text": "问", "files": too_many})[0], 400
+        )
+        with mock.patch("app.web.server.MAX_FILE_BYTES", 2):
+            status, payload = self.post_json(
+                server, "/api/chat", {"text": "问", "files": [self.file(data=b"abc")]}
+            )
+        self.assertEqual(status, 400)
+        self.assertIn("上限", cast(str, payload["error"]))
 
 
 class SteerAbortTest(ServerTest):
@@ -1929,6 +2118,27 @@ class SettingsTest(ServerTest):
         self.assertEqual(status, 200)
         self.assertEqual(payload["thinking"], "high")
         self.post_json(server, "/api/abort")
+
+    def test_switch_during_tool_routes_next_request(self) -> None:
+        runtime, old = self.slow_runtime(delay=0.5)
+        new = FauxStream([FauxStep(text="来自新流")])
+        server = self.start(runtime, stream_factory=lambda p, m: new)
+        events = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(events.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "问"})[0], 200)
+        events.wait("tool_start")
+        target = {"provider": "other", "model": "next", "thinking": "high"}
+        self.assertEqual(self.post_json(server, "/api/settings", target)[0], 200)
+        events.wait("settings_changed")
+        events.wait("agent_end")
+        self.assertEqual(len(old.requests), 1)
+        self.assertEqual(len(new.requests), 1)
+        self.assertEqual(new.requests[0].thinking_level, "high")
+        self.assertTrue(any(isinstance(m, ToolResultMessage) for m in new.requests[0].messages))
+        routes = [
+            (m.provider, m.model) for m in runtime.messages if isinstance(m, AssistantMessage)
+        ]
+        self.assertEqual(routes, [("faux", "faux-1"), ("other", "next")])
 
     def test_brief_requires_general_agent(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -2719,7 +2929,8 @@ class ModelsConfigTest(ServerTest):
             calls.append((provider, model))
             return FauxStream([])
 
-        runtime = Runtime(
+        runtime = GeneralAgent(
+            profile=build_profile(),
             stream=FauxStream([]),
             provider="tai-test",
             model="deepseek-v4.1-flash-1017",
@@ -2749,6 +2960,7 @@ class ModelsConfigTest(ServerTest):
 
         self.assertEqual(status, 200)
         self.assertEqual(calls, [("tai-test", "deepseek-v4.1-flash-1017")])
+        self.assertEqual(runtime.context_window, 500_000)
 
     def test_validate_models_while_running(self) -> None:
         runtime, _ = self.slow_runtime(delay=0.2, answer="不该出现")
@@ -2983,6 +3195,42 @@ class PlanWebTest(SessionTestCase):
         self.assertEqual([t["op"] for t in history], ["plan"])
         self.assertTrue(history[0]["at"])
         self.assertNotIn("bash", {t.name for t in stream.requests[0].tools})
+
+    def test_plan_command_accepts_images(self) -> None:
+        stream = FauxStream([FauxStep(text="请确认")])
+        server = self.start_with_sessions(stream=stream)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        image = {"mime_type": "image/png", "data": "YWJj"}
+        status, payload = self.post_json(
+            server, "/api/chat", {"text": "/plan 导出 CSV", "images": [image]}
+        )
+        self.assertEqual(status, 200, payload)
+        events.wait("agent_end")
+        last = stream.requests[-1].messages[-1]
+        self.assertIsInstance(last, UserMessage)
+        blocks = cast(list[TextContent | ImageContent], cast(UserMessage, last).content)
+        self.assertEqual(blocks[0], TextContent(text="/plan 导出 CSV"))
+        self.assertEqual(blocks[1], ImageContent(data="YWJj", mime_type="image/png"))
+        self.assertNotIn("bash", {t.name for t in stream.requests[0].tools})
+
+    def test_plan_with_just_an_image_enters_plan_mode(self) -> None:
+        stream = FauxStream([FauxStep(text="请确认")])
+        server = self.start_with_sessions(stream=stream)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        image = {"mime_type": "image/png", "data": PNG_ABC}
+        status, payload = self.post_json(server, "/api/chat", {"text": "/plan", "images": [image]})
+        self.assertEqual(status, 200, payload)
+        events.wait("agent_end")
+        self.assertEqual(len(stream.requests), 1)
+        self.assertNotIn("bash", {t.name for t in stream.requests[0].tools})
+        self.assertIn("team_plan", {t.name for t in stream.requests[0].tools})
+        last = cast(UserMessage, stream.requests[0].messages[-1])
+        self.assertEqual(
+            last.content,
+            [TextContent(text="/plan"), ImageContent(data=PNG_ABC, mime_type="image/png")],
+        )
 
 
 class SessionsTest(SessionTestCase):
@@ -4495,18 +4743,28 @@ class RunWebTest(ServerTest):
     def test_approval_switch_controls_real_write_calls(self) -> None:
         target = self.root / "approved.txt"
         steps: list[FauxStep] = []
-        for mode in ("ask", "allow", "bypass", "read-only"):
+        modes = (
+            "ask",
+            "allow",
+            "bypass",
+            "workspace-write",
+            "full-access",
+            "auto-review",
+            "read-only",
+        )
+        for mode in modes:
             call = ToolCall(id=mode, name="write", arguments={"path": str(target), "content": mode})
-            steps.extend(
-                [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")]
-            )
+            steps.append(FauxStep(tool_calls=(call,), stop_reason="toolUse"))
+            if mode == "auto-review":
+                steps.append(FauxStep(text="APPROVE"))
+            steps.append(FauxStep(text="done"))
         stream = FauxStream(steps)
         options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
         with mock.patch("app.web.server.WebServer", KeepOpenServer):
             self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
         server = self.start_app(KeepOpenServer.instances[-1].app)
         cursor = "0"
-        for mode in ("ask", "allow", "bypass", "read-only"):
+        for mode in modes:
             self.assertEqual(self.post_json(server, "/api/settings", {"approval": mode})[0], 200)
             events = EventStream(server, f"/api/events?format=tao/v1&since={cursor}")
             self.addCleanup(events.close)
@@ -4514,7 +4772,9 @@ class RunWebTest(ServerTest):
             cursor = str(events.wait("agent_end")["id"])
             if mode == "ask":
                 self.assertFalse(target.exists())
-            elif mode != "read-only":
+            elif mode == "read-only":
+                self.assertEqual(target.read_text(encoding="utf-8"), "auto-review")
+            else:
                 self.assertEqual(target.read_text(encoding="utf-8"), mode)
 
     def test_explicit_approval_locks_web_and_config_supplies_default(self) -> None:

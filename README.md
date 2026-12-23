@@ -71,7 +71,9 @@ uv tool install --python 3.13 --editable ".[server]"
 | `tao attach` | 接入已有服务，支持 `--url` 和 `--workspace`。断开后任务继续运行 |
 | `tao acp` | 编辑器经标准输入输出接入同一服务 |
 
-常用开关：`--agent`（缺省 `default`）、`--approval ask|allow|bypass|read-only`、`--sandbox`。审批与提问见 [docs/internals/ask-user.md](docs/internals/ask-user.md)。
+运行中用 `/settings model 供应商/模型` 或 `/settings thinking high`。下一次模型请求就会使用新设置，不打断当前输出。全屏终端还可以按 Ctrl+L 选模型，用 `/approval` 选审批模式。
+
+常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|full-access|auto-review`、`--sandbox`。未配置审批时沿用 `ask`。自动审查是实验功能，可能误放行。详见[审批与提问](docs/internals/ask-user.md)。
 
 </details>
 

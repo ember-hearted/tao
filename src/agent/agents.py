@@ -955,7 +955,7 @@ class SubagentManager:
                 ).task
             error_text = None
             try:
-                async for _ in handle.runtime.run(task):
+                async for _ in handle.runtime.run(task, trusted_input=False):
                     await asyncio.sleep(0)
                 status = _settle_status(handle.runtime)
             except asyncio.CancelledError:

@@ -152,7 +152,7 @@ class AgentHost:
         async with lock:
             runtime = self._build_runtime(session_path)
             try:
-                async for _event in runtime.run(text):
+                async for _event in runtime.run(text, trusted_input=False):
                     pass
             finally:
                 await runtime.close()

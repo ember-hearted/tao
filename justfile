@@ -35,6 +35,8 @@ web-verify url:
 docs-check:
     uv --directory . run python scripts/check_docs.py
 
+alias docs-sync-check := docs-check
+
 
 # ---- 注释卫生 ----
 # src/ 下禁止装饰分隔注释, 并限制纯注释行密度

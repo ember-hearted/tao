@@ -139,7 +139,8 @@ class QuickAction:
 
     kind="button" 是点击触发一次的按钮; kind="switch" 是会话级开关, 状态按
     会话保存. prompt 默认作用于主代理普通请求, at_loop_end=True 时只用于
-    收尾改写. handler 在点击或切换时调用, 返回文本作为输出显示.
+    收尾改写. clear_prompt_on_disable=True 时关闭开关会清掉提示里残留的这段
+    提示词, False 时保留. handler 在点击或切换时调用, 返回文本作为输出显示.
     """
 
     id: str
@@ -149,6 +150,7 @@ class QuickAction:
     kind: QuickActionKind = "button"
     prompt: str = ""
     at_loop_end: bool = False
+    clear_prompt_on_disable: bool = True
     handler: QuickActionHandler | None = None
 
     def __post_init__(self) -> None:
@@ -164,6 +166,10 @@ class QuickAction:
             raise ValueError("at_loop_end 必须是布尔值")
         if self.at_loop_end and (self.kind != "switch" or not self.prompt.strip()):
             raise ValueError("at_loop_end 需要带非空 prompt 的 switch 快捷动作")
+        if type(self.clear_prompt_on_disable) is not bool:
+            raise ValueError("clear_prompt_on_disable 必须是布尔值")
+        if not self.clear_prompt_on_disable and (self.kind != "switch" or not self.prompt.strip()):
+            raise ValueError("clear_prompt_on_disable 需要带非空 prompt 的 switch 快捷动作")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

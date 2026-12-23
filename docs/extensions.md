@@ -182,9 +182,9 @@ def activate(api: ExtensionAPI) -> None:
 
 扩展工具注册后不会自动获得审批. 权限检查按下面的顺序执行:
 
-1. `read-only` 模式先拒绝 `write` 与 `exec` 类别的工具. 扩展注册的写工具仍会出现在声明与提示里, 执行时返回 `权限不足: 写操作未被授权` 或 `权限不足: 执行命令未被授权`.
-2. 按工具名查 profile 的 `approvals`: `deny` 永远拒绝, `allow` 直接放行, `ask` 要求确认.
-3. 工具名不在 `approvals` 里时, `allow` 模式放行, `ask` 模式要求确认.
+1. `read-only` 隐藏并禁用 `write` 与 `exec` 类别的工具，包括扩展工具。
+2. profile 的 `approvals` 按名 `deny` 永远拒绝。`workspace-write` 对不能确定范围的写入和执行请求人工确认，按名 `allow` 不能跳过边界检查。
+3. `full-access` 跳过确认。`auto-review` 即使对按名 `allow` 的工具也会调用模型审查。其他模式的兼容语义见[权限审批](internals/ask-user.md#权限审批)。
 
 需要确认时, 有确认通道的外壳会询问, 例如 `run` 的 REPL 显示 `[confirm]` 和 `[y/N]`. 内置网页会显示工具名和参数，允许或拒绝本次调用。`print`、未启用交互的 Web 请求和后台任务没有确认通道，会直接拒绝。 默认 profile 的 `approvals` 只列了内置工具, 没有扩展工具名.
 
@@ -278,6 +278,7 @@ def activate(api: ExtensionAPI) -> None:
 | `kind: "button" \| "switch"` | `button` 点击触发一次; `switch` 是会话级开关. 默认 `button` |
 | `prompt: str` | 只有 `switch` 可设置。开关开启时按配置的时机生效，默认空串 |
 | `at_loop_end: bool` | 默认 `False`，提示用于主代理普通请求。设为 `True` 后只在收尾时改写答复，要求 `kind="switch"` 且 `prompt` 非空 |
+| `clear_prompt_on_disable: bool` | 默认 `True`。关闭后停止注入，并清理已写入提示的独立同文段落，不改其他句子中的相同字词。设为 `False` 时，首次开启后即使关闭或重开会话，仍按原时机注入。仅带非空 `prompt` 的开关可设为 `False` |
 | `handler` | 点击或切换时调用, 同步或异步均可. 返回文本时作为输出显示在对话区, 返回 `None` 时不输出 |
 
 `handler` 收到 `QuickActionContext`:
@@ -293,11 +294,11 @@ def activate(api: ExtensionAPI) -> None:
 | `await ctx.set_model(provider, model)` | 切换当前会话的供应商与模型. 走 Web 的流工厂验证, 失败保留原模型 |
 | `ctx.send_message(text)` | 网页按普通用户消息提交。TUI 将多条文本按换行拼入草稿，用户可编辑后按 Enter 发送。文本会去掉首尾空白，空文本抛异常 |
 
-`switch` 的状态按会话保存为自定义条目 `tao.quick.<id>`, 重开会话或切换回来时恢复; 提示仅作用于主代理。 `button` 没有保存的状态. 状态在 `handler` 成功返回后写入; `handler` 抛异常时状态不变. 运行中也能触发快捷动作。开关状态改变时，模型会在下一次请求中收到变更提醒。若异步处理器执行期间切换会话，原处理器不能再修改新会话的模型或开关。
+`switch` 的状态按会话保存为自定义条目 `tao.quick.<id>`, 重开会话或切换回来时恢复; 提示仅作用于主代理。 `button` 没有保存的状态. 状态在 `handler` 成功返回后写入; `handler` 抛异常时状态不变. 运行中也能触发快捷动作。开关状态改变时，模型会在下一次请求中收到变更提醒。关闭开关且 `clear_prompt_on_disable` 为 `True` 时，提示词也会从提示段里移除。若异步处理器执行期间切换会话，原处理器不能再修改新会话的模型或开关。
 
 工具调用、插话和后续消息处理完后，主代理读取当前开启的收尾开关。人话模式排在最前，其他开关按注册顺序合并。只要有一项启用且答复正常完成，就额外请求模型一次。请求只包含改写要求和上一条答复正文，不提供工具。该步骤不触发点击处理器，也不会递归改写。常规开关提示仍作用于普通请求。收尾提示会写入会话请求头，请勿在提示中放入密钥。
 
-Web 接口是 `POST /api/quick-actions`, 请求体为 `{"id": "<id>"}`. 对 `switch` 可以加 `"enabled": true|false` 指定目标状态, 不加则翻转当前状态. 返回 `{"ok": true, "output": ..., "send": [...], "settings": ...}`, 其中 `settings.quick_actions` 列出当前动作的 id、label、description、icon、kind、at_loop_end 与 active. 处理器异常返回 400 和错误文本, 不会让服务退出.
+Web 接口是 `POST /api/quick-actions`, 请求体为 `{"id": "<id>"}`. 对 `switch` 可以加 `"enabled": true|false` 指定目标状态, 不加则翻转当前状态. 返回 `{"ok": true, "output": ..., "send": [...], "settings": ...}`, 其中 `settings.quick_actions` 列出当前动作的 id、label、description、icon、kind、at_loop_end、clear_prompt_on_disable 与 active. 处理器异常返回 400 和错误文本, 不会让服务退出.
 
 ```python
 from agent.extensions import ExtensionAPI, QuickAction, RegisteredCommand
