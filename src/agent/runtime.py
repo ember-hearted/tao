@@ -66,7 +66,13 @@ from .compaction import (
     user_turn,
 )
 from .entry import CompactionEntry, Event, MessageEntry, Replace
-from .extensions import ComposedHooks, ExtensionRegistry, load_extensions
+from .extensions import (
+    ComposedHooks,
+    ExtensionHost,
+    ExtensionRegistry,
+    SessionHost,
+    load_extensions,
+)
 from .projection import (
     AdapterDefaults,
     HeaderReason,
@@ -185,11 +191,13 @@ def _prompt_registry(extensions: ExtensionRegistry | None) -> SectionRegistry:
 
 def _extension_registry(
     value: ExtensionRegistry | Sequence[str | Path] | None,
+    *,
+    host: ExtensionHost | None = None,
 ) -> ExtensionRegistry | None:
     """已加载注册表直接用; 目录列表现场加载; None 表示没有扩展."""
     if value is None or isinstance(value, ExtensionRegistry):
         return value
-    return load_extensions([Path(path) for path in value])
+    return load_extensions([Path(path) for path in value], host=host)
 
 
 def _skill_catalog(
@@ -377,7 +385,9 @@ class Runtime:
             before_tool_call=before_tool_call,
             after_tool_call=after_tool_call,
         )
-        self._extensions = _extension_registry(extensions)
+        self._extensions = _extension_registry(
+            extensions, host=SessionHost(cwd=cwd, session=self._session)
+        )
         self._skills = _skill_catalog(skills, cwd=cwd)
         self._hooks = (
             self._extensions.resolve_hooks(base_hooks)

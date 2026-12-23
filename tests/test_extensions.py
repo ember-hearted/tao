@@ -26,9 +26,12 @@ from pathlib import Path
 from typing import cast
 
 from agent import ManualAbort
+from agent.entry import CustomEntry
 from agent.extensions import (
+    ExtensionDraft,
     ExtensionRegistry,
     RegisteredCommand,
+    SessionHost,
     load_extensions,
 )
 from agent.loop import (
@@ -52,6 +55,7 @@ from agent.loop import (
     run_loop,
 )
 from agent.runtime import Runtime as Agent
+from agent.session import SessionStore
 from ai.event import AgentEvent, ToolExecutionEnd
 from ai.message import (
     AssistantMessage,
@@ -636,6 +640,39 @@ class ExtensionLoadingTest(unittest.TestCase):
         self.assertEqual(registry.commands(), {})
         self.assertEqual(registry.loop_hooks(), {})
         self.assertEqual(registry.messages, [])
+
+    def test_draft_without_host_reads_empty_and_rejects_writes(self) -> None:
+        draft = ExtensionDraft()
+
+        self.assertEqual(draft.cwd, ".")
+        self.assertEqual(draft.session_entries(), [])
+        with self.assertRaises(RuntimeError) as caught:
+            draft.append_record("tao.test", {"a": 1})
+        self.assertEqual(str(caught.exception), "当前宿主不支持会话记录写入")
+
+    def test_host_exposes_session_entries_and_append_record(self) -> None:
+        store = SessionStore(self.root / "session.jsonl", cwd=str(self.root))
+        store.append_message(UserMessage(content="需求", timestamp=0))
+        host = SessionHost(cwd="/repo", session=store)
+        draft = ExtensionDraft(host)
+
+        self.assertEqual(draft.cwd, "/repo")
+        entries = draft.session_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(host.session_entries(), entries)
+        draft.append_record("tao.test", {"a": 1})
+        latest = store.branch()[-1]
+        self.assertIsInstance(latest, CustomEntry)
+        assert isinstance(latest, CustomEntry)
+        self.assertEqual(latest.custom_kind, "tao.test")
+        self.assertEqual(latest.data, {"a": 1})
+
+    def test_session_host_without_session_reads_empty_and_rejects_writes(self) -> None:
+        host = SessionHost(cwd=".", session=None)
+
+        self.assertEqual(host.session_entries(), [])
+        with self.assertRaises(RuntimeError):
+            host.append_record("tao.test", None)
 
 
 class ExtensionEndToEndTest(unittest.TestCase):

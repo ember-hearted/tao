@@ -39,7 +39,7 @@ from .agents import (
 )
 from .ask_user import AskUserTool, Interaction
 from .entry import CustomEntry
-from .extensions import ExtensionRegistry, QuickAction, load_extensions
+from .extensions import ExtensionHost, ExtensionRegistry, QuickAction, SessionHost, load_extensions
 from .im import ImHistoryTool, ImReadTool, ImReplyTool, ImSendTool, ImService
 from .jobs import JobManager, JobPolicy, JobTool
 from .loop import RequestContext, RequestUpdate
@@ -173,7 +173,8 @@ class GeneralAgent(Runtime):
             base, approvals={**base.approvals, **profile.approvals}, confirm=confirm or base.confirm
         )
         registry = _load_extension_registry(
-            profile.extensions if extensions is None else extensions
+            profile.extensions if extensions is None else extensions,
+            host=SessionHost(cwd=cwd, session=session),
         )
         if skills is None:
             skills = profile.skills
@@ -726,11 +727,13 @@ def _add_tool(target: dict[str, Tool], tool: Tool) -> None:
 
 def _load_extension_registry(
     extensions: ExtensionRegistry | Sequence[str | Path] | None,
+    *,
+    host: ExtensionHost | None = None,
 ) -> ExtensionRegistry | None:
     if isinstance(extensions, ExtensionRegistry):
         return extensions
     if extensions:
-        return load_extensions([Path(path) for path in extensions])
+        return load_extensions([Path(path) for path in extensions], host=host)
     return None
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -23,7 +24,14 @@ from typing import cast
 from agent.compaction import user_turn
 from agent.entry import CustomEntry, MessageEntry, SessionEntry
 from agent.session import SessionStore
-from ai.message import JsonValue, TextContent, UserMessage
+from ai.message import (
+    AssistantMessage,
+    JsonValue,
+    TextContent,
+    ToolCall,
+    ToolResultMessage,
+    UserMessage,
+)
 
 from .worktrees import _git, _git_raw, branch_status
 
@@ -64,6 +72,11 @@ _HARDENING = (
     "--relative",
 )
 _HASH_CHUNK = 1 << 20
+_COMMAND_PATTERN = re.compile(
+    r"\b(pytest|unittest|vitest|jest|test|check|ruff|pyright|web-test|build)\b"
+)
+_MAX_EVIDENCE_ROWS = 40
+_MAX_DETAIL_LINE = 300
 
 
 class ChangesetError(ValueError):
@@ -241,6 +254,195 @@ def requirement_from(entries: Sequence[SessionEntry]) -> Requirement | None:
             continue
         return Requirement(text=text, source=entry.id, at=entry.at)
     return None
+
+
+def _tool_text(message: ToolResultMessage) -> str:
+    return "\n".join(block.text for block in message.content if isinstance(block, TextContent))
+
+
+def collect_evidence(entries: Sequence[SessionEntry]) -> list[dict[str, JsonValue]]:
+    """把会话里的测试命令与文件写入折成证据行, 保留最新的 40 条。"""
+    calls: dict[str, tuple[str, dict[str, JsonValue]]] = {}
+    rows: list[dict[str, JsonValue]] = []
+    for entry in entries:
+        if not isinstance(entry, MessageEntry):
+            continue
+        message = entry.message
+        if isinstance(message, AssistantMessage):
+            for block in message.content:
+                if isinstance(block, ToolCall):
+                    calls[block.id] = (block.name, block.arguments)
+            continue
+        if not isinstance(message, ToolResultMessage):
+            continue
+        known = calls.get(message.tool_call_id)
+        if known is None:
+            continue
+        name, arguments = known
+        outcome = "failed" if message.is_error else "passed"
+        if name == "bash":
+            command = arguments.get("command")
+            if not isinstance(command, str) or _COMMAND_PATTERN.search(command) is None:
+                continue
+            rows.append(
+                {
+                    "id": message.tool_call_id,
+                    "kind": "command",
+                    "label": command.strip()[:300],
+                    "outcome": outcome,
+                    "detail": _tool_text(message)[-2000:],
+                }
+            )
+        elif name in ("edit", "write"):
+            path = arguments.get("path")
+            if not isinstance(path, str) or not path.strip():
+                continue
+            rows.append(
+                {
+                    "id": message.tool_call_id,
+                    "kind": "file",
+                    "label": path.strip(),
+                    "outcome": outcome,
+                    "detail": "",
+                }
+            )
+    return rows[-_MAX_EVIDENCE_ROWS:]
+
+
+def _record_text(value: JsonValue) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _record_rows(value: JsonValue) -> list[dict[str, JsonValue]]:
+    if not isinstance(value, list):
+        return []
+    return [cast("dict[str, JsonValue]", row) for row in value if isinstance(row, dict)]
+
+
+def _record_strings(value: JsonValue) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
+def _inline(text: str, limit: int = _MAX_DETAIL_LINE) -> str:
+    return " ".join(text.split())[:limit]
+
+
+def render_changeset(
+    record: dict[str, JsonValue], requirement: Requirement | None, *, stale: bool
+) -> str:
+    """把一份已校验的 ChangeSet 渲染成命令输出用的纯文本。"""
+    blocks: list[str] = []
+    version = record.get("version")
+    key = version.get("key") if isinstance(version, dict) else ""
+    header = [f"版本: {_record_text(key)}"]
+    if stale:
+        header.append("状态: 已过期, 当前改动或需求已变化, 请重新生成变更说明。")
+    blocks.append("\n".join(header))
+
+    requirement_lines = [requirement.text] if requirement is not None else ["未记录"]
+    blocks.append("需求\n" + "\n".join(requirement_lines))
+
+    outcomes = _record_rows(record.get("outcomes"))
+    if outcomes:
+        lines: list[str] = []
+        for row in outcomes:
+            refs = ", ".join(_record_strings(row.get("evidence"))) or "无"
+            lines.append(
+                "- [{status}] {name}: 期望 {expected}; 实际 {actual}; 证据 {refs}".format(
+                    status=_record_text(row.get("status")),
+                    name=_record_text(row.get("name")),
+                    expected=_record_text(row.get("expected")),
+                    actual=_record_text(row.get("actual")),
+                    refs=refs,
+                )
+            )
+        blocks.append("结果\n" + "\n".join(lines))
+    else:
+        blocks.append("结果\n未记录")
+
+    implementation = record.get("implementation")
+    impl = implementation if isinstance(implementation, dict) else {}
+    summary = _record_text(impl.get("summary"))
+    steps = _record_strings(impl.get("steps"))
+    if summary or steps:
+        lines = [summary] if summary else []
+        lines.extend(f"- {step}" for step in steps)
+        blocks.append("实现\n" + "\n".join(lines))
+    else:
+        blocks.append("实现\n未记录")
+
+    comparisons = _record_rows(record.get("comparisons"))
+    if comparisons:
+        lines = []
+        for row in comparisons:
+            before = "; ".join(_record_strings(row.get("before"))) or "无"
+            after = "; ".join(_record_strings(row.get("after"))) or "无"
+            note = _record_text(row.get("note"))
+            tail = f" 备注: {note}" if note else ""
+            lines.append(f"- {_record_text(row.get('title'))}: 前 {before} -> 后 {after}{tail}")
+        blocks.append("前后对照\n" + "\n".join(lines))
+    else:
+        blocks.append("前后对照\n未记录")
+
+    costs = _record_rows(record.get("costs"))
+    if costs:
+        lines = []
+        for row in costs:
+            note = _record_text(row.get("note"))
+            tail = f" 备注: {note}" if note else ""
+            label = _record_text(row.get("label"))
+            baseline = _record_text(row.get("baseline"))
+            current = _record_text(row.get("current"))
+            lines.append(f"- {label}: 基线 {baseline} -> 当前 {current}{tail}")
+        blocks.append("代价\n" + "\n".join(lines))
+    else:
+        blocks.append("代价\n未记录")
+
+    reuse = _record_rows(record.get("reuse"))
+    if reuse:
+        lines = []
+        for row in reuse:
+            flag = "复用" if row.get("reused") is True else "未复用"
+            note = _record_text(row.get("note"))
+            tail = f" 备注: {note}" if note else ""
+            lines.append(f"- {flag} {_record_text(row.get('name'))}{tail}")
+        blocks.append("复用\n" + "\n".join(lines))
+    else:
+        blocks.append("复用\n未记录")
+
+    impact = _record_rows(record.get("impact"))
+    if impact:
+        lines = []
+        for row in impact:
+            paths = ", ".join(_record_strings(row.get("paths"))) or "无"
+            note = _record_text(row.get("note"))
+            tail = f" 备注: {note}" if note else ""
+            lines.append(
+                f"- {_record_text(row.get('name'))} [{_record_text(row.get('scope'))}] "
+                f"{paths}{tail}"
+            )
+        blocks.append("影响\n" + "\n".join(lines))
+    else:
+        blocks.append("影响\n未记录")
+
+    evidence = _record_rows(record.get("evidence"))
+    if evidence:
+        lines = []
+        for row in evidence:
+            detail = _inline(_record_text(row.get("detail")))
+            base = (
+                f"- {_record_text(row.get('id'))} "
+                f"[{_record_text(row.get('outcome'))}] "
+                f"{_record_text(row.get('kind'))}: {_record_text(row.get('label'))}"
+            )
+            lines.append(f"{base} | {detail}" if detail else base)
+        blocks.append("证据\n" + "\n".join(lines))
+    else:
+        blocks.append("证据\n未记录")
+
+    return "\n\n".join(blocks)
 
 
 def _as_object(value: JsonValue, what: str) -> dict[str, JsonValue]:
@@ -581,6 +783,7 @@ __all__ = (
     "ChangesetError",
     "Requirement",
     "change_version",
+    "collect_evidence",
     "current_records",
     "fork_point",
     "latest_changeset",
@@ -589,5 +792,6 @@ __all__ = (
     "parse_review",
     "record_changeset",
     "record_review",
+    "render_changeset",
     "requirement_from",
 )

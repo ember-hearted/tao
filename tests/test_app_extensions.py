@@ -9,21 +9,31 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import shutil
+import subprocess
 import textwrap
 from pathlib import Path
+from typing import cast
 from unittest import mock
 
+import pytest
+
 import app.agents as app_agents
+from agent.entry import CustomEntry
 from agent.profile import AgentProfile
 from agent.session import SessionStore
-from ai.message import TextContent, ToolCall, ToolResultMessage
+from ai.message import JsonValue, TextContent, ToolCall, ToolResultMessage
 from ai.providers.faux import FauxStep, FauxStream
-from app.agents import build_general_agent, merge_extension_dirs
+from app.agents import build_general_agent, builtin_extensions_dir, merge_extension_dirs
+from app.changeset import CHANGESET_KIND, change_version, requirement_from
 from app.print_mode import PrintOptions, run_print
 from app.profiles.default import build_profile
 from app.repl import ReplOptions, run_repl
 from app.web import ServeOptions, WebApp
 from app.web.server import run_web
+
+needs_git = pytest.mark.skipif(not shutil.which("git"), reason="Git not installed")
 
 TOOL_SOURCE = """
 from ai.message import TextContent
@@ -152,7 +162,7 @@ def test_global_extension_registers_and_executes_through_print(tmp_path: Path) -
     assert err.getvalue() == "[tool] extra\n[tool] extra ok\n"
 
 
-def test_missing_global_dir_leaves_no_extension_registry(tmp_path: Path) -> None:
+def test_missing_global_dir_still_loads_builtin_extension(tmp_path: Path) -> None:
     assert not app_agents.global_extensions_dir().exists()
     agent = build_general_agent(
         profile=build_profile(),
@@ -162,10 +172,39 @@ def test_missing_global_dir_leaves_no_extension_registry(tmp_path: Path) -> None
         cwd=str(tmp_path),
         session=SessionStore(tmp_path / "session.jsonl", cwd=str(tmp_path)),
     )
-    assert agent.extensions is None
+    assert agent.extensions is not None
+    assert agent.extensions.errors == []
+    assert "changes" in agent.extensions.commands()
 
 
-def test_merge_extension_dirs_puts_cli_then_profile_then_global(tmp_path: Path) -> None:
+def test_builtin_extension_loads_without_user_dirs(tmp_path: Path) -> None:
+    assert not app_agents.global_extensions_dir().exists()
+    agent = build_general_agent(
+        profile=build_profile(),
+        stream=FauxStream([]),
+        provider="faux",
+        model="faux-1",
+        cwd=str(tmp_path),
+    )
+    registry = agent.extensions
+    assert registry is not None
+    assert registry.errors == []
+    assert "changes" in registry.commands()
+    tools = registry.tools()
+    assert {"changeset_evidence", "changeset_record"} <= set(tools)
+    assert tools["changeset_evidence"].read_only is True
+    assert tools["changeset_record"].category == "write"
+    assert registry.quick_actions()["changeset-generate"].label == "生成变更说明"
+    prompt = agent.prompt_text
+    assert "changeset_evidence" in prompt
+    assert "先写用户可见的结果" in prompt
+    assert "## Verification" in prompt
+
+
+def test_merge_extension_dirs_puts_builtin_then_cli_then_profile_then_global(
+    tmp_path: Path,
+) -> None:
+    builtin = str(builtin_extensions_dir())
     cli = tmp_path / "cli"
     profile_dir = tmp_path / "profile"
     global_dir = tmp_path / ".tao" / "extensions"
@@ -175,6 +214,7 @@ def test_merge_extension_dirs_puts_cli_then_profile_then_global(tmp_path: Path) 
     work = tmp_path / "work"
     work.mkdir()
     assert merge_extension_dirs([str(cli)], profile, cwd=str(work)) == (
+        builtin,
         str(cli),
         str(profile_dir),
         str(global_dir),
@@ -182,6 +222,7 @@ def test_merge_extension_dirs_puts_cli_then_profile_then_global(tmp_path: Path) 
 
 
 def test_merge_extension_dirs_dedupes_by_string(tmp_path: Path) -> None:
+    builtin = str(builtin_extensions_dir())
     cli = tmp_path / "cli"
     profile_dir = tmp_path / "profile"
     global_dir = tmp_path / ".tao" / "extensions"
@@ -191,6 +232,7 @@ def test_merge_extension_dirs_dedupes_by_string(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()
     assert merge_extension_dirs([str(cli), str(cli), str(global_dir)], profile, cwd=str(work)) == (
+        builtin,
         str(cli),
         str(global_dir),
         str(profile_dir),
@@ -198,6 +240,7 @@ def test_merge_extension_dirs_dedupes_by_string(tmp_path: Path) -> None:
 
 
 def test_merge_extension_dirs_skips_missing_global_dir(tmp_path: Path) -> None:
+    builtin = str(builtin_extensions_dir())
     cli = tmp_path / "cli"
     profile_dir = tmp_path / "profile"
     profile = AgentProfile(name="demo", extensions=(profile_dir,))
@@ -206,7 +249,7 @@ def test_merge_extension_dirs_skips_missing_global_dir(tmp_path: Path) -> None:
     work.mkdir()
     merged = merge_extension_dirs([str(cli)], profile, cwd=str(work))
 
-    assert merged == (str(cli), str(profile_dir))
+    assert merged == (builtin, str(cli), str(profile_dir))
 
 
 def test_broken_global_extension_is_reported_by_print(tmp_path: Path) -> None:
@@ -301,6 +344,135 @@ def test_broken_global_extension_is_reported_by_serve(tmp_path: Path) -> None:
     assert str(bad_path) in errors[0]
     assert "RuntimeError" in errors[0]
     assert "全局扩展坏了" in errors[0]
+
+
+def _git(path: Path, *args: str) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    done = subprocess.run(
+        ["git", *args], cwd=path, check=True, env=env, capture_output=True, text=True
+    )
+    return done.stdout.strip()
+
+
+def _make_repo(root: Path) -> Path:
+    root.mkdir(parents=True)
+    _git(root, "init", "-b", "main")
+    (root / "a.txt").write_text("one\n", encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-m", "base")
+    return root
+
+
+def _changes_output(repo: Path, session_path: Path) -> str:
+    out, err = io.StringIO(), io.StringIO()
+    input_fn = scripted_input(["/cmd changes", "/quit"])
+    code = asyncio.run(
+        run_repl(
+            ReplOptions(
+                provider="faux",
+                model="faux-1",
+                cwd=str(repo),
+                session_path=str(session_path),
+                approval="allow",
+            ),
+            stream=FauxStream([]),
+            input_fn=input_fn,
+            out=out,
+            err=err,
+        )
+    )
+    assert code == 0, err.getvalue()
+    return out.getvalue()
+
+
+@needs_git
+def test_changeset_extension_records_evidence_and_changes_command_shows_stale(
+    tmp_path: Path,
+) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    session_path = tmp_path / "session.jsonl"
+    write_call = ToolCall(
+        id="call-write",
+        name="write",
+        arguments={"path": "note.txt", "content": "hello\n"},
+    )
+    evidence_call = ToolCall(id="call-evidence", name="changeset_evidence", arguments={})
+    record_call = ToolCall(
+        id="call-record",
+        name="changeset_record",
+        arguments={
+            "title": "加说明文件",
+            "outcomes": [
+                {
+                    "name": "说明文件已写入",
+                    "expected": "note.txt 存在",
+                    "actual": "write 工具写入 note.txt",
+                    "status": "pass",
+                    "evidence": ["call-write"],
+                }
+            ],
+            "implementation": {"summary": "写入说明文件", "steps": ["调用 write"]},
+        },
+    )
+    stream = FauxStream(
+        [
+            FauxStep(tool_calls=(write_call,), stop_reason="toolUse"),
+            FauxStep(tool_calls=(evidence_call,), stop_reason="toolUse"),
+            FauxStep(tool_calls=(record_call,), stop_reason="toolUse"),
+            FauxStep(text="变更说明已记录。"),
+        ]
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = asyncio.run(
+        run_print(
+            PrintOptions(
+                provider="faux",
+                model="faux-1",
+                prompt="给项目加一个说明文件",
+                cwd=str(repo),
+                session_path=str(session_path),
+                approval="allow",
+            ),
+            stream=stream,
+            out=out,
+            err=err,
+        )
+    )
+    assert code == 0, err.getvalue()
+    assert "[tool] changeset_evidence ok" in err.getvalue()
+    assert "[tool] changeset_record ok" in err.getvalue()
+
+    store = SessionStore(session_path, cwd=str(repo))
+    entries = store.branch()
+    requirement = requirement_from(entries)
+    assert requirement is not None
+    assert requirement.text == "给项目加一个说明文件"
+    stored = [
+        entry.data
+        for entry in entries
+        if isinstance(entry, CustomEntry) and entry.custom_kind == CHANGESET_KIND
+    ]
+    assert len(stored) == 1
+    record = cast("dict[str, JsonValue]", stored[0])
+    assert cast("dict[str, JsonValue]", record["version"])["key"] == (
+        change_version(repo, "worktree").key
+    )
+    assert record["requirement_source"] == requirement.source
+    evidence = cast("list[dict[str, JsonValue]]", record["evidence"])
+    assert [row["id"] for row in evidence] == ["call-write"]
+    outcomes = cast("list[dict[str, JsonValue]]", record["outcomes"])
+    assert outcomes[0]["status"] == "pass"
+    assert outcomes[0]["evidence"] == ["call-write"]
+
+    shown = _changes_output(repo, session_path)
+    assert "需求" in shown and "给项目加一个说明文件" in shown
+    assert "结果" in shown and "说明文件已写入" in shown
+    assert "证据" in shown and "call-write" in shown
+    assert "已过期" not in shown
+
+    (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    stale = _changes_output(repo, session_path)
+    assert "已过期" in stale
 
 
 def test_cli_and_profile_extension_dirs_still_load(tmp_path: Path) -> None:
