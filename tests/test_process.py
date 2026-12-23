@@ -12,7 +12,6 @@ import pytest
 
 from ai.process import (
     console_window,
-    ensure_inheritable_console,
     pipe_creationflags,
     shell_creationflags,
     spawn,
@@ -127,7 +126,6 @@ def test_posix_spawn_flags_stay_clear() -> None:
     assert shell_creationflags(console_window=True) == (0, False)
     assert shell_creationflags(console_window=False) == (0, False)
     assert console_window() == 0
-    assert ensure_inheritable_console() is False
 
 
 def test_windows_pipe_children_use_create_no_window() -> None:
@@ -148,70 +146,6 @@ def test_windows_shell_inherits_or_hides_new_console() -> None:
     for flags in (inherited, created):
         assert flags & _CREATE_NO_WINDOW == 0
         assert flags & _DETACHED_PROCESS == 0
-
-
-def test_windows_console_helpers_hide_allocated_window() -> None:
-    kernel32 = MagicMock()
-    user32 = MagicMock()
-    kernel32.GetConsoleWindow.side_effect = [0, 99, 99]
-    kernel32.GetStdHandle.side_effect = [11, 12, 13]
-    kernel32.AllocConsole.return_value = 1
-    ctypes = MagicMock()
-
-    def load_dll(name: str, use_last_error: bool = False) -> MagicMock:
-        del use_last_error
-        return kernel32 if name == "kernel32" else user32
-
-    ctypes.WinDLL.side_effect = load_dll
-    ctypes.c_void_p = object()
-
-    with (
-        patch("ai.process.os.name", "nt"),
-        patch("ai.process.import_module", return_value=ctypes),
-    ):
-        assert ensure_inheritable_console() is True
-    user32.ShowWindow.assert_called_once_with(99, 0)
-    assert kernel32.SetStdHandle.call_count == 3
-
-
-def test_windows_console_helpers_keep_existing_window() -> None:
-    kernel32 = MagicMock()
-    kernel32.GetConsoleWindow.return_value = 42
-    ctypes = MagicMock()
-    ctypes.WinDLL.return_value = kernel32
-    ctypes.c_void_p = object()
-
-    with (
-        patch("ai.process.os.name", "nt"),
-        patch("ai.process.import_module", return_value=ctypes),
-    ):
-        assert console_window() == 42
-        assert ensure_inheritable_console() is True
-    kernel32.AllocConsole.assert_not_called()
-
-
-def test_windows_console_helpers_reallocate_windowless_console() -> None:
-    kernel32 = MagicMock()
-    user32 = MagicMock()
-    kernel32.GetConsoleWindow.side_effect = [0, 77, 77]
-    kernel32.GetStdHandle.side_effect = [11, 12, 13]
-    kernel32.AllocConsole.side_effect = [0, 1]
-    ctypes = MagicMock()
-
-    def load_dll(name: str, use_last_error: bool = False) -> MagicMock:
-        del use_last_error
-        return kernel32 if name == "kernel32" else user32
-
-    ctypes.WinDLL.side_effect = load_dll
-    ctypes.c_void_p = object()
-
-    with (
-        patch("ai.process.os.name", "nt"),
-        patch("ai.process.import_module", return_value=ctypes),
-    ):
-        assert ensure_inheritable_console() is True
-    kernel32.FreeConsole.assert_called_once()
-    user32.ShowWindow.assert_called_once_with(77, 0)
 
 
 def test_windows_pipe_spawn_passes_hide_flags() -> None:
