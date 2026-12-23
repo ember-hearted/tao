@@ -22,7 +22,6 @@ from ai.tool import (
 )
 
 from . import file_lock
-from .access import DENIED, FileAccess
 from .file_io import atomic_write, run_file_operation
 from .paths import resolve_to_cwd
 
@@ -82,7 +81,6 @@ class WriteTool:
             raise RuntimeError("path must be a non-empty string")
         if not isinstance(content, str):
             raise RuntimeError("content must be a string")
-        access = FileAccess(context.cwd)
         temporary = params.get("temporary", False)
         if not isinstance(temporary, bool):
             return make_result("temporary 必须是布尔值", is_error=True)
@@ -92,11 +90,7 @@ class WriteTool:
                 return make_result("探索文件需使用相对路径", is_error=True)
             if relative.parts[:1] != ("temp",):
                 raw_path = str(Path("temp") / relative)
-        absolute = resolve_to_cwd(raw_path, context.cwd)
-        if temporary and not Path(absolute).resolve().is_relative_to(access.root / "temp"):
-            return make_result(DENIED, is_error=True)
-        if not access.allows(absolute, direct=True):
-            return make_result(DENIED, is_error=True)
+        absolute = resolve_to_cwd(raw_path, context.workspace_root())
         signal = context.signal
         if getattr(signal, "aborted", False):
             raise RuntimeError("Operation aborted")

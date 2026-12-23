@@ -22,8 +22,6 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from .access import FileAccess
-
 GITIGNORE_FILENAME = ".gitignore"
 # rg 与 fd 都无条件跳过版本库元数据目录, 这里的遍历也一样.
 ALWAYS_SKIP_DIR_NAMES = frozenset({".git"})
@@ -85,11 +83,9 @@ def parse_gitignore(text: str) -> tuple[IgnoreRule, ...]:
     return tuple(rules)
 
 
-def load_ignore_layer(directory: str, access: FileAccess | None = None) -> IgnoreLayer:
+def load_ignore_layer(directory: str) -> IgnoreLayer:
     """读一个目录的 .gitignore. 没有或读不了就是空规则, 不打扰遍历."""
     base = os.path.abspath(directory)
-    if access and not access.allows(os.path.join(base, GITIGNORE_FILENAME)):
-        return IgnoreLayer(base=base, rules=())
     try:
         text = Path(base, GITIGNORE_FILENAME).read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -120,17 +116,14 @@ def check_abort(signal: object | None) -> None:
         raise WalkAborted("Operation aborted")
 
 
-def iter_files(
-    root: str, *, signal: object | None = None, access: FileAccess | None = None
-) -> Iterator[str]:
+def iter_files(root: str, *, signal: object | None = None) -> Iterator[str]:
     """按名字序深度优先列出 root 下的文件绝对路径.
 
     每进一层读该层的 .gitignore, 出层丢弃; `.git` 与被忽略的目录不下探;
     不跟随符号链接. 中止信号在每个目录项前检查, 打断时抛 WalkAborted.
     """
     base = os.path.realpath(root)
-    access = access or FileAccess(base)
-    layers: list[IgnoreLayer] = [load_ignore_layer(base, access)]
+    layers: list[IgnoreLayer] = [load_ignore_layer(base)]
     # 显式栈而不是递归, 深目录不会撞 Python 的递归上限.
     stack: list[tuple[str, list[str], int]] = [(base, _list_names(base), 0)]
     while stack:
@@ -143,12 +136,12 @@ def iter_files(
         check_abort(signal)
         name = names[index]
         path = os.path.join(directory, name)
-        if not access.allows(path):
+        if os.path.islink(path):
             continue
         if os.path.isdir(path):
             if name in ALWAYS_SKIP_DIR_NAMES or is_ignored(path, is_dir=True, layers=layers):
                 continue
-            layers.append(load_ignore_layer(path, access))
+            layers.append(load_ignore_layer(path))
             stack.append((path, _list_names(path), 0))
             continue
         if not os.path.isfile(path):

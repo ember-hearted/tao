@@ -45,6 +45,7 @@ class AgentHost:
         cwd: str,
         system: str = "",
         approval: ApprovalMode = "ask",
+        sandbox: bool = False,
         extensions: Sequence[str] = (),
         skills: SkillCatalog | None = None,
         thinking: str | None = None,
@@ -58,6 +59,7 @@ class AgentHost:
         self.cwd = cwd
         self.system = system
         self.approval: ApprovalMode = approval
+        self.sandbox = sandbox
         self.extensions = tuple(extensions)
         self.skills = skills
         self.thinking = thinking
@@ -171,6 +173,7 @@ class AgentHost:
             cwd=self.cwd,
             system=self.system,
             approval=self.approval,
+            sandbox=self.sandbox,
             extensions=self.extensions,
             skills=self.skills,
             thinking=self.thinking,

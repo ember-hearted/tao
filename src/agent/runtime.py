@@ -46,6 +46,7 @@ from ai.message import (
     UserMessage,
 )
 from ai.providers.config import ProviderError, find_model, find_provider
+from ai.sandbox import SandboxAdapter
 from ai.stream import StreamFn, tool_declarations
 from ai.tool import AbortHandle, Tool, ToolDeclaration
 
@@ -301,6 +302,7 @@ class Runtime:
         session: SessionStore | None = None,
         session_id: str | None = None,
         permissions: Permissions | None = None,
+        sandbox: SandboxAdapter | None = None,
         context_window: int | None = None,
         window_size: int | None = None,
         compact_threshold: float = DEFAULT_THRESHOLD,
@@ -351,6 +353,7 @@ class Runtime:
             thinking_level = session.last_thinking_level()
         self._thinking_level = thinking_level
         self._permissions = permissions or Permissions(mode="read-only")
+        self._sandbox = sandbox
         if window_size is not None and (type(window_size) is not int or window_size <= 0):
             raise ValueError("window_size 必须是正整数")
         self._window_size = window_size
@@ -465,6 +468,7 @@ class Runtime:
             now_ms=self._now_ms,
             session_id=self._session_id,
             permissions=self._permissions,
+            sandbox=sandbox,
             tool_runner=tool_runner,
             tool_execution=self._tool_execution,
             max_parallel_tool_calls=self._max_parallel_tool_calls,

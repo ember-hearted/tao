@@ -172,7 +172,9 @@ def test_merge_extension_dirs_puts_cli_then_profile_then_global(tmp_path: Path) 
     global_dir.mkdir(parents=True)
     profile = AgentProfile(name="demo", extensions=(profile_dir,))
 
-    assert merge_extension_dirs([str(cli)], profile) == (
+    work = tmp_path / "work"
+    work.mkdir()
+    assert merge_extension_dirs([str(cli)], profile, cwd=str(work)) == (
         str(cli),
         str(profile_dir),
         str(global_dir),
@@ -186,7 +188,9 @@ def test_merge_extension_dirs_dedupes_by_string(tmp_path: Path) -> None:
     global_dir.mkdir(parents=True)
     profile = AgentProfile(name="demo", extensions=(cli, profile_dir, global_dir))
 
-    assert merge_extension_dirs([str(cli), str(cli), str(global_dir)], profile) == (
+    work = tmp_path / "work"
+    work.mkdir()
+    assert merge_extension_dirs([str(cli), str(cli), str(global_dir)], profile, cwd=str(work)) == (
         str(cli),
         str(global_dir),
         str(profile_dir),
@@ -198,7 +202,9 @@ def test_merge_extension_dirs_skips_missing_global_dir(tmp_path: Path) -> None:
     profile_dir = tmp_path / "profile"
     profile = AgentProfile(name="demo", extensions=(profile_dir,))
 
-    merged = merge_extension_dirs([str(cli)], profile)
+    work = tmp_path / "work"
+    work.mkdir()
+    merged = merge_extension_dirs([str(cli)], profile, cwd=str(work))
 
     assert merged == (str(cli), str(profile_dir))
 

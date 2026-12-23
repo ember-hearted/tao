@@ -78,8 +78,9 @@ def _session_env(context: ToolContext) -> dict[str, str]:
         env["TAO_SESSION_PROVIDER"] = context.provider
     if context.model is not None:
         env["TAO_SESSION_MODEL"] = context.model
-    env["TAO_WORKSPACE"] = context.cwd
-    env["TAO_TEMP_DIR"] = str(Path(context.cwd).absolute() / "temp")
+    root = context.workspace_root()
+    env["TAO_WORKSPACE"] = root
+    env["TAO_TEMP_DIR"] = str(Path(root).absolute() / "temp")
     return env
 
 
@@ -170,7 +171,7 @@ class BashTool:
         timeout = min(
             _seconds(params.get("timeout", self.execution_timeout)), self.max_execution_timeout
         )
-        cwd = context.cwd
+        cwd = context.workspace_root()
         if not Path(cwd).is_dir():
             raise RuntimeError(
                 f"Working directory does not exist: {cwd}\nCannot execute bash commands."
@@ -178,6 +179,9 @@ class BashTool:
         shell = shutil.which("bash")
         if shell is None:
             raise RuntimeError(_NO_BASH)
+        argv = [shell, "--noprofile", "--norc", "-c", command]
+        if context.wrap_argv is not None:
+            argv = context.wrap_argv(argv)
         signal = context.signal
         if getattr(signal, "aborted", False):
             raise RuntimeError("Operation aborted")
@@ -193,7 +197,7 @@ class BashTool:
             last_update = started - _UPDATE_INTERVAL_SECONDS
             reason = ""
             async with spawn(
-                [shell, "--noprofile", "--norc", "-c", command],
+                argv,
                 cwd=cwd,
                 env=_session_env(context),
                 log=path,

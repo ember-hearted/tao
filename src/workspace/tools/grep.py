@@ -37,7 +37,6 @@ from ai.tool import (
     make_result,
 )
 
-from .access import DENIED, FileAccess
 from .file_io import run_file_operation
 from .find import compile_search_glob, relative_display_path
 from .ignore import WalkAborted, check_abort, iter_files
@@ -175,10 +174,8 @@ class GrepTool:
             return _error(raw_limit)
         effective_limit = max(1, DEFAULT_LIMIT if raw_limit is None else raw_limit)
         text = raw_path if isinstance(raw_path, str) else ""
-        search_path = resolve_to_cwd(text or ".", context.cwd)
-        access = FileAccess(context.cwd)
-        if not access.allows(search_path, direct=True):
-            return make_result(DENIED, is_error=True)
+        root = context.workspace_root()
+        search_path = resolve_to_cwd(text or ".", root)
         signal = context.signal
         if getattr(signal, "aborted", False):
             return _error("Operation aborted")
@@ -211,11 +208,7 @@ class GrepTool:
         # 已经到 limit 但还差一条命中来证明结果被截断时, 只找那一条.
         proof_only = False
         try:
-            files = (
-                iter_files(search_path, signal=signal, access=access)
-                if is_directory
-                else iter((search_path,))
-            )
+            files = iter_files(search_path, signal=signal) if is_directory else iter((search_path,))
             for absolute in files:
                 check_abort(signal)
                 if matcher is not None and is_directory:
@@ -223,7 +216,7 @@ class GrepTool:
                     if matcher.match(relative) is None:
                         continue
                 shown = (
-                    relative_display_path(absolute, context.cwd)
+                    relative_display_path(absolute, root)
                     if is_directory
                     else os.path.basename(absolute)
                 )

@@ -55,6 +55,8 @@ from ai.message import (
     Usage,
     UserMessage,
 )
+from ai.path import PathContext
+from ai.sandbox import ArgvWrapper, SandboxAdapter
 from ai.stream import (
     StreamChunk,
     StreamDone,
@@ -259,6 +261,7 @@ class LoopConfig:
     # 思考档位. None 表示不指定, 由供应商默认值决定.
     thinking_level: str | None = None
     permissions: Permissions = field(default_factory=lambda: Permissions(mode="read-only"))
+    sandbox: SandboxAdapter | None = None
     tool_runner: ToolRunner | None = None
     tool_execution: ToolExecutionMode = "parallel"
     max_parallel_tool_calls: int = 8
@@ -986,10 +989,18 @@ async def _prepare_tool_call(
         and config.permissions.policy_for(call.name, call.arguments) == "ask"
     )
     snapshot = deepcopy(call.arguments) if reviewing else None
+    path = PathContext.from_cwd(config.cwd)
     try:
-        denied = await config.permissions.authorize(tool.category, call.name, call.arguments)
+        denied = await config.permissions.authorize(
+            tool.category, call.name, call.arguments, path=path
+        )
     except Exception as error:
         denied = f"工具审批失败: {error}"
+    if denied is None and config.sandbox is not None and config.sandbox.enabled:
+        try:
+            denied = config.sandbox.check(tool.category, call.name, call.arguments, path)
+        except Exception as error:
+            denied = f"沙箱检查失败: {error}"
     if config.signal.aborted or call.id in config.cancelled_tool_call_ids:
         config.cancelled_tool_call_ids.discard(call.id)
         return _Finalized(
@@ -1038,13 +1049,26 @@ async def _execute_tool(
 ) -> _Finalized:
     """执行一个调用, 进度进队列, 定稿结果也进队列."""
     progress = _ProgressReporter(config, call, queue)
+    path = PathContext.from_cwd(config.cwd)
+    wrap_argv: ArgvWrapper | None = None
+    if config.sandbox is not None and config.sandbox.enabled:
+        sandbox = config.sandbox
+        cwd = path.root
+
+        def _wrap(argv: list[str]) -> list[str]:
+            return sandbox.wrap_argv(argv, cwd=cwd)
+
+        wrap_argv = _wrap
+
     context = ToolContext(
-        cwd=config.cwd,
+        cwd=path.root,
         signal=config.signal,
         on_update=progress,
         session_id=config.session_id,
         provider=config.provider,
         model=model,
+        path=path,
+        wrap_argv=wrap_argv,
     )
     async with semaphore:
         # 排队等槽位的时间不算执行耗时. 拿到槽位后才开始计时.

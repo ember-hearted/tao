@@ -9,7 +9,10 @@ from dataclasses import dataclass, field
 from typing import Literal, get_args
 
 from ai.message import JsonValue
+from ai.path import PathContext
 from ai.tool import ToolCategory
+
+from .rules import DEFAULT_RULES, RuleCall, RulePipeline
 
 ApprovalMode = Literal["read-only", "ask", "allow", "bypass"]
 APPROVAL_MODES: tuple[ApprovalMode, ...] = get_args(ApprovalMode)
@@ -37,6 +40,7 @@ class Permissions:
     mode: ApprovalMode = "ask"
     approvals: Mapping[str, ToolApproval] = field(default_factory=dict[str, ToolApproval])
     confirm: ConfirmTool | None = None
+    rules: RulePipeline = field(default_factory=lambda: DEFAULT_RULES)
 
     def __post_init__(self) -> None:
         if self.mode not in APPROVAL_MODES:
@@ -59,13 +63,23 @@ class Permissions:
         return policy
 
     async def authorize(
-        self, category: ToolCategory, name: str, args: dict[str, JsonValue]
+        self,
+        category: ToolCategory,
+        name: str,
+        args: dict[str, JsonValue],
+        path: PathContext | None = None,
     ) -> str | None:
         if self.mode == "read-only" and category != "read":
             return self.denial(category)
         policy = self.policy_for(name, args)
         if policy == "deny":
             return f"领域声明禁止调用工具 {name}"
+        if path is not None:
+            decision, reason = self.rules.decide(
+                RuleCall(category=category, name=name, args=args, path=path, mode=self.mode)
+            )
+            if decision == "deny":
+                return reason
         if policy == "allow":
             return None
         if self.confirm is None:

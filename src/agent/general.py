@@ -23,6 +23,7 @@ from ai.event import AgentEvent
 from ai.message import ImageContent, JsonValue, Message, SystemMessage, TextContent, UserMessage
 from ai.providers.config import ProviderError, find_model, find_provider
 from ai.relay import RelayEncoder
+from ai.sandbox import SandboxAdapter
 from ai.sse import EventBuffer, EventRelay
 from ai.stream import StreamFn, with_input_rule
 from ai.tool import AbortHandle, Tool
@@ -144,6 +145,7 @@ class GeneralAgent(Runtime):
         mcp: McpServers | None = None,
         job_policy: JobPolicy | None = None,
         permissions: Permissions | None = None,
+        sandbox: SandboxAdapter | None = None,
         thinking_level: str | None = None,
         system: str = "",
         extensions: ExtensionRegistry | Sequence[str | Path] | None = None,
@@ -201,6 +203,7 @@ class GeneralAgent(Runtime):
             extensions=registry,
             skills=skills,
             permissions=effective_permissions,
+            sandbox=sandbox,
             stream_for=stream_for,
             on_idle_results=self._notify_idle_results,
         )
@@ -290,6 +293,7 @@ class GeneralAgent(Runtime):
             prepare_request=self._prepare_request,
             final_prompt=self._final_prompt,
             permissions=effective_permissions,
+            sandbox=sandbox,
             session=session,
             cwd=cwd,
             thinking_level=thinking_level,

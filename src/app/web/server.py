@@ -464,6 +464,7 @@ def _build_web_app(
         cwd=settings.cwd,
         system=settings.system,
         approval=settings.approval,
+        sandbox=settings.sandbox,
         extensions=settings.extensions,
         skills=skills,
         thinking=settings.thinking,

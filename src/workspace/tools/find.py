@@ -35,7 +35,6 @@ from ai.tool import (
     make_result,
 )
 
-from .access import DENIED, FileAccess
 from .file_io import run_file_operation
 from .ignore import WalkAborted, compile_glob, iter_files
 from .paths import resolve_to_cwd
@@ -150,10 +149,8 @@ class FindTool:
             return _error(limit)
         effective_limit = max(1, DEFAULT_LIMIT if limit is None else limit)
         text = raw_path if isinstance(raw_path, str) else ""
-        search_path = resolve_to_cwd(text or ".", context.cwd)
-        access = FileAccess(context.cwd)
-        if not access.allows(search_path, direct=True):
-            return make_result(DENIED, is_error=True)
+        root = context.workspace_root()
+        search_path = resolve_to_cwd(text or ".", root)
         signal = context.signal
         if getattr(signal, "aborted", False):
             return _error("Operation aborted")
@@ -171,7 +168,7 @@ class FindTool:
         found: list[str] = []
         result_limit_reached = False
         try:
-            for absolute in iter_files(search_path, signal=signal, access=access):
+            for absolute in iter_files(search_path, signal=signal):
                 relative = relative_display_path(absolute, search_path)
                 if matcher.match(relative) is None:
                     continue
@@ -179,7 +176,7 @@ class FindTool:
                     # 多看到一条就足以说明结果被 limit 截断.
                     result_limit_reached = True
                     break
-                found.append(relative_display_path(absolute, context.cwd))
+                found.append(relative_display_path(absolute, root))
         except WalkAborted:
             return _error("Operation aborted")
 
