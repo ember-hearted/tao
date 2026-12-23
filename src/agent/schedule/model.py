@@ -40,7 +40,6 @@ class ScheduleError(ValueError):
 
 
 def utc_now() -> datetime:
-    """当前 UTC 时间."""
     return datetime.now(UTC)
 
 
@@ -221,8 +220,6 @@ class ScheduleTarget:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ScheduledTask:
-    """一条定时任务."""
-
     id: str
     title: str
     prompt: str
@@ -294,13 +291,11 @@ def _optional_text(data: dict[str, JsonValue], key: str) -> str:
     return raw
 
 
-# ---- Cron: 五字段 Vixie 表达式, 宿主本机时区 ----
+# Cron: 五字段 Vixie 表达式, 宿主本机时区.
 
 
 @dataclass(frozen=True, slots=True)
 class CronSpec:
-    """解析后的五字段表达式."""
-
     minutes: frozenset[int]
     hours: frozenset[int]
     days: frozenset[int]

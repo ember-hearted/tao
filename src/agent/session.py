@@ -735,8 +735,6 @@ class SessionStore:
         self._leaf: str | None = None
         self._lock = threading.RLock()
 
-    # ---- 读 ----
-
     def _load(self) -> None:
         if self._entries is not None:
             return
@@ -842,8 +840,6 @@ class SessionStore:
         if entry_id is not None and self.get_entry(entry_id) is None:
             raise SessionError(f"没有这条条目: {entry_id}")
         self._leaf = entry_id
-
-    # ---- 写 ----
 
     def _fresh_id(self) -> str:
         assert self._entries is not None
@@ -1024,8 +1020,6 @@ class SessionStore:
         entry = SessionInfoEntry(id="", parent_id=None, at="", name=clean)
         return cast("SessionInfoEntry", self.append_entry(entry))
 
-    # ---- 投影 ----
-
     def branch(self, leaf_id: str | None = None) -> list[SessionEntry]:
         """从叶子顺着 parent_id 走回根, 返回正序的分支。"""
         self._load()
@@ -1138,7 +1132,7 @@ class SessionStore:
         return list(self.context(leaf_id).messages)
 
     def legacy_context(self, leaf_id: str | None = None) -> ContextView:
-        """旧 context() 回放入口。阶段 0 保留, 供新旧回放逐条对账。"""
+        """context() 的别名, 供回放对账。"""
         return self.context(leaf_id)
 
     def last_model(self, leaf_id: str | None = None) -> tuple[str, str] | None:
@@ -1160,8 +1154,6 @@ class SessionStore:
             if isinstance(entry, ModelChangeEntry) and entry.thinking_level is not None:
                 return entry.thinking_level
         return None
-
-    # ---- 树、标签与派生会话 ----
 
     def labels(self) -> dict[str, str]:
         """条目 id 到最新标签的映射。None 或空标签表示清掉。"""

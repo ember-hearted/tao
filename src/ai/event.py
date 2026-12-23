@@ -96,8 +96,6 @@ class MessageEnd:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolExecutionStart:
-    """一次工具调用开始。"""
-
     tool_call_id: str
     tool_name: str
     args: dict[str, JsonValue]

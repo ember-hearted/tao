@@ -48,10 +48,8 @@ ENTRY_KINDS: tuple[str, ...] = (
     "session_info",
 )
 
-# 事件类型的规范集合,按 ADR 0002 的命名空间。阶段 0 能从条目产生其中 13 种;
-# compaction/start、compaction/end、request/header 留给后续阶段;
-# subagent/descriptor 是子代理派生的 log-only 事件, team/task 是任务板变更的
-# log-only 事件, 两者都不进条目树。
+# 事件类型的规范集合,按 ADR 0002 的命名空间。测试拿它和分派表对账。
+# subagent/descriptor 与 team/task 是 log-only 事件, 不进条目树。
 EVENT_TYPES: tuple[str, ...] = (
     "user/message",
     "assistant/message",
@@ -98,7 +96,6 @@ type SurfaceOp = Append | Replace
 class Event:
     """磁盘上的一行事件。seq 由会话层在写锁内赋值,未落盘前可为 None。"""
 
-    # 命名空间事件类型,见 EVENT_TYPES。
     type: str
     # 单调递增序号,由会话层分配。
     seq: int | None
@@ -162,11 +159,9 @@ class EntryBase:
 class SessionHeader:
     """文件第一行。只有元数据,不在树里,因此没有 parent_id。"""
 
-    # 会话 id。
     id: str
     # 创建时刻,ISO 8601。
     at: str
-    # 会话开始时的工作目录。
     cwd: str
     # 格式版本。字段形状一变就要加一。
     version: int = CURRENT_SESSION_VERSION
@@ -193,8 +188,6 @@ class SessionHeader:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MessageEntry(EntryBase):
-    """对话里的一条消息。"""
-
     message: Message
     kind: Literal["message"] = "message"
 
@@ -247,8 +240,6 @@ class ModelChangeEntry(EntryBase):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ThinkingLevelChangeEntry(EntryBase):
-    """中途换了思考档位。"""
-
     thinking_level: str
     kind: Literal["thinking_level_change"] = "thinking_level_change"
 
@@ -271,8 +262,6 @@ class ThinkingLevelChangeEntry(EntryBase):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class UsageEntry(EntryBase):
-    """一次请求的用量记录。"""
-
     usage_kind: str
     provider: str
     model: str
@@ -581,7 +570,6 @@ def entry_from_dict(data: dict[str, JsonValue], lineno: int = 0) -> SessionEntry
 def entry_to_event(
     entry: EntryBase, *, seq: int | None = None, surface_op: SurfaceOp | None = None
 ) -> Event:
-    """把一个条目转成事件信封。"""
     return Event(
         type=_entry_event_type(entry),
         seq=seq,
@@ -716,7 +704,7 @@ class SessionFile:
         )
 
 
-# ---- 解码辅助。只在校验边界做检查 ----
+# 解码辅助只在校验边界做检查.
 
 
 def _decode_error(lineno: int, reason: str) -> ValueError:

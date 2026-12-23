@@ -37,8 +37,6 @@ from .host import AgentHost
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PrintOptions:
-    """一次打印模式的全部输入."""
-
     provider: str
     model: str
     # 领域 agent: 内置名 (default) 或外部声明路径.

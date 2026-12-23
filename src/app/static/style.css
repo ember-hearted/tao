@@ -274,8 +274,6 @@ svg {
   background: transparent;
 }
 
-/* ---------- shell ---------- */
-
 .shell {
   display: flex;
   height: 100vh;
@@ -283,8 +281,6 @@ svg {
   overflow: hidden;
   background: transparent;
 }
-
-/* ---------- sidebar ---------- */
 
 .sidebar {
   display: flex;
@@ -751,8 +747,6 @@ svg {
   display: none;
 }
 
-/* ---------- stage ---------- */
-
 .stage {
   display: flex;
   flex: 1 1 0;
@@ -1149,8 +1143,6 @@ svg {
   color: var(--muted);
   font-size: 13px;
 }
-
-/* ---------- conversation ---------- */
 
 .thread {
   display: flex;
@@ -2075,8 +2067,6 @@ svg {
   color: var(--ink);
 }
 
-/* ---------- transient tips ---------- */
-
 .toasts {
   position: fixed;
   top: calc(var(--top-h) + 12px);
@@ -2168,8 +2158,6 @@ svg {
   }
 }
 
-/* ---------- command output ---------- */
-
 .command-output {
   display: flex;
   width: fit-content;
@@ -2193,8 +2181,6 @@ svg {
   margin-top: 2px;
   color: var(--muted);
 }
-
-/* ---------- composer ---------- */
 
 .composer {
   position: relative;
@@ -2989,8 +2975,6 @@ svg {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-
-/* ---------- settings ---------- */
 
 .settings {
   width: min(440px, calc(100vw - 32px));
@@ -3841,8 +3825,6 @@ svg {
   background: var(--btn-fill);
 }
 
-/* ---------- skip ---------- */
-
 .skip-link {
   position: fixed;
   top: -64px;
@@ -3859,8 +3841,6 @@ svg {
 .skip-link:focus {
   top: 12px;
 }
-
-/* ---------- activity panel ---------- */
 
 .activity-button__dot {
   position: absolute;
@@ -4725,8 +4705,6 @@ svg {
   }
 }
 
-/* ---------- motion ---------- */
-
 @keyframes rise {
   from {
     opacity: 0;
@@ -4796,8 +4774,6 @@ svg {
   animation-timing-function: ease;
 }
 
-/* ---------- desktop collapse ---------- */
-
 @media (min-width: 901px) {
   /* 展开态只用侧栏自带的收起按钮; 顶栏那个留给收起后展开, 免得两个入口并排. */
   .shell:not(.is-collapsed) #sidebar-toggle,
@@ -4814,8 +4790,6 @@ svg {
     pointer-events: none;
   }
 }
-
-/* ---------- tablet and phone ---------- */
 
 @media (max-width: 900px) {
   .sidebar {

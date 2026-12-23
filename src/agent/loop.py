@@ -73,11 +73,9 @@ from .permissions import Permissions
 # 工具进度的节流窗口. 第一个部分结果立即发, 之后至少隔这么久.
 TOOL_UPDATE_THROTTLE_MS = 100
 
-# 工具批的执行方式.
 type ToolExecutionMode = Literal["sequential", "parallel"]
 type ToolRunner = Callable[[Tool, str, dict[str, JsonValue], ToolContext], Awaitable[ToolResult]]
 
-# 排队消息一次取多少.
 type QueueMode = Literal["all", "one-at-a-time"]
 
 # finish_turn 的决定. None 表示沿用正常调度.
@@ -294,8 +292,6 @@ class _StreamState:
 
 @dataclass(slots=True)
 class _BatchState:
-    """一个工具批的定稿结果."""
-
     messages: list[ToolResultMessage] = field(default_factory=lambda: list[ToolResultMessage]())
     terminate: bool = False
 
@@ -319,8 +315,6 @@ class _Finalized:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _ToolEvent:
-    """执行任务往队列里放的事件."""
-
     kind: Literal["update", "end"]
     call: ToolCall
     partial: ToolResult | None = None

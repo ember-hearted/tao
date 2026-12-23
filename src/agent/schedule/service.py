@@ -61,8 +61,6 @@ class ScheduleService:
         self.last_error: str | None = None
         self._load()
 
-    # ---- 读 ----
-
     def _load(self) -> None:
         if not self.path.exists():
             return
@@ -119,8 +117,6 @@ class ScheduleService:
                 if task.status == "active" and task.scheduled_dt <= current
             ]
         return sorted(tasks, key=lambda task: (task.scheduled_at, task.id))
-
-    # ---- 写 ----
 
     def _new_id(self) -> str:
         for _ in range(100):
@@ -333,8 +329,6 @@ class ScheduleService:
             self._tasks[task_id] = updated
             self._save()
             return updated
-
-    # ---- 后台循环 ----
 
     def _delay_until_due(self) -> float:
         current = _utc(self._now())
