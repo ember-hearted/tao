@@ -7,6 +7,7 @@ import io
 import json
 import threading
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import ClassVar, cast
@@ -23,6 +24,55 @@ from tests.test_tui import IDLE, Interactive
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "src" / "app" / "static"
+SETTINGS_PARAGRAPH_CLASSES = frozenset(
+    {"settings__eyebrow", "settings__section-title", "settings__error"}
+)
+MAX_SETTINGS_TEXT_LENGTH = 20
+
+
+class _SettingsDialogScan(HTMLParser):
+    """收集设置弹窗里的段落 class 与文本节点, 防止设置页再堆说明文字."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.inside = False
+        self.in_side = False
+        self.collecting_eyebrow = False
+        self.eyebrow = ""
+        self.paragraphs: list[str] = []
+        self.eyebrows: list[tuple[bool, str]] = []
+        self.texts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        mapping = dict(attrs)
+        if tag == "dialog" and mapping.get("id") == "settings-panel":
+            self.inside = True
+            return
+        if not self.inside:
+            return
+        classes = (mapping.get("class") or "").split()
+        if tag == "aside":
+            self.in_side = "settings__side" in classes
+        if tag == "p":
+            self.paragraphs.append(mapping.get("class") or "")
+            if "settings__eyebrow" in classes:
+                self.collecting_eyebrow = True
+                self.eyebrow = ""
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "dialog" and self.inside:
+            self.inside = False
+        if tag == "aside":
+            self.in_side = False
+        if tag == "p" and self.collecting_eyebrow:
+            self.eyebrows.append((self.in_side, self.eyebrow.strip()))
+            self.collecting_eyebrow = False
+
+    def handle_data(self, data: str) -> None:
+        if self.inside and data.strip():
+            self.texts.append(data.strip())
+            if self.collecting_eyebrow:
+                self.eyebrow += data.strip()
 
 
 def _web_keys(payload: dict[str, object], key: str) -> bool:
@@ -65,6 +115,17 @@ class SettingsRegistryTest(unittest.TestCase):
         self.assertEqual(keys["approval"].surfaces, ("web", "tui"))
         self.assertEqual(keys["sandbox"].surfaces, ("web", "tui"))
         self.assertEqual(keys["worktree"].surfaces, ("web", "tui"))
+
+    def test_web_settings_dialog_has_no_explanatory_copy(self) -> None:
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        scan = _SettingsDialogScan()
+        scan.feed(html)
+        self.assertTrue(scan.paragraphs, "未在 index.html 找到 settings-panel")
+        self.assertEqual(set(scan.paragraphs), SETTINGS_PARAGRAPH_CLASSES)
+        self.assertEqual(scan.eyebrows, [(True, "设置")], "设置标签只在左侧栏顶部出现一次")
+        self.assertTrue(scan.texts, "设置弹窗没有可读文本")
+        too_long = [text for text in scan.texts if len(text) > MAX_SETTINGS_TEXT_LENGTH]
+        self.assertEqual(too_long, [], "设置页出现大段说明文字")
 
     def test_save_defaults_persists_sandbox(self) -> None:
         with TemporaryDirectory() as raw:

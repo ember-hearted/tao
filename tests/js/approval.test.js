@@ -39,6 +39,11 @@ test("running session shows four modes, preserves legacy values and accepts mode
       const labels = [...document.querySelectorAll('#approval-options [role=option], #default-approval-options [role=option]')].map(row => row.textContent.trim());
       const current = [approvalPicker.value, defaultApproval.value];
       const tips = [...document.querySelectorAll('#default-approval-options [role=option]')].map(row => row.dataset.tip);
+      const notes = settingsPanel.querySelectorAll('.field__note').length;
+      const paragraphs = [...settingsPanel.querySelectorAll('p')].map(row => row.className);
+      const eyebrow = settingsPanel.querySelector('.settings__eyebrow');
+      const eyebrowInSide = Boolean(eyebrow && eyebrow.closest('.settings__side'));
+      const mainEyebrows = settingsPanel.querySelectorAll('.settings__main .settings__eyebrow').length;
       settingsPanel.close();
       await openModelMenu();
       modelMenuModels.querySelector('[aria-pressed=false]').click();
@@ -46,7 +51,7 @@ test("running session shows four modes, preserves legacy values and accepts mode
       modelMenuThinking.querySelector('[data-thinking=high]').click();
       await Promise.resolve();
       syncApproval({ approval: 'full-access', approval_locked: true });
-      return { session, defaults, labels, current, tips, changes, locked: approvalPicker.disabled,
+      return { session, defaults, labels, current, tips, notes, paragraphs, eyebrowInSide, mainEyebrows, changes, locked: approvalPicker.disabled,
         selected: approvalPicker.value, modes: values('approval') };
     })()`);
     const modes = ["read-only", "workspace-write", "bypass", "auto-review"];
@@ -57,6 +62,11 @@ test("running session shows four modes, preserves legacy values and accepts mode
     assert.ok(result.labels.includes("完全放开"));
     assert.doesNotMatch(result.labels.join(" "), /兼容|实验|完全访问/);
     assert.ok(result.tips.some(tip => /误放行.*不能替代沙箱/.test(tip)));
+    assert.equal(result.notes, 0);
+    assert.ok(result.paragraphs.every(cls =>
+      cls === "settings__eyebrow" || cls === "settings__section-title" || cls === "settings__error"));
+    assert.equal(result.eyebrowInSide, true);
+    assert.equal(result.mainEyebrows, 0);
     assert.deepEqual(result.changes, [
       ["/api/settings", { provider: "local", model: "b" }],
       ["/api/settings", { thinking: "high" }],
