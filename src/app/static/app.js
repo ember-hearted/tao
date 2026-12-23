@@ -1618,17 +1618,55 @@ function messageButton(label, action) {
   return button;
 }
 
+function messageIconButton(name, label, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "message-actions__btn";
+  button.dataset.tip = label;
+  button.setAttribute("aria-label", label);
+  button.append(icon(name));
+  button.addEventListener("click", action);
+  return button;
+}
+
+function setMessageIcon(button, name, label) {
+  const use = button.querySelector("use");
+  if (use) use.setAttribute("href", "#i-" + name);
+  button.dataset.tip = label;
+  button.setAttribute("aria-label", label);
+}
+
+const copyFeedbackTimers = new WeakMap();
+const COPY_FEEDBACK_MS = 1600;
+
+function showCopied(button) {
+  const previous = copyFeedbackTimers.get(button);
+  if (previous) window.clearTimeout(previous);
+  button.dataset.copied = "true";
+  setMessageIcon(button, "check", "已复制");
+  copyFeedbackTimers.set(
+    button,
+    window.setTimeout(() => {
+      copyFeedbackTimers.delete(button);
+      delete button.dataset.copied;
+      setMessageIcon(button, "copy", "复制");
+    }, COPY_FEEDBACK_MS),
+  );
+}
+
 function appendReplyActions(turn, text, entryId) {
   if (!text.trim()) return;
   const actions = document.createElement("div");
   actions.className = "message-actions";
-  actions.append(messageButton("复制", async () => {
+  const copy = messageIconButton("copy", "复制", async () => {
     const ok = await copyText(text);
     showToast(ok ? "已复制回复" : "复制失败", !ok);
-  }));
+    if (ok) showCopied(copy);
+  });
+  actions.append(copy);
   if (entryId && viewPath && turn.box.parentElement === chatEl) {
     const path = viewPath;
-    const fork = messageButton("从此处分支", async () => {
+    const fork = messageIconButton("fork", "从此处分支", async () => {
       fork.disabled = true;
       try {
         const data = await postJson("/api/sessions/fork", { path, entry_id: entryId });
@@ -1696,9 +1734,13 @@ function appendUser(text, images = [], thread = chatEl, sending = false) {
     const status = document.createElement("span");
     status.setAttribute("role", "status");
     status.textContent = sending ? "发送中…" : "";
-    actions.append(status, messageButton("编辑重发", () => {
-      editMessage(box, text, "发送", value => submitMessage(value, images));
-    }), messageButton("重发", () => submitMessage(text, images)));
+    actions.append(
+      status,
+      messageIconButton("edit", "重新编辑", () => {
+        editMessage(box, text, "发送", value => submitMessage(value, images));
+      }),
+      messageIconButton("resend", "重新发送", () => submitMessage(text, images)),
+    );
     box.dataset.delivery = sending ? "sending" : "sent";
     box.append(actions);
   }
@@ -3149,7 +3191,7 @@ function renderQueue(items) {
 
 function delivery(box, state, text) {
   box.dataset.delivery = state;
-  box.querySelector('[role="status"]').textContent = text;
+  box.querySelector('[role="status"]').textContent = state === "sent" ? "" : text;
 }
 
 async function submitMessage(text, images = []) {
@@ -3175,7 +3217,7 @@ async function submitMessage(text, images = []) {
       if (data.queued_messages && version === queueVersion) renderQueue(data.queued_messages);
       scheduleActivityRefresh(0);
     } else {
-      delivery(box, "sent", "已发送");
+      delivery(box, "sent", "");
       if (data.output !== undefined) {
         if (data.output) appendCommandOutput(data.output);
         if (!wasBusy) setBusy(false);
@@ -5534,7 +5576,7 @@ function connectEvents(since) {
 function bindEvents() {
   onEvent("client_prompt", ({ text }) => {
     finishTurn();
-    delivery(appendUser(text, [], chatEl, true), "sent", "已发送");
+    delivery(appendUser(text, [], chatEl, true), "sent", "");
   });
   onEvent("agent_start", () => {
     finishTurn();
@@ -5556,7 +5598,7 @@ function bindEvents() {
       renderQueue(queueItems.filter(item => item.id !== data.message.queue_id));
       finishTurn();
       const text = data.message.source_text || data.message.content;
-      delivery(appendUser(text, [], chatEl, true), "sent", "已发送");
+      delivery(appendUser(text, [], chatEl, true), "sent", "");
     }
     if (data.role === "assistant" && current) {
       finishStream(current);

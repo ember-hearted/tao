@@ -2495,6 +2495,34 @@ svg {
   color: var(--muted);
 }
 .message-actions button:hover, .queue-row button:hover, .message-edit button:hover { color: var(--accent-text); }
+.message-actions [role="status"]:empty { display: none; }
+.message-actions__btn {
+  display: inline-grid;
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.message-actions__btn:hover {
+  background: var(--surface-2);
+  color: var(--accent-text);
+}
+.message-actions__btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+.message-actions__btn .icon {
+  width: 15px;
+  height: 15px;
+}
+.message-actions__btn[data-copied="true"] {
+  color: var(--ok);
+}
+.message-actions__btn:disabled {
+  opacity: 0.55;
+}
 [data-delivery="sending"] .message-actions button { display: none; }
 [data-delivery="failed"] .message-actions span { color: var(--error); }
 .message-edit {
