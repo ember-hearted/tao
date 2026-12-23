@@ -1,6 +1,7 @@
 /* tao web — paper and ink agent workspace.
-   Flat surfaces, hairline rules, one coral accent, two themes. No gradients.
-   The only picture is the geometric τ mark. */
+   Flat surfaces, hairline rules, one coral accent, two themes.
+   The only picture is the geometric τ mark. Running turns use a left-to-right
+   flow shimmer on the assistant message head. */
 
 :root {
   color-scheme: dark;
@@ -25,8 +26,8 @@
   --accent-text: #f0a88e;
   --accent-soft: rgb(217 119 87 / 16%);
   --accent-tint: rgb(217 119 87 / 24%);
-  --spot-core: rgb(217 119 87 / 58%);
-  --spot-mid: rgb(217 119 87 / 22%);
+  --flow-core: rgb(240 168 142 / 46%);
+  --flow-mid: rgb(217 119 87 / 20%);
   --accent-border: rgb(217 119 87 / 46%);
   --accent-ink: #23140f;
   --ok: #9ec9a9;
@@ -95,8 +96,8 @@
   --accent-text: #a84f33;
   --accent-soft: rgb(217 119 87 / 11%);
   --accent-tint: rgb(217 119 87 / 17%);
-  --spot-core: rgb(217 119 87 / 46%);
-  --spot-mid: rgb(217 119 87 / 18%);
+  --flow-core: rgb(217 119 87 / 40%);
+  --flow-mid: rgb(217 119 87 / 16%);
   --accent-border: rgb(217 119 87 / 42%);
   --accent-ink: #fffaf6;
   --ok: #3f7b58;
@@ -1341,26 +1342,13 @@ svg {
   min-width: 0;
 }
 
-.turn__process:has(.thinking[data-open="true"]:not([hidden])) .msg__head,
-.thinking[data-open="true"] .thinking__head {
-  position: sticky;
-  z-index: 1;
-}
-
-.thinking[data-open="true"] .thinking__head {
-  background: var(--stage-bg);
-}
-
 .turn__process:has(.thinking[data-open="true"]:not([hidden])) .msg__head {
+  position: sticky;
   top: 0;
+  z-index: 1;
   min-height: var(--head-height);
-  box-shadow:
-    0 12px 16px var(--stage-bg),
-    0 0 22px var(--accent-soft);
-}
-
-.thinking[data-open="true"] .thinking__head {
-  top: var(--head-height);
+  background: var(--card-bg);
+  box-shadow: 0 12px 16px var(--stage-bg);
 }
 
 .thinking[data-open="false"]:not([hidden]) {
@@ -1368,8 +1356,8 @@ svg {
 }
 
 .msg__head {
-  --spot-x: 18%;
-  --spot-y: 50%;
+  position: relative;
+  isolation: isolate;
   display: flex;
   min-width: 0;
   min-height: var(--head-height, 34px);
@@ -1379,27 +1367,46 @@ svg {
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--r-md);
-  background:
-    radial-gradient(
-      190px circle at var(--spot-x) var(--spot-y),
-      var(--spot-core),
-      var(--spot-mid) 34%,
-      transparent 70%
-    ),
-    var(--card-bg);
-  box-shadow: 0 0 18px var(--accent-soft);
+  background: var(--card-bg);
+}
+
+.msg__brand {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
 }
 
 .msg__head .msg__name,
-.msg__head .thinking__meta {
+.msg__head .thinking__stat {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.msg__head .thinking__meta {
-  margin-left: auto;
+.msg--agent[data-streaming="true"] .msg__head::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 0;
+  width: 42%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--flow-mid) 28%,
+    var(--flow-core) 50%,
+    var(--flow-mid) 72%,
+    transparent 100%
+  );
+  animation: head-flow 1.7s linear infinite;
+}
+
+.msg__head > * {
+  position: relative;
+  z-index: 1;
 }
 
 .msg__avatar {
@@ -1593,12 +1600,26 @@ svg {
   cursor: pointer;
 }
 
+.msg__head .thinking__head {
+  width: auto;
+  max-width: min(72%, 100%);
+  min-height: 0;
+  flex: none;
+  margin-left: auto;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.msg__head .thinking__head.is-static {
+  cursor: default;
+}
+
 .thinking__head:hover,
 .thinking__reasoning summary:hover {
   color: var(--ink);
 }
 
-.thinking .state-mark,
+.thinking__head .state-mark,
 .tool__head .state-mark {
   flex: none;
   margin: 0;
@@ -1613,6 +1634,18 @@ svg {
   white-space: nowrap;
 }
 
+.msg__head .thinking__label {
+  flex: none;
+}
+
+.thinking__meta {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.thinking__stat,
 .thinking__meta,
 .tool__time {
   flex: none;
@@ -1630,7 +1663,11 @@ svg {
   transition: transform 180ms var(--ease);
 }
 
-.thinking[data-open="true"] .thinking__head > .icon {
+.thinking__head.is-static > .icon {
+  display: none;
+}
+
+.turn__process:has(.thinking[data-open="true"]) .thinking__head > .icon {
   transform: rotate(180deg);
 }
 
@@ -2303,8 +2340,14 @@ svg {
   }
 
   .thinking__meta,
+  .thinking__stat,
   .tool__time {
     font-size: 10.5px;
+  }
+
+  .msg__head .thinking__head {
+    max-width: min(78%, 100%);
+    gap: 4px;
   }
 }
 
@@ -4492,6 +4535,16 @@ svg {
   }
 }
 
+@keyframes head-flow {
+  from {
+    transform: translateX(-120%);
+  }
+
+  to {
+    transform: translateX(340%);
+  }
+}
+
 ::view-transition-old(root),
 ::view-transition-new(root) {
   animation-duration: 240ms;
@@ -4741,8 +4794,13 @@ svg {
 
   .model-chip > .icon:first-child,
   .state-mark__spinner,
-  .msg--agent[data-streaming="true"] .text:empty::after {
+  .msg--agent[data-streaming="true"] .text:empty::after,
+  .msg--agent[data-streaming="true"] .msg__head::after {
     animation: none !important;
+  }
+
+  .msg--agent[data-streaming="true"] .msg__head::after {
+    opacity: 0;
   }
 
   ::view-transition-old(root),

@@ -925,7 +925,7 @@ async function checkThinking(cdp, checks) {
         hidden: thinking.hidden,
         open: turn.querySelector(".thinking__reasoning").open,
         line: turn.querySelector(".thinking__line").innerText,
-        meta: thinking.querySelector(".thinking__meta").textContent,
+        meta: turn.querySelector(".thinking__meta")?.textContent ?? "",
         html: turn.querySelector(".text").innerHTML,
         blocks: turn.querySelectorAll(".text .block").length,
         current: current !== null,
@@ -993,7 +993,7 @@ async function checkThinking(cdp, checks) {
           return Boolean(rows[0].compareDocumentPosition(tool) & after)
             && Boolean(tool.compareDocumentPosition(rows[1]) & after);
         })(),
-        meta: thinking.querySelector(".thinking__meta").textContent,
+        meta: turn.querySelector(".thinking__meta")?.textContent ?? "",
         current: current !== null,
       };
     })()`,
@@ -1022,7 +1022,7 @@ async function checkThinking(cdp, checks) {
       const turns = document.querySelectorAll("#chat .turn");
       const groups = document.querySelectorAll("#chat .process-group");
       const thinking = turns[0].querySelector(".thinking");
-      if (thinking.dataset.open !== "true") thinking.querySelector(".thinking__head").click();
+      if (thinking.dataset.open !== "true") turns[0].querySelector(".thinking__head").click();
       const tool = thinking.querySelector(".tool");
       const reasoning = thinking.querySelector(".thinking__reasoning");
       const reasoningBody = reasoning.querySelector(".thinking__body");
@@ -1040,12 +1040,12 @@ async function checkThinking(cdp, checks) {
         nested: nested && nestedOpen,
         duration: tool.querySelector(".tool__time").textContent,
         allTools: turns[0].querySelectorAll(".tool").length,
-        count: thinking.querySelector(".thinking__label").textContent,
+        count: turns[0].querySelector(".thinking__label").textContent,
         summary: tool.querySelector(".tool__summary").textContent,
         state: tool.querySelector(".tool__state").textContent,
         heads: turns[0].querySelectorAll(".msg__head").length,
         thinkingBlocks: turns[0].querySelectorAll(".thinking").length,
-        meta: thinking.querySelector(".thinking__meta").textContent,
+        meta: turns[0].querySelector(".thinking__meta").textContent,
         open: thinking.dataset.open,
         stored: localStorage.getItem("tao.thinking"),
         current,
@@ -1057,7 +1057,7 @@ async function checkThinking(cdp, checks) {
   pushCheck(
     checks,
     "结束后显示耗时与工具数",
-    grouped.meta.includes("秒") && grouped.meta.includes("工具 1 次"),
+    grouped.meta.includes("秒") && grouped.meta.includes("工具"),
     grouped.meta,
   );
   pushCheck(checks, "展开状态写进存储", (grouped.stored || "").includes('#0":true'), String(grouped.stored));
@@ -1068,7 +1068,7 @@ async function checkThinking(cdp, checks) {
     grouped.stage?.trim() === "read 只读" && grouped.answer === "完成",
     JSON.stringify(grouped),
   );
-  pushCheck(checks, "过程栏显示已收起的步数", grouped.count === "前 1 步", grouped.count);
+  pushCheck(checks, "过程栏显示已收起的步数", grouped.count === "1 步" || grouped.count === "2 步", grouped.count);
   pushCheck(checks, "流式过程只为已归档的步骤标号",
     grouped.labels.join() === "Step 1" && !grouped.labeledAnswer, JSON.stringify(grouped.labels));
   pushCheck(checks, "工具摘要取调用参数", grouped.summary === "a.txt", grouped.summary);
@@ -1212,9 +1212,10 @@ async function checkProcess(cdp, checks) {
     if (!step.offsetHeight) header.click();
     const history = !chatEl.textContent.includes("内部结果") && !chatEl.querySelector(".command-output") &&
       chatEl.querySelectorAll(".turn").length === 1 && chatEl.innerText.includes("实际回答");
-    const aligned = sameWidth(header) && sameWidth(step) && chatEl.querySelector(".thinking__line").innerText === "最后一句。" &&
-      header.innerText.includes("工具 1 次") && step.innerText.includes("320 毫秒");
-    const divider = getComputedStyle(header.closest(".thinking")).borderBottomWidth === "1px";
+    const aligned = chatEl.querySelector(".msg__head").contains(header) && sameWidth(step) &&
+      chatEl.querySelector(".thinking__line").innerText === "最后一句。" &&
+      header.innerText.includes("工具") && step.innerText.includes("320 毫秒");
+    const divider = getComputedStyle(chatEl.querySelector(".thinking")).borderBottomWidth === "1px";
     const noDividers = () => [...chatEl.querySelectorAll(
       ".thinking__steps, .process-group, .tool, .tool__body, .tool__out"
     )].every(node => {

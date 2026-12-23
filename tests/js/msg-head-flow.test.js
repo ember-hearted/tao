@@ -1,0 +1,210 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+
+const ROOT = path.join(__dirname, "..", "..", "src", "app", "static");
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+};
+
+function startServer() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    if (url.pathname.startsWith("/api/")) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    const relative = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
+    const file = path.normalize(path.join(ROOT, relative));
+    if (!file.startsWith(ROOT)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    fs.readFile(file, (error, data) => {
+      if (error) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": TYPES[path.extname(file)] || "application/octet-stream" });
+      res.end(data);
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+function listen(server) {
+  const address = server.address();
+  return `http://127.0.0.1:${address.port}/`;
+}
+
+test("message head drops the spotlight and keeps a running flow shimmer", () => {
+  const css = fs.readFileSync(path.join(ROOT, "style.css"), "utf8");
+  const app = fs.readFileSync(path.join(ROOT, "app.js"), "utf8");
+  assert.equal(css.includes("--spot-"), false);
+  assert.equal(css.includes("spot-core"), false);
+  assert.equal(app.includes("bindHeadSpotlight"), false);
+  assert.equal(app.includes("--spot-x"), false);
+  assert.match(css, /@keyframes\s+head-flow/);
+  assert.match(css, /\.msg--agent\[data-streaming="true"\]\s+\.msg__head::after/);
+  assert.match(css, /prefers-reduced-motion:\s*reduce/);
+  assert.match(css, /head-flow/);
+});
+
+test("thinking head sits in the message head and shimmers only while running", { timeout: 60000 }, async () => {
+  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      edgePath: browser,
+      readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
+      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
+
+    const live = await evaluate(page.cdp, `(() => {
+      resetChat();
+      const send = (name, data) =>
+        source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
+      send("agent_start", {});
+      send("message_start", { role: "assistant" });
+      send("message_update", { thinking: "先查文件" });
+      send("message_end", { role: "assistant", message: { stop_reason: "toolUse" } });
+      send("tool_start", { id: "read-1", name: "read", args: { path: "a.txt" } });
+      send("tool_end", { id: "read-1", name: "read", status: "ok", text: "FILE", duration_ms: 12 });
+      send("message_start", { role: "assistant" });
+      send("message_update", { thinking: "再搜一次" });
+      const turn = chatEl.querySelector(".turn");
+      const head = turn.querySelector(".msg__head");
+      const toggle = head.querySelector(".thinking__head");
+      const stats = [...toggle.querySelectorAll(".thinking__stat")].map((node) => node.hidden ? "" : node.textContent.trim()).filter(Boolean);
+      const after = getComputedStyle(head, "::after");
+      const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+      return {
+        streaming: turn.dataset.streaming,
+        inside: head.contains(toggle),
+        stats,
+        animation: after.animationName,
+        duration: after.animationDuration,
+        iteration: after.animationIterationCount,
+        reduced,
+        thinkingHidden: turn.querySelector(".thinking").hidden,
+      };
+    })()`);
+
+    assert.equal(live.streaming, "true");
+    assert.equal(live.inside, true);
+    assert.equal(live.thinkingHidden, false);
+    assert.equal(live.stats[0].endsWith("步"), true);
+    if (live.stats[1]) assert.equal(live.stats[1].endsWith("工具"), true);
+    if (live.reduced) {
+      assert.equal(live.animation === "none" || live.duration === "0s" || live.duration === "0.001ms", true);
+    } else {
+      assert.equal(live.animation, "head-flow");
+      assert.equal(live.iteration, "infinite");
+    }
+
+    const done = await evaluate(page.cdp, `(() => {
+      const send = (name, data) =>
+        source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
+      send("message_end", { role: "assistant", message: { stop_reason: "endTurn" } });
+      send("agent_end", {});
+      const turn = chatEl.querySelector(".turn");
+      const head = turn.querySelector(".msg__head");
+      const toggle = head.querySelector(".thinking__head");
+      const stats = [...toggle.querySelectorAll(".thinking__stat")].map((node) => node.hidden ? "" : node.textContent.trim()).filter(Boolean);
+      const after = getComputedStyle(head, "::after");
+      toggle.click();
+      const opened = turn.querySelector(".thinking").dataset.open;
+      toggle.click();
+      return {
+        streaming: turn.dataset.streaming,
+        stats,
+        animation: after.animationName,
+        opened,
+        closed: turn.querySelector(".thinking").dataset.open,
+        wrapHidden: turn.querySelector(".thinking__wrap").hidden,
+      };
+    })()`);
+
+    assert.equal(done.streaming, "false");
+    assert.equal(done.stats.length, 3);
+    assert.match(done.stats[0], /步$/);
+    assert.match(done.stats[1], /工具$/);
+    assert.match(done.stats[2], /秒|毫秒$/);
+    assert.equal(done.animation === "none" || done.animation === "", true);
+    assert.equal(done.opened, "true");
+    assert.equal(done.closed, "false");
+    assert.equal(done.wrapHidden, true);
+
+    const history = await evaluate(page.cdp, `(() => {
+      resetChat();
+      renderHistory([
+        { role: "user", text: "问题", timestamp: 10 },
+        {
+          role: "assistant",
+          thinking: "先检查",
+          tool_calls: [{ id: "t", name: "read", arguments: { path: "a.txt" } }],
+          timestamp: 20,
+        },
+        { role: "tool", tool_call_id: "t", name: "read", text: "文件", duration_ms: 320, timestamp: 40 },
+        { role: "assistant", text: "实际回答", timestamp: 80 },
+      ]);
+      const turn = chatEl.querySelector(".turn");
+      const head = turn.querySelector(".msg__head");
+      const toggle = head.querySelector(".thinking__head");
+      const stats = [...toggle.querySelectorAll(".thinking__stat")].map((node) => node.hidden ? "" : node.textContent.trim()).filter(Boolean);
+      const brand = head.querySelector(".msg__name").getBoundingClientRect();
+      const toggleBox = toggle.getBoundingClientRect();
+      return {
+        inside: !!toggle && head.contains(toggle),
+        right: toggleBox.left >= brand.right - 1,
+        stats,
+        animation: getComputedStyle(head, "::after").animationName,
+        hidden: toggle.hidden,
+      };
+    })()`);
+
+    assert.equal(history.inside, true);
+    assert.equal(history.right, true);
+    assert.equal(history.hidden, false);
+    assert.equal(history.stats.length, 3);
+    assert.match(history.stats[0], /步$/);
+    assert.match(history.stats[1], /工具$/);
+    assert.match(history.stats[2], /秒|毫秒$/);
+    assert.equal(history.animation === "none" || history.animation === "", true);
+
+    const narrow = await evaluate(page.cdp, `(() => {
+      const turn = chatEl.querySelector(".turn");
+      const head = turn.querySelector(".msg__head");
+      head.style.width = "240px";
+      const brand = head.querySelector(".msg__name").getBoundingClientRect();
+      const toggle = head.querySelector(".thinking__head").getBoundingClientRect();
+      const overlap = !(toggle.left >= brand.right - 1 || toggle.top >= brand.bottom - 1);
+      return {
+        overflow: head.scrollWidth > head.clientWidth + 1,
+        overlap,
+        height: head.getBoundingClientRect().height,
+      };
+    })()`);
+    assert.equal(narrow.overflow, false);
+    assert.equal(narrow.overlap, false);
+    assert.equal(narrow.height < 48, true);
+  } finally {
+    if (page) await page.dispose();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
