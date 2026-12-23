@@ -22,7 +22,7 @@ from .tui_menu import Picker, catalog, option, picker, queue_actions
 from .tui_render import Transcript
 
 _HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史   Ctrl+U 清空
-发送   Enter 发送或插话   Ctrl+J / Shift+Enter 换行   /queue 管理队列
+发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
 浏览   PgUp/PgDn 翻页   Esc 返回   Ctrl+O 工具详情   Ctrl+T 思考内容
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
@@ -98,7 +98,7 @@ def _footer(s: Snapshot, width: int) -> str:
 def _status(s: Snapshot) -> tuple[str, str]:
     phase = "执行中" if s.running else "就绪"
     hint = (
-        "Enter 插话   /queue 队列   Ctrl+C 中止"
+        "Enter 排队   /queue 队列   Ctrl+C 中止"
         if s.running and s.can_steer
         else ("Enter 发送   Ctrl+J 换行   ↑↓ 历史   / 命令   /help 帮助")
     )

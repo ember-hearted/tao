@@ -130,12 +130,12 @@ class PendingMessages:
     """
 
     steering: deque[str | UserMessage] = field(default_factory=lambda: deque[str | UserMessage]())
-    follow_up: deque[str] = field(default_factory=lambda: deque[str]())
+    follow_up: deque[str | UserMessage] = field(default_factory=lambda: deque[str | UserMessage]())
 
     def drain_steering(self, mode: QueueMode = "all") -> list[str | UserMessage]:
         return _drain(self.steering, mode)
 
-    def drain_follow_up(self, mode: QueueMode = "all") -> list[str]:
+    def drain_follow_up(self, mode: QueueMode = "all") -> list[str | UserMessage]:
         return _drain(self.follow_up, mode)
 
 
@@ -359,7 +359,7 @@ async def _drain_steering(config: LoopConfig, pending: PendingMessages) -> list[
 async def _drain_follow_up(config: LoopConfig, pending: PendingMessages) -> list[Message]:
     """一个 follow-up drain 点: 先拉钩子, 再取本地队列, 顺序稳定."""
     pulled = await _pull_messages(config.get_follow_up_messages)
-    queued = _user_messages(pending.drain_follow_up(config.queue_mode), config.now_ms)
+    queued = _queued_user_messages(pending.drain_follow_up(config.queue_mode), config.now_ms)
     return [*pulled, *queued]
 
 
@@ -590,8 +590,13 @@ async def _prepare_next_turn(
     return update.model if update.model is not None else model
 
 
-def _user_messages(texts: list[str], now_ms: Callable[[], int]) -> list[UserMessage]:
-    return [UserMessage(content=text, timestamp=now_ms()) for text in texts]
+def _queued_user_messages(
+    items: list[str | UserMessage], now_ms: Callable[[], int]
+) -> list[UserMessage]:
+    return [
+        item if isinstance(item, UserMessage) else UserMessage(content=item, timestamp=now_ms())
+        for item in items
+    ]
 
 
 def _with_fallback_system(config: LoopConfig, messages: list[Message]) -> list[Message]:

@@ -1,6 +1,6 @@
 """行式 REPL. 同一进程连续对话: 读一行, 跑一轮, 文本写 out, 思考与工具状态写 err.
 
-运行中继续收输入: 助手开始出字后, 普通行作为 steering 插话交给 Runtime; 运行中
+运行中继续收输入: 助手开始出字后, 普通行作为 follow-up 排队, 等本轮结束再交给 Runtime; 运行中
 的 /quit 先中止当前轮再退出. 写与执行类工具执行前问一次 [y/N], 默认拒绝, 回答
 与插话共用同一条输入队列. 扩展命令用 /commands 列出, /cmd <名字> [参数] 执行.
 /settings 显示当前 provider/model/thinking/approval/sandbox, 并可换档位、模型、
@@ -117,7 +117,7 @@ _HELP = (
     "  /quit               退出; /exit 与 exit 同效\n"
     "  Ctrl+C              中止当前轮; 连按两次退出\n"
     "空行忽略; 输入一行文字即发送一轮.\n"
-    "运行中输入是插话; 提问时输入回答或 /skip 跳过。\n"
+    "运行中输入会排队, 本轮结束后再发送; 提问时输入回答或 /skip 跳过。\n"
     "需要审批时会问 [y/N], 输入 y 仅允许本次, 回车拒绝。\n"
     "运行中不接受 /settings, 等这一轮结束再改.\n"
 )
@@ -685,8 +685,8 @@ async def _supervise(
             await run_task
             return _TurnOutcome(interrupted=interrupted, exit=True, reported=False)
         if action == "text":
-            await runtime.steer(text)
-            err.write(f"(steering) {text}\n")
+            await runtime.follow_up(text)
+            err.write(f"(queued) {text}\n")
             err.flush()
 
 

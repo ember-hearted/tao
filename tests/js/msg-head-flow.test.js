@@ -192,7 +192,7 @@ test("thinking head sits in the message head and shimmers only while running", {
       const head = turn.querySelector(".msg__head");
       const toggle = head.querySelector(".thinking__head");
       const stats = [...toggle.querySelectorAll(".thinking__stat")].map((node) => node.hidden ? "" : node.textContent.trim()).filter(Boolean);
-      const brand = head.querySelector(".msg__name").getBoundingClientRect();
+      const brand = head.querySelector(".msg__avatar").getBoundingClientRect();
       const toggleBox = toggle.getBoundingClientRect();
       return {
         inside: !!toggle && head.contains(toggle),
@@ -250,7 +250,7 @@ test("thinking head sits in the message head and shimmers only while running", {
       const turn = chatEl.querySelector(".turn");
       const head = turn.querySelector(".msg__head");
       head.style.width = "240px";
-      const brand = head.querySelector(".msg__name").getBoundingClientRect();
+      const brand = head.querySelector(".msg__avatar").getBoundingClientRect();
       const toggle = head.querySelector(".thinking__head").getBoundingClientRect();
       const overlap = !(toggle.left >= brand.right - 1 || toggle.top >= brand.bottom - 1);
       return {

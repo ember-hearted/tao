@@ -283,7 +283,7 @@ test("keeps the latest step visible and folds older steps in output order", { ti
       const turn = chatEl.querySelector(".turn");
       const head = turn.querySelector(".msg__head");
       const toggle = head.querySelector(".thinking__head");
-      const brand = head.querySelector(".msg__name");
+      const brand = head.querySelector(".msg__avatar");
       const stats = [...toggle.querySelectorAll(".thinking__stat")].map((node) => node.textContent.trim());
       const headBox = head.getBoundingClientRect();
       const brandBox = brand.getBoundingClientRect();
