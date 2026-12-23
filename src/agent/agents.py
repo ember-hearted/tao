@@ -578,14 +578,16 @@ class SubagentManager:
         raise AgentRegistryError("任务不在运行")
 
     async def collect_results(self) -> list[Message]:
-        if (
-            not self.management
-            or self.running
-            or not self._wake_pending
-            or self.cooldown_until > int(time.time() * 1000)
-        ):
+        if self.management:
+            if (
+                self.running
+                or not self._wake_pending
+                or self.cooldown_until > int(time.time() * 1000)
+            ):
+                return []
+            self._wake_pending = False
+        elif not self._results:
             return []
-        self._wake_pending = False
         return self.flush_results()
 
     def flush_idle_results(self) -> None:
@@ -1027,8 +1029,13 @@ class SubagentManager:
             status=status,
             summary=_summary(handle.runtime, status, error_text),
         )
+        message = notice.to_message(timestamp=int(time.time() * 1000))
         try:
-            parent_session.append_message(notice.to_message(timestamp=int(time.time() * 1000)))
+            # 运行中且有通知拉取钩子时先入队, 工具批落盘后在 drain 点由 collect_results 交付.
+            if parent_runtime.is_streaming and parent_runtime._get_steering_messages is not None:
+                self._results.append(message)
+            else:
+                parent_session.append_message(message)
         finally:
             parent_runtime._subagent_settled()
 
