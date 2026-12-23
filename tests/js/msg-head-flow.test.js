@@ -267,3 +267,77 @@ test("thinking head sits in the message head and shimmers only while running", {
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("clicking the message head toggles thinking once", { timeout: 60000 }, async () => {
+  const browser = process.env.EDGE_PATH || "/usr/bin/google-chrome";
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      edgePath: browser,
+      readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
+      extraArgs: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
+
+    const result = await evaluate(page.cdp, `(() => {
+      localStorage.removeItem("tao.thinking");
+      resetChat();
+      renderHistory([
+        { role: "user", text: "问" },
+        { role: "assistant", thinking: "先检查目录", text: "结论" },
+      ]);
+      const turn = chatEl.querySelector(".turn");
+      const head = turn.querySelector(".msg__head");
+      const thinking = turn.querySelector(".thinking");
+      const read = () => ({
+        open: thinking.dataset.open,
+        wrapHidden: thinking.querySelector(".thinking__wrap").hidden,
+        cursor: getComputedStyle(head).cursor,
+        expandable: head.classList.contains("is-expandable"),
+      });
+      const initial = read();
+      head.querySelector(".msg__brand").click();
+      const afterBrand = read();
+      head.querySelector(".msg__live").click();
+      const afterLive = read();
+      head.querySelector(".thinking__head").click();
+      const afterToggle = read();
+      head.querySelector(".thinking__head").click();
+      const afterToggleAgain = read();
+
+      resetChat();
+      renderHistory([{ role: "assistant", text: "只有回答" }]);
+      const plain = chatEl.querySelector(".turn");
+      const plainHead = plain.querySelector(".msg__head");
+      plainHead.click();
+      return {
+        initial,
+        afterBrand,
+        afterLive,
+        afterToggle,
+        afterToggleAgain,
+        plain: {
+          hidden: plain.querySelector(".thinking").hidden,
+          open: plain.querySelector(".thinking").dataset.open,
+          cursor: getComputedStyle(plainHead).cursor,
+          expandable: plainHead.classList.contains("is-expandable"),
+        },
+      };
+    })()`);
+
+    assert.deepEqual(result.initial, { open: "false", wrapHidden: true, cursor: "pointer", expandable: true });
+    assert.deepEqual(result.afterBrand, { open: "true", wrapHidden: false, cursor: "pointer", expandable: true });
+    assert.deepEqual(result.afterLive, { open: "false", wrapHidden: true, cursor: "pointer", expandable: true });
+    assert.deepEqual(result.afterToggle, { open: "true", wrapHidden: false, cursor: "pointer", expandable: true });
+    assert.deepEqual(result.afterToggleAgain, { open: "false", wrapHidden: true, cursor: "pointer", expandable: true });
+    assert.equal(result.plain.hidden, true);
+    assert.equal(result.plain.open, "false");
+    assert.equal(result.plain.cursor, "default");
+    assert.equal(result.plain.expandable, false);
+  } finally {
+    if (page) await page.dispose();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

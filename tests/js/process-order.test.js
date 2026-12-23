@@ -200,17 +200,20 @@ test("keeps the latest step visible and folds older steps in output order", { ti
         send("tool_end", { id: "second", status: "ok", text: "result" });
         send("agent_end", {});
         const body = box.querySelector(".turn__body");
-        const tool = body.querySelector(".tool");
-        const line = body.querySelector(".thinking__reasoning summary");
-        const folded = !preview.checkVisibility() && !read.checkVisibility();
+        const folded = !preview.checkVisibility() && !read.checkVisibility()
+          && !body.querySelector(".thinking__reasoning, .tool");
         box.querySelector(".thinking__head").click();
-        const expanded = preview.checkVisibility() && read.checkVisibility();
+        const lastCot = [...box.querySelectorAll(".thinking .thinking__reasoning summary")].at(-1);
+        const lastTool = [...box.querySelectorAll(".thinking .tool")].at(-1);
+        const expanded = preview.checkVisibility() && read.checkVisibility()
+          && lastCot.checkVisibility() && lastTool.checkVisibility();
         box.querySelector(".thinking__head").click();
         return {
           visible, waiting, folded, expanded,
           first: preview.textContent.trim(),
-          second: line.textContent.trim(),
-          latest: line.checkVisibility() && tool.checkVisibility() && tool.dataset.tool === "grep",
+          second: lastCot.textContent.trim(),
+          latest: lastCot.checkVisibility() === false && lastTool.dataset.tool === "grep"
+            && !body.querySelector(".thinking__reasoning, .tool"),
           picker: !!document.getElementById("process-view"),
         };
       })()`,
@@ -369,32 +372,45 @@ test("keeps the latest step visible and folds older steps in output order", { ti
       const ended = chatEl.querySelector(".turn__body .tool").dataset.status;
       appendDelta({thinking:"新思考"});
       finishTurn();
+      chatEl.querySelector(".thinking__head").click();
+      const last = [...chatEl.querySelectorAll(".thinking .thinking__reasoning summary")].at(-1).textContent;
+      chatEl.querySelector(".thinking__head").click();
       return { visible, ended,
         steps: [...chatEl.querySelectorAll(".thinking .tool")].map(el => el.dataset.tool),
-        last: chatEl.querySelector(".turn__body summary").textContent,
+        last,
+        bodyCot: Boolean(chatEl.querySelector(".turn__body .thinking__reasoning, .turn__body .tool")),
       };
     })()`);
-    assert.deepEqual(resumed, {visible: true, ended: "ok", steps: ["read", "grep"], last: "新思考"});
+    assert.deepEqual(resumed, {visible: true, ended: "ok", steps: ["read", "grep"], last: "新思考", bodyCot: false});
 
     const narrow = await evaluate(page.cdp, `(() => {
+      localStorage.removeItem("tao.thinking");
       resetChat();
       const raw = "第一段。\\n" + "长文本".repeat(100);
       renderHistory([{ role: "assistant", thinking: raw, text: "结论" }]);
-      const body = chatEl.querySelector(".turn__body");
-      body.style.width = "240px";
-      const line = body.querySelector(".thinking__line");
-      const clipped = line.checkVisibility() && line.scrollWidth > line.clientWidth
+      const turn = chatEl.querySelector(".turn");
+      const body = turn.querySelector(".turn__body");
+      const answerOnly = !body.querySelector(".thinking__reasoning") && body.textContent.includes("结论");
+      turn.querySelector(".thinking__head").click();
+      const fold = turn.querySelector(".thinking");
+      fold.style.width = "240px";
+      const line = fold.querySelector(".thinking__line");
+      const clipped = answerOnly && line.checkVisibility() && line.scrollWidth > line.clientWidth
         && line.offsetHeight <= Math.ceil(parseFloat(getComputedStyle(line).lineHeight))
-        && body.scrollWidth <= body.clientWidth;
-      body.querySelector("summary").click();
-      const full = body.querySelector(".thinking__body");
-      return { clipped, expanded: full.checkVisibility() && full.textContent === raw };
+        && fold.scrollWidth <= fold.clientWidth + 1;
+      fold.querySelector("summary").click();
+      const full = fold.querySelector(".thinking__body");
+      const expanded = full.checkVisibility() && full.textContent === raw;
+      turn.querySelector(".thinking__head").click();
+      localStorage.removeItem("tao.thinking");
+      return { clipped, expanded };
     })()`);
     assert.deepEqual(narrow, { clipped: true, expanded: true });
 
     const sameMessage = await evaluate(
       page.cdp,
       `(() => {
+        localStorage.removeItem("tao.thinking");
         resetChat();
         renderHistory([
           { role: "user", text: "问" },
@@ -438,6 +454,77 @@ test("keeps the latest step visible and folds older steps in output order", { ti
     assert.deepEqual(stages.answer, ["最终回答"]);
     assert.equal(stages.open, "false");
     assert.equal(stages.wrapHidden, true);
+
+    const foldedFinal = await evaluate(
+      page.cdp,
+      `(() => {
+        localStorage.removeItem("tao.thinking");
+        resetChat();
+        renderHistory([
+          { role: "user", text: "问" },
+          { role: "assistant", thinking: "先想一步", text: "单步结论" },
+        ]);
+        const single = chatEl.querySelector(".turn");
+        const singleCollapsed = {
+          bodyCot: Boolean(single.querySelector(".turn__body > .thinking__reasoning")),
+          answer: [...single.querySelectorAll(".turn__body > .text")].map((node) => node.textContent.trim()),
+          steps: single.querySelector(".thinking__label").textContent.trim(),
+        };
+        single.querySelector(".thinking__head").click();
+        const singleExpanded = {
+          cot: single.querySelector(".thinking .thinking__body").textContent,
+          inFold: Boolean(single.querySelector(".thinking .thinking__reasoning")),
+        };
+
+        resetChat();
+        const rows = [{ role: "user", text: "开始" }];
+        for (let i = 1; i <= 5; i += 1) {
+          rows.push({
+            role: "assistant",
+            thinking: "思考 " + i,
+            tool_calls: [{ id: "t" + i, name: "read", arguments: { path: i + ".txt" } }],
+          });
+          rows.push({ role: "tool", tool_call_id: "t" + i, name: "read", text: "ok" });
+        }
+        rows.push({ role: "assistant", thinking: "最后思考", text: "最终回答" });
+        renderHistory(rows);
+        const turn = chatEl.querySelector(".turn");
+        const collapsed = {
+          bodyCot: Boolean(turn.querySelector(".turn__body > .thinking__reasoning, .turn__body > .tool")),
+          answer: [...turn.querySelectorAll(".turn__body > .text")].map((node) => node.textContent.trim()),
+          steps: turn.querySelector(".thinking__label").textContent.trim(),
+        };
+        turn.querySelector(".thinking__head").click();
+        const groups = [...turn.querySelectorAll(".thinking__steps .process-group")];
+        const visible = groups.filter((group) => !group.hidden).map((group) => group.querySelector(".process-group__step").textContent);
+        const last = groups.at(-1);
+        return {
+          singleCollapsed,
+          singleExpanded,
+          collapsed,
+          visible,
+          toggle: turn.querySelector(".thinking__earlier")?.textContent || "",
+          lastCot: last.querySelector(".thinking__body").textContent,
+          lastInFold: Boolean(last.querySelector(".thinking__reasoning")),
+        };
+      })()`,
+    );
+    assert.deepEqual(foldedFinal.singleCollapsed, {
+      bodyCot: false,
+      answer: ["单步结论"],
+      steps: "1 步",
+    });
+    assert.equal(foldedFinal.singleExpanded.cot, "先想一步");
+    assert.equal(foldedFinal.singleExpanded.inFold, true);
+    assert.deepEqual(foldedFinal.collapsed, {
+      bodyCot: false,
+      answer: ["最终回答"],
+      steps: "6 步",
+    });
+    assert.deepEqual(foldedFinal.visible, ["Step 4", "Step 5", "Step 6"]);
+    assert.equal(foldedFinal.toggle, "展开更早的 3 步");
+    assert.equal(foldedFinal.lastCot, "最后思考");
+    assert.equal(foldedFinal.lastInFold, true);
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));

@@ -79,20 +79,25 @@ test("CoT display collapses extra blank lines without changing stored history", 
         { role: "assistant", thinking: raw, text: "结论" },
       ];
       renderHistory(messages);
-      const preview = chatEl.querySelector(".turn__body .thinking__line");
-      chatEl.querySelector(".turn__body summary").click();
-      const body = chatEl.querySelector(".turn__body .thinking__body");
+      const bodyAnswer = chatEl.querySelector(".turn__body").textContent.includes("结论")
+        && !chatEl.querySelector(".turn__body .thinking__reasoning");
+      chatEl.querySelector(".thinking__head").click();
+      const preview = chatEl.querySelector(".thinking .thinking__line");
+      chatEl.querySelector(".thinking summary").click();
+      const body = chatEl.querySelector(".thinking .thinking__body");
       return {
         stored: messages[1].thinking,
         preview: preview.textContent,
         shown: body.textContent,
         rawKept: messages[1].thinking === raw,
+        bodyAnswer,
       };
     })()`);
     assert.equal(history.rawKept, true);
     assert.equal(history.shown, "先看目录\n\n再读文件");
     assert.equal(history.preview, "再读文件");
     assert.equal(history.stored.includes("\n\n\n"), true);
+    assert.equal(history.bodyAnswer, true);
 
     const streamed = await evaluate(page.cdp, `(() => {
       localStorage.removeItem("tao.thinking");
