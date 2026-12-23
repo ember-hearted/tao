@@ -58,8 +58,10 @@ test("message head drops the spotlight and keeps a running flow shimmer", () => 
   assert.equal(app.includes("--spot-x"), false);
   assert.match(css, /@keyframes\s+head-flow/);
   assert.match(css, /\.msg--agent\[data-streaming="true"\]\s+\.msg__head::after/);
+  assert.match(css, /\.msg__head::before/);
   assert.match(css, /prefers-reduced-motion:\s*reduce/);
   assert.match(css, /head-flow/);
+  assert.match(css, /border-left:\s*1px solid/);
 });
 
 test("thinking head sits in the message head and shimmers only while running", { timeout: 60000 }, async () => {
@@ -92,6 +94,8 @@ test("thinking head sits in the message head and shimmers only while running", {
       const toggle = head.querySelector(".thinking__head");
       const stats = [...toggle.querySelectorAll(".thinking__stat")].map((node) => node.hidden ? "" : node.textContent.trim()).filter(Boolean);
       const after = getComputedStyle(head, "::after");
+      const rail = getComputedStyle(head, "::before");
+      const preview = turn.querySelector(".turn__body > .thinking__reasoning, .turn__body > .tool");
       const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
       return {
         streaming: turn.dataset.streaming,
@@ -100,6 +104,11 @@ test("thinking head sits in the message head and shimmers only while running", {
         animation: after.animationName,
         duration: after.animationDuration,
         iteration: after.animationIterationCount,
+        railHeight: after.height,
+        hairline: rail.height,
+        border: getComputedStyle(head).borderTopWidth,
+        radius: getComputedStyle(head).borderRadius,
+        guide: preview ? getComputedStyle(preview).borderLeftWidth : "0px",
         reduced,
         thinkingHidden: turn.querySelector(".thinking").hidden,
       };
@@ -110,11 +119,16 @@ test("thinking head sits in the message head and shimmers only while running", {
     assert.equal(live.thinkingHidden, false);
     assert.equal(live.stats[0].endsWith("步"), true);
     if (live.stats[1]) assert.equal(live.stats[1].endsWith("工具"), true);
+    assert.equal(live.border, "0px");
+    assert.equal(live.radius, "0px");
+    assert.equal(live.hairline, "1px");
+    assert.equal(live.guide, "1px");
     if (live.reduced) {
       assert.equal(live.animation === "none" || live.duration === "0s" || live.duration === "0.001ms", true);
     } else {
       assert.equal(live.animation, "head-flow");
       assert.equal(live.iteration, "infinite");
+      assert.equal(live.railHeight, "2px");
     }
 
     const done = await evaluate(page.cdp, `(() => {
@@ -175,6 +189,8 @@ test("thinking head sits in the message head and shimmers only while running", {
         stats,
         animation: getComputedStyle(head, "::after").animationName,
         hidden: toggle.hidden,
+        border: getComputedStyle(head).borderTopWidth,
+        hairline: getComputedStyle(head, "::before").height,
       };
     })()`);
 
@@ -186,6 +202,8 @@ test("thinking head sits in the message head and shimmers only while running", {
     assert.match(history.stats[1], /工具$/);
     assert.match(history.stats[2], /秒|毫秒$/);
     assert.equal(history.animation === "none" || history.animation === "", true);
+    assert.equal(history.border, "0px");
+    assert.equal(history.hairline, "1px");
 
     const seam = await evaluate(page.cdp, `(() => {
       const turn = chatEl.querySelector(".turn");
@@ -200,6 +218,7 @@ test("thinking head sits in the message head and shimmers only while running", {
         open: thinking.dataset.open,
         border: getComputedStyle(thinking).borderBottomWidth,
         height: thinking.getBoundingClientRect().height,
+        guide: getComputedStyle(thinking.querySelector(".thinking__wrap")).borderLeftWidth,
       };
       turn.querySelector(".thinking__head").click();
       return { collapsed, expanded };
@@ -210,6 +229,7 @@ test("thinking head sits in the message head and shimmers only while running", {
     assert.equal(seam.expanded.open, "true");
     assert.equal(seam.expanded.border, "0px");
     assert.equal(seam.expanded.height > 0, true);
+    assert.equal(seam.expanded.guide, "1px");
 
     const narrow = await evaluate(page.cdp, `(() => {
       const turn = chatEl.querySelector(".turn");

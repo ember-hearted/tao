@@ -26,8 +26,8 @@
   --accent-text: #f0a88e;
   --accent-soft: rgb(217 119 87 / 16%);
   --accent-tint: rgb(217 119 87 / 24%);
-  --flow-core: rgb(240 168 142 / 46%);
-  --flow-mid: rgb(217 119 87 / 20%);
+  --flow-core: rgb(240 168 142 / 88%);
+  --flow-mid: rgb(217 119 87 / 42%);
   --accent-border: rgb(217 119 87 / 46%);
   --accent-ink: #23140f;
   --ok: #9ec9a9;
@@ -96,8 +96,8 @@
   --accent-text: #a84f33;
   --accent-soft: rgb(217 119 87 / 11%);
   --accent-tint: rgb(217 119 87 / 17%);
-  --flow-core: rgb(217 119 87 / 40%);
-  --flow-mid: rgb(217 119 87 / 16%);
+  --flow-core: rgb(217 119 87 / 78%);
+  --flow-mid: rgb(217 119 87 / 34%);
   --accent-border: rgb(217 119 87 / 42%);
   --accent-ink: #fffaf6;
   --ok: #3f7b58;
@@ -1330,11 +1330,16 @@ svg {
 }
 
 .msg--agent {
+  --rail-x: 10px;
   display: grid;
   min-width: 0;
   grid-template-columns: minmax(0, 1fr);
   align-self: stretch;
   gap: 10px;
+}
+
+.msg--agent:has(.thinking:not([hidden]), .turn__body > .thinking__reasoning, .turn__body > .tool) {
+  gap: 2px;
 }
 
 .turn__process {
@@ -1347,8 +1352,8 @@ svg {
   top: 0;
   z-index: 1;
   min-height: var(--head-height);
-  background: var(--card-bg);
-  box-shadow: 0 12px 16px var(--stage-bg);
+  background: color-mix(in srgb, var(--stage-bg) 78%, transparent);
+  backdrop-filter: blur(12px);
 }
 
 .thinking[data-open="false"]:not([hidden]) {
@@ -1364,11 +1369,24 @@ svg {
   min-height: var(--head-height, 34px);
   align-items: center;
   gap: 8px;
-  padding: 5px 10px;
+  padding: 2px 0 8px;
   overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
-  background: var(--card-bg);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.msg__head::before {
+  content: "";
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 0;
+  height: 1px;
+  background: var(--line);
+  opacity: 0.55;
+  pointer-events: none;
 }
 
 .msg__brand {
@@ -1390,9 +1408,11 @@ svg {
 .msg--agent[data-streaming="true"] .msg__head::after {
   content: "";
   position: absolute;
-  inset: 0 auto 0 0;
-  z-index: 0;
-  width: 42%;
+  bottom: 0;
+  left: 0;
+  z-index: 1;
+  width: 38%;
+  height: 2px;
   pointer-events: none;
   background: linear-gradient(
     90deg,
@@ -1586,7 +1606,18 @@ svg {
 }
 
 .thinking[data-open="true"]:not([hidden]) {
-  padding-bottom: 10px;
+  padding-bottom: 8px;
+}
+
+.thinking[data-open="true"] .thinking__wrap,
+.turn__body > .thinking__reasoning,
+.turn__body > .tool {
+  box-sizing: border-box;
+  width: auto;
+  max-width: calc(100% - var(--rail-x, 10px));
+  margin-left: var(--rail-x, 10px);
+  padding-left: 16px;
+  border-left: 1px solid color-mix(in srgb, var(--line-strong) 72%, transparent);
 }
 
 .thinking__head,
