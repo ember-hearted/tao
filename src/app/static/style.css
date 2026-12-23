@@ -3170,6 +3170,12 @@ svg {
   overflow-y: auto;
   border-right: 1px solid var(--line);
   background: var(--sidebar-bg);
+  scrollbar-width: none;
+}
+
+.settings__side::-webkit-scrollbar,
+.settings__body::-webkit-scrollbar {
+  display: none;
 }
 
 .settings__menu {
@@ -3234,21 +3240,14 @@ svg {
 .settings__body {
   min-height: 0;
   flex: 1;
-  margin-right: -4px;
-  padding-right: 4px;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  scrollbar-gutter: stable;
+  scrollbar-width: none;
 }
 
 .settings-pane:focus-visible {
   outline: 0;
-}
-
-.settings__pair {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
 }
 
 .settings-groups {
@@ -3256,63 +3255,81 @@ svg {
 }
 
 .settings-group {
-  display: grid;
-  grid-template-columns: 112px minmax(0, 1fr);
-  column-gap: 18px;
-  padding: 16px 0 18px;
+  padding: 12px 0 14px;
   border-top: 1px solid var(--line);
 }
 
 .settings-group:first-child {
-  padding-top: 2px;
+  padding-top: 0;
   border-top: 0;
 }
 
 .settings-group:last-child {
-  padding-bottom: 2px;
+  padding-bottom: 0;
 }
 
-.settings-group__label {
+.settings-group__head {
   display: flex;
-  min-width: 0;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  padding-top: 1px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
 }
 
 .settings-group__index {
-  color: var(--accent-text);
+  color: var(--faint);
   font: 10px/1.3 var(--font-mono);
   letter-spacing: 0.08em;
 }
 
 .settings__section-title {
   margin: 0;
-  color: var(--ink);
-  font-size: 12px;
+  color: var(--muted);
+  font-size: 11px;
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.04em;
 }
 
 .settings-group__fields {
   display: grid;
   min-width: 0;
-  gap: 10px;
+  gap: 2px;
 }
 
 .settings-group__fields .field {
+  grid-template-columns: minmax(0, 1fr) 280px;
+  align-items: center;
+  gap: 16px;
+  min-height: 36px;
   margin-bottom: 0;
+}
+
+.settings-group__fields .field > label:first-child {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.settings-group__fields .field > .picker {
+  width: 100%;
+  height: 34px;
+}
+
+.settings-group__fields .field > input {
+  width: 112px;
+  height: 34px;
+  justify-self: end;
+  padding: 0 10px;
+}
+
+.settings-group__fields .field > .switch {
+  justify-self: end;
 }
 
 .settings-group__toolbar {
   display: flex;
-  justify-content: flex-end;
-}
-
-.field--narrow input {
-  width: 132px;
-  max-width: 100%;
+  justify-content: flex-start;
+  margin-bottom: 10px;
 }
 
 .models-add-provider {
@@ -3450,18 +3467,6 @@ svg {
 
 .picker-list [aria-selected="false"] .icon {
   visibility: hidden;
-}
-
-.field--toggle .field__toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 40px;
-}
-
-.field--toggle .field__toggle > label:first-child {
-  margin: 0;
 }
 
 .settings__error {
@@ -3949,30 +3954,17 @@ svg {
     margin-bottom: 10px;
   }
 
-  .settings__pair {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 0;
-  }
-
   .settings-group {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 8px;
     padding: 12px 0 14px;
   }
 
-  .settings-group:first-child {
-    padding-top: 0;
+  .settings-group__fields .field {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 150px);
+    gap: 10px;
   }
 
-  .settings-group__label {
-    flex-direction: row;
-    align-items: baseline;
-    gap: 8px;
-    padding-top: 0;
-  }
-
-  .settings-group__toolbar {
-    justify-content: flex-start;
+  .settings-group__fields .field > label:first-child {
+    font-size: 12.5px;
   }
 
   .provider-card__row {

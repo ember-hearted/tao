@@ -6,7 +6,7 @@ const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 
-test("settings panes group related controls under labeled sections", async () => {
+test("settings panes group controls under left aligned titles without scrollbars", async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = http.createServer((req, res) => {
     const file = req.url === "/" ? "index.html" : path.basename(req.url);
@@ -22,6 +22,9 @@ test("settings panes group related controls under labeled sections", async () =>
       url: `http://127.0.0.1:${server.address().port}/`,
       readyExpression: "typeof source !== 'undefined' && source !== null",
     });
+    await page.cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1200, height: 900, deviceScaleFactor: 1, mobile: false,
+    });
     const result = await evaluate(page.cdp, `(async () => {
       const settings = {
         approval: "ask", default_approval: "allow", approval_locked: false,
@@ -32,26 +35,66 @@ test("settings panes group related controls under labeled sections", async () =>
       postJson = async () => settings;
       getJson = async () => ({ providers: [{ id: "local", models: [{ id: "a" }] }] });
       await openSettings();
+      const measure = () => {
+        const groups = [...document.querySelectorAll("#settings-pane-general .settings-group")];
+        const rows = [];
+        let aligned = true;
+        for (const group of groups) {
+          const title = group.querySelector(".settings__section-title").getBoundingClientRect();
+          const fields = group.querySelector(".settings-group__fields").getBoundingClientRect();
+          if (Math.abs(title.left - fields.left) > 1) aligned = false;
+          for (const row of group.querySelectorAll(".field")) {
+            const label = row.querySelector("label:first-child").getBoundingClientRect();
+            const control = row.querySelector(".picker, .switch, input[type=number]").getBoundingClientRect();
+            const labelMid = (label.top + label.bottom) / 2;
+            const controlMid = (control.top + control.bottom) / 2;
+            rows.push({
+              sameRow: Math.abs(labelMid - controlMid) <= 3 && control.left >= label.right,
+              rightAligned: Math.abs(control.right - fields.right) <= 1,
+            });
+          }
+        }
+        const body = settingsPanel.querySelector(".settings__body");
+        return {
+          aligned, rows,
+          overflowX: body.scrollWidth - body.clientWidth,
+          overflowY: body.scrollHeight - body.clientHeight,
+          hiddenScrollbar: getComputedStyle(body).scrollbarWidth === "none",
+        };
+      };
       const describe = paneId => [...byId(paneId).querySelectorAll(".settings-group")].map(group => ({
         index: group.querySelector(".settings-group__index")?.textContent.trim(),
         title: group.querySelector(".settings__section-title")?.textContent.trim(),
         controls: [...group.querySelectorAll("input[id], button[id]")].map(node => node.id),
       }));
+      const desktop = measure();
       const general = describe("settings-pane-general");
       const models = describe("settings-pane-models");
-      const groups = [...document.querySelectorAll("#settings-pane-general .settings-group")];
-      const sideBySide = groups.every(group => {
-        const label = group.querySelector(".settings-group__label").getBoundingClientRect();
-        const fields = group.querySelector(".settings-group__fields").getBoundingClientRect();
-        return label.width > 0 && fields.width > 0 && label.right <= fields.left;
-      });
+      const toolsGroup = byId("models-add-provider").closest(".settings-group")
+        .querySelector(".settings__section-title").textContent.trim();
+      return { desktop, general, models, toolsGroup };
+    })()`);
+    await page.cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 390, height: 844, deviceScaleFactor: 1, mobile: false,
+    });
+    const mobile = await evaluate(page.cdp, `(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       const body = settingsPanel.querySelector(".settings__body");
+      const group = document.querySelector("#settings-pane-general .settings-group");
+      const title = group.querySelector(".settings__section-title").getBoundingClientRect();
+      const fields = group.querySelector(".settings-group__fields").getBoundingClientRect();
+      const rows = [...group.querySelectorAll(".field")].map(row => {
+        const label = row.querySelector("label:first-child").getBoundingClientRect();
+        const control = row.querySelector(".picker, .switch, input[type=number]").getBoundingClientRect();
+        return Math.abs((label.top + label.bottom) / 2 - (control.top + control.bottom) / 2) <= 3 &&
+          control.left >= label.right;
+      });
       settingsPanel.close();
       return {
-        general, models, sideBySide,
-        overflow: body.scrollWidth - body.clientWidth,
-        toolsGroup: byId("models-add-provider").closest(".settings-group")
-          .querySelector(".settings__section-title").textContent.trim(),
+        aligned: Math.abs(title.left - fields.left) <= 1,
+        rows,
+        overflowX: body.scrollWidth - body.clientWidth,
+        hiddenScrollbar: getComputedStyle(body).scrollbarWidth === "none",
       };
     })()`);
     assert.deepEqual(result.general, [
@@ -69,8 +112,15 @@ test("settings panes group related controls under labeled sections", async () =>
     ]);
     assert.deepEqual(result.models[0].controls, ["provider", "model", "thinking"]);
     assert.equal(result.toolsGroup, "模型配置");
-    assert.equal(result.sideBySide, true);
-    assert.ok(result.overflow <= 1, `设置页出现横向溢出: ${result.overflow}`);
+    assert.equal(result.desktop.aligned, true);
+    assert.deepEqual(result.desktop.rows, Array(7).fill({ sameRow: true, rightAligned: true }));
+    assert.ok(result.desktop.overflowX <= 1);
+    assert.ok(result.desktop.overflowY <= 1, `桌面设置页出现纵向滚动: ${result.desktop.overflowY}`);
+    assert.equal(result.desktop.hiddenScrollbar, true);
+    assert.equal(mobile.aligned, true);
+    assert.deepEqual(mobile.rows, [true, true]);
+    assert.ok(mobile.overflowX <= 1, `窄屏设置页出现横向滚动: ${mobile.overflowX}`);
+    assert.equal(mobile.hiddenScrollbar, true);
   } finally {
     if (page) await page.dispose();
     server.closeAllConnections();

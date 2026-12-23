@@ -642,9 +642,9 @@
           >
             <div class="settings-groups">
               <section class="settings-group" aria-labelledby="settings-group-display">
-                <div class="settings-group__label">
-                  <span class="settings-group__index" aria-hidden="true">01</span>
+                <div class="settings-group__head">
                   <p class="settings__section-title" id="settings-group-display">显示与格式</p>
+                  <span class="settings-group__index" aria-hidden="true">01</span>
                 </div>
                 <div class="settings-group__fields">
                   <div class="field">
@@ -658,30 +658,28 @@
                 </div>
               </section>
               <section class="settings-group" aria-labelledby="settings-group-session">
-                <div class="settings-group__label">
-                  <span class="settings-group__index" aria-hidden="true">02</span>
+                <div class="settings-group__head">
                   <p class="settings__section-title" id="settings-group-session">会话命名</p>
+                  <span class="settings-group__index" aria-hidden="true">02</span>
                 </div>
                 <div class="settings-group__fields">
                   <div class="field field--toggle">
-                    <div class="field__toggle">
-                      <label for="auto-title">自动更新会话标题</label>
-                      <label class="switch">
-                        <input id="auto-title" data-setting="auto_title" type="checkbox" spellcheck="false" />
-                        <span class="switch__track" aria-hidden="true"></span>
-                      </label>
-                    </div>
+                    <label for="auto-title">自动更新会话标题</label>
+                    <label class="switch">
+                      <input id="auto-title" data-setting="auto_title" type="checkbox" spellcheck="false" />
+                      <span class="switch__track" aria-hidden="true"></span>
+                    </label>
                   </div>
-                  <div class="field field--narrow">
+                  <div class="field">
                     <label for="auto-title-rounds">自动更新标题轮数</label>
                     <input id="auto-title-rounds" data-setting="auto_title_rounds" type="number" min="1" max="99" step="1" spellcheck="false" />
                   </div>
                 </div>
               </section>
               <section class="settings-group" aria-labelledby="settings-group-safety">
-                <div class="settings-group__label">
-                  <span class="settings-group__index" aria-hidden="true">03</span>
+                <div class="settings-group__head">
                   <p class="settings__section-title" id="settings-group-safety">审批与隔离</p>
+                  <span class="settings-group__index" aria-hidden="true">03</span>
                 </div>
                 <div class="settings-group__fields">
                   <div class="field">
@@ -689,13 +687,11 @@
                     <button id="default-approval" data-setting="approval" role="combobox" type="button" class="picker" aria-expanded="false"></button>
                   </div>
                   <div class="field field--toggle">
-                    <div class="field__toggle">
-                      <label for="sandbox">执行沙箱</label>
-                      <label class="switch">
-                        <input id="sandbox" data-setting="sandbox" type="checkbox" spellcheck="false" />
-                        <span class="switch__track" aria-hidden="true"></span>
-                      </label>
-                    </div>
+                    <label for="sandbox">执行沙箱</label>
+                    <label class="switch">
+                      <input id="sandbox" data-setting="sandbox" type="checkbox" spellcheck="false" />
+                      <span class="switch__track" aria-hidden="true"></span>
+                    </label>
                   </div>
                   <div class="field">
                     <label for="worktree-location">Worktree 位置</label>
@@ -716,20 +712,18 @@
           >
             <div class="settings-groups">
               <section class="settings-group" aria-labelledby="settings-group-current-model">
-                <div class="settings-group__label">
-                  <span class="settings-group__index" aria-hidden="true">01</span>
+                <div class="settings-group__head">
                   <p class="settings__section-title" id="settings-group-current-model">当前模型</p>
+                  <span class="settings-group__index" aria-hidden="true">01</span>
                 </div>
                 <div class="settings-group__fields">
-                  <div class="settings__pair">
-                    <div class="field">
-                      <label for="provider">provider</label>
-                      <button id="provider" data-setting="provider" role="combobox" type="button" class="picker" aria-expanded="false"></button>
-                    </div>
-                    <div class="field">
-                      <label for="model">model</label>
-                      <button id="model" data-setting="model" role="combobox" type="button" class="picker" aria-expanded="false"></button>
-                    </div>
+                  <div class="field">
+                    <label for="provider">provider</label>
+                    <button id="provider" data-setting="provider" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  </div>
+                  <div class="field">
+                    <label for="model">model</label>
+                    <button id="model" data-setting="model" role="combobox" type="button" class="picker" aria-expanded="false"></button>
                   </div>
                   <div class="field">
                     <label for="thinking">思考档位</label>
@@ -738,9 +732,9 @@
                 </div>
               </section>
               <section class="settings-group" aria-labelledby="settings-group-models">
-                <div class="settings-group__label">
-                  <span class="settings-group__index" aria-hidden="true">02</span>
+                <div class="settings-group__head">
                   <p class="settings__section-title" id="settings-group-models">模型配置</p>
+                  <span class="settings-group__index" aria-hidden="true">02</span>
                 </div>
                 <div class="settings-group__fields">
                   <div class="settings-group__toolbar">
