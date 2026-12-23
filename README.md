@@ -47,8 +47,8 @@ just serve
 | `tao`、`tao tui` 或 `tao attach` | 在全屏终端接入已启动的本机服务 |
 | `tao acp` | 让编辑器通过标准输入输出接入同一服务，支持 Agent Client Protocol v1 |
 | `--agent` | 缺省 `default`. 声明文件, 或 `cwd` / `~` 下 `.agents/agents/<名字>.py` |
-| `--approval` | `ask`、`allow`、`read-only`. 未传则读 `~/.tao/settings.json` 的 `approval`, 没有则 `ask` |
-| 审批 | 行式 REPL 输入 `y` 允许, 回车拒绝. 网页显示名字、目录、参数. 「仅本次允许」执行, 「拒绝」不改设置. 提问不授权. Bash 脚本和复杂命令即使在 `allow` 下也需要单次确认. [说明](docs/internals/ask-user.md) |
+| `--approval` | `ask`、`allow`、`bypass`、`read-only`. 未传则读 `~/.tao/settings.json` 的 `approval`, 没有则 `ask` |
+| 审批 | 行式 REPL 输入 `y` 允许, 回车拒绝. 网页显示名字、目录、参数. 「仅本次允许」执行, 「拒绝」不改设置. 提问不授权. `allow` 自动执行普通命令, 点名受保护配置或密钥的 bash 仍要确认. `bypass` 完全放开. [说明](docs/internals/ask-user.md) |
 
 ### 在网页、终端和编辑器中接续对话
 

@@ -39,9 +39,9 @@ profile = AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_
 
 ## 审批模式
 
-`print`、`run`、`serve` 按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。可选 `ask`、`read-only`、`allow`。显式传入启动参数时，Web 不能更改审批策略。服务器部署可用 `--approval read-only` 固定只读。
+`print`、`run`、`serve` 按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。可选 `ask`、`read-only`、`allow`、`bypass`。显式传入启动参数时，Web 不能更改审批策略。服务器部署可用 `--approval read-only` 固定只读。
 
-Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认值到 `~/.tao/settings.json`，不改变当前会话或已启动的后台宿主。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。设置为 `allow` 会允许未单独限制的工具写文件和执行命令，不能替代沙箱。
+Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认值到 `~/.tao/settings.json`，不改变当前会话或已启动的后台宿主。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。设置为 `allow` 会允许未单独限制的工具写文件和执行普通命令，点名受保护配置或密钥的 bash 仍要确认。`bypass` 完全放开，不能替代沙箱。
 
 ## 存储和中继
 

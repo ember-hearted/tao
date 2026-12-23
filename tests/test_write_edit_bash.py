@@ -510,6 +510,8 @@ class PermissionTest(unittest.TestCase):
     def test_write_and_exec_allowed_in_allow(self) -> None:
         self.assertIsNone(Permissions(mode="allow").denial("write"))
         self.assertIsNone(Permissions(mode="allow").denial("exec"))
+        self.assertIsNone(Permissions(mode="bypass").denial("write"))
+        self.assertIsNone(Permissions(mode="bypass").denial("exec"))
 
     def test_exec_denied_in_read_only(self) -> None:
         self.assertIsNotNone(Permissions().denial("exec"))

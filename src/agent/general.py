@@ -378,10 +378,7 @@ class GeneralAgent(Runtime):
             approval = policy.approvals.get(name)
             if approval == "deny" or (approval == "ask" and name != "dispatch_task"):
                 return False
-        return (
-            policy.approvals.get("dispatch_task", policy.mode) == "allow"
-            or policy.confirm is not None
-        )
+        return policy.policy_for("dispatch_task") == "allow" or policy.confirm is not None
 
     @property
     def management(self) -> bool:

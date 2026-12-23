@@ -3621,9 +3621,10 @@ const defaultApproval = byId("default-approval");
 const fillApproval = createPicker(approvalPicker);
 const fillDefaultApproval = createPicker(defaultApproval);
 const approvalOptions = [
-  { value: "ask", label: "按需审批", title: "Web 暂无确认通道，需要审批的工具会被拒绝" },
+  { value: "ask", label: "按需审批", title: "写文件和执行命令前询问，确认后执行" },
   { value: "read-only", label: "只读", title: "不允许写文件和执行命令" },
-  { value: "allow", label: "自动允许", title: "允许修改工作区文件，脚本和复杂命令仍需单次确认" },
+  { value: "allow", label: "自动允许", title: "自动执行普通命令并修改文件，敏感命令仍需确认" },
+  { value: "bypass", label: "完全放开", title: "不询问，也不拦截敏感命令" },
 ];
 let approvalLocked = true;
 let approvalSaving = false;
@@ -3725,7 +3726,7 @@ async function openSettings(tab = "general") {
     defaultApproval.dataset.initial = data.default_approval;
     byId("approval-note").textContent = data.approval_locked
       ? "审批模式已由启动配置锁定。"
-      : "用于新建、打开会话和下次 CLI 启动。Web 无人工确认，按需审批时会拒绝需确认的操作。自动允许可执行命令和修改文件。";
+      : "用于新建、打开会话和下次 CLI 启动。按需审批会在写文件和执行命令前询问。自动允许执行普通命令。完全放开不再询问，也不拦截敏感命令。";
     fillThinking(
       ["", "off", "low", "medium", "high"].map((value) => ({ value, label: value || "未指定" })),
       data.thinking || "",

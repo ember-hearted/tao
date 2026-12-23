@@ -103,7 +103,8 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         choices=APPROVAL_MODES,
         default=None,
         help=(
-            "写与执行的审批方式: ask 询问后执行, allow 直接执行, read-only 只给只读工具. "
+            "写与执行的审批方式: ask 询问后执行, allow 直接执行, "
+            "bypass 完全放开, read-only 只给只读工具. "
             "没有交互式确认通道时, ask 会拒绝调用"
         ),
     )
