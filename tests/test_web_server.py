@@ -47,7 +47,7 @@ from ai.message import (
 )
 from ai.providers.config import ProviderError, find_model, find_provider
 from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamChunk, StreamFn, StreamRequest
+from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest
 from ai.tool import (
     ConstrainedSampling,
     JsonSchemaObject,
@@ -991,6 +991,35 @@ class ChatTest(ServerTest):
         self.assertEqual(ids, list(range(ids[0], ids[0] + len(ids))))
         self.assertEqual(ids[0], 1)
         self.assertEqual(event_data(end)["message_count"], 1)
+
+    def test_overview_keeps_context_tokens_when_a_turn_ends(self) -> None:
+        class UsageStream:
+            def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+                del request
+                yield StreamDone(
+                    content="好",
+                    tool_calls=[],
+                    stop_reason="stop",
+                    usage=Usage(input=2500, cache_read=500, output=20, total_tokens=3020),
+                )
+
+        runtime = Runtime(
+            stream=UsageStream(),
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            context_window=10_000,
+        )
+        server = self.start(runtime)
+        events = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(events.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "问"})[0], 200)
+        events.wait("agent_end")
+        stats = self.get_json(server, "/api/overview")[1]["stats"]
+        assert isinstance(stats, dict)
+        self.assertEqual(stats["context_tokens"], 3000)
+        self.assertEqual(stats["context_window"], 10_000)
+        self.assertEqual(stats["steps"], 1)
 
     def test_thinking_deltas_are_marked(self) -> None:
         server = self.start(self.runtime(FauxStream([FauxStep(thinking="想一下", text="好")])))
@@ -3506,6 +3535,46 @@ class HistoryTest(SessionTestCase):
         assert isinstance(stats, dict)
         self.assertEqual(stats["steps"], 0)
         self.assertIsNone(stats["tokens_per_second"])
+
+    def test_overview_keeps_context_tokens_after_rewrite_and_empty_usage(self) -> None:
+        store = SessionStore(str(self.initial), cwd=str(self.root))
+        store.append_message(UserMessage(content="问", timestamp=1))
+        store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="原稿")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(input=8000, output=40, total_tokens=8040),
+                stop_reason="stop",
+                timestamp=2,
+            )
+        )
+        store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="改写")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(input=120, output=20, total_tokens=140),
+                stop_reason="stop",
+                timestamp=3,
+            )
+        )
+        store.append_message(UserMessage(content="再问", timestamp=4))
+        store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="空用量")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=5,
+            )
+        )
+        server = self.start_with_sessions()
+        stats = self.get_json(server, "/api/overview")[1]["stats"]
+        assert isinstance(stats, dict)
+        self.assertEqual(stats["context_tokens"], 8000)
+        self.assertEqual(stats["steps"], 3)
 
     def test_skill_history_retains_the_request_without_skill_instructions(self) -> None:
         root = self.write_skill()
