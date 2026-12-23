@@ -105,14 +105,23 @@ def test_worktree_isolates_writes_and_survives_reopen(options: ServeOptions) -> 
         assert status(app)["cwd"] == str(cwd)
     finally:
         app.close()
-    app = build_app(replace(options, session_path=path), stream=stream)
+    fallback_write = ToolCall(id="w2", name="write", arguments={"path": "new.txt", "content": "ok"})
+    followup = FauxStream(
+        [FauxStep(tool_calls=(fallback_write,), stop_reason="toolUse"), FauxStep(text="done")]
+    )
+    app = build_app(replace(options, session_path=path), stream=followup)
     try:
         assert status(app)["cwd"] == str(cwd)
         app.new_session()
         git(repo, "worktree", "remove", "--force", str(cwd))
-        with pytest.raises(WebRequestError):
-            app.open_session({"path": path})
-        assert status(app)["branch"] == "main"
+        app.open_session({"path": path})
+        info = status(app)
+        assert info["cwd"] == str(repo)
+        assert info["branch"] == "main"
+        assert not info["worktree"]
+        app.chat("continue in workspace")
+        wait_turn(app)
+        assert (repo / "new.txt").read_text() == "ok"
     finally:
         app.close()
 

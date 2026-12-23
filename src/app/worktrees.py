@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from agent.entry import CustomEntry
-from agent.session import SessionError, SessionStore
+from agent.session import SessionStore
 from ai.process import spawn, tool_environment
 
 from .settings import worktree_config
@@ -96,7 +96,7 @@ def _exclude_workspace_dir(common: Path) -> None:
 
 
 def session_cwd(workspace: str, session: SessionStore) -> str:
-    """只恢复本应用建立、与当前工作区同仓库同子目录的工作树。"""
+    """优先恢复会话自己的 Worktree, 不存在或失效时回到工作区当前分支。"""
     entries = session.entries()
     first = entries[0] if entries else None
     if not isinstance(first, CustomEntry) or first.custom_kind != "tao.worktree":
@@ -120,7 +120,7 @@ def session_cwd(workspace: str, session: SessionStore) -> str:
                 return str(resolved)
     except (ValueError, OSError):
         pass
-    raise SessionError(f"会话的 Worktree 已移除或不属于此工作区, 请检查 {path}")
+    return workspace
 
 
 def create_worktree(workspace: str) -> Path:
