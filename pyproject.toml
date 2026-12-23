@@ -5,6 +5,7 @@ description = "通用 agent"
 requires-python = ">=3.13"
 dependencies = [
     "pillow>=13.0.0",
+    "rich>=15,<16",
     "pywin32>=310 ; sys_platform == 'win32'",
 ]
 

@@ -1361,6 +1361,7 @@ source = { editable = "." }
 dependencies = [
     { name = "pillow" },
     { name = "pywin32", marker = "sys_platform == 'win32'" },
+    { name = "rich" },
 ]
 
 [package.optional-dependencies]
@@ -1387,6 +1388,7 @@ requires-dist = [
     { name = "psycopg", extras = ["binary"], marker = "extra == 'server'", specifier = ">=3" },
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=310" },
     { name = "redis", marker = "extra == 'server'", specifier = ">=5" },
+    { name = "rich", specifier = ">=15,<16" },
     { name = "websockets", marker = "extra == 'server'", specifier = ">=15" },
 ]
 provides-extras = ["server"]

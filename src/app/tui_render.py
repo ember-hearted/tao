@@ -1,0 +1,212 @@
+"""将本机服务的会话投影渲染为可独立刷新的终端行。"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Iterator
+
+from rich.color import ColorSystem
+from rich.console import Console
+from rich.markdown import Markdown
+
+from .client import Row, Snapshot
+from .tui_cells import clean, clip, paint, wrap
+
+# 未知语言会让 Pygments 加载环境中的第三方插件。这里只使用内置词法器。
+_LANGUAGES = {
+    "python",
+    "py",
+    "c",
+    "cpp",
+    "go",
+    "rust",
+    "js",
+    "javascript",
+    "ts",
+    "typescript",
+    "html",
+    "css",
+    "json",
+    "yaml",
+    "toml",
+    "bash",
+    "sh",
+    "diff",
+    "powershell",
+    "java",
+}
+
+
+def _markdown(text: str, width: int, color: bool) -> list[str]:
+    text = clean(text.expandtabs(4))
+    try:
+        document = Markdown(text, hyperlinks=False, code_theme="ansi_dark")
+        for token in document.parsed:
+            if token.type in {"fence", "code_block"}:
+                language = token.info.partition(" ")[0].lower()
+                token.info = language if language in _LANGUAGES else "text"
+            if token.type == "html_block":
+                return wrap(text, width)
+            for child in token.children or ():
+                if child.type == "softbreak":
+                    child.type = "hardbreak"
+                elif child.type == "html_inline":
+                    child.type = "text"
+
+        console = Console()
+        options = console.options.update(width=width)
+        lines: list[str] = []
+        for row in console.render_lines(document, options, pad=False):
+            parts: list[str] = []
+            for segment in row:
+                value = clean(segment.text).replace("\n", " ")
+                if color and segment.style:
+                    style = segment.style.clear_meta_and_links()
+                    value = style.render(value, color_system=ColorSystem.STANDARD)
+                parts.append(value)
+            lines.append("".join(parts).rstrip())
+        return lines or wrap(text, width)
+    except Exception:
+        return wrap(text, width)
+
+
+def _tool_title(name: str, args: Row, state: str) -> str:
+    if name == "job_list":
+        return f"后台任务列表 · {state}"
+    if name in {"job_output", "job_kill"}:
+        action = "终止" if name == "job_kill" else "等待输出" if args.get("wait") else "读取输出"
+        return f"后台任务 {args.get('job_id') or ''} · {action} · {state}"
+    keys = ("pattern", "query", "path", "command", "name", "description")
+    target = next((str(args[key]) for key in keys if args.get(key)), "")
+    return f"{name} · {state}" + (" · " + target if target else "")
+
+
+def _tool(call: Row, result: Row | None, width: int, expanded: bool, active: bool) -> Iterator[str]:
+    name = str(call.get("name") or (result or {}).get("name") or "工具")
+    args = call.get("arguments")
+    if not isinstance(args, dict):
+        args = {}
+    color = "90"
+    if result is None:
+        state = "执行中" if active else "无结果"
+        color = "36" if active else "90"
+    elif result.get("stopped"):
+        state, color = "已中止", "33"
+    elif result.get("is_error"):
+        state, color = "失败", "31"
+    else:
+        state = "完成"
+    if result and (elapsed := result.get("duration_ms")) is not None:
+        state += f" · {elapsed} ms"
+    title = _tool_title(name, args, state)
+    yield paint(clip("  " + title, width), color)
+
+    output = str((result or {}).get("text") or "")
+    if expanded:
+        if args:
+            data = json.dumps(args, ensure_ascii=False, indent=2)
+            for line in wrap("输入 " + data, width - 4):
+                yield paint("    " + line, "90")
+        if output:
+            for line in wrap("输出 " + output, width - 4):
+                yield paint("    " + line, color)
+    elif output and result and result.get("is_error"):
+        yield paint(clip("    " + output, width), color)
+
+
+def _plain(text: str, style: str, width: int) -> Iterator[str]:
+    for line in wrap(text, width):
+        yield paint(line, style)
+
+
+def _assistant(text: str, thinking: str, width: int, color: bool) -> Iterator[str]:
+    if thinking:
+        yield from _plain("  思考 · " + thinking, "90", width)
+    if text:
+        for i, line in enumerate(_markdown(text, width - 4, color)):
+            yield (paint("τ   ", "1;32") if not i else "    ") + line
+
+
+def _history(
+    messages: list[Row],
+    width: int,
+    running: bool,
+    show_thinking: bool,
+    expand_tools: bool,
+    color: bool,
+) -> list[str]:
+    lines: list[str] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        index += 1
+        text = str(message.get("text") or "")
+        if message.get("role") == "user":
+            lines.extend(_plain("你  " + (text or "[图片]"), "1;36", width))
+        elif message.get("role") == "tool":
+            lines.extend(_tool({}, message, width, expand_tools, False))
+        elif message.get("role") == "assistant":
+            thinking = str(message.get("thinking") or "") if show_thinking else ""
+            lines.extend(_assistant(text, thinking, width, color))
+            if message.get("stopped"):
+                lines.extend(_plain("  已中止", "33", width))
+            calls = message.get("tool_calls")
+            if not isinstance(calls, list) or not calls:
+                continue
+            results: dict[str, Row] = {}
+            while index < len(messages) and messages[index].get("role") == "tool":
+                result = messages[index]
+                results[str(result.get("tool_call_id"))] = result
+                index += 1
+            active = running and index == len(messages)
+            for call in calls:
+                if isinstance(call, dict):
+                    result = results.pop(str(call.get("id")), None)
+                    lines.extend(_tool(call, result, width, expand_tools, active))
+            for result in results.values():
+                lines.extend(_tool({}, result, width, expand_tools, False))
+
+    return lines
+
+
+def _pending(request: Row, width: int) -> Iterator[str]:
+    if request.get("kind") == "approval":
+        args = json.dumps(request.get("arguments"), ensure_ascii=False, indent=2)
+        yield from _plain(f"请求执行 {request.get('tool')}\n{args}", "33", width)
+    else:
+        yield from _plain(str(request.get("question")), "33", width)
+        options = request.get("options")
+        if isinstance(options, list):
+            for i, option in enumerate(options, 1):
+                yield from _plain(f"{i}. {option}", "33", width)
+
+
+class Transcript:
+    """Client 只在历史修订号不变时复用消息列表。草稿和待答请求每次单独渲染。"""
+
+    def __init__(self) -> None:
+        self._messages: list[Row] | None = None
+        self._layout: tuple[int, bool, bool, bool, bool] | None = None
+        self._rows: list[str] = []
+
+    def render(
+        self, snapshot: Snapshot, width: int, *, show_thinking: bool, expand_tools: bool
+    ) -> list[str]:
+        color = not os.environ.get("NO_COLOR")
+        layout = (width, snapshot.running, show_thinking, expand_tools, color)
+        if self._messages is not snapshot.messages or self._layout != layout:
+            self._rows = _history(snapshot.messages, *layout)
+            self._messages = snapshot.messages
+            self._layout = layout
+
+        lines = self._rows.copy()
+        thinking = snapshot.draft_thinking if show_thinking else ""
+        lines.extend(_assistant(snapshot.draft, thinking, width, color))
+        if snapshot.draft_thinking and not show_thinking and not snapshot.draft:
+            lines.extend(_plain("  思考中…", "90", width))
+        if snapshot.error:
+            lines.extend(_plain(snapshot.error, "31", width))
+        if snapshot.pending:
+            lines.extend(_pending(snapshot.pending, width))
+        return lines

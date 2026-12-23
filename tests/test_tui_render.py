@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+from unittest.mock import patch
+
+import pytest
+
+from app.client import Snapshot
+from app.tui_cells import cells
+from app.tui_render import Transcript
+
+_EMPTY = Snapshot("s", ".", "demo", False, "", [], "", None, [], "")
+_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _view(snapshot: Snapshot, *, thinking: bool = False, tools: bool = False) -> str:
+    rows = Transcript().render(snapshot, 80, show_thinking=thinking, expand_tools=tools)
+    return _SGR.sub("", "\n".join(rows))
+
+
+def test_markdown_and_streamed_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot = replace(
+        _EMPTY,
+        running=True,
+        messages=[
+            {"role": "user", "text": "保留 **原文**"},
+            {
+                "role": "assistant",
+                "thinking": "历史思考",
+                "text": "## 检查\n\n**结果**\n下一行\n\n```python\nprint(123)\n```",
+            },
+        ],
+        draft="正在回答",
+        draft_thinking="当前思考",
+    )
+    visible = _view(snapshot)
+    assert "保留 **原文**" in visible
+    assert "结果\n    下一行" in visible and "print(123)" in visible
+    assert "```" not in visible and "##" not in visible and "正在回答" in visible
+    assert "历史思考" not in visible and "当前思考" not in visible
+    assert "思考中" in _view(replace(snapshot, draft=""))
+    full = _view(snapshot, thinking=True)
+    assert full.index("历史思考") < full.index("检查") < full.index("当前思考")
+    monkeypatch.setenv("NO_COLOR", "1")
+    rows = Transcript().render(snapshot, 80, show_thinking=True, expand_tools=True)
+    assert "\n".join(rows) == full
+
+
+def test_compact_tools_pair_by_step_and_show_errors() -> None:
+    snapshot = replace(
+        _EMPTY,
+        running=True,
+        messages=[
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "a", "name": "read", "arguments": {"path": "a.md", "limit": 24}},
+                    {"id": "b", "name": "grep", "arguments": {"pattern": "test"}},
+                ],
+            },
+            {"role": "tool", "tool_call_id": "b", "text": "出错", "is_error": True},
+            {"role": "tool", "tool_call_id": "a", "text": "文件内容", "duration_ms": 61},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": "a",
+                        "name": "job_output",
+                        "arguments": {"job_id": "job42", "wait": True},
+                    },
+                ],
+            },
+        ],
+    )
+    compact = _view(snapshot)
+    assert compact.count("read") == 1 and "read · 完成 · 61 ms · a.md" in compact
+    assert "grep · 失败 · test" in compact and "出错" in compact
+    assert "后台任务 job42 · 等待输出 · 执行中" in compact
+    assert "文件内容" not in compact and "limit" not in compact
+    expanded = _view(snapshot, tools=True)
+    assert "文件内容" in expanded and '"limit": 24' in expanded
+    assert expanded.index("文件内容") < expanded.index("出错") < expanded.index("job42")
+
+
+def test_stopped_and_unpaired_tools() -> None:
+    snapshot = replace(
+        _EMPTY,
+        messages=[
+            {"role": "tool", "name": "read", "stopped": True, "is_error": True},
+            {"role": "assistant", "tool_calls": [{"id": "x", "name": "job_list"}]},
+        ],
+    )
+    visible = _view(snapshot)
+    assert "read · 已中止" in visible and "后台任务列表 · 无结果" in visible
+
+
+@pytest.mark.parametrize("width", [8, 13, 44, 120])
+def test_untrusted_output_stays_in_cells(width: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    payload = "\x1b[2J\x1b]52;c;abc\x07\x9b\u202e\n中文\n"
+    snapshot = replace(
+        _EMPTY,
+        messages=[
+            {"role": "user", "text": payload},
+            {"role": "assistant", "text": payload + "[内容](https://example.org) &#x202e;"},
+            {"role": "tool", "name": payload, "text": payload},
+        ],
+        draft="**回答**\n\n```other-unknown-language\n代码\n```",
+        pending={"kind": "approval", "tool": payload, "arguments": {"a": payload}},
+        error=payload,
+    )
+    with patch("pygments.lexers.find_plugin_lexers") as plugins:
+        rows = Transcript().render(snapshot, width, show_thinking=True, expand_tools=True)
+    plugins.assert_not_called()
+    visible = [_SGR.sub("", row) for row in rows]
+    assert all(cells(row) <= width and row.isprintable() for row in visible)
+    assert "代码" in "".join(row.strip() for row in visible)
+    if width == 120:
+        assert "内容 (https://example.org)" in "\n".join(visible)
+
+
+def test_same_renderer_tracks_drafts_layout_and_active_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    view = Transcript()
+    original = replace(
+        _EMPTY,
+        messages=[
+            {"role": "user", "text": "上一会话"},
+            {
+                "role": "assistant",
+                "thinking": "上一步思考",
+                "tool_calls": [{"id": "t", "name": "bash", "arguments": {"timeout": 123}}],
+            },
+        ],
+        running=True,
+        draft="草稿 A",
+        pending={"kind": "question", "question": "确认吗"},
+    )
+    first = view.render(original, 80, show_thinking=False, expand_tools=False)
+    assert "执行中" in "".join(first) and "确认吗" in "".join(first)
+    assert "timeout" not in "".join(first) and "上一步思考" not in "".join(first)
+    second = replace(original, draft="草稿 B", pending=None)
+    live = "".join(view.render(second, 80, show_thinking=False, expand_tools=False))
+    assert "草稿 B" in live and "草稿 A" not in live and "确认吗" not in live
+    expanded = "".join(view.render(second, 80, show_thinking=True, expand_tools=True))
+    assert "上一步思考" in expanded and "timeout" in expanded and "\x1b" in expanded
+    monkeypatch.setenv("NO_COLOR", "1")
+    plain = "".join(view.render(second, 80, show_thinking=True, expand_tools=True))
+    assert plain == _SGR.sub("", expanded)
+    narrow = view.render(second, 10, show_thinking=True, expand_tools=True)
+    assert all(cells(row) <= 10 for row in narrow)
+    stopped = replace(second, running=False, draft="")
+    assert "无结果" in "".join(view.render(stopped, 80, show_thinking=False, expand_tools=False))
+    switched = replace(_EMPTY, session_id="other", messages=[{"role": "user", "text": "新会话"}])
+    current = "".join(view.render(switched, 80, show_thinking=False, expand_tools=False))
+    assert "新会话" in current and "上一会话" not in current and "bash" not in current
