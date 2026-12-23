@@ -46,20 +46,23 @@ test("running session shows four modes, preserves legacy values and accepts mode
       modelMenuThinking.querySelector('[data-thinking=high]').click();
       await Promise.resolve();
       syncApproval({ approval: 'full-access', approval_locked: true });
-      return { session, defaults, labels, current, note, changes, locked: approvalPicker.disabled, modes: values('approval') };
+      return { session, defaults, labels, current, note, changes, locked: approvalPicker.disabled,
+        selected: approvalPicker.value, modes: values('approval') };
     })()`);
-    const modes = ["read-only", "workspace-write", "full-access", "auto-review"];
+    const modes = ["read-only", "workspace-write", "bypass", "auto-review"];
     assert.deepEqual(result.session, [...modes, "ask"]);
     assert.deepEqual(result.defaults, [...modes, "allow"]);
     assert.deepEqual(result.current, ["ask", "allow"]);
     assert.ok(result.labels.includes("自动审查"));
-    assert.doesNotMatch(result.labels.join(" "), /兼容|实验/);
+    assert.ok(result.labels.includes("完全放开"));
+    assert.doesNotMatch(result.labels.join(" "), /兼容|实验|完全访问/);
     assert.match(result.note, /实验.*误放行/);
     assert.deepEqual(result.changes, [
       ["/api/settings", { provider: "local", model: "b" }],
       ["/api/settings", { thinking: "high" }],
     ]);
     assert.equal(result.locked, true);
+    assert.equal(result.selected, "bypass");
     assert.deepEqual(result.modes, modes);
   } finally {
     if (page) await page.dispose();

@@ -69,6 +69,94 @@ function actionSnapshot(selector) {
   })()`;
 }
 
+test("Worktree follows the session, survives commands and failures, and sends only once", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source && !activityBusy" });
+    await page.cdp.send("Emulation.setDeviceMetricsOverride", { width: 320, height: 720, deviceScaleFactor: 1, mobile: true });
+    const result = await evaluate(page.cdp, `(async () => {
+      const toggle = document.querySelector('#worktree-mode');
+      const label = document.querySelector('#git-branch');
+      const rail = document.querySelector('.mode-rail');
+      const repo = { session:'a', branch:'main', cwd:'/repo', can_create:true };
+      let git = repo;
+      let approval = null;
+      getJson = async () => ({ git, workspace:{path:'/repo'}, pending_interaction:approval });
+      await refreshActivity();
+      const initial = [label.textContent.trim(), toggle.hidden, toggle.ariaChecked,
+        rail.lastElementChild === toggle, rail.scrollWidth <= rail.clientWidth];
+      toggle.click();
+      const requests = [];
+      let reply;
+      postJson = async (url, body) => { requests.push([url, body]); return reply(); };
+      reply = () => ({ok:true, output:'帮助'});
+      await submitMessage('/help');
+      const command = [toggle.ariaChecked, busy];
+      let resolve;
+      reply = () => new Promise(done => { resolve = done; });
+      const pending = submitMessage('first');
+      inputEl.value = 'later';
+      await sendCurrent();
+      await submitMessage('duplicate');
+      const waiting = [sendEl.disabled, toggle.disabled, inputEl.value, requests.length,
+        chatEl.querySelector('[data-delivery=sending] [role=status]').textContent];
+      resolve({ok:false});
+      await pending;
+      reply = () => ({ok:false});
+      await sendCurrent();
+      const failed = [sendEl.disabled, toggle.disabled, toggle.ariaChecked, busy, inputEl.value];
+      let release;
+      const overview = getJson;
+      getJson = () => new Promise(done => { release = done; });
+      const stale = refreshActivity();
+      reply = () => ({ok:true});
+      await sendCurrent();
+      release({git:repo});
+      await stale;
+      const consumed = [toggle.hidden, toggle.ariaChecked];
+      getJson = overview;
+      git = {...repo, branch:'feature', worktree:true, can_create:false, cwd:'/tree'};
+      approval = {kind:'approval', request_id:'1', tool:'edit', arguments:{}};
+      await refreshActivity();
+      const changed = [label.textContent.trim(), interactionFields.textContent.includes('/tree'), toggle.hidden];
+      setBusy(false);
+      await submitMessage('second');
+      setBusy(false);
+      approval = null;
+      git = repo;
+      await refreshActivity();
+      toggle.click();
+      git = {...repo, session:'b'};
+      await refreshActivity();
+      const switched = toggle.ariaChecked;
+      git = {branch:null, can_create:false};
+      await refreshActivity();
+      return {initial, command, waiting, failed, consumed, changed, switched, requests, hidden:[label.hidden, toggle.hidden]};
+    })()`);
+    assert.deepEqual(result.initial, ["main", false, "false", true, true]);
+    assert.deepEqual(result.command, ["true", false]);
+    assert.deepEqual(result.waiting, [true, true, "later", 2, "正在创建 Worktree…"]);
+    assert.deepEqual(result.failed, [false, false, "true", false, "later"]);
+    assert.deepEqual(result.consumed, [true, "false"]);
+    assert.deepEqual(result.changed, ["feature", true, true]);
+    assert.equal(result.switched, "false");
+    assert.deepEqual(result.hidden, [true, true]);
+    const first = { interactive: true, worktree: true, worktree_session: "a" };
+    assert.deepEqual(result.requests, [
+      ["/api/chat", { text: "/help", ...first }],
+      ["/api/chat", { text: "first", ...first }],
+      ["/api/chat", { text: "later", ...first }],
+      ["/api/chat", { text: "later", ...first }],
+      ["/api/chat", { text: "second", interactive: true }],
+    ]);
+  } finally {
+    if (page) await page.dispose();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("message actions drop 已发送 and use labeled svg icons", { timeout: 60000 }, async () => {
   const app = fs.readFileSync(path.join(ROOT, "app.js"), "utf8");
   const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
@@ -200,6 +288,28 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
     })()`);
     assert.deepEqual(preview, {draftOpened:true, kept:true, removed:true, sentOpened:true});
 
+    const badge = await evaluate(page.cdp, `(() => {
+      const row = { path: 'test.jsonl', title: '长标题'.repeat(30), bytes: 200, running: true };
+      const url = 'https://github.com/example/test-repo/pull/42';
+      const item = sessionRow({ ...row, pr_url: url });
+      sessionList.append(item);
+      const link = item.querySelector('a');
+      return {
+        text: link?.textContent,
+        href: link?.href,
+        label: link?.getAttribute('aria-label'),
+        separate: link?.closest('button') === null,
+        titleKept: item.querySelector('.conv__title').textContent === row.title,
+        running: item.querySelector('.conv__meta').textContent,
+        plain: sessionRow(row).querySelector('a') === null,
+        invalid: sessionRow({ ...row, pr_url: 'javascript:alert(1)' }).querySelector('a') === null,
+      };
+    })()`);
+    assert.deepEqual(badge, {
+      text: 'PR #42', href: 'https://github.com/example/test-repo/pull/42',
+      label: '打开已提交的 PR #42', separate: true, titleKept: true, running: '运行中',
+      plain: true, invalid: true,
+    });
     const files = await evaluate(page.cdp, `(async () => {
       resetChat();
       fileSession = 'local';

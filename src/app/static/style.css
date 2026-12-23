@@ -589,6 +589,27 @@ svg {
   cursor: pointer;
 }
 
+.conv__pr {
+  flex: none;
+  align-self: center;
+  margin-right: 4px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font: 600 11px/24px var(--font-mono);
+  text-underline-offset: 2px;
+}
+
+.conv__pr:hover,
+.conv__pr:focus-visible {
+  color: var(--ink);
+}
+
+.conv.is-renaming .conv__pr {
+  display: none;
+}
+
 .conv__acts {
   display: flex;
   flex: none;
@@ -797,6 +818,27 @@ svg {
   flex: 1;
   align-items: center;
   gap: 10px;
+}
+
+#git-branch {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font: 12px/1.5 var(--font-mono);
+}
+
+#git-branch .icon {
+  flex: none;
+  color: var(--accent-text);
+}
+
+#git-branch bdi {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .stage__head-right {
@@ -1463,6 +1505,7 @@ svg {
   overflow-wrap: anywhere;
 }
 
+.msg__head:has(.msg__phase[data-issue]),
 .msg--agent[data-streaming="true"] .msg__head {
   flex-wrap: wrap;
   row-gap: 4px;
@@ -1471,6 +1514,17 @@ svg {
 .msg--agent[data-streaming="true"] .msg__phase {
   color: var(--ink);
   max-width: calc(100% - 40px);
+}
+
+.msg__phase[data-issue] {
+  min-width: 0;
+  max-width: calc(100% - 40px);
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.msg--agent .msg__phase[data-issue="failed"] {
+  color: var(--error);
 }
 
 .msg__live {
@@ -2346,6 +2400,21 @@ svg {
   border-bottom: 1px solid var(--line);
   font-size: 12px;
   color: var(--muted);
+}
+
+.mode-rail:has(#worktree-mode:not([hidden])) {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+#worktree-mode {
+  margin-inline-start: auto;
+}
+
+#worktree-note {
+  margin: 6px var(--composer-inset) 0;
+  color: var(--accent-text);
+  font-size: 12px;
 }
 
 .mode-rail button:not([hidden]) {
@@ -4928,6 +4997,14 @@ svg {
 
   .stage__head-left {
     gap: 6px;
+  }
+
+  .mode-rail:has(#worktree-mode:not([hidden])) {
+    column-gap: 8px;
+  }
+
+  .mode-rail:has(#worktree-mode:not([hidden])) .mode-more__menu {
+    right: -54px;
   }
 
   .stage__head-right {

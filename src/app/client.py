@@ -40,6 +40,7 @@ class Snapshot:
     queued: list[Row] = field(default_factory=list[Row])
     can_steer: bool = False
     commands: list[Row] = field(default_factory=list[Row])
+    issue: Row | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +127,7 @@ class Client:
             params["revision"] = previous.revision
         row = self._call(method, **params)
         pending = row.get("pending")
+        issue = row.get("issue")
         revision = _string(row, "revision")
         cached = previous if previous is not None and previous.revision == revision else None
         return Snapshot(
@@ -139,7 +141,8 @@ class Client:
             draft=_string(row, "draft"),
             pending=None if pending is None else _row(pending),
             tasks=_rows(row.get("tasks")),
-            error=_string(row, "error"),
+            error=_string(row, "error", ""),
+            issue=issue if isinstance(issue, dict) else None,
             provider=_string(row, "provider", ""),
             thinking=_string(row, "thinking", ""),
             approval=_string(row, "approval", ""),
@@ -193,16 +196,26 @@ class Client:
             return
         cursor = turn.cursor
         answered = None
+        cancelled = False
+        failure = ""
         while True:
             batch = self._call(
                 "events", session_id=turn.session_id, turn_id=turn.turn_id, cursor=cursor
             )
+            cancelled |= batch.get("cancelled") is True
             for item in _rows(batch.get("events")):
-                yield Event(_string(item, "type"), _row(item.get("data")))
+                kind, data = _string(item, "type"), _row(item.get("data"))
+                if kind == "run_error":
+                    cancelled |= data.get("cancelled") is True
+                    failure = failure or str(data.get("message") or "")
+                    continue
+                if kind == "run_issue" and data.get("phase") == "failed":
+                    failure = str(data.get("description") or data.get("message") or "")
+                yield Event(kind, data)
             if batch.get("done"):
-                if batch.get("error"):
-                    yield Event("run_error", {"message": batch["error"]})
-                yield Event("done", {"cancelled": batch.get("cancelled") is True})
+                if not cancelled and (failure or batch.get("error")):
+                    yield Event("run_error", {"message": failure or batch["error"]})
+                yield Event("done", {"cancelled": cancelled})
                 return
             pending = batch.get("pending")
             if isinstance(pending, dict) and pending.get("request_id") != answered:

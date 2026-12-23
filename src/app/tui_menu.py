@@ -114,15 +114,20 @@ def option(selected: bool, name: str, description: str, width: int) -> str:
     return label + paint(detail, "90")
 
 
+def session_label(row: Row) -> str:
+    title = str(row.get("title") or "未命名")
+    url = row.get("pr_url")
+    if isinstance(url, str) and url:
+        return f"{title} [PR #{url.rsplit('/', 1)[-1]}]"
+    return title
+
+
 def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
     session = snapshot.session_id
     choices: list[Choice] = []
     current = ""
     if command == "/resume":
-        choices = [
-            Choice(str(s["id"]), str(s["title"] or "未命名"), str(s["id"]))
-            for s in client.sessions()
-        ]
+        choices = [Choice(str(s["id"]), session_label(s), str(s["id"])) for s in client.sessions()]
         current = session
     elif command == "/fork":
         choices = [
@@ -143,7 +148,7 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
         details = {
             "read-only": "只读, 禁止写入和执行",
             "workspace-write": "允许工作区写入",
-            "full-access": "跳过审批, 可能执行危险命令",
+            "bypass": "跳过审批, 可能执行危险命令",
             "auto-review": "自动审查, 可能误放行危险操作",
         }
         choices = [Choice(mode, mode, details[mode]) for mode in PRIMARY_MODES]

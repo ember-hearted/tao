@@ -29,6 +29,32 @@ IDLE = Snapshot(
 )
 
 
+def test_retry_status_refreshes_without_history_revision() -> None:
+    client = Client()
+    row: Row = {
+        "session_id": "s",
+        "cwd": ".",
+        "model": "test",
+        "running": True,
+        "revision": "1",
+        "turn_id": "turn",
+        "messages": [],
+        "tasks": [],
+        "draft": "",
+        "issue": {"phase": "retrying", "description": "请求超时。2 秒后重试 (1/2)"},
+    }
+    with patch.object(client, "_call", return_value=row):
+        first = client.snapshot()
+        screen = _Screen(first)
+        assert screen.frame(80, 12).count("请求超时。2 秒后重试 (1/2)") == 1
+        assert "(1/2)" in screen.frame(20, 12)
+        row.pop("issue")
+        row["messages"] = None
+        screen.update(client.snapshot(first))
+        frame = screen.frame(80, 12)
+        assert "执行中" in frame and "重试" not in frame
+
+
 class Service(Client):
     def __init__(self, current: Snapshot = IDLE) -> None:
         self.current = current
@@ -300,19 +326,39 @@ def test_selectors_filter_keep_draft_and_submit_only_on_enter() -> None:
     assert service.requests[-1] == ("existing", "/settings thinking low")
 
 
-def test_approval_picker_keeps_current_legacy_value_and_submits_standard_mode() -> None:
+def test_approval_picker_lists_primary_modes_and_hides_legacy_values() -> None:
     service = Interactive(replace(IDLE, approval="ask", running=True, can_steer=True))
     screen = _Screen(service.current)
     screen._submit(service, "/approval")
     frame = screen.frame(90, 12)
-    for mode in ("read-only", "workspace-write", "full-access", "auto-review", "> ask"):
+    for mode in ("read-only", "workspace-write", "bypass", "auto-review", "> ask"):
         assert mode in frame
+    assert "full-access" not in frame and "danger-full-access" not in frame
     assert "实验" not in frame and "兼容" not in frame
     assert "误放行" in frame
-    assert "bypass" not in frame
     for key in ("up", "\r"):
         screen.key(service, key, 12)
     assert service.requests == [("existing", "/settings approval auto-review")]
+
+
+def test_session_lists_mark_pr_without_changing_load_target() -> None:
+    service = Service(replace(IDLE, session_id="other"))
+    rows = [
+        {"id": "existing", "title": "已提交", "pr_url": "https://github.com/org/repo/pull/42"},
+        {"id": "other", "title": "普通会话"},
+    ]
+    with patch.object(service, "sessions", return_value=rows):
+        screen = _Screen(service.current)
+        for key in ("paste:/sessions", "\r"):
+            screen.key(service, key, 16)
+        assert "已提交 [PR #42]  existing" in screen.frame(90, 16)
+        for key in ("paste:/resume", "\r"):
+            screen.key(service, key, 16)
+        frame = screen.frame(90, 16)
+        assert "已提交 [PR #42]" in frame and "普通会话 [PR" not in frame
+        for key in ("#", "4", "2", "\r"):
+            screen.key(service, key, 16)
+        assert screen.snapshot.session_id == "existing"
 
 
 def test_resume_fork_and_invalidation_on_external_session_switch() -> None:

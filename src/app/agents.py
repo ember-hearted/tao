@@ -24,6 +24,7 @@ from ai.stream import StreamFn
 
 from .profiles.default import build_profile as build_default_profile
 from .skills import resolve_skills
+from .worktrees import session_cwd
 
 _BUILTIN_PROFILES: Mapping[str, Callable[[], AgentProfile]] = {
     "default": build_default_profile,
@@ -137,6 +138,8 @@ def build_general_agent(
     from agent.permissions import Permissions
     from workspace.sandbox import sandbox_from_flag
 
+    if session is not None:
+        cwd = session.cwd = session_cwd(cwd, session)
     return GeneralAgent(
         profile=profile,
         stream=stream,

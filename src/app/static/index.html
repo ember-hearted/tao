@@ -28,6 +28,7 @@
     </script>
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/layout.css" />
+    <link rel="stylesheet" href="/review.css" />
     <link rel="stylesheet" href="/file-viewer.css" />
   </head>
   <body spellcheck="false">
@@ -339,9 +340,17 @@
               <svg class="icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-moon" /></svg>
               <svg class="icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-sun" /></svg>
             </button>
+            <nav class="review-tabs" aria-label="工作视图">
+              <button id="chat-tab" type="button" aria-pressed="true" aria-controls="thread-scroll">会话</button>
+              <button id="review-tab" type="button" aria-pressed="false" aria-controls="review-board">评审</button>
+            </nav>
             <button type="button" id="back-to-lead" hidden aria-label="返回主会话" data-tip="返回主会话 (Esc)">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>主会话
             </button>
+            <span id="git-branch" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-fork" /></svg>
+              <bdi></bdi>
+            </span>
           </div>
           <div class="stage__head-right">
             <button
@@ -376,6 +385,34 @@
           </div>
         </header>
 
+        <section id="review-board" aria-label="评审工作台" hidden>
+          <div class="rv-wrap">
+            <div class="rv-bar">
+              <div id="review-source" class="rv-bar" role="group" aria-label="评审来源">
+                <button type="button" value="worktree" aria-pressed="true">工作区变更</button>
+                <button type="button" value="branch" aria-pressed="false">分支提交</button>
+                <button type="button" value="report" aria-pressed="false" hidden>评审报告</button>
+                <button type="button" value="example" aria-pressed="false">分页示例</button>
+              </div>
+              <button id="review-refresh" type="button">刷新</button>
+              <button id="review-generate" type="button">让 Agent 生成报告</button>
+              <button id="review-import" type="button">导入 PR / MR 报告</button>
+              <input id="review-file" type="file" accept=".json,application/json" hidden />
+            </div>
+            <div id="review-status" role="status"></div>
+            <div id="review-content"></div>
+          </div>
+          <dialog id="review-dialog" aria-labelledby="review-question">
+            <form method="dialog">
+              <h2 id="review-question"></h2>
+              <div id="review-choices"></div>
+              <div class="rv-bar">
+                <button value="cancel">取消</button>
+                <button id="review-confirm" class="rv-primary" value="confirm">确认</button>
+              </div>
+            </form>
+          </dialog>
+        </section>
         <div class="stage__body" id="thread-scroll">
           <div class="thread" id="chat" aria-live="polite" aria-label="对话记录"></div>
           <div class="thread is-history" id="agent-chat" aria-label="子代理对话记录" hidden></div>
@@ -428,7 +465,12 @@
                 <button class="mode-more" id="mode-more" type="button" aria-expanded="false" aria-controls="mode-more-menu" data-tip="更多快捷模式">…</button>
                 <div class="mode-more__menu" id="mode-more-menu" hidden></div>
               </div>
+              <button class="mode-switch" id="worktree-mode" type="button" role="switch" aria-checked="false" hidden
+                data-tip="首次发送时基于 HEAD 创建独立新分支，不带未提交的修改" aria-describedby="worktree-note">
+                <span class="mode-switch__track" aria-hidden="true"></span>Worktree
+              </button>
             </div>
+            <div id="worktree-note" role="status" hidden>首次发送时基于 HEAD 创建独立新分支，不带未提交的修改</div>
             <div class="composer__box">
               <label class="visually-hidden" for="input">消息</label>
               <div id="skill-mirror" aria-hidden="true"></div>
@@ -790,6 +832,7 @@
     <script src="/task-plan.js" defer></script>
     <script src="/stats-popover.js" defer></script>
     <script src="/slash-menu.js" defer></script>
+    <script src="/review.js" defer></script>
     <script src="/file-links.js" defer></script>
     <script src="/file-viewer.js" defer></script>
     <script src="/app.js" defer></script>

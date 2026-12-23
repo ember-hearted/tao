@@ -60,6 +60,28 @@ uv tool install --python 3.13 --editable ".[server]"
 要用网页，运行 `tao serve` 后打开 <http://127.0.0.1:8000>。行式对话用 `tao run`。
 
 <details>
+<summary>在网页评审改动</summary>
+
+打开 **评审**，选择 **工作区变更** 或 **分支提交**。前者比较 HEAD 和当前目录，另列未跟踪的文件。后者比较主分支分叉点和 HEAD，不含未提交改动。文件统计最多显示 500 项。会话记录不证明当前版本通过了测试。
+
+点 **让 Agent 生成报告**，核对草稿后发送。回复完成后再打开 **评审**。也可以导入不超过 1 MB 的 JSON。以下是示例，字段值不代表实际测试结果。
+
+```json
+{
+  "title": "PR #128 用户分页", "revision": "示例提交 abc1234",
+  "checks": [{"name":"末页", "expected":"1 条", "actual":"1 条", "status":"pass", "evidence":"示例回放 R1"}],
+  "steps": ["用户查询", "服务端截取"], "risk": "取回了整张表",
+  "pages": [{"page":2, "rows":["021 陈明"], "received":21, "evidence":"示例查询记录 Q1"}],
+  "files": [{"path":"users/query.py", "reason":"分页查询", "scope":"related"}],
+  "changes": ["改用数据库分页"]
+}
+```
+
+`status` 可选 `pass`、`fail`、`unknown`。`scope` 可选 `related`、`extra`、`unknown`。`pages` 可省略，`received` 是数据库返回的行数，未知填 `null`。报告中的证据由提供者声明，网页不执行查询。**要求修改** 只把勾选项加入会话草稿。**通过评审** 只标记当前页面，不会合并或发布。
+
+</details>
+
+<details>
 <summary>CLI 常用命令与运行模式</summary>
 
 | 命令 | 作用 |
@@ -73,7 +95,7 @@ uv tool install --python 3.13 --editable ".[server]"
 
 运行中用 `/settings model 供应商/模型` 或 `/settings thinking high`。下一次模型请求就会使用新设置，不打断当前输出。全屏终端还可以按 Ctrl+L 选模型，用 `/approval` 选审批模式。
 
-常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|full-access|auto-review`、`--sandbox`。未配置审批时沿用 `ask`。自动审查是实验功能，可能误放行。详见[审批与提问](docs/internals/ask-user.md)。
+常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|bypass|auto-review`、`--sandbox`。未配置审批时沿用 `ask`。自动审查是实验功能，可能误放行。详见[审批与提问](docs/internals/ask-user.md)。
 
 </details>
 

@@ -36,14 +36,15 @@ async def review_action(
         allow_nan=False,
     )
     now = time.time_ns() // 1_000_000
+    stopped = threading.Event()
     request = StreamRequest(
         messages=[
             SystemMessage(content=_POLICY, timestamp=now),
             UserMessage(content=payload, timestamp=now),
         ],
         tools=[],
+        cancelled=lambda: stopped.is_set() or signal.aborted,
     )
-    stopped = threading.Event()
 
     def consume() -> bool:
         approved = False

@@ -2,11 +2,18 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 
-from agent.permissions import APPROVAL_MODES, PRIMARY_MODES, ApprovalMode, Permissions
+from agent.permissions import (
+    APPROVAL_MODES,
+    PRIMARY_MODES,
+    ApprovalMode,
+    Permissions,
+    normalize_approval,
+)
 from agent.rules import RuleCall, RuleDecision, RulePipeline, WriteBoundaryRule
 from ai.path import PathContext
 from ai.tool import ToolCategory
@@ -15,8 +22,13 @@ from app.web.interactions import WebInteraction
 
 def test_modes() -> None:
     assert Permissions().mode == "ask"
-    assert PRIMARY_MODES == ("read-only", "workspace-write", "full-access", "auto-review")
-    assert set(APPROVAL_MODES) == {*PRIMARY_MODES, "ask", "allow", "bypass", "danger-full-access"}
+    assert PRIMARY_MODES == ("read-only", "workspace-write", "bypass", "auto-review")
+    assert set(APPROVAL_MODES) == {*PRIMARY_MODES, "ask", "allow"}
+    assert normalize_approval("full-access") == "bypass"
+    assert normalize_approval("danger-full-access") == "bypass"
+    assert normalize_approval("bypass") == "bypass"
+    assert normalize_approval("invalid") is None
+    assert normalize_approval(None) is None
 
 
 @pytest.mark.parametrize("mode", APPROVAL_MODES)
@@ -41,12 +53,15 @@ def test_denials_win(mode: ApprovalMode, tmp_path: Path) -> None:
     review.assert_not_called()
 
 
-@pytest.mark.parametrize("mode", ["full-access", "danger-full-access", "bypass"])
-def test_full_access(mode: ApprovalMode, tmp_path: Path) -> None:
-    policy = Permissions(mode=mode)
+def test_full_access(tmp_path: Path) -> None:
+    policy = Permissions(mode="bypass")
     path = PathContext.from_cwd(str(tmp_path))
     assert asyncio.run(policy.authorize("write", "edit", {"path": "../x"}, path)) is None
     assert asyncio.run(policy.authorize("exec", "bash", {"command": "cat .env"}, path)) is None
+    with pytest.raises(ValueError):
+        Permissions(mode=cast(ApprovalMode, "full-access"))
+    with pytest.raises(ValueError):
+        Permissions(mode=cast(ApprovalMode, "danger-full-access"))
 
 
 @pytest.mark.parametrize("category,name", [("read", "read"), ("write", "edit"), ("exec", "remote")])

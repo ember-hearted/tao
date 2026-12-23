@@ -135,6 +135,15 @@ def _assistant(text: str, thinking: str, width: int, color: bool) -> Iterator[st
             yield " " + line
 
 
+def _failure(message: Row) -> str:
+    if message.get("role") != "assistant" or message.get("stopped"):
+        return ""
+    issue = message.get("issue")
+    if isinstance(issue, dict) and issue.get("phase") == "failed":
+        return str(issue.get("description") or issue.get("message") or message.get("error") or "")
+    return str(message.get("error") or "")
+
+
 def _history(
     messages: list[Row],
     width: int,
@@ -163,6 +172,8 @@ def _history(
             lines.extend(_assistant(text, thinking, width, color))
             if message.get("stopped"):
                 lines.extend(_plain("  已中止", "33", width))
+            elif failure := _failure(message):
+                lines.extend(_plain(failure, "31", width))
             calls = message.get("tool_calls")
             if not isinstance(calls, list) or not calls:
                 continue
@@ -219,7 +230,8 @@ class Transcript:
         lines.extend(_assistant(snapshot.draft, thinking, width, color))
         if snapshot.draft_thinking and not show_thinking and not snapshot.draft:
             lines.extend(_plain("  思考中…", "90", width))
-        if snapshot.error:
+        last = snapshot.messages[-1] if snapshot.messages else {}
+        if snapshot.error and not last.get("stopped") and not _failure(last):
             lines.extend(_plain(snapshot.error, "31", width))
         if snapshot.pending:
             lines.extend(_pending(snapshot.pending, width))

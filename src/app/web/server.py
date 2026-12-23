@@ -178,6 +178,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             self._send_json(200, self.app.settings())
             return
+        if path == "/api/review":
+            self._send_json(200, self.app.review(_first(query, "base") or "worktree"))
+            return
         if path == "/api/overview":
             self._send_json(200, self.app.overview())
             return
@@ -219,7 +222,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.archive_session(payload, archived=True)
         if path == "/api/sessions/restore":
             return self.app.archive_session(payload, archived=False)
-        if path in (
+        worktree_chat = path == "/api/chat" and payload.get("worktree") is True
+        if worktree_chat or path in (
             "/api/files/preview",
             "/api/client",
             "/api/interactions/respond",
@@ -258,12 +262,22 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 if path == "/api/workspaces/pick":
                     return self.workspaces.pick()
                 return self.workspaces.open(payload.get("path"))
-            return self.app.respond(payload)
+            if path == "/api/interactions/respond":
+                return self.app.respond(payload)
         if path == "/api/chat":
             text, images, files = self._chat_request(payload)
             interactive = payload.get("interactive", False)
             if not isinstance(interactive, bool):
                 raise WebRequestError(400, "interactive 必须为布尔值")
+            if not isinstance(payload.get("worktree", False), bool):
+                raise WebRequestError(400, "worktree 必须为布尔值")
+            if worktree_chat:
+                session = payload.get("worktree_session")
+                if not isinstance(session, str) or not session:
+                    raise WebRequestError(400, "请选择要创建 Worktree 的新会话")
+                return self.app.chat(
+                    text, images, interactive=interactive, files=files, worktree_session=session
+                )
             if files:
                 return self.app.chat(text, images, interactive=interactive, files=files)
             if interactive:

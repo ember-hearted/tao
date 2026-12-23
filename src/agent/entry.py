@@ -67,6 +67,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "label",
     "session/info",
     "request/header",
+    "run/issue",
     "subagent/descriptor",
     "team/task",
 )

@@ -32,7 +32,7 @@ from agent.runtime import Runtime
 from agent.schedule import ScheduleService
 from agent.session import JsonlBackend, SessionStore, session_id_from_path
 from agent.team import TeamBoard
-from ai.event import AgentEvent, AgentStart
+from ai.event import AgentEvent, AgentStart, RunIssue
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -2010,6 +2010,8 @@ class SteerAbortTest(ServerTest):
         self.assertEqual(len(stream.requests), 1)
         error = events.wait("run_error")
         self.assertIn("已中止", cast(str, event_data(error)["message"]))
+        self.assertTrue(event_data(error)["cancelled"])
+        self.assertNotIn("run_issue", [e["event"] for e in events.snapshot()])
         self.assertEqual(self.post_json(server, "/api/abort")[0], 409)
 
 
@@ -3340,6 +3342,66 @@ class SessionsTest(SessionTestCase):
             self.assertIsInstance(row["bytes"], int)
             self.assertIsInstance(row["updated_at"], str)
 
+    def test_sessions_mark_only_successful_pr_creation_and_keep_it_in_archive(self) -> None:
+        url = "https://github.com/example/test-repo/pull/42"
+        other = self.write_session("旧会话.jsonl", url)
+        store = SessionStore(other, cwd=str(self.root))
+        server = self.start_with_sessions()
+
+        def run(
+            call_id: str, command: str, output: str, *, error: bool = False, job_id: str = ""
+        ) -> None:
+            name = "job_output" if job_id else "bash"
+            args: dict[str, JsonValue] = {"job_id": job_id} if job_id else {"command": command}
+            store.append_message(
+                AssistantMessage(
+                    content=[ToolCall(id=call_id, name=name, arguments=args)],
+                    provider="faux",
+                    model="faux-1",
+                    usage=Usage(),
+                    stop_reason="toolUse",
+                    timestamp=1,
+                )
+            )
+            store.append_message(
+                ToolResultMessage(
+                    tool_call_id=call_id,
+                    tool_name=name,
+                    content=[TextContent(text=output)],
+                    is_error=error,
+                    timestamp=2,
+                )
+            )
+
+        def rows(archived: bool = False) -> list[dict[str, JsonValue]]:
+            path = "/api/sessions?archived=1" if archived else "/api/sessions"
+            status, data = self.get_json(server, path)
+            self.assertEqual(status, 200)
+            return cast(list[dict[str, JsonValue]], data["sessions"])
+
+        run("view", "gh pr view --json url -q .url", url)
+        run("failed", "gh pr create", url, error=True)
+        run("preview", "gh pr create --dry-run", url)
+        run("text", "echo 'gh pr create'", url)
+        run("invalid", "gh pr create", "https://github.com.evil/example/test-repo/pull/42")
+        self.assertFalse(any(row.get("pr_url") for row in rows()))
+
+        run("first", "gh pr create --fill", url)
+        self.assertEqual([row.get("pr_url") for row in rows() if not row["current"]], [url])
+        latest = "https://github.com/example/test-repo/pull/43"
+        run("next", "cd .worktrees/feature && gh pr create --draft", "[job_id=ab status=running]")
+        run("poll", "", f"[job_id=ab status=completed]\nwarning\n{latest}\n", job_id="ab")
+        run("review", "gh pr view", url)
+        self.assertEqual([row.get("pr_url") for row in rows() if row["current"]], [None])
+        status, data = self.post_json(server, "/api/client", {"method": "sessions"})
+        self.assertEqual(status, 200)
+        clients = cast(list[dict[str, JsonValue]], data["sessions"])
+        marked = [row.get("pr_url") for row in clients if row["title"] == "旧会话"]
+        self.assertEqual(marked, [latest])
+        status, _ = self.post_json(server, "/api/sessions/archive", {"path": str(other)})
+        self.assertEqual(status, 200)
+        self.assertEqual([row.get("pr_url") for row in rows(archived=True)], [latest])
+
     def test_sessions_list_skips_non_file_jsonl_entries(self) -> None:
         (self.sessions_dir / "directory.jsonl").mkdir()
         server = self.start_with_sessions()
@@ -3596,6 +3658,44 @@ class SessionsTest(SessionTestCase):
             sorted(path.name for path in self.sessions_dir.glob("*.jsonl")),
             sorted([self.initial.name, Path(created).name]),
         )
+
+    def test_retry_snapshot_then_single_failure_live_and_in_history(self) -> None:
+        release = threading.Event()
+
+        class FailingStream(FauxStream):
+            def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+                yield RunIssue(
+                    phase="retrying",
+                    code="TIMEOUT",
+                    message="读取超时",
+                    attempt=1,
+                    max_retries=3,
+                    delay_ms=500,
+                )
+                release.wait(5)
+                raise ProviderError("模型服务拒绝请求", status=401)
+
+        server = self.start_with_sessions(stream=FailingStream([]))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        try:
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": "问"})[0], 200)
+            retry = event_data(events.wait("run_issue"))
+            self.assertEqual(retry["phase"], "retrying")
+            self.assertEqual(self.get_json(server, "/api/history")[1]["issue"], retry)
+            self.assertEqual(self.get_json(server, "/api/overview")[1]["issue"], retry)
+            self.assertEqual(server.app.client_request({"method": "snapshot"})["issue"], retry)
+        finally:
+            release.set()
+        failure = event_data(events.wait("run_error"))["issue"]
+        assert isinstance(failure, dict)
+        self.assertEqual((failure["code"], failure["phase"]), ("AUTH", "failed"))
+        notices = [event_data(e) for e in events.snapshot() if e["event"] == "run_issue"]
+        self.assertEqual(notices, [retry, failure])
+        self.assertIsNone(self.get_json(server, "/api/overview")[1]["issue"])
+        rows = self.get_json(server, "/api/history")[1]["messages"]
+        assert isinstance(rows, list) and isinstance(rows[-1], dict)
+        self.assertEqual(rows[-1]["issue"], failure)
 
     def test_history_restores_live_argument_counts_only_while_generating(self) -> None:
         runtime = self.runtime(FauxStream([]))
@@ -4823,6 +4923,8 @@ class RunWebTest(ServerTest):
         self.assertEqual(self.post_json(server, url, {"approval": "bypass"})[0], 200)
         self.assertEqual(server.app.runtime.approval_mode, "bypass")
         self.assertIn("bash", cast(GeneralAgent, server.app.runtime).tool_names)
+        self.assertEqual(self.post_json(server, url, {"approval": "full-access"})[0], 200)
+        self.assertEqual(server.app.runtime.approval_mode, "bypass")
         self.assertEqual(server.app.session_path, path)
         self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], history)
         for invalid in (True, None, "invalid"):
@@ -4844,7 +4946,6 @@ class RunWebTest(ServerTest):
             "allow",
             "bypass",
             "workspace-write",
-            "full-access",
             "auto-review",
             "read-only",
         )

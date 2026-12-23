@@ -57,12 +57,26 @@ class PrintOptions:
     timeout: float = 60.0
 
 
-class _ThinkingLine:
-    """把思考增量收在 err 的一行里. 首次加 [thinking] 前缀, 收尾补换行."""
+class _TurnStderr:
+    """思考和重试即时输出。终态错误只在本轮结束时输出一次。"""
 
     def __init__(self, err: TextIO) -> None:
         self._err = err
         self._open = False
+        self.failure = ""
+
+    def report(self, message: str) -> None:
+        self.close()
+        self._err.write(f"{message}\n")
+        self._err.flush()
+
+    def finish(self, error: str | None, *, aborted: bool) -> bool:
+        self.close()
+        message = "已中止" if aborted else self.failure or error
+        if message is None:
+            return False
+        self.report(message)
+        return True
 
     def write(self, text: str) -> None:
         if not self._open:
@@ -79,30 +93,32 @@ class _ThinkingLine:
         self._open = False
 
 
-def _write_event(event: AgentEvent, out: TextIO, err: TextIO, thinking: _ThinkingLine) -> None:
-    """助手文本写 out, 思考与工具状态写 err. 其它事件忽略."""
-    if isinstance(event, MessageUpdate):
+def _write_event(event: AgentEvent, out: TextIO, stderr: _TurnStderr) -> None:
+    if event.type == "run_issue":
+        if event.phase == "retrying":
+            stderr.report(event.description)
+        else:
+            stderr.failure = event.description
+    elif isinstance(event, MessageUpdate):
         if event.thinking_delta:
-            thinking.write(event.thinking_delta)
+            stderr.write(event.thinking_delta)
         if event.delta:
-            thinking.close()
+            stderr.close()
             out.write(event.delta)
             out.flush()
     elif isinstance(event, MessageEnd) and isinstance(event.message, AssistantMessage):
-        thinking.close()
+        stderr.close()
         out.write("\n")
         out.flush()
     elif isinstance(event, ToolExecutionStart):
-        err.write(f"[tool] {event.tool_name}\n")
-        err.flush()
+        stderr.report(f"[tool] {event.tool_name}")
     elif isinstance(event, ToolExecutionEnd):
         status = "error" if event.result.is_error else "ok"
-        err.write(f"[tool] {event.tool_name} {status}\n")
+        stderr.report(f"[tool] {event.tool_name} {status}")
         if event.result.details == {"code": "AUTO_REVIEW_DENIED"}:
             for part in event.result.content:
                 if isinstance(part, TextContent):
-                    err.write(f"{part.text}\n")
-        err.flush()
+                    stderr.report(part.text)
 
 
 def _resolve_prompt(prompt: str | None) -> str:
@@ -176,18 +192,13 @@ async def run_print(
     )
     write_extension_errors(runtime, err)
 
-    thinking = _ThinkingLine(err)
+    stderr = _TurnStderr(err)
     try:
         async for event in runtime.run(prompt):
-            _write_event(event, out, err, thinking)
+            _write_event(event, out, stderr)
+        return int(stderr.finish(runtime.error_message, aborted=runtime.aborted))
     finally:
         await runtime.close()
-
-    if runtime.error_message is not None:
-        err.write(f"{runtime.error_message}\n")
-        err.flush()
-        return 1
-    return 0
 
 
 __all__ = ("PrintOptions", "run_print")
