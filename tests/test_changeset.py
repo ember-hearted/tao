@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 
@@ -18,13 +20,18 @@ from app.changeset import (
     ChangeVersion,
     Requirement,
     change_version,
+    commit_subject,
     current_records,
     latest_changeset,
     latest_review,
     parse_changeset,
     parse_review,
+    publish_mr,
+    publish_pr,
     record_changeset,
     record_review,
+    render_commit,
+    render_pr_body,
     requirement_from,
 )
 
@@ -75,6 +82,7 @@ def changeset_data(
         "version": version_dict() if version is None else version,
         "requirement_source": source,
         "title": "分页",
+        "commit": {"type": "feat", "scope": "list", "subject": "加分页"},
         "outcomes": [
             {
                 "name": "第二页可翻",
@@ -290,6 +298,148 @@ def test_parse_review_round_trip_is_exact() -> None:
     assert parse_review(parsed) == parsed
 
 
+def test_parse_changeset_commit_defaults_and_rejects_bad_type() -> None:
+    data = {k: v for k, v in changeset_data().items() if k != "commit"}
+    parsed = parse_changeset(data)
+    assert parsed["commit"] == {"type": "", "scope": "", "subject": "分页"}
+
+    blank_subject = parse_changeset(
+        changeset_data(commit={"type": "fix", "scope": "", "subject": ""})
+    )
+    assert blank_subject["commit"] == {"type": "fix", "scope": "", "subject": "分页"}
+
+    for kind in (
+        "feat",
+        "fix",
+        "refactor",
+        "docs",
+        "test",
+        "chore",
+        "perf",
+        "ci",
+        "build",
+        "style",
+        "revert",
+    ):
+        accepted = parse_changeset(
+            changeset_data(commit={"type": kind, "scope": "x", "subject": "标题"})
+        )
+        assert cast("dict[str, JsonValue]", accepted["commit"])["type"] == kind
+
+    with pytest.raises(ChangesetError):
+        parse_changeset(changeset_data(commit={"type": "feature", "scope": "", "subject": "x"}))
+    with pytest.raises(ChangesetError):
+        parse_changeset(changeset_data(commit={"type": "feat", "scope": "s" * 41, "subject": "x"}))
+    with pytest.raises(ChangesetError):
+        parse_changeset(changeset_data(commit={"type": "feat", "scope": "", "subject": "s" * 501}))
+
+
+def test_old_record_without_commit_parses_with_defaults(tmp_path: Path) -> None:
+    store = new_store(tmp_path)
+    old = {k: v for k, v in changeset_data().items() if k != "commit"}
+    store.append_custom(CHANGESET_KIND, old)
+    found = latest_changeset(store.entries())
+    assert found is not None
+    assert found["commit"] == {"type": "", "scope": "", "subject": "分页"}
+    assert commit_subject(found) == "分页"
+
+
+def test_commit_subject_formats() -> None:
+    scoped = parse_changeset(
+        changeset_data(commit={"type": "feat", "scope": "list", "subject": "加分页"})
+    )
+    assert commit_subject(scoped) == "feat(list): 加分页"
+    plain = parse_changeset(changeset_data(commit={"type": "fix", "scope": "", "subject": "修错"}))
+    assert commit_subject(plain) == "fix: 修错"
+    empty = parse_changeset(
+        changeset_data(commit={"type": "", "scope": "list", "subject": "加分页"})
+    )
+    assert commit_subject(empty) == "加分页"
+
+
+def test_render_commit_and_pr_body_carry_mapped_facts() -> None:
+    record = parse_changeset(changeset_data())
+    requirement = Requirement(text="给列表加分页", source="e1", at="2026-01-01T00:00:00Z")
+
+    commit = render_commit(record, requirement)
+    lines = commit.splitlines()
+    assert lines[0] == "feat(list): 加分页"
+    assert lines[1] == ""
+    assert "需求: 给列表加分页" in commit
+    assert "- 第二页可翻: pytest 通过" in commit
+    assert "- 读参数" in commit and "- 渲染" in commit
+    assert "- command/passed: pytest" in commit
+
+    body = render_pr_body(record, requirement)
+    headings = [
+        "## Why",
+        "## What changed",
+        "## Scope",
+        "## Tradeoffs",
+        "## Blast Radius",
+        "## Verification",
+    ]
+    positions = [body.index(heading) for heading in headings]
+    assert positions == sorted(positions)
+    assert "给列表加分页" in body
+    assert "改列表" in body
+    assert "- 第二页可翻: pytest 通过" in body
+    assert "- 读参数" in body
+    assert "- 列表页: src/list.py" in body
+    assert "请求数: 1 -> 2" in body
+    assert "翻页" in body and "少一次全量加载" in body
+    assert "- 复用 分页组件" in body
+    assert "- [extra] 样式: src/list.css" in body
+    assert "- [pass] 第二页可翻: pytest 通过" in body
+    assert "- [passed] command: pytest" in body
+    scope_part = body[body.index("## Scope") : body.index("## Tradeoffs")]
+    assert "src/list.css" not in scope_part
+
+
+def test_render_commit_and_pr_body_drop_empty_parts() -> None:
+    record = parse_changeset(
+        changeset_data(
+            outcomes=[],
+            implementation={"summary": "", "steps": []},
+            comparisons=[],
+            costs=[],
+            reuse=[],
+            impact=[],
+            evidence=[],
+        )
+    )
+    assert render_commit(record, None) == "feat(list): 加分页"
+    assert render_pr_body(record, None) == ""
+
+    requirement = Requirement(text="给列表加分页", source="e1", at="2026-01-01T00:00:00Z")
+    only_why = render_pr_body(record, requirement)
+    assert only_why.startswith("## Why")
+    assert "## What changed" not in only_why
+    assert "## Scope" not in only_why
+    assert "## Tradeoffs" not in only_why
+    assert "## Blast Radius" not in only_why
+    assert "## Verification" not in only_why
+
+
+def test_render_pr_body_puts_unknown_impact_in_blast_radius() -> None:
+    record = parse_changeset(
+        changeset_data(
+            impact=[
+                {
+                    "name": "未知模块",
+                    "paths": ["src/other.py"],
+                    "scope": "unknown",
+                    "note": "未确认",
+                }
+            ]
+        )
+    )
+    body = render_pr_body(record, None)
+    assert "## Scope" not in body
+    assert "## Blast Radius" in body
+    assert "- [unknown] 未知模块: src/other.py (未确认)" in body
+
+
 def test_pass_without_actual_or_evidence_becomes_unknown() -> None:
     data = changeset_data()
     data["evidence"] = [
@@ -458,6 +608,219 @@ def test_stale_flips_when_version_or_requirement_source_changes(tmp_path: Path) 
 
     empty = current_records([], version.key, requirement.source)
     assert empty == {"changeset": None, "review": None}
+
+
+class _FakeProcess:
+    def __init__(self, out: bytes, err: bytes = b"", returncode: int = 0) -> None:
+        self._out, self._err, self.returncode = out, err, returncode
+
+    def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
+        del timeout
+        return self._out, self._err
+
+    def kill(self) -> None:
+        pass
+
+    def __enter__(self) -> _FakeProcess:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        del exc
+
+
+def test_publish_pr_creates_new_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_spawn(
+        argv: Sequence[str], *, cwd: str | None = None, env: dict[str, str] | None = None
+    ) -> _FakeProcess:
+        del cwd, env
+        calls.append(list(argv))
+        if argv[:3] == ["gh", "pr", "view"]:
+            return _FakeProcess(b"", b"no pull requests found", 1)
+        return _FakeProcess(b"https://github.com/example/tao/pull/42\n")
+
+    monkeypatch.setattr("app.changeset.spawn", fake_spawn)
+    message = publish_pr(Path("."), "feat(list): 加分页", "## Why\n需求")
+    assert message == "已创建 PR https://github.com/example/tao/pull/42"
+    assert calls == [
+        ["gh", "pr", "view", "--json", "url"],
+        ["gh", "pr", "create", "--title", "feat(list): 加分页", "--body", "## Why\n需求"],
+    ]
+
+
+def test_publish_pr_updates_existing_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_spawn(
+        argv: Sequence[str], *, cwd: str | None = None, env: dict[str, str] | None = None
+    ) -> _FakeProcess:
+        del cwd, env
+        calls.append(list(argv))
+        if argv[:3] == ["gh", "pr", "view"]:
+            return _FakeProcess(json.dumps({"url": "https://github.com/a/b/pull/7"}).encode())
+        return _FakeProcess(b"")
+
+    monkeypatch.setattr("app.changeset.spawn", fake_spawn)
+    message = publish_pr(Path("."), "fix: 修错", "正文")
+    assert message == "已更新 PR https://github.com/a/b/pull/7"
+    assert calls == [
+        ["gh", "pr", "view", "--json", "url"],
+        ["gh", "pr", "edit", "--title", "fix: 修错", "--body", "正文"],
+    ]
+
+
+def test_publish_pr_failure_raises_oserror_with_stderr_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_spawn(
+        argv: Sequence[str], *, cwd: str | None = None, env: dict[str, str] | None = None
+    ) -> _FakeProcess:
+        del cwd, env
+        if argv[:3] == ["gh", "pr", "view"]:
+            return _FakeProcess(b"", b"not found", 1)
+        return _FakeProcess(b"", b"e" * 600, 1)
+
+    monkeypatch.setattr("app.changeset.spawn", fake_spawn)
+    with pytest.raises(OSError) as caught:
+        publish_pr(Path("."), "fix: 修错", "正文")
+    assert str(caught.value) == "e" * 500
+
+
+def test_publish_pr_missing_binary_raises_clear_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_spawn(
+        argv: Sequence[str], *, cwd: str | None = None, env: dict[str, str] | None = None
+    ) -> _FakeProcess:
+        del argv, cwd, env
+        raise FileNotFoundError("gh")
+
+    monkeypatch.setattr("app.changeset.spawn", fake_spawn)
+    with pytest.raises(OSError) as caught:
+        publish_pr(Path("."), "fix: 修错", "正文")
+    assert "gh" in str(caught.value)
+
+
+def test_publish_mr_creates_new_mr(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_spawn(
+        argv: Sequence[str], *, cwd: str | None = None, env: dict[str, str] | None = None
+    ) -> _FakeProcess:
+        del cwd, env
+        calls.append(list(argv))
+        if argv[:3] == ["glab", "mr", "view"]:
+            return _FakeProcess(b"", b"no merge requests", 1)
+        return _FakeProcess(b"https://gitlab.com/group/proj/-/merge_requests/3\n")
+
+    monkeypatch.setattr("app.changeset.spawn", fake_spawn)
+    message = publish_mr(Path("."), "feat(list): 加分页", "## Why\n需求")
+    assert message == "已创建 MR https://gitlab.com/group/proj/-/merge_requests/3"
+    assert calls == [
+        ["glab", "mr", "view", "--output", "json"],
+        [
+            "glab",
+            "mr",
+            "create",
+            "--title",
+            "feat(list): 加分页",
+            "--description",
+            "## Why\n需求",
+        ],
+    ]
+
+
+def test_publish_mr_updates_existing_mr(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_spawn(
+        argv: Sequence[str], *, cwd: str | None = None, env: dict[str, str] | None = None
+    ) -> _FakeProcess:
+        del cwd, env
+        calls.append(list(argv))
+        if argv[:3] == ["glab", "mr", "view"]:
+            return _FakeProcess(
+                json.dumps({"web_url": "https://gitlab.com/g/p/-/merge_requests/9"}).encode()
+            )
+        return _FakeProcess(b"")
+
+    monkeypatch.setattr("app.changeset.spawn", fake_spawn)
+    message = publish_mr(Path("."), "fix: 修错", "正文")
+    assert message == "已更新 MR https://gitlab.com/g/p/-/merge_requests/9"
+    assert calls == [
+        ["glab", "mr", "view", "--output", "json"],
+        [
+            "glab",
+            "mr",
+            "update",
+            "--title",
+            "fix: 修错",
+            "--description",
+            "正文",
+        ],
+    ]
+
+
+def test_publish_mr_missing_binary_and_failure_raise_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def missing(
+        argv: Sequence[str], *, cwd: str | None = None, env: dict[str, str] | None = None
+    ) -> _FakeProcess:
+        del argv, cwd, env
+        raise FileNotFoundError("glab")
+
+    monkeypatch.setattr("app.changeset.spawn", missing)
+    with pytest.raises(OSError) as caught:
+        publish_mr(Path("."), "fix: 修错", "正文")
+    assert "glab" in str(caught.value)
+
+    def failing(
+        argv: Sequence[str], *, cwd: str | None = None, env: dict[str, str] | None = None
+    ) -> _FakeProcess:
+        del cwd, env
+        if argv[:3] == ["glab", "mr", "view"]:
+            return _FakeProcess(b"", b"none", 1)
+        return _FakeProcess(b"", b"boom", 1)
+
+    monkeypatch.setattr("app.changeset.spawn", failing)
+    with pytest.raises(OSError) as failed:
+        publish_mr(Path("."), "fix: 修错", "正文")
+    assert str(failed.value) == "boom"
+
+
+@needs_git
+def test_render_commit_feeds_real_git_commit(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path / "repo")
+    (repo / "a.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    git(repo, "add", ".")
+    record = parse_changeset(changeset_data())
+    requirement = Requirement(text="给列表加分页", source="e1", at="2026-01-01T00:00:00Z")
+    message = render_commit(record, requirement)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-F",
+            "-",
+        ],
+        cwd=repo,
+        check=True,
+        env=env,
+        input=message,
+        text=True,
+        capture_output=True,
+    )
+    shown = git(repo, "log", "-1", "--format=%B")
+    assert shown.splitlines()[0] == "feat(list): 加分页"
+    assert shown.strip() == message.strip()
+    assert "需求: 给列表加分页" in shown
 
 
 def test_version_key_is_stable_across_instances() -> None:

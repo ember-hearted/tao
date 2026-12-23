@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Literal, cast
 
+import app.changeset
 from agent.extensions import (
     ExtensionAPI,
     QuickAction,
@@ -33,6 +34,7 @@ from ai.tool import (
 from app.changeset import (
     CHANGESET_KIND,
     ChangesetError,
+    Requirement,
     change_version,
     collect_evidence,
     current_records,
@@ -51,7 +53,8 @@ _METHOD_TEXT = """变更说明写法:
 - 短句, 去空话, 不用感叹号。
 - 提交信息用 type(scope): subject。
 - PR/MR 正文标题按顺序: ## Why、## What changed、## Scope、
-  ## Tradeoffs、## Blast Radius、## Verification, 没有内容的段删掉。"""
+  ## Tradeoffs、## Blast Radius、## Verification, 没有内容的段删掉。
+- 提交信息与 PR/MR 正文由同一份已记录变更说明生成; 记录过期须重新生成后再发布。"""
 
 _GENERATE_PROMPT = (
     "请为本次改动生成结构化变更说明。先调用 changeset_evidence 取会话证据 id, "
@@ -123,6 +126,30 @@ _RECORD_PROPERTIES: dict[str, JsonValue] = {
             },
         },
     },
+    "commit": {
+        "type": "object",
+        "properties": {
+            "type": {
+                "type": "string",
+                "enum": [
+                    "",
+                    "feat",
+                    "fix",
+                    "refactor",
+                    "docs",
+                    "test",
+                    "chore",
+                    "perf",
+                    "ci",
+                    "build",
+                    "style",
+                    "revert",
+                ],
+            },
+            "scope": {"type": "string"},
+            "subject": {"type": "string"},
+        },
+    },
     "impact": {
         "type": "array",
         "items": {
@@ -139,6 +166,7 @@ _RECORD_PROPERTIES: dict[str, JsonValue] = {
 
 _RECORD_FIELDS = (
     "title",
+    "commit",
     "outcomes",
     "implementation",
     "comparisons",
@@ -297,6 +325,68 @@ def _changes_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
     return handler
 
 
+async def _load_record(
+    api: ExtensionAPI, args: str, usage: str
+) -> tuple[dict[str, JsonValue] | None, Requirement | None, str]:
+    base = args.strip() or "worktree"
+    if base not in ("worktree", "branch"):
+        return None, None, f"用法: {usage}"
+    try:
+        version = await asyncio.to_thread(change_version, Path(api.cwd), base)
+    except (OSError, ValueError) as error:
+        return None, None, f"无法计算当前版本: {error}"
+    entries = api.session_entries()
+    requirement = requirement_from(entries)
+    source = requirement.source if requirement is not None else ""
+    records = current_records(entries, version.key, source)
+    record = records.get("changeset")
+    if not isinstance(record, dict):
+        return None, None, "还没有记录变更说明。点击「生成变更说明」, 或让助手先取证据再记录。"
+    if record.get("stale") is True:
+        return None, None, "变更说明已过期, 当前改动或需求已变化, 请重新生成变更说明后再发布。"
+    return cast("dict[str, JsonValue]", record), requirement, ""
+
+
+def _commit_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
+    async def handler(args: str) -> str:
+        record, requirement, error = await _load_record(api, args, "/cmd commit [worktree|branch]")
+        if record is None:
+            return error
+        return app.changeset.render_commit(record, requirement)
+
+    return handler
+
+
+def _pr_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
+    async def handler(args: str) -> str:
+        record, requirement, error = await _load_record(api, args, "/cmd pr [worktree|branch]")
+        if record is None:
+            return error
+        title = app.changeset.commit_subject(record)
+        body = app.changeset.render_pr_body(record, requirement)
+        try:
+            return await asyncio.to_thread(app.changeset.publish_pr, Path(api.cwd), title, body)
+        except OSError as exc:
+            return f"创建 PR 失败: {exc}"
+
+    return handler
+
+
+def _mr_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
+    async def handler(args: str) -> str:
+        record, requirement, error = await _load_record(api, args, "/cmd mr [worktree|branch]")
+        if record is None:
+            return error
+        title = app.changeset.commit_subject(record)
+        body = app.changeset.render_pr_body(record, requirement)
+        try:
+            return await asyncio.to_thread(app.changeset.publish_mr, Path(api.cwd), title, body)
+        except OSError as exc:
+            return f"创建 MR 失败: {exc}"
+
+    return handler
+
+
 def activate(api: ExtensionAPI) -> None:
     api.register_section(RegisteredSection(name="changeset_method", order=1250, text=_METHOD_TEXT))
     api.register_tool(EvidenceTool(api))
@@ -315,5 +405,26 @@ def activate(api: ExtensionAPI) -> None:
             name="changes",
             description="查看本次变更说明",
             handler=_changes_command(api),
+        )
+    )
+    api.register_command(
+        RegisteredCommand(
+            name="commit",
+            description="从变更说明生成提交信息",
+            handler=_commit_command(api),
+        )
+    )
+    api.register_command(
+        RegisteredCommand(
+            name="pr",
+            description="从变更说明创建或更新 GitHub PR",
+            handler=_pr_command(api),
+        )
+    )
+    api.register_command(
+        RegisteredCommand(
+            name="mr",
+            description="从变更说明创建或更新 GitLab MR",
+            handler=_mr_command(api),
         )
     )

@@ -26,7 +26,14 @@ from agent.session import SessionStore
 from ai.message import JsonValue, TextContent, ToolCall, ToolResultMessage
 from ai.providers.faux import FauxStep, FauxStream
 from app.agents import build_general_agent, builtin_extensions_dir, merge_extension_dirs
-from app.changeset import CHANGESET_KIND, change_version, requirement_from
+from app.changeset import (
+    CHANGESET_KIND,
+    change_version,
+    commit_subject,
+    render_commit,
+    render_pr_body,
+    requirement_from,
+)
 from app.print_mode import PrintOptions, run_print
 from app.profiles.default import build_profile
 from app.repl import ReplOptions, run_repl
@@ -473,6 +480,150 @@ def test_changeset_extension_records_evidence_and_changes_command_shows_stale(
     (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
     stale = _changes_output(repo, session_path)
     assert "已过期" in stale
+
+
+def _command_output(repo: Path, session_path: Path, *lines: str) -> str:
+    out, err = io.StringIO(), io.StringIO()
+    input_fn = scripted_input([*lines, "/quit"])
+    code = asyncio.run(
+        run_repl(
+            ReplOptions(
+                provider="faux",
+                model="faux-1",
+                cwd=str(repo),
+                session_path=str(session_path),
+                approval="allow",
+            ),
+            stream=FauxStream([]),
+            input_fn=input_fn,
+            out=out,
+            err=err,
+        )
+    )
+    assert code == 0, err.getvalue()
+    return out.getvalue()
+
+
+def _record_changeset_flow(repo: Path, session_path: Path) -> None:
+    write_call = ToolCall(
+        id="call-write",
+        name="write",
+        arguments={"path": "note.txt", "content": "hello\n"},
+    )
+    evidence_call = ToolCall(id="call-evidence", name="changeset_evidence", arguments={})
+    record_call = ToolCall(
+        id="call-record",
+        name="changeset_record",
+        arguments={
+            "title": "加说明文件",
+            "commit": {"type": "feat", "scope": "note", "subject": "加说明文件"},
+            "outcomes": [
+                {
+                    "name": "说明文件已写入",
+                    "expected": "note.txt 存在",
+                    "actual": "write 工具写入 note.txt",
+                    "status": "pass",
+                    "evidence": ["call-write"],
+                }
+            ],
+            "implementation": {"summary": "写入说明文件", "steps": ["调用 write"]},
+        },
+    )
+    stream = FauxStream(
+        [
+            FauxStep(tool_calls=(write_call,), stop_reason="toolUse"),
+            FauxStep(tool_calls=(evidence_call,), stop_reason="toolUse"),
+            FauxStep(tool_calls=(record_call,), stop_reason="toolUse"),
+            FauxStep(text="变更说明已记录。"),
+        ]
+    )
+    out, err = io.StringIO(), io.StringIO()
+    code = asyncio.run(
+        run_print(
+            PrintOptions(
+                provider="faux",
+                model="faux-1",
+                prompt="给项目加一个说明文件",
+                cwd=str(repo),
+                session_path=str(session_path),
+                approval="allow",
+            ),
+            stream=stream,
+            out=out,
+            err=err,
+        )
+    )
+    assert code == 0, err.getvalue()
+
+
+@needs_git
+def test_changeset_publish_commands_use_record_and_refuse_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    session_path = tmp_path / "session.jsonl"
+    _record_changeset_flow(repo, session_path)
+
+    store = SessionStore(session_path, cwd=str(repo))
+    entries = store.branch()
+    stored = [
+        entry.data
+        for entry in entries
+        if isinstance(entry, CustomEntry) and entry.custom_kind == CHANGESET_KIND
+    ]
+    assert len(stored) == 1
+    record = cast("dict[str, JsonValue]", stored[0])
+    assert record["commit"] == {"type": "feat", "scope": "note", "subject": "加说明文件"}
+    requirement = requirement_from(entries)
+    assert requirement is not None
+
+    expected_title = commit_subject(record)
+    expected_body = render_pr_body(record, requirement)
+    expected_commit = render_commit(record, requirement)
+    assert expected_title == "feat(note): 加说明文件"
+
+    published: list[tuple[str, Path, str, str]] = []
+
+    def fake_pr(cwd: Path, title: str, body: str) -> str:
+        published.append(("pr", cwd, title, body))
+        return "已创建 PR https://github.com/example/tao/pull/99"
+
+    def fake_mr(cwd: Path, title: str, body: str) -> str:
+        published.append(("mr", cwd, title, body))
+        return "已创建 MR https://gitlab.com/example/tao/-/merge_requests/5"
+
+    monkeypatch.setattr("app.changeset.publish_pr", fake_pr)
+    monkeypatch.setattr("app.changeset.publish_mr", fake_mr)
+
+    shown = _command_output(repo, session_path, "/cmd commit", "/cmd pr", "/cmd mr")
+    assert expected_commit in shown
+    assert "已创建 PR https://github.com/example/tao/pull/99" in shown
+    assert "已创建 MR https://gitlab.com/example/tao/-/merge_requests/5" in shown
+    assert len(published) == 2
+    assert published[0][0] == "pr"
+    assert published[0][1].resolve() == repo.resolve()
+    assert published[0][2] == expected_title
+    assert published[0][3] == expected_body
+    assert published[1][0] == "mr"
+    assert published[1][1].resolve() == repo.resolve()
+    assert published[1][2] == expected_title
+    assert published[1][3] == expected_body
+
+    (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    stale = _command_output(repo, session_path, "/cmd commit", "/cmd pr", "/cmd mr")
+    assert "过期" in stale
+    assert expected_commit not in stale
+    assert "已创建 PR" not in stale
+    assert len(published) == 2
+
+    missing = _command_output(
+        repo, tmp_path / "empty-session.jsonl", "/cmd commit", "/cmd pr", "/cmd mr"
+    )
+    assert "生成变更说明" in missing
+    assert len(published) == 2
+
+    usage = _command_output(repo, session_path, "/cmd commit pr")
+    assert "用法: /cmd commit [worktree|branch]" in usage
 
 
 def test_cli_and_profile_extension_dirs_still_load(tmp_path: Path) -> None:
