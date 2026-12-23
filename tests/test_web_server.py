@@ -339,16 +339,16 @@ class ServerTest(unittest.TestCase):
         status, _, raw = self.request(server, "GET", path)
         return status, cast(dict[str, JsonValue], json.loads(raw))
 
-    def slow_stream(self, answer: str = "不该出现") -> FauxStream:
+    def slow_stream(self, answer: str = "不该出现", more: tuple[str, ...] = ()) -> FauxStream:
         call = ToolCall(id="call-slow", name="slow", arguments={})
-        return FauxStream(
-            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text=answer)]
-        )
+        steps = [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text=answer)]
+        steps.extend(FauxStep(text=text) for text in more)
+        return FauxStream(steps)
 
     def slow_runtime(
-        self, delay: float = 0.3, answer: str = "不该出现"
+        self, delay: float = 0.3, answer: str = "不该出现", more: tuple[str, ...] = ()
     ) -> tuple[Runtime, FauxStream]:
-        stream = self.slow_stream(answer)
+        stream = self.slow_stream(answer, more)
         return self.runtime(stream, tools={"slow": SlowTool(delay)}), stream
 
 
@@ -1594,16 +1594,95 @@ class SteerAbortTest(ServerTest):
         self.assertEqual(status, 409)
         self.assertIn("没有运行中", cast(str, payload["error"]))
 
-    def test_steer_reaches_the_next_request(self) -> None:
-        runtime, stream = self.slow_runtime(delay=0.3, answer="收到")
+    def test_steer_waits_in_follow_up_until_the_turn_finishes(self) -> None:
+        runtime, stream = self.slow_runtime(delay=0.35, answer="本轮先答完", more=("排队收到了",))
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
         self.post_json(server, "/api/chat", {"text": "第一问"})
         events.wait("tool_start")
-        status, payload = self.post_json(server, "/api/steer", {"text": "插话"})
+        status, payload = self.post_json(server, "/api/steer", {"text": "稍后"})
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
+        self.assertFalse(runtime.pending.steering)
+        self.assertEqual(
+            [item.content for item in runtime.pending.follow_up if isinstance(item, UserMessage)],
+            ["稍后"],
+        )
+        self.assertEqual(
+            payload["queued_messages"],
+            [{"id": payload["id"], "text": "稍后", "mode": "follow_up"}],
+        )
+        events.wait("agent_end")
+        self.assertEqual(len(stream.requests), 3)
+        after_tool = [
+            message.content
+            for message in stream.requests[1].messages
+            if isinstance(message, UserMessage) and isinstance(message.content, str)
+        ]
+        after_turn = [
+            message.content
+            for message in stream.requests[2].messages
+            if isinstance(message, UserMessage) and isinstance(message.content, str)
+        ]
+        self.assertEqual(after_tool, ["第一问"])
+        self.assertEqual(after_turn, ["第一问", "稍后"])
+
+    def test_follow_up_does_not_interrupt_a_multi_tool_turn(self) -> None:
+        first = ToolCall(id="call-slow-1", name="slow", arguments={})
+        second = ToolCall(id="call-slow-2", name="slow", arguments={})
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=(first,), stop_reason="toolUse"),
+                FauxStep(tool_calls=(second,), stop_reason="toolUse"),
+                FauxStep(text="两步都做完"),
+                FauxStep(text="排队跟上"),
+            ]
+        )
+        runtime = self.runtime(stream, tools={"slow": SlowTool(0.3)})
+        server = self.start(runtime)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        self.assertEqual(self.post_json(server, "/api/steer", {"text": "别打断"})[0], 200)
+        events.wait("agent_end")
+        self.assertEqual(len(stream.requests), 4)
+        for index in (1, 2):
+            users = [
+                message.content
+                for message in stream.requests[index].messages
+                if isinstance(message, UserMessage) and isinstance(message.content, str)
+            ]
+            self.assertEqual(users, ["第一问"])
+        queued = [
+            message.content
+            for message in stream.requests[3].messages
+            if isinstance(message, UserMessage) and isinstance(message.content, str)
+        ]
+        self.assertEqual(queued, ["第一问", "别打断"])
+
+    def test_promote_moves_follow_up_into_steering(self) -> None:
+        runtime, stream = self.slow_runtime(delay=0.35, answer="收到")
+        server = self.start(runtime)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        queued = self.post_json(server, "/api/steer", {"text": "插队这句"})[1]
+        status, payload = self.post_json(
+            server, "/api/queue", {"id": queued["id"], "action": "promote"}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            payload["queued_messages"],
+            [{"id": queued["id"], "text": "插队这句", "mode": "steer"}],
+        )
+        self.assertFalse(runtime.pending.follow_up)
+        self.assertEqual(
+            [item.content for item in runtime.pending.steering if isinstance(item, UserMessage)],
+            ["插队这句"],
+        )
         events.wait("agent_end")
         self.assertEqual(len(stream.requests), 2)
         users = [
@@ -1611,10 +1690,10 @@ class SteerAbortTest(ServerTest):
             for message in stream.requests[1].messages
             if isinstance(message, UserMessage) and isinstance(message.content, str)
         ]
-        self.assertEqual(users, ["第一问", "插话"])
+        self.assertEqual(users, ["第一问", "插队这句"])
 
     def test_queue_changes_apply_to_the_actual_request_and_history(self) -> None:
-        runtime, stream = self.slow_runtime(delay=0.65, answer="收到")
+        runtime, stream = self.slow_runtime(delay=0.65, answer="收到", more=("跟上",))
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
@@ -1632,9 +1711,16 @@ class SteerAbortTest(ServerTest):
             self.assertEqual(status, 200)
         self.assertEqual(
             self.get_json(server, "/api/overview")[1]["queued_messages"],
-            [{"id": second, "text": "乙"}, {"id": first, "text": "甲"}],
+            [
+                {"id": second, "text": "乙", "mode": "steer"},
+                {"id": first, "text": "甲", "mode": "follow_up"},
+            ],
         )
         events.wait("agent_end")
+        self.assertEqual(
+            [m.content for m in stream.requests[1].messages if isinstance(m, UserMessage)],
+            ["第一问", "乙"],
+        )
         for messages in (stream.requests[-1].messages, runtime.messages):
             self.assertEqual(
                 [m.content for m in messages if isinstance(m, UserMessage)], ["第一问", "乙", "甲"]
@@ -1642,7 +1728,52 @@ class SteerAbortTest(ServerTest):
         status, _ = self.post_json(server, "/api/queue", {"id": second, "action": "remove"})
         self.assertEqual(status, 409)
 
-    def test_aborted_steering_is_returned_without_leaking_to_next_request(self) -> None:
+    def test_edit_and_remove_work_on_follow_up_and_steering(self) -> None:
+        runtime, stream = self.slow_runtime(delay=0.7, answer="收到", more=("跟上",))
+        server = self.start(runtime)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        follow = self.post_json(server, "/api/steer", {"text": "排队甲"})[1]["id"]
+        steer = self.post_json(server, "/api/steer", {"text": "排队乙"})[1]["id"]
+        extra = self.post_json(server, "/api/steer", {"text": "排队丙"})[1]["id"]
+        self.assertEqual(
+            self.post_json(server, "/api/queue", {"id": steer, "action": "promote"})[0], 200
+        )
+        self.assertEqual(
+            self.post_json(
+                server, "/api/queue", {"id": follow, "action": "edit", "text": "改过的甲"}
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.post_json(
+                server, "/api/queue", {"id": steer, "action": "edit", "text": "改过的乙"}
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.post_json(server, "/api/queue", {"id": extra, "action": "remove"})[0], 200
+        )
+        self.assertEqual(
+            self.get_json(server, "/api/overview")[1]["queued_messages"],
+            [
+                {"id": steer, "text": "改过的乙", "mode": "steer"},
+                {"id": follow, "text": "改过的甲", "mode": "follow_up"},
+            ],
+        )
+        events.wait("agent_end")
+        self.assertEqual(
+            [m.content for m in stream.requests[1].messages if isinstance(m, UserMessage)],
+            ["第一问", "改过的乙"],
+        )
+        self.assertEqual(
+            [m.content for m in stream.requests[-1].messages if isinstance(m, UserMessage)],
+            ["第一问", "改过的乙", "改过的甲"],
+        )
+
+    def test_aborted_follow_up_is_returned_without_leaking_to_next_request(self) -> None:
         runtime, _ = self.slow_runtime(delay=0.35, answer="收到")
         server = self.start(runtime)
         events = EventStream(server)
@@ -1653,21 +1784,26 @@ class SteerAbortTest(ServerTest):
         self.post_json(server, "/api/abort", {})
         self.assertIn("尚未发送", str(events.wait("queue_returned")))
         self.assertFalse(runtime.pending.steering)
+        self.assertFalse(runtime.pending.follow_up)
 
-    def test_inline_skill_in_steering_message(self) -> None:
-        stream = self.slow_stream("收到")
+    def test_inline_skill_in_queued_message(self) -> None:
+        stream = self.slow_stream("收到", more=("技能跟上",))
         runtime = self.runtime(stream, skills=(self.write_skill(),), tools={"slow": SlowTool(0.3)})
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
         self.post_json(server, "/api/chat", {"text": "第一问"})
         events.wait("tool_start")
-        text = "插话 /skill:demo 接着看"
+        text = "排队 /skill:demo 接着看"
         self.assertEqual(self.post_json(server, "/api/steer", {"text": text})[0], 200)
         events.wait("agent_end")
-        self.assertIn(
+        self.assertNotIn(
             "# 步骤\n先做这个.\n\n" + text,
             [m.content for m in stream.requests[1].messages if isinstance(m, UserMessage)],
+        )
+        self.assertIn(
+            "# 步骤\n先做这个.\n\n" + text,
+            [m.content for m in stream.requests[2].messages if isinstance(m, UserMessage)],
         )
 
     def test_abort_stops_the_running_turn(self) -> None:
