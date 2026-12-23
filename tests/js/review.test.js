@@ -1,36 +1,107 @@
 "use strict";
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { parseReview, reviewHistory, parsePrSections } = require('../../src/app/static/review.js');
+const {
+  parsePrSections,
+  resolveEvidence,
+  resolveOutcomes,
+  outcomeStatus,
+  outcomeHint,
+  impactHint,
+  staleBanner,
+  requirementView,
+  versionView,
+  changesetState,
+  revisionItems,
+  verdictLabel,
+  severityLabel,
+} = require('../../src/app/static/review.js');
 
-const sample = {
-  title: 'PR #128 用户分页', revision: 'abc1234',
-  checks: [], steps: ['用户查询', '服务端截取'], risk: '取回了整张表',
-  files: [{ path: 'users/query.py', reason: '分页查询', scope: 'related' }],
-  pages: [{ page: 2, rows: ['021 陈明'], received: 21, evidence: '示例查询记录 Q1' }],
-  changes: ['改用数据库分页'],
+const record = {
+  title: '分页',
+  outcomes: [
+    { name: '第二页可翻', expected: '看到第二页', actual: 'pytest 通过', status: 'pass', evidence: ['ev-1'] },
+    { name: '空页', expected: '空列表', actual: '报错', status: 'fail', evidence: ['ev-2', 'ev-missing'] },
+    { name: '旧记录没有状态', expected: '', actual: '', status: 'bogus', evidence: [] },
+  ],
+  impact: [
+    { name: '列表页', paths: ['src/list.py'], scope: 'related', note: '主改动' },
+    { name: '样式', paths: ['src/list.css'], scope: 'extra', note: '顺手改' },
+    { name: '脚本', paths: [], scope: 'unknown', note: '' },
+  ],
+  evidence: [
+    { id: 'ev-1', kind: 'command', label: 'pytest', outcome: 'passed', detail: '4 passed' },
+    { id: 'ev-2', kind: 'file', label: 'src/list.py', outcome: 'failed', detail: '' },
+  ],
 };
 
-test('a report cannot claim success without evidence or use ambiguous page numbers', () => {
-  const input = structuredClone(sample);
-  input.checks.push({ name: 'next', expected: '21', actual: '21', status: 'pass', evidence: '' });
-  assert.equal(parseReview(JSON.stringify(input)).checks[0].status, 'unknown');
-  input.pages.push(input.pages[0]);
-  assert.throws(() => parseReview(JSON.stringify(input)), /页码/);
+test('outcomes normalize unknown statuses and resolve evidence ids against the record', () => {
+  const rows = resolveOutcomes(record);
+  assert.deepEqual(rows.map(row => row.status), ['pass', 'fail', 'unknown']);
+  assert.deepEqual(rows.map(row => row.label), ['通过', '不符合', '未验证']);
+  assert.equal(rows[0].evidence[0].found, true);
+  assert.equal(rows[0].evidence[0].label, 'pytest');
+  assert.equal(rows[0].evidence[0].outcome, 'passed');
+  assert.deepEqual(rows[1].evidence.map(ref => [ref.id, ref.found]), [['ev-2', true], ['ev-missing', false]]);
+  assert.equal(outcomeStatus('pass'), 'pass');
+  assert.equal(outcomeStatus(undefined), 'unknown');
 });
 
-test('pages are sorted by page number and must carry valid counts and evidence', () => {
-  const input = structuredClone(sample);
-  input.pages = [
-    { page: 3, rows: ['041 王'], received: 1, evidence: 'Q2' },
-    { page: 1, rows: ['001 陈'], received: 20, evidence: 'Q1' },
-  ];
-  assert.deepEqual(parseReview(JSON.stringify(input)).pages.map(p => p.page), [1, 3]);
-  input.pages[0].received = -1;
-  assert.throws(() => parseReview(JSON.stringify(input)), /分页记录/);
-  input.pages[0].received = null;
-  input.pages[0].evidence = '';
-  assert.throws(() => parseReview(JSON.stringify(input)), /分页记录/);
+test('outcome and impact hints summarize counts, including extra scope', () => {
+  assert.equal(outcomeHint(record.outcomes), '3 项 · 1 通过 · 1 不符合 · 1 未验证');
+  assert.equal(outcomeHint([]), '未记录');
+  assert.equal(impactHint(record.impact), '3 处 · 1 处需求外');
+  assert.equal(impactHint(undefined), '未记录');
+});
+
+test('evidence with no ids is missing and review verdict or severity falls back safely', () => {
+  assert.deepEqual(resolveEvidence(['x'], []), [{ id: 'x', found: false }]);
+  assert.equal(verdictLabel('accept'), '接受');
+  assert.equal(verdictLabel('revise'), '要求修改');
+  assert.equal(verdictLabel('reject'), '拒绝');
+  assert.equal(verdictLabel('approve'), '未定');
+  assert.equal(severityLabel('high'), '高');
+  assert.equal(severityLabel('critical'), '未分级');
+});
+
+test('stale banners only show for stale records and errors beat missing records', () => {
+  assert.equal(staleBanner({ stale: false }), '');
+  assert.match(staleBanner({ stale: true }), /已过期/);
+  assert.deepEqual(changesetState({ changeset: { stale: true } }), { kind: 'ready', stale: true });
+  assert.deepEqual(changesetState({ changeset: null }), { kind: 'empty' });
+  assert.deepEqual(changesetState({ error: '无法读取 Git 事实' }), { kind: 'error', message: '无法读取 Git 事实' });
+  assert.equal(changesetState(null).kind, 'error');
+});
+
+test('requirement falls back when missing and the version key is shortened', () => {
+  assert.deepEqual(requirementView({ requirement: { text: '给列表加分页', source: 'e1' } }), {
+    text: '给列表加分页', source: 'e1', recorded: true,
+  });
+  assert.deepEqual(requirementView({ requirement: { text: '  ', source: 'e1' } }), {
+    text: '未记录需求', source: '', recorded: false,
+  });
+  assert.deepEqual(requirementView({}), { text: '未记录需求', source: '', recorded: false });
+  assert.deepEqual(versionView({ version: { key: 'f7906eff5af28c09', branch: 'feat', base: 'HEAD' } }), {
+    key: 'f7906eff', detail: 'feat · HEAD',
+  });
+  assert.deepEqual(versionView({ version: null }), { key: '', detail: '' });
+});
+
+test('revision items list failed and unknown outcomes, review findings, and extra-scope impact', () => {
+  const review = {
+    findings: [
+      { severity: 'high', title: '缺少空页证据', detail: '', evidence: [] },
+      { severity: 'critical', title: '越界写入', detail: '', evidence: [] },
+    ],
+  };
+  assert.deepEqual(revisionItems(record, review), [
+    '验收不符合：空页',
+    '验收未验证：旧记录没有状态',
+    '评审发现（高）：缺少空页证据',
+    '评审发现（未分级）：越界写入',
+    '需求外改动：样式',
+  ]);
+  assert.deepEqual(revisionItems(null, null), []);
 });
 
 test('PR body sections split by level two headings and fall back to one text block', () => {
@@ -40,26 +111,4 @@ test('PR body sections split by level two headings and fall back to one text blo
   ]);
   assert.deepEqual(parsePrSections('没有标题的说明'), [{ title: 'PR 说明', text: '没有标题的说明' }]);
   assert.deepEqual(parsePrSections(''), []);
-});
-
-test('review uses successful edits and latest completed response, never a pasted user block', () => {
-  const text = '```tao-review\n{}\n```';
-  const messages = [
-    { role: 'user', text },
-    { role: 'assistant', tool_calls: [
-      {id:'a',arguments:{path:'./users/api'}}, {id:'b',arguments:{path:'orders/list'}},
-      {id:'c',arguments:{command:'npm test'}}
-    ] },
-    { role:'tool', tool_call_id:'a', name:'edit' },
-    { role:'tool', tool_call_id:'b', name:'write', is_error:true },
-    { role:'tool', tool_call_id:'c', name:'bash', text:'failed', is_error:true },
-  ];
-  const review = reviewHistory(messages);
-  assert.deepEqual([...review.writes], ['users/api']);
-  assert.equal(review.runs[0].failed, true);
-  assert.equal(review.report, undefined);
-  messages.push({role:'assistant',text});
-  assert.equal(reviewHistory(messages).report, '{}');
-  messages.push({role:'user',text:'another task'});
-  assert.equal(reviewHistory(messages).report, undefined);
 });

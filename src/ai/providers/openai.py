@@ -216,8 +216,20 @@ def _payload(request: StreamRequest, model: ModelInfo) -> dict[str, object]:
                 "content": prompt,
             },
         )
+    images: list[dict[str, object]] = []
     for message in request.messages:
+        if isinstance(message, ToolResultMessage):
+            # 同一批 tool 消息必须连续紧跟 assistant.tool_calls; 带图片结果的
+            # user 消息先攒着, 等这串 tool 消息发完再补.
+            items = _encode_message(message, model)
+            messages.append(items[0])
+            images.extend(items[1:])
+            continue
+        if images:
+            messages.extend(images)
+            images.clear()
         messages.extend(_encode_message(message, model))
+    messages.extend(images)
     payload: dict[str, object] = {
         "model": model.id,
         "stream": True,

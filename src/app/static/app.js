@@ -1104,6 +1104,26 @@ async function copySessionId(row) {
   showToast(ok ? "已复制会话 ID：" + id : "复制失败", !ok);
 }
 
+async function copyCurrentSessionPath() {
+  const path = currentPath;
+  if (!path) {
+    showToast("当前还没有会话文件");
+    return;
+  }
+  const ok = await copyText(path);
+  showToast(ok ? "已复制会话文件路径：" + path : "复制失败", !ok);
+}
+
+sessionCurrent.addEventListener("click", copyCurrentSessionPath);
+
+async function openSessionDir(row) {
+  try {
+    await postJson("/api/sessions/open-dir", { path: row.path });
+  } catch (error) {
+    showToast(error.message, true);
+  }
+}
+
 function sessionRow(row) {
   const date = rowDate(row);
   const item = document.createElement("div");
@@ -1149,7 +1169,11 @@ function sessionRow(row) {
     menu.popover = "auto";
     more.popoverTargetElement = menu;
     copy.autofocus = true;
-    menu.append(copy, actionButton("edit", "重命名会话", () => startRename(item, row)));
+    menu.append(
+      copy,
+      actionButton("edit", "重命名会话", () => startRename(item, row)),
+      actionButton("folder", "打开会话文件", () => openSessionDir(row)),
+    );
     // 空会话是临时草稿: 不能归档, 切换会话时后端会自动关闭它.
     if (row.empty !== true && Number(row.bytes) > 0) {
       menu.append(actionButton("archive", "归档会话", () => setArchived(row, true)));
@@ -1310,40 +1334,12 @@ function renderSessions() {
   });
 }
 
-function updateHeader(path) {
-  const name = sessionName(path);
-  sessionCurrent.textContent = name || "未命名会话";
-  sessionCurrent.dataset.tip = path || "当前会话文件";
-  sessionCurrent.setAttribute(
-    "aria-label",
-    path ? `复制当前会话文件路径：${path}` : "当前会话文件",
-  );
-}
-
-async function copyCurrentSessionPath() {
-  const path = currentPath;
-  if (!path) {
-    showToast("当前还没有会话文件");
-    return;
-  }
-  const ok = await copyText(path);
-  showToast(ok ? "已复制会话文件路径：" + path : "复制失败", !ok);
-}
-
-sessionCurrent.addEventListener("click", copyCurrentSessionPath);
-sessionCurrent.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" && event.key !== " ") return;
-  event.preventDefault();
-  copyCurrentSessionPath();
-});
-
 function applySessions(data) {
   const list = Array.isArray(data.sessions) ? data.sessions : [];
   sessions = list.filter((row) => row && typeof row.path === "string");
   currentPath = typeof data.current === "string" ? data.current : "";
 
   renderSessions();
-  updateHeader(currentPath);
 }
 
 let sessionsRequest = 0;
@@ -1403,7 +1399,6 @@ function showSession(path, { reloadCurrent = false } = {}) {
   modeSwitch.disabled = true;
   briefSwitch.disabled = true;
   loadSettingsSummary();
-  updateHeader(next);
   resetChat();
   renderStats(null);
   renderPlanDock(null);
@@ -2884,7 +2879,6 @@ async function loadHistory(path, seq) {
     const resolved = typeof data.path === "string" ? data.path : target;
     viewPath = resolved;
     currentPath = resolved;
-    updateHeader(resolved);
     fileSession = data.file_session || null;
     toolLabels = data.tool_labels || {};
     renderHistory(Array.isArray(data.messages) ? data.messages : [], chatEl, data.running);
@@ -6173,7 +6167,6 @@ function bindEvents() {
       renderGit(null);
       fileViewer.close();
       currentPath = next || currentPath;
-      updateHeader(currentPath);
     }
     commandsPromise = null;
     closeDrawer(false);
@@ -6492,7 +6485,7 @@ async function start() {
 }
 
 const reviews = createReviewBoard({
-  getJson, isAgentNotice,
+  getJson,
   session: () => ({ path: viewPath, seq: historySeq, busy }),
   prepare() {
     if (pendingInteraction) {
@@ -6510,6 +6503,9 @@ const reviews = createReviewBoard({
     inputEl.dispatchEvent(new Event("input", { bubbles: true }));
     inputEl.focus();
     showToast("已加入会话草稿，请核对后发送");
+  },
+  generate() {
+    runQuickAction("changeset-generate");
   },
 });
 
