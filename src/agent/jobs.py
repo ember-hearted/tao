@@ -149,8 +149,15 @@ class JobManager:
                     group, getattr(tool, "timeout_seconds", self.policy.default_timeout)
                 ),
             )
-            async with asyncio.timeout(seconds(timeout)):
-                return await tool.execute(call_id, args, ctx, ctx.on_update)
+            deadline = asyncio.timeout(seconds(timeout))
+            try:
+                async with deadline:
+                    return await tool.execute(call_id, args, ctx, ctx.on_update)
+            except TimeoutError as error:
+                hint = getattr(tool, "timeout_hint", None)
+                if hint and deadline.expired():
+                    raise TimeoutError(f"{tool.name} 执行超时 ({timeout:g} 秒)。{hint}") from error
+                raise
 
         if not can_detach or not self.enabled or not (background or self.policy.auto_background):
             return await invoke(context)

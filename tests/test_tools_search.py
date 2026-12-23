@@ -10,12 +10,14 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import threading
 import unittest
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
+from agent.jobs import JobManager, JobPolicy
 from ai.message import JsonValue, TextContent
 from ai.tool import AbortHandle, Tool, ToolContext, ToolResult
 from workspace.tools.find import FindTool, compile_search_glob, relative_display_path
@@ -680,6 +682,77 @@ class GrepToolTest(TreeTest):
         result = run_tool(GrepTool(), str(self.root), pattern="x", path="nope")
         self.assertTrue(result.is_error)
         self.assertEqual(result_text(result), f"Path not found: {self.root / 'nope'}")
+
+    def test_progress_during_blocked_read(self) -> None:
+        self.write("a.ts", "hit\n")
+        self.write("b.ts", "miss\n")
+        release = threading.Event()
+        read = Path.read_bytes
+
+        def blocked(path: Path) -> bytes:
+            if path.name == "b.ts":
+                release.wait(5)
+            return read(path)
+
+        async def scenario() -> None:
+            loop = asyncio.get_running_loop()
+            updates: list[str] = []
+
+            def update(result: ToolResult) -> None:
+                self.assertIs(asyncio.get_running_loop(), loop)
+                text = result_text(result)
+                updates.append(text)
+                if "命中 1 行" in text:
+                    release.set()
+
+            ctx = ToolContext(cwd=str(self.root), signal=Abort(), on_update=update)
+            result = await GrepTool().execute("id", {"pattern": "hit"}, ctx)
+            self.assertTrue(release.is_set())
+            self.assertTrue(any("已读取 1 个文本文件, 命中 1 行" in text for text in updates))
+            self.assertEqual(result_text(result), "a.ts:1: hit")
+            count = len(updates)
+            await asyncio.sleep(0.03)
+            self.assertEqual(len(updates), count)
+
+        with (
+            mock.patch.object(Path, "read_bytes", blocked),
+            mock.patch("workspace.tools.grep._PROGRESS_INTERVAL", 0.01),
+        ):
+            asyncio.run(scenario())
+
+    def test_configured_grep_timeout_explains_incomplete_results(self) -> None:
+        self.write("a.ts", "hit")
+        release = threading.Event()
+
+        async def scenario() -> None:
+            ctx = ToolContext(cwd=str(self.root), signal=Abort())
+            manager = JobManager(JobPolicy(timeouts={"grep": 0.01}))
+            try:
+                with self.assertRaisesRegex(TimeoutError, r"0\.01 秒.*结果不完整.*path.*glob"):
+                    await manager.execute(GrepTool(), "id", {"pattern": "hit"}, ctx)
+            finally:
+                release.set()
+
+        with mock.patch.object(Path, "read_bytes", side_effect=lambda: release.wait(5) and b"hit"):
+            asyncio.run(scenario())
+
+    def test_prefetch_keeps_order_ignore_context_and_limit(self) -> None:
+        self.write(".gitignore", "*.tmp.ts\n!keep.tmp.ts\n")
+        self.write("a.ts", "miss")
+        self.write("b.tmp.ts", "hit")
+        self.write("c.js", "hit")
+        self.write("d.ts", "before\nhit\nafter")
+        self.write("keep.tmp.ts", "hit")
+        self.write("z.ts", "hit")
+        with mock.patch("workspace.tools.grep._SLOW_READ_SECONDS", 0):
+            result = run_tool(
+                GrepTool(), str(self.root), pattern="hit", glob="*.ts", context=1, limit=2
+            )
+        self.assertEqual(
+            result_text(result).split("\n\n")[0],
+            "d.ts-1- before\nd.ts:2: hit\nd.ts-3- after\nkeep.tmp.ts:1: hit",
+        )
+        self.assertIn("2 matches limit reached", result_text(result))
 
     def test_abort_during_search(self) -> None:
         self.write("a.txt", "hit\n")

@@ -18,11 +18,16 @@ pi 的实现调外部 ripgrep; 这里用 Python 的 re 在文件内容上自己�
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Literal, cast
 
@@ -54,6 +59,49 @@ DEFAULT_LIMIT = 100
 _BINARY_SNIFF_BYTES = 8192
 
 
+_PROGRESS_INTERVAL = 1.0
+_SLOW_READ_SECONDS = 0.005 if os.name == "nt" else math.inf
+_READ_BATCH = 8
+
+
+@dataclass(slots=True)
+class _Progress:
+    files: int = 0
+    matches: int = 0
+
+
+def _read(path: str) -> bytes | None:
+    try:
+        return Path(path).read_bytes()
+    except OSError:
+        return None
+
+
+def _read_files(paths: Iterator[str], signal: object) -> Iterator[tuple[str, bytes | None]]:
+    # Windows 首次打开小文件可能很慢。热缓存保持串行, 避免线程调度开销。
+    for path in paths:
+        check_abort(signal)
+        start = time.monotonic()
+        data = _read(path)
+        slow = time.monotonic() - start >= _SLOW_READ_SECONDS
+        yield path, data
+        if slow:
+            break
+    else:
+        return
+
+    with ThreadPoolExecutor(max_workers=_READ_BATCH) as pool:
+        while batch := list(islice(paths, _READ_BATCH)):
+            check_abort(signal)
+            # 大文件逐个读取, 避免同时保留多份大缓冲区。
+            try:
+                small = all(os.path.getsize(name) <= 1024 * 1024 for name in batch)
+            except OSError:
+                small = False
+            reads = pool.map(_read, batch) if small else map(_read, batch)
+            yield from zip(batch, reads, strict=True)
+
+
 def _error(message: str) -> ToolResult:
     return make_result(message, is_error=True)
 
@@ -83,6 +131,7 @@ class GrepTool:
 
     name = "grep"
     timeout_seconds = 30.0
+    timeout_hint = "搜索未完成, 结果不完整。请用 path 缩小目录范围或用 glob 限定文件类型后重试。"
     label = "grep"
     description = (
         "搜索文件内容优先用 grep, 替代 shell grep 或 rg。"
@@ -147,9 +196,36 @@ class GrepTool:
         context: ToolContext,
         on_update: ToolUpdate | None = None,
     ) -> ToolResult:
-        return await run_file_operation(self._grep, params, context)
+        update = on_update or context.on_update
+        if update is None:
+            return await run_file_operation(self._grep, params, context)
+        loop = asyncio.get_running_loop()
+        progress = _Progress()
 
-    def _grep(self, params: dict[str, JsonValue], context: ToolContext) -> ToolResult:
+        def report() -> None:
+            nonlocal timer
+            if context.signal.aborted:
+                return
+            update(
+                make_result(
+                    f"grep 搜索中, 已读取 {progress.files} 个文本文件, 命中 {progress.matches} 行"
+                )
+            )
+            timer = loop.call_later(_PROGRESS_INTERVAL, report)
+
+        timer = loop.call_later(_PROGRESS_INTERVAL, report)
+        try:
+            return await run_file_operation(partial(self._grep, progress=progress), params, context)
+        finally:
+            timer.cancel()
+
+    def _grep(
+        self,
+        params: dict[str, JsonValue],
+        context: ToolContext,
+        *,
+        progress: _Progress | None = None,
+    ) -> ToolResult:
         raw_pattern = params.get("pattern")
         if not isinstance(raw_pattern, str) or not raw_pattern:
             return _error("pattern 必须是非空字符串")
@@ -205,42 +281,40 @@ class GrepTool:
         emitted_matches = 0
         match_limit_reached = False
         lines_truncated = False
-        # 已经到 limit 但还差一条命中来证明结果被截断时, 只找那一条.
-        proof_only = False
+
+        def candidates() -> Iterator[str]:
+            if not is_directory:
+                yield search_path
+                return
+            for path in iter_files(search_path, signal=signal):
+                if matcher is None or matcher.match(relative_display_path(path, search_path)):
+                    yield path
+
         try:
-            files = iter_files(search_path, signal=signal) if is_directory else iter((search_path,))
-            for absolute in files:
+            for absolute, data in _read_files(candidates(), signal):
                 check_abort(signal)
-                if matcher is not None and is_directory:
-                    relative = relative_display_path(absolute, search_path)
-                    if matcher.match(relative) is None:
-                        continue
+                if data is None or b"\x00" in data[:_BINARY_SNIFF_BYTES]:
+                    continue
+                if progress is not None:
+                    progress.files += 1
+                file_lines = _split_lines(data)
+                matches = (index for index, line in enumerate(file_lines) if compiled.search(line))
+                remaining = effective_limit - emitted_matches
+                included: list[int] = []
+                for index in matches:
+                    if len(included) == remaining:
+                        match_limit_reached = True
+                        break
+                    included.append(index)
+                if not included:
+                    if match_limit_reached:
+                        break
+                    continue
                 shown = (
                     relative_display_path(absolute, root)
                     if is_directory
                     else os.path.basename(absolute)
                 )
-                try:
-                    data = Path(absolute).read_bytes()
-                except OSError:
-                    # 读不了的文件静默跳过, 与 rg 一致.
-                    continue
-                if b"\x00" in data[:_BINARY_SNIFF_BYTES]:
-                    continue
-                file_lines = _split_lines(data)
-                if proof_only:
-                    if any(compiled.search(line) is not None for line in file_lines):
-                        match_limit_reached = True
-                        break
-                    continue
-                matches = [
-                    index
-                    for index, line in enumerate(file_lines)
-                    if compiled.search(line) is not None
-                ]
-                included = matches[: effective_limit - emitted_matches]
-                if len(matches) > len(included):
-                    match_limit_reached = True
                 marks: dict[int, bool] = dict.fromkeys(included, True)
                 if effective_context > 0:
                     for index in included:
@@ -256,11 +330,10 @@ class GrepTool:
                     else:
                         output_lines.append(f"{shown}-{line_index + 1}- {line_text}")
                 emitted_matches += len(included)
-                if emitted_matches >= effective_limit:
-                    if match_limit_reached:
-                        break
-                    # 本文件恰好用完 limit: 后面的文件只用来证明是否还有更多命中.
-                    proof_only = True
+                if progress is not None:
+                    progress.matches = emitted_matches
+                if match_limit_reached:
+                    break
         except WalkAborted:
             return _error("Operation aborted")
 

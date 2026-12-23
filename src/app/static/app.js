@@ -1865,6 +1865,10 @@ function liveActivityText(turn) {
     const summary = running.querySelector(".tool__summary");
     const detail = summary && !summary.hidden ? summary.textContent.trim() : "";
     if (running.dataset.tool === "bash") return detail ? "执行 " + detail : "执行命令";
+    if (running.dataset.tool === "grep") {
+      const progress = running.querySelector(".tool__out")?.textContent;
+      if (progress) return progress;
+    }
     return [name, detail].filter(Boolean).join(" ") || name || "正在执行";
   }
   if (turn.reasoningSegment) {
@@ -5895,7 +5899,10 @@ function bindEvents() {
   onEvent("tool_start", appendTool);
   onEvent("tool_update", (data) => {
     const entry = data.id ? toolLines.get(data.id) : undefined;
-    if (entry && data.text) showToolOutput(entry, data.text);
+    if (entry && data.text) {
+      showToolOutput(entry, data.text);
+      if (current && entry.box.dataset.tool === "grep") refreshLiveStatus(current);
+    }
   });
   onEvent("tool_end", finishTool);
   onEvent("turn_end", data => {
