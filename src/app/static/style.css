@@ -1622,6 +1622,29 @@ svg {
   padding: 2px 0 2px 24px;
 }
 
+.thinking__earlier {
+  position: relative;
+  display: block;
+  width: fit-content;
+  margin: 2px 0 6px 24px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--faint);
+  font: 12px/1.5 var(--font-ui);
+  text-align: left;
+  cursor: pointer;
+}
+
+.thinking__earlier:hover,
+.thinking__earlier:focus-visible {
+  color: var(--ink);
+}
+
+.thinking__earlier[hidden] {
+  display: none;
+}
+
 .thinking[data-open="true"] .thinking__wrap::before {
   content: "";
   position: absolute;

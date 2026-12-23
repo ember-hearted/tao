@@ -16,6 +16,10 @@ const ACTIVITY_PIN_KEY = "tao.activity.pinned";
 
 const byId = (id) => document.getElementById(id);
 const markdown = window.LearnMarkdown;
+const normalizeCotText =
+  window.TaoCot && typeof window.TaoCot.normalizeCotText === "function"
+    ? window.TaoCot.normalizeCotText
+    : (text) => String(text ?? "");
 
 const shell = byId("shell");
 const sidebar = byId("sidebar");
@@ -1855,6 +1859,36 @@ function refreshProcessHead(turn) {
   }
 }
 
+const STEP_WINDOW = 3;
+
+function syncStepWindow(turn) {
+  const groups = [...turn.steps.children];
+  const earlier = Math.max(0, groups.length - STEP_WINDOW);
+  const showAll = earlier === 0 || turn.earlierStepsOpen;
+  groups.forEach((group, index) => {
+    group.hidden = !showAll && index < earlier;
+  });
+  let toggle = turn.earlierToggle;
+  if (earlier === 0) {
+    if (toggle) toggle.hidden = true;
+    return;
+  }
+  if (!toggle) {
+    toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "thinking__earlier";
+    toggle.addEventListener("click", () => {
+      turn.earlierStepsOpen = !turn.earlierStepsOpen;
+      syncStepWindow(turn);
+    });
+    turn.steps.before(toggle);
+    turn.earlierToggle = toggle;
+  }
+  toggle.hidden = false;
+  toggle.textContent = (turn.earlierStepsOpen ? "收起更早的 " : "展开更早的 ") + earlier + " 步";
+  toggle.setAttribute("aria-expanded", String(Boolean(turn.earlierStepsOpen)));
+}
+
 function archiveStep(turn) {
   turn.nextStep = false;
   if (!turn.body.childElementCount) return;
@@ -1870,6 +1904,7 @@ function archiveStep(turn) {
   turn.text = null;
   turn.reasoningSegment = null;
   turn.thinking.hidden = false;
+  syncStepWindow(turn);
   refreshProcessHead(turn);
 }
 
@@ -1898,7 +1933,7 @@ function createReasoningSegment(turn) {
   pre.append(content);
   details.append(summary, pre);
   turn.body.append(details);
-  return { line, content };
+  return { line, content, raw: "" };
 }
 
 function appendThinking(turn, value) {
@@ -1908,8 +1943,10 @@ function appendThinking(turn, value) {
     turn.reasoningSegment = null;
   }
   const segment = turn.reasoningSegment ??= createReasoningSegment(turn);
-  segment.content.appendData(value);
-  segment.line.textContent = latestThinkingLine(segment.content.data.slice(-240)) || "思考中…";
+  segment.raw += value;
+  const shown = normalizeCotText(segment.raw);
+  segment.content.data = shown;
+  segment.line.textContent = latestThinkingLine(shown.slice(-240)) || "思考中…";
   refreshProcessHead(turn);
 }
 
@@ -1997,6 +2034,8 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     startedAt: streaming ? Date.now() : null,
     duration: null,
     reasoningSegment: null,
+    earlierStepsOpen: false,
+    earlierToggle: null,
   };
 
   const process = document.createElement("div");
@@ -2010,6 +2049,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     wrap.hidden = open;
     thinkingHead.setAttribute("aria-expanded", String(!open));
     saveThinkingOpen(turn, !open);
+    if (!open) syncStepWindow(turn);
     if (pinned) process.scrollIntoView({ block: "start" });
   });
 
