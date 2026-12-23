@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -21,7 +22,9 @@ pytestmark = pytest.mark.skipif(not shutil.which("git"), reason="Git not install
 
 
 def git(path: Path, *args: str) -> str:
-    return subprocess.check_output(["git", *args], cwd=path, encoding="utf-8").strip()
+    # pre-push 可携带外层仓库的 GIT_DIR 和索引。测试只能操作临时仓库。
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.check_output(["git", *args], cwd=path, env=env, encoding="utf-8").strip()
 
 
 @pytest.fixture
