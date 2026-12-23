@@ -484,6 +484,7 @@ class StaticTest(ServerTest):
         self.assertEqual(status, 200)
         for marker in (b'id="session-list"', b'id="session-new"', b'id="session-current"'):
             self.assertIn(marker, body)
+        self.assertIn(b"side-note", body)
 
     def test_index_has_model_selects_gear_and_config_dialog(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -3325,6 +3326,43 @@ class FileOpenTest(SessionTestCase):
             status, page = self.post_json(server, "/api/files/preview", payload)
             self.assertEqual(status, 200, page)
             self.assertEqual(page["data"], "session\n")
+
+
+class SessionOpenDirTest(SessionTestCase):
+    def test_open_session_dir_uses_system_without_leaking_path(self) -> None:
+        server = self.start_with_sessions()
+        session_path = self.write_session("20261224-100001.jsonl")
+        url = "/api/sessions/open-dir"
+        with mock.patch("app.web.handlers.open_with_system") as opener:
+            status, body = self.post_json(server, url, {"path": str(session_path)})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(body, {"ok": True})
+            opener.assert_called_once_with(self.sessions_dir.resolve())
+            for payload in [
+                {},
+                {"path": 1},
+                {"path": "relative.jsonl"},
+                {"path": str(self.sessions_dir / "notes.txt")},
+                {"path": str(self.root / "20261224-100001.jsonl")},
+            ]:
+                self.assertEqual(self.post_json(server, url, payload)[0], 400, payload)
+            missing = {"path": str(self.sessions_dir / "missing.jsonl")}
+            self.assertEqual(self.post_json(server, url, missing)[0], 404)
+            body = json.dumps({"path": str(session_path)}).encode()
+            for headers in [
+                {"Origin": "https://other.invalid"},
+                {"Host": "other.invalid"},
+                {"Sec-Fetch-Site": "cross-site"},
+                {"Content-Type": "text/plain"},
+            ]:
+                self.assertEqual(self.request(server, "POST", url, body, headers)[0], 403)
+            opener.assert_called_once_with(self.sessions_dir.resolve())
+            self.assertEqual(self.stream.requests, [])
+        with mock.patch("app.web.handlers.open_with_system", side_effect=OSError("cannot open")):
+            status, body = self.post_json(server, url, {"path": str(session_path)})
+        self.assertEqual(status, 400, body)
+        self.assertNotIn(str(self.sessions_dir), str(body["error"]))
+        self.assertNotIn("20261224-100001.jsonl", str(body["error"]))
 
 
 class PlanWebTest(SessionTestCase):

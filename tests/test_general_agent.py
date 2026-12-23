@@ -481,3 +481,83 @@ def _tool_call(call_id: str, name: str, arguments: dict[str, JsonValue]):
     from ai.message import ToolCall
 
     return ToolCall(id=call_id, name=name, arguments=arguments)
+
+
+def test_subagent_notice_waits_for_the_tool_batch_before_it_lands(tmp_path: Path) -> None:
+    from agent.session import SessionStore
+    from ai.message import AssistantMessage, ToolCall, ToolResultMessage
+    from app.profiles.default import build_profile
+
+    child = FauxStream([FauxStep(text="child done")])
+    parent_stream = FauxStream(
+        [
+            FauxStep(
+                tool_calls=(_tool_call("spawn-1", "subagent", {"name": "worker", "task": "做事"}),),
+                stop_reason="toolUse",
+            ),
+            FauxStep(
+                tool_calls=(
+                    _tool_call(
+                        "wait-1",
+                        "wait_agent",
+                        {"targets": ["lead/worker"], "timeout": 5},
+                    ),
+                ),
+                stop_reason="toolUse",
+            ),
+            FauxStep(text="收到"),
+        ]
+    )
+    path = tmp_path / "lead.jsonl"
+    agent = GeneralAgent(
+        profile=build_profile(),
+        stream=parent_stream,
+        provider="faux",
+        model="faux-1",
+        stream_factory=lambda _p, _m: child,
+        cwd=str(tmp_path),
+        session=SessionStore(path, cwd=str(tmp_path)),
+        permissions=Permissions(mode="allow"),
+    )
+
+    async def first_turn() -> None:
+        async for _event in agent.run("派个子代理"):
+            pass
+        await agent.wait_for_idle()
+        await agent.close()
+
+    asyncio.run(first_turn())
+
+    resumed_stream = FauxStream([FauxStep(text="继续")])
+    resumed = GeneralAgent(
+        profile=build_profile(),
+        stream=resumed_stream,
+        provider="faux",
+        model="faux-1",
+        stream_factory=lambda _p, _m: FauxStream([]),
+        cwd=str(tmp_path),
+        session=SessionStore(path, cwd=str(tmp_path)),
+        permissions=Permissions(mode="allow"),
+    )
+
+    async def next_turn() -> None:
+        async for _event in resumed.run("下一步"):
+            pass
+        await resumed.wait_for_idle()
+        await resumed.close()
+
+    asyncio.run(next_turn())
+    messages = resumed_stream.requests[0].messages
+    call_index = next(
+        i
+        for i, message in enumerate(messages)
+        if isinstance(message, AssistantMessage)
+        and any(isinstance(block, ToolCall) and block.id == "wait-1" for block in message.content)
+    )
+    result = messages[call_index + 1]
+    assert isinstance(result, ToolResultMessage)
+    assert result.tool_call_id == "wait-1"
+    notice = messages[call_index + 2]
+    assert isinstance(notice, UserMessage)
+    assert isinstance(notice.content, str)
+    assert notice.content.startswith("source=subagent name=lead/worker status=completed")

@@ -63,6 +63,7 @@
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
 - `scripts/check_docs.py` 检查本地链接, 拒绝写死通过数和覆盖率, 只允许白名单内的 `.md`, 且 `README.md` <= 150 行、`AGENTS.md` <= 100 行
 - `scripts/check_comments.py` 扫描 `src/` 的 `.py`/`.js`/`.css`: 禁止装饰分隔注释, 非空行不少于 30 的文件纯注释密度不超过 20%
+- GitHub Actions (`.github/workflows/ci.yml`) 在 push 到 `main` 与 pull request 时自动跑 lint、format、pyright、docs、comments、pytest 和 `just web-test` 的等价命令
 
 当前门禁: 1451 passed, 7 skipped, 覆盖率 92.57% (17639 statements, 1311 miss). pyright 无错误. ruff 通过.
 
