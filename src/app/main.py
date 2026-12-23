@@ -102,12 +102,13 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--approval",
         dest="approval_arg",
+        type=approval_mode,
         choices=APPROVAL_MODES,
         default=None,
         help=(
             "read-only 只读, workspace-write 允许工作区写入, "
             f"{APPROVAL_WARNING} 显式指定将锁定审批模式。"
-            "兼容 ask (默认)、allow、bypass 和 danger-full-access。"
+            "兼容 ask (默认)、allow; 旧值 full-access、danger-full-access 并入 bypass。"
         ),
     )
     parser.add_argument(

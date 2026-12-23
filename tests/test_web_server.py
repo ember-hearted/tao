@@ -4765,6 +4765,8 @@ class RunWebTest(ServerTest):
         self.assertEqual(self.post_json(server, url, {"approval": "bypass"})[0], 200)
         self.assertEqual(server.app.runtime.approval_mode, "bypass")
         self.assertIn("bash", cast(GeneralAgent, server.app.runtime).tool_names)
+        self.assertEqual(self.post_json(server, url, {"approval": "full-access"})[0], 200)
+        self.assertEqual(server.app.runtime.approval_mode, "bypass")
         self.assertEqual(server.app.session_path, path)
         self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], history)
         for invalid in (True, None, "invalid"):
@@ -4786,7 +4788,6 @@ class RunWebTest(ServerTest):
             "allow",
             "bypass",
             "workspace-write",
-            "full-access",
             "auto-review",
             "read-only",
         )

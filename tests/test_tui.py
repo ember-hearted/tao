@@ -300,16 +300,16 @@ def test_selectors_filter_keep_draft_and_submit_only_on_enter() -> None:
     assert service.requests[-1] == ("existing", "/settings thinking low")
 
 
-def test_approval_picker_keeps_current_legacy_value_and_submits_standard_mode() -> None:
+def test_approval_picker_lists_primary_modes_and_hides_legacy_values() -> None:
     service = Interactive(replace(IDLE, approval="ask", running=True, can_steer=True))
     screen = _Screen(service.current)
     screen._submit(service, "/approval")
     frame = screen.frame(90, 12)
-    for mode in ("read-only", "workspace-write", "full-access", "auto-review", "> ask"):
+    for mode in ("read-only", "workspace-write", "bypass", "auto-review", "> ask"):
         assert mode in frame
+    assert "full-access" not in frame and "danger-full-access" not in frame
     assert "实验" not in frame and "兼容" not in frame
     assert "误放行" in frame
-    assert "bypass" not in frame
     for key in ("up", "\r"):
         screen.key(service, key, 12)
     assert service.requests == [("existing", "/settings approval auto-review")]

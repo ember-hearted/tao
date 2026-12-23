@@ -17,20 +17,33 @@ from .rules import DEFAULT_RULES, RuleCall, RulePipeline
 ApprovalMode = Literal[
     "read-only",
     "workspace-write",
-    "full-access",
+    "bypass",
     "auto-review",
-    "danger-full-access",
     "ask",
     "allow",
-    "bypass",
 ]
 PRIMARY_MODES: tuple[ApprovalMode, ...] = (
     "read-only",
     "workspace-write",
-    "full-access",
+    "bypass",
     "auto-review",
 )
 APPROVAL_MODES: tuple[ApprovalMode, ...] = get_args(ApprovalMode)
+_LEGACY_APPROVALS: dict[str, ApprovalMode] = {
+    "full-access": "bypass",
+    "danger-full-access": "bypass",
+}
+
+
+def normalize_approval(value: object) -> ApprovalMode | None:
+    """旧值 full-access 与 danger-full-access 并入 bypass; 未知值返回 None."""
+    if value in APPROVAL_MODES:
+        return value
+    if isinstance(value, str):
+        return _LEGACY_APPROVALS.get(value)
+    return None
+
+
 type ToolApproval = Literal["allow", "ask", "deny"]
 type ConfirmTool = Callable[[str, dict[str, JsonValue]], bool | Awaitable[bool]]
 
@@ -75,7 +88,7 @@ class Permissions:
         named = self.approvals.get(name)
         if named == "deny":
             return "deny"
-        if self.mode in {"bypass", "full-access", "danger-full-access"}:
+        if self.mode == "bypass":
             return "allow"
         # 静态查询不能代替带路径或模型审查的实际授权。
         if self.mode in {"workspace-write", "auto-review"}:
