@@ -199,6 +199,16 @@ class PrintModeTest(unittest.TestCase):
         self.assertEqual(out, "\n跑完了\n")
         self.assertIn("[tool] bash ok\n", err)
 
+    def test_bypass_runs_protected_bash_without_asking(self) -> None:
+        call = ToolCall(id="call-bash", name="bash", arguments={"command": "echo TAO_MODELS_FILE"})
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="跑完了")]
+        )
+        code, out, err = self.run_print(self.options(approval="bypass"), stream)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "\n跑完了\n")
+        self.assertIn("[tool] bash ok\n", err)
+
     def test_stdin_prompt_is_used_when_prompt_missing(self) -> None:
         stream = FauxStream([FauxStep(text="好的")])
         previous = sys.stdin

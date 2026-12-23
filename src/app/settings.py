@@ -39,7 +39,7 @@ def load_settings() -> dict[str, Any]:
 
 def approval_mode(value: object) -> ApprovalMode:
     if value not in APPROVAL_MODES:
-        raise ValueError("审批模式应为 ask、read-only 或 allow")
+        raise ValueError("审批模式应为 ask、read-only、allow 或 bypass")
     return value
 
 

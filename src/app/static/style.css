@@ -2512,7 +2512,9 @@ svg {
 }
 
 #approval[data-mode="allow"],
-#approval[data-mode="allow"] .icon {
+#approval[data-mode="allow"] .icon,
+#approval[data-mode="bypass"],
+#approval[data-mode="bypass"] .icon {
   color: var(--accent-text);
 }
 

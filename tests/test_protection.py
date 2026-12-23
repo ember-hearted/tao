@@ -87,7 +87,8 @@ def test_unattended_commands_cannot_chain_privileged_reads() -> None:
         "echo $TAO_MODELS_FILE",
         "printenv OPENAI_API_KEY",
     ):
-        assert asyncio.run(permissions.authorize("exec", "bash", {"command": cmd}))
+        denied = asyncio.run(permissions.authorize("exec", "bash", {"command": cmd}))
+        assert denied is not None and "需要人工审批" in denied
     assert asyncio.run(permissions.authorize("exec", "bash", {"command": "echo ok"})) is None
 
 
@@ -110,8 +111,16 @@ def test_allow_mode_auto_approves_normal_bash_without_confirm() -> None:
     ):
         assert asyncio.run(permissions.authorize("exec", "bash", {"command": cmd})) is None
     assert confirmations == []
-    assert asyncio.run(permissions.authorize("exec", "bash", {"command": "cat ~/.tao/models.json"}))
+    assert (
+        asyncio.run(permissions.authorize("exec", "bash", {"command": "cat src/agent/loop.py"}))
+        is None
+    )
     assert confirmations == []
+    sensitive = asyncio.run(
+        permissions.authorize("exec", "bash", {"command": "cat ~/.tao/models.json"})
+    )
+    assert sensitive == "用户拒绝对 bash 的执行"
+    assert confirmations == ["bash:cat ~/.tao/models.json"]
 
 
 def test_ask_mode_still_confirms_bash_and_read_only_denies_exec() -> None:
@@ -123,10 +132,41 @@ def test_ask_mode_still_confirms_bash_and_read_only_denies_exec() -> None:
 
     asking = Permissions(mode="ask", confirm=confirm)
     assert asyncio.run(asking.authorize("exec", "bash", {"command": "git status"})) is None
-    assert asked == ["git status"]
+    assert (
+        asyncio.run(asking.authorize("exec", "bash", {"command": "cat src/agent/loop.py"})) is None
+    )
+    assert (
+        asyncio.run(asking.authorize("exec", "bash", {"command": "grep API_KEY docs/providers.md"}))
+        is None
+    )
+    assert asked == ["git status", "cat src/agent/loop.py", "grep API_KEY docs/providers.md"]
     denied = Permissions(mode="read-only", confirm=confirm)
     assert asyncio.run(denied.authorize("exec", "bash", {"command": "git status"}))
-    assert asked == ["git status"]
+    assert asked == ["git status", "cat src/agent/loop.py", "grep API_KEY docs/providers.md"]
+
+
+def test_bypass_mode_runs_protected_bash_without_asking() -> None:
+    asked: list[str] = []
+
+    def confirm(name: str, args: dict[str, JsonValue]) -> bool:
+        asked.append(str(args["command"]))
+        return False
+
+    permissions = Permissions(mode="bypass", confirm=confirm)
+    for cmd in (
+        "git status",
+        "cat src/agent/loop.py",
+        "cat ~/.tao/models.json",
+        "printenv OPENAI_API_KEY",
+        "cat /proc/self/environ",
+    ):
+        assert asyncio.run(permissions.authorize("exec", "bash", {"command": cmd})) is None
+    assert asked == []
+    named = Permissions(mode="bypass", approvals={"bash": "deny"}, confirm=confirm)
+    assert asyncio.run(named.authorize("exec", "bash", {"command": "git status"}))
+    asking = Permissions(mode="bypass", approvals={"write": "ask"}, confirm=confirm)
+    assert asyncio.run(asking.authorize("write", "write", {"path": "a.txt"})) is None
+    assert asked == []
 
 
 def test_exploratory_script_stays_in_temp_without_moving_deliverables(tmp_path: Path) -> None:
@@ -154,8 +194,11 @@ def test_script_approval_is_per_command_and_cannot_override_private_path() -> No
     assert (
         asyncio.run(allowed.authorize("exec", "bash", {"command": "python temp/demo.py"})) is None
     )
-    assert asyncio.run(allowed.authorize("exec", "bash", {"command": "cat ~/.tao/models.json"}))
-    assert confirmations == ["python temp/demo.py"] * 2
+    assert (
+        asyncio.run(allowed.authorize("exec", "bash", {"command": "cat ~/.tao/models.json"}))
+        is None
+    )
+    assert confirmations == ["python temp/demo.py"] * 2 + ["cat ~/.tao/models.json"]
 
 
 def test_injected_multi_step_calls_cannot_expose_config(tmp_path: Path) -> None:

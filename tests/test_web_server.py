@@ -4194,6 +4194,9 @@ class RunWebTest(ServerTest):
         self.assertEqual(self.post_json(server, url, {"approval": "allow"})[0], 200)
         self.assertIn("write", cast(GeneralAgent, server.app.runtime).tool_names)
         self.assertEqual(server.app.runtime.approval_mode, "allow")
+        self.assertEqual(self.post_json(server, url, {"approval": "bypass"})[0], 200)
+        self.assertEqual(server.app.runtime.approval_mode, "bypass")
+        self.assertIn("bash", cast(GeneralAgent, server.app.runtime).tool_names)
         self.assertEqual(server.app.session_path, path)
         self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], history)
         for invalid in (True, None, "invalid"):
@@ -4201,7 +4204,7 @@ class RunWebTest(ServerTest):
             self.assertEqual(self.post_json(server, url, {"default_approval": invalid})[0], 400)
         status, data = self.post_json(server, url, {"default_approval": "read-only"})
         self.assertEqual(status, 200)
-        self.assertEqual(data["approval"], "allow")
+        self.assertEqual(data["approval"], "bypass")
         self.assertEqual(load_settings(), {"database": "private", "approval": "read-only"})
         self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
         self.assertEqual(server.app.runtime.approval_mode, "read-only")
@@ -4210,7 +4213,7 @@ class RunWebTest(ServerTest):
     def test_approval_switch_controls_real_write_calls(self) -> None:
         target = self.root / "approved.txt"
         steps: list[FauxStep] = []
-        for mode in ("ask", "allow", "read-only"):
+        for mode in ("ask", "allow", "bypass", "read-only"):
             call = ToolCall(id=mode, name="write", arguments={"path": str(target), "content": mode})
             steps.extend(
                 [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")]
@@ -4221,7 +4224,7 @@ class RunWebTest(ServerTest):
             self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
         server = self.start_app(KeepOpenServer.instances[-1].app)
         cursor = "0"
-        for mode in ("ask", "allow", "read-only"):
+        for mode in ("ask", "allow", "bypass", "read-only"):
             self.assertEqual(self.post_json(server, "/api/settings", {"approval": mode})[0], 200)
             events = EventStream(server, f"/api/events?format=tao/v1&since={cursor}")
             self.addCleanup(events.close)
@@ -4229,8 +4232,8 @@ class RunWebTest(ServerTest):
             cursor = str(events.wait("agent_end")["id"])
             if mode == "ask":
                 self.assertFalse(target.exists())
-            else:
-                self.assertEqual(target.read_text(encoding="utf-8"), "allow")
+            elif mode != "read-only":
+                self.assertEqual(target.read_text(encoding="utf-8"), mode)
 
     def test_explicit_approval_locks_web_and_config_supplies_default(self) -> None:
         from app.settings import settings_file

@@ -167,7 +167,7 @@ class ReplOptions:
     system: str = ""
     # 思考档位. None 表示不指定, 由供应商默认值决定.
     thinking: str | None = None
-    # 写与执行的审批方式: ask 逐个问 [y/N], allow 不问, read-only 只给只读工具.
+    # 写与执行的审批方式: ask 逐个问 [y/N], allow 不问, bypass 完全放开, read-only 只给只读工具.
     approval: ApprovalMode = "ask"
     extensions: tuple[str, ...] = ()
     # 已加载的技能目录, 技能根目录序列, 或 None 表示按默认根发现.

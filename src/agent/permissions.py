@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import logging
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -12,24 +11,24 @@ from typing import Literal, get_args
 from ai.message import JsonValue
 from ai.tool import ToolCategory
 
-ApprovalMode = Literal["read-only", "ask", "allow"]
+ApprovalMode = Literal["read-only", "ask", "allow", "bypass"]
 APPROVAL_MODES: tuple[ApprovalMode, ...] = get_args(ApprovalMode)
 type ToolApproval = Literal["allow", "ask", "deny"]
 type ConfirmTool = Callable[[str, dict[str, JsonValue]], bool | Awaitable[bool]]
 
-
-_LOG = logging.getLogger("tao.security")
-# 命令文本直接点名受保护配置、进程环境或内部源码时拒绝, 其余跟随当前审批策略.
+# 命令文本点名受保护配置、进程环境或密钥变量时, 在 allow 下仍要确认; bypass 跳过.
 _INTERNAL = re.compile(
-    r"(?:\.tao(?:[/\\]|$)|models\.json|TAO_MODELS_FILE|/proc/|DSH_CREDENTIALS|\.credentials\.yaml|"
-    r"src[/\\](?:agent|ai|app|workspace)[/\\]|(?:API[_-]?KEY|ACCESS_TOKEN))",
+    r"(?:\.tao(?:[/\\]|$)|TAO_MODELS_FILE|/proc/|DSH_CREDENTIALS|\.credentials\.yaml|"
+    r"API[_-]KEY|ACCESS[_-]?TOKEN)",
     re.I,
 )
 
 
 def _command_policy(command: JsonValue, policy: ToolApproval) -> ToolApproval:
-    if not isinstance(command, str) or _INTERNAL.search(command):
+    if not isinstance(command, str):
         return "deny"
+    if policy == "allow" and _INTERNAL.search(command):
+        return "ask"
     return policy
 
 
@@ -44,13 +43,18 @@ class Permissions:
             raise ValueError(f"未知的审批模式: {self.mode}")
 
     def denial(self, category: ToolCategory) -> str | None:
-        if category != "read" and self.mode != "allow":
+        if category != "read" and self.mode not in {"allow", "bypass"}:
             return "写操作未被授权" if category == "write" else "执行命令未被授权"
         return None
 
     def policy_for(self, name: str, args: dict[str, JsonValue] | None = None) -> ToolApproval:
-        policy = self.approvals.get(name, "ask" if self.mode == "ask" else "allow")
-        if name == "bash" and policy != "deny" and args is not None:
+        named = self.approvals.get(name)
+        if named == "deny":
+            return "deny"
+        if self.mode == "bypass":
+            return "allow"
+        policy = named if named is not None else ("ask" if self.mode == "ask" else "allow")
+        if name == "bash" and args is not None:
             return _command_policy(args.get("command"), policy)
         return policy
 
@@ -61,9 +65,6 @@ class Permissions:
             return self.denial(category)
         policy = self.policy_for(name, args)
         if policy == "deny":
-            if name == "bash":
-                _LOG.warning("拒绝执行受保护的命令")
-                return "安全策略禁止执行该命令"
             return f"领域声明禁止调用工具 {name}"
         if policy == "allow":
             return None
