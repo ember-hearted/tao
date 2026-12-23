@@ -1825,11 +1825,12 @@ function elapsed(ms) {
 
 function processStepCount(turn) {
   const archived = turn.steps.childElementCount;
-  const liveProcess = Boolean(
-    turn.reasoningSegment ||
-      turn.body.querySelector(".tool, .thinking__reasoning") ||
-      (archived && turn.body.childElementCount),
+  const liveNodes = Boolean(
+    turn.reasoningSegment || turn.body.querySelector(":scope > .tool, :scope > .thinking__reasoning"),
   );
+  const liveAnswer =
+    turn.box.dataset.streaming === "true" && Boolean(turn.body.querySelector(":scope > .text"));
+  const liveProcess = liveNodes || liveAnswer;
   if (archived) return archived + (liveProcess ? 1 : 0);
   return liveProcess || turn.entries.length ? 1 : 0;
 }
@@ -1951,6 +1952,33 @@ function archiveStep(turn) {
   group.append(label, ...turn.body.children);
   turn.steps.append(group);
   turn.text = null;
+  turn.reasoningSegment = null;
+  turn.thinking.hidden = false;
+  syncStepWindow(turn);
+  refreshProcessHead(turn);
+}
+
+function foldFinalStep(turn) {
+  finishStream(turn);
+  const children = [...turn.body.children];
+  const answer = [...children].reverse().find((node) => node.classList.contains("text")) || null;
+  const processNodes = children.filter(
+    (node) => node !== answer && !node.classList.contains("message-actions"),
+  );
+  if (!processNodes.length) {
+    turn.reasoningSegment = null;
+    if (answer) turn.text = answer;
+    return;
+  }
+  const step = turn.steps.childElementCount + 1;
+  const group = document.createElement("div");
+  group.className = "process-group";
+  const label = document.createElement("span");
+  label.className = "process-group__step";
+  label.textContent = "Step " + step;
+  group.append(label, ...processNodes);
+  turn.steps.append(group);
+  turn.text = answer;
   turn.reasoningSegment = null;
   turn.thinking.hidden = false;
   syncStepWindow(turn);
@@ -2523,8 +2551,9 @@ function finishTurn(failed = false) {
     }
   }
   toolLines.clear();
-  finishProcess(current);
+  foldFinalStep(current);
   current.box.dataset.streaming = "false";
+  finishProcess(current);
   refreshLiveStatus(current);
   if (!current.body.childElementCount && current.thinking.hidden) {
     current.box.remove();
@@ -2642,6 +2671,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
       made.nextStep = true;
       if (thread === chatEl) current = made;
     } else {
+      foldFinalStep(made);
       finishProcess(made);
     }
     made.box.dataset.streaming = String(made === live);

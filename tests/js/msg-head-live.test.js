@@ -159,11 +159,15 @@ test("collapsed running turns show live activity in the message head", { timeout
         streaming: turn.dataset.streaming,
         active: slot.dataset.active,
         open: turn.querySelector(".thinking").dataset.open,
+        bodyCot: Boolean(turn.querySelector(".turn__body > .thinking__reasoning, .turn__body > .tool")),
+        foldedCot: Boolean(turn.querySelector(".thinking .thinking__reasoning")),
       };
     })()`);
     assert.equal(idle.streaming, "false");
     assert.equal(idle.active, "false");
     assert.equal(idle.open, "false");
+    assert.equal(idle.bodyCot, false);
+    assert.equal(idle.foldedCot, true);
 
     await evaluate(page.cdp, "new Promise((resolve) => setTimeout(resolve, 220))");
     const cleared = await evaluate(page.cdp, `chatEl.querySelector(".msg__live").textContent.trim()`);
