@@ -127,7 +127,7 @@ MCP 支持 stdio、streamable-http 或 http、sse 和兼容 ws。HTTP 和 SSE �
 }
 ~~~
 
-GeneralAgent 中的 Bash 等待超过 yield_timeout 时返回 job_id 和已有输出。命令只启动一次，执行期限从最初启动算起。工具参数 timeout 可改执行期限，超过 max_execution_timeout 时按上限执行。run_in_background=true 立即返回任务编号。auto_background=false 关闭自动转后台，但不禁用显式后台执行。直接调用 BashTool 时没有任务管理器，只执行前台命令，仍受执行期限限制。
+GeneralAgent 中的 Bash 等待超过 yield_timeout 时返回 job_id 和已有输出。命令只启动一次，执行期限从最初启动算起。工具参数 timeout 每次调用必填，作前台期限；超过 max_execution_timeout 时按上限执行，省略时按 execution_timeout。前台期限到点不杀进程，作业继续运行并返回写着超过期限的 running 快照，直到 max_execution_timeout 才以 timed_out 结束。run_in_background=true 立即返回任务编号，同样只受 max_execution_timeout 约束；auto_background=false 关闭自动转后台，调用仍会等满 timeout，之后留下后台任务。直接调用 BashTool 时没有任务管理器，到执行期限直接报超时。
 
 - job_list 列出当前 Agent 的作业。job_output 传 job_id 获取最近输出。wait=true 最多等待 30 秒，等待超时返回 running，命令继续执行。job_kill 终止指定任务。三者都受权限策略约束。
 - 未领取的结果在下一次模型请求前通知一次。空闲时不会为了通知而单独启动模型请求。Web 的 /api/overview 返回 jobs，/api/abort 可停止当前运行和后台任务。

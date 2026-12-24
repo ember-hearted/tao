@@ -20,7 +20,7 @@ from unittest.mock import patch
 from agent.permissions import Permissions
 from ai.message import JsonValue, TextContent
 from ai.tool import ToolContext, ToolResult
-from workspace.tools.bash import BashTool, _session_env
+from workspace.tools.bash import BashTool, _session_env, find_bash
 from workspace.tools.edit import EditTool
 from workspace.tools.registry import ToolRegistry
 from workspace.tools.write import WriteTool
@@ -439,6 +439,24 @@ class BashTest(unittest.TestCase):
         self.assertNotIn("TAO_SESSION_PROVIDER", env)
         self.assertNotIn("TAO_SESSION_MODEL", env)
 
+    def test_session_env_hygiene_keeps_session_variables(self) -> None:
+        context = ToolContext(
+            cwd=str(self.root),
+            signal=Abort(),
+            session_id="sess-1",
+            provider="faux",
+            model="faux-1",
+        )
+        env = _session_env(context)
+        self.assertEqual(env["NO_COLOR"], "1")
+        self.assertEqual(env["TERM"], "dumb")
+        self.assertEqual(env["PAGER"], "cat")
+        self.assertEqual(env["GIT_PAGER"], "cat")
+        self.assertEqual(env["TAO_SESSION_ID"], "sess-1")
+        self.assertEqual(env["TAO_SESSION_PROVIDER"], "faux")
+        self.assertEqual(env["TAO_SESSION_MODEL"], "faux-1")
+        self.assertEqual(env["TAO_WORKSPACE"], str(self.root))
+
     def test_timeout(self) -> None:
         with self.assertRaises(RuntimeError) as caught:
             run_tool(BashTool(), str(self.root), command="sleep 5", timeout=0.2)
@@ -485,8 +503,15 @@ class BashTest(unittest.TestCase):
         self.assertEqual(tool.execution_mode, "sequential")
         self.assertIsNotNone(tool.output_schema)
         self.assertTrue(tool.prompt_guidelines)
-        args: JsonValue = {"command": "true"}
+        args: JsonValue = {"command": "true", "timeout": 5}
         self.assertEqual(tool.prepare_arguments(args), args)
+
+    def test_timeout_is_required_and_states_configured_cap(self) -> None:
+        self.assertEqual(BashTool().parameters.required, ("command", "timeout"))
+        tool = BashTool(execution_timeout=30, max_execution_timeout=45)
+        timeout = tool.parameters.properties["timeout"]
+        assert isinstance(timeout, dict)
+        self.assertIn("45", str(timeout["description"]))
 
     def test_environment_passthrough(self) -> None:
         name = "TAO_B3_PASSTHROUGH"
@@ -500,6 +525,80 @@ class BashTest(unittest.TestCase):
             else:
                 os.environ[name] = previous
         self.assertIn("kept", result_text(result))
+
+
+class FindBashTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_tao_bash_path_wins_when_file_exists(self) -> None:
+        exe = self.root / "custom-bash"
+        exe.write_text("")
+        with (
+            patch.dict(os.environ, {"TAO_BASH_PATH": str(exe)}),
+            patch("workspace.tools.bash.shutil.which", return_value="/usr/bin/bash"),
+        ):
+            self.assertEqual(find_bash(), str(exe))
+
+    def test_missing_tao_bash_path_falls_through_to_which(self) -> None:
+        with (
+            patch.dict(os.environ, {"TAO_BASH_PATH": str(self.root / "missing")}),
+            patch("workspace.tools.bash.shutil.which", return_value="/usr/bin/bash"),
+        ):
+            self.assertEqual(find_bash(), "/usr/bin/bash")
+
+    def test_windows_standard_location_after_which(self) -> None:
+        exe = self.root / "bash.exe"
+        exe.write_text("")
+        with (
+            patch.dict(os.environ, {"TAO_BASH_PATH": ""}),
+            patch("workspace.tools.bash.shutil.which", return_value=None),
+            patch("workspace.tools.bash.sys.platform", "win32"),
+            patch(
+                "workspace.tools.bash._WINDOWS_BASH_PATHS",
+                (str(self.root / "missing"), str(exe)),
+            ),
+        ):
+            self.assertEqual(find_bash(), str(exe))
+
+    def test_git_sibling_location_under_cmd_and_bin(self) -> None:
+        for folder in ("cmd", "bin"):
+            with self.subTest(folder=folder):
+                git_dir = self.root / folder / "Git" / folder
+                git_dir.mkdir(parents=True, exist_ok=True)
+                git = git_dir / "git.exe"
+                git.write_text("")
+                bash_exe = git_dir.parent / "bin" / "bash.exe"
+                bash_exe.parent.mkdir(parents=True, exist_ok=True)
+                bash_exe.write_text("")
+                git_path = str(git)
+                with (
+                    patch.dict(os.environ, {"TAO_BASH_PATH": ""}),
+                    patch("workspace.tools.bash.sys.platform", "win32"),
+                    patch("workspace.tools.bash._WINDOWS_BASH_PATHS", ()),
+                    patch("workspace.tools.bash.shutil.which") as which,
+                ):
+
+                    def lookup(name: str, path: str = git_path) -> str | None:
+                        return path if name == "git" else None
+
+                    which.side_effect = lookup
+                    self.assertEqual(find_bash(), str(bash_exe))
+
+    def test_non_windows_without_bash_returns_none(self) -> None:
+        exe = self.root / "bash.exe"
+        exe.write_text("")
+        with (
+            patch.dict(os.environ, {"TAO_BASH_PATH": ""}),
+            patch("workspace.tools.bash.shutil.which", return_value=None),
+            patch("workspace.tools.bash.sys.platform", "linux"),
+            patch("workspace.tools.bash._WINDOWS_BASH_PATHS", (str(exe),)),
+        ):
+            self.assertIsNone(find_bash())
 
 
 class PermissionTest(unittest.TestCase):

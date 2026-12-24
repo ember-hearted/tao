@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import time
 from pathlib import Path
 
 import pytest
@@ -166,7 +167,10 @@ def test_background_deadline_not_reset_and_notice_once(tmp_path: Path) -> None:
         manager = JobManager(JobPolicy(yield_timeout=0.01))
         context = ToolContext(cwd=str(tmp_path), signal=ManualAbort())
         reply = await manager.execute(
-            BashTool(execution_timeout=0.25), "id", {"command": "sleep 3"}, context
+            BashTool(execution_timeout=0.15, max_execution_timeout=0.3),
+            "id",
+            {"command": "sleep 3"},
+            context,
         )
         job_id = str(fields(reply)["job_id"])
         async with asyncio.timeout(3):
@@ -178,6 +182,52 @@ def test_background_deadline_not_reset_and_notice_once(tmp_path: Path) -> None:
         result = await manager.output(job_id)
         assert result.is_error and fields(result)["status"] == "timed_out"
         assert isinstance(result.content[0], TextContent)
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_soft_timeout_keeps_job_running_until_completion(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        manager = JobManager(JobPolicy(yield_timeout=2))
+        context = ToolContext(cwd=str(tmp_path), signal=ManualAbort())
+        tool = BashTool(execution_timeout=0.2, max_execution_timeout=3)
+        reply = await manager.execute(
+            tool, "id", {"command": "sleep 0.5; echo done", "timeout": 0.2}, context
+        )
+        assert fields(reply)["status"] == "running"
+        job_id = str(fields(reply)["job_id"])
+        block = reply.content[0]
+        assert isinstance(block, TextContent)
+        text = block.text
+        assert job_id in text and "job_output" in text and "time limit" in text
+        result = await manager.output(job_id, wait=5)
+        assert fields(result)["status"] == "completed"
+        assert fields(result)["output"] == "done\n"
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_auto_background_disabled_waits_soft_then_detaches(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        manager = JobManager(JobPolicy(yield_timeout=0.01, auto_background=False))
+        context = ToolContext(cwd=str(tmp_path), signal=ManualAbort())
+        tool = BashTool(execution_timeout=0.2, max_execution_timeout=3)
+        started = time.monotonic()
+        reply = await manager.execute(
+            tool, "id", {"command": "sleep 0.5; echo done", "timeout": 0.2}, context
+        )
+        assert time.monotonic() - started >= 0.15
+        assert fields(reply)["status"] == "running"
+        job_id = str(fields(reply)["job_id"])
+        block = reply.content[0]
+        assert isinstance(block, TextContent)
+        text = block.text
+        assert job_id in text and "job_output" in text and "time limit" in text
+        result = await manager.output(job_id, wait=5)
+        assert fields(result)["status"] == "completed"
+        assert fields(result)["output"] == "done\n"
         await manager.close()
 
     asyncio.run(scenario())

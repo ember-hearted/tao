@@ -117,9 +117,8 @@ def _int_arg(args: Mapping[str, JsonValue], name: str) -> int | str | None:
     return math.floor(raw)
 
 
-def _split_lines(data: bytes) -> list[str]:
+def _split_lines(text: str) -> list[str]:
     """按 \\n 切行, 去掉行尾的 \\r, 并丢掉文末换行带来的空行."""
-    text = data.decode("utf-8", "replace")
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
@@ -273,8 +272,17 @@ class GrepTool:
             return _error(f"Not a file or directory: {search_path}")
 
         expression = re.escape(raw_pattern) if literal else raw_pattern
+        flags = re.IGNORECASE if ignore_case else 0
         try:
-            compiled = re.compile(expression, re.IGNORECASE if ignore_case else 0)
+            compiled = re.compile(expression, flags)
+            # 整文件预筛时 `^`/`$` 要按行看, 所以加 MULTILINE. 行尾 `\r` 被切行时
+            # 去掉而预筛文本里还在, 带 \r 的文件不预筛. `\A`/`\Z` 按行搜时也命中每行
+            # 首尾, 整文件搜不等价, 也不预筛.
+            prefilter = (
+                None
+                if "\\A" in expression or "\\Z" in expression or "(?-" in expression
+                else re.compile(expression, flags | re.MULTILINE)
+            )
         except re.error as error:
             return _error(f"Invalid pattern: {error}")
         glob_text = raw_glob if isinstance(raw_glob, str) else ""
@@ -306,7 +314,10 @@ class GrepTool:
                     continue
                 if progress is not None:
                     progress.files += 1
-                file_lines = _split_lines(data)
+                text = data.decode("utf-8", "replace")
+                if prefilter is not None and "\r" not in text and prefilter.search(text) is None:
+                    continue
+                file_lines = _split_lines(text)
                 matches = (index for index, line in enumerate(file_lines) if compiled.search(line))
                 remaining = effective_limit - emitted_matches
                 included: list[int] = []

@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import os
 import shutil
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -30,6 +31,10 @@ from .truncate import (
 
 MAX_TIMEOUT_SECONDS = 1800.0
 _UPDATE_INTERVAL_SECONDS = 0.1
+# 刚启动时密一点轮询, 短命令的退出能尽快被看到; 过了这段时间再放宽, 免得长命令空转.
+_POLL_FINE_SECONDS = 0.002
+_POLL_COARSE_SECONDS = 0.03
+_POLL_FINE_WINDOW_SECONDS = 1.0
 
 _SESSION_ENV_NAMES = (
     "TAO_SESSION_ID",
@@ -42,8 +47,34 @@ _NO_BASH = (
     "No bash shell found. Options:\n"
     "  1. Install Git for Windows: https://git-scm.com/download/win\n"
     "  2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n"
-    "  3. Set shellPath in settings.json\n"
+    "  3. Set TAO_BASH_PATH to your bash executable\n"
 )
+
+_WINDOWS_BASH_PATHS = (
+    r"C:\Program Files\Git\bin\bash.exe",
+    r"C:\Program Files (x86)\Git\bin\bash.exe",
+)
+
+
+def find_bash() -> str | None:
+    """按固定顺序找 bash: TAO_BASH_PATH、PATH、Windows 标准安装位置、Git 旁边."""
+    override = os.environ.get("TAO_BASH_PATH")
+    if override and Path(override).is_file():
+        return override
+    found = shutil.which("bash")
+    if found:
+        return found
+    if sys.platform != "win32":
+        return None
+    for candidate in _WINDOWS_BASH_PATHS:
+        if Path(candidate).is_file():
+            return candidate
+    git = shutil.which("git")
+    if git:
+        sibling = Path(git).parent.parent / "bin" / "bash.exe"
+        if sibling.is_file():
+            return str(sibling)
+    return None
 
 
 def _seconds(value: object) -> float:
@@ -70,6 +101,7 @@ def _tail(path: Path) -> tuple[str, bool]:
 def _session_env(context: ToolContext) -> dict[str, str]:
     """按 ToolContext 的会话字段注入环境. 字段为 None 时不注入."""
     env = tool_environment()
+    env.update({"NO_COLOR": "1", "TERM": "dumb", "PAGER": "cat", "GIT_PAGER": "cat"})
     for name in _SESSION_ENV_NAMES:
         env.pop(name, None)
     if context.session_id is not None:
@@ -96,7 +128,8 @@ class BashTool:
         "finding, searching, and listing directories. "
         "Run one bash command in the current working directory and return the merged stdout and "
         "stderr. Output is truncated to the last 2000 lines or 50KB, whichever comes first, and "
-        "the full output is saved to a temporary file. timeout sets the time limit in seconds. "
+        "the full output is saved to a temporary file. timeout is required on every call and sets "
+        "the time limit in seconds. "
         "Long-running commands may return a job_id; read it with job_output instead of rerunning."
     )
     prompt_snippet: str | None = "Run commands that dedicated build and test tools do not cover"
@@ -134,23 +167,6 @@ class BashTool:
         },
         "required": [],
     }
-    parameters = JsonSchemaObject(
-        properties={
-            "command": {"type": "string", "description": "The shell command to run"},
-            "run_in_background": {
-                "type": "boolean",
-                "description": (
-                    "Return a job id immediately; requires the host to enable background jobs"
-                ),
-            },
-            "timeout": {
-                "type": "number",
-                "description": "Time limit in seconds, bounded by the host limit",
-            },
-        },
-        required=("command",),
-        additional_properties=False,
-    )
 
     def __init__(
         self,
@@ -162,11 +178,40 @@ class BashTool:
         self.max_execution_timeout = _seconds(max_execution_timeout)
         self.execution_timeout = min(_seconds(execution_timeout), self.max_execution_timeout)
         self.kill_grace_period = _seconds(kill_grace_period)
+        self.parameters = JsonSchemaObject(
+            properties={
+                "command": {"type": "string", "description": "The shell command to run"},
+                "run_in_background": {
+                    "type": "boolean",
+                    "description": (
+                        "Return a job id immediately; requires the host to enable background jobs"
+                    ),
+                },
+                "timeout": {
+                    "type": "number",
+                    "description": (
+                        "Time limit in seconds. Pass it on every call; values above "
+                        f"{self.max_execution_timeout:g} are capped."
+                    ),
+                },
+            },
+            required=("command", "timeout"),
+            additional_properties=False,
+        )
 
     def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
         if not isinstance(args, dict):
             raise ValueError("bash 参数必须是对象")
         return cast("dict[str, JsonValue]", args)
+
+    def timeouts(self, params: dict[str, JsonValue]) -> tuple[float, float]:
+        requested = params.get("timeout")
+        soft = (
+            self.execution_timeout
+            if requested is None
+            else min(_seconds(requested), self.max_execution_timeout)
+        )
+        return soft, self.max_execution_timeout
 
     async def execute(
         self,
@@ -181,15 +226,14 @@ class BashTool:
         command = params.get("command")
         if not isinstance(command, str) or not command:
             raise RuntimeError("command must be a non-empty string")
-        timeout = min(
-            _seconds(params.get("timeout", self.execution_timeout)), self.max_execution_timeout
-        )
+        soft, _hard = self.timeouts(params)
+        timeout = context.deadline.seconds if context.deadline is not None else soft
         cwd = context.workspace_root()
         if not Path(cwd).is_dir():
             raise RuntimeError(
                 f"Working directory does not exist: {cwd}\nCannot execute bash commands."
             )
-        shell = shutil.which("bash")
+        shell = find_bash()
         if shell is None:
             raise RuntimeError(_NO_BASH)
         argv = [shell, "--noprofile", "--norc", "-c", command]
@@ -237,7 +281,12 @@ class BashTool:
                                     duration_ms=int((now - started) * 1000),
                                 )
                             )
-                    await asyncio.sleep(min(0.03, deadline - now))
+                    interval = (
+                        _POLL_FINE_SECONDS
+                        if now - started < _POLL_FINE_WINDOW_SECONDS
+                        else _POLL_COARSE_SECONDS
+                    )
+                    await asyncio.sleep(min(interval, deadline - now))
             text, clipped = _tail(path)
             truncation = truncate_tail(text)
             duration_ms = int((time.monotonic() - started) * 1000)
@@ -295,3 +344,6 @@ class BashTool:
 
 class CommandTimeout(RuntimeError, TimeoutError):
     """命令的执行期限已到, 与用户取消分开上报."""
+
+
+__all__ = ("MAX_TIMEOUT_SECONDS", "BashTool", "CommandTimeout", "find_bash")

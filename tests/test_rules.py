@@ -115,8 +115,20 @@ def test_windows_drive_read_is_native_only_on_windows(tmp_path: Path) -> None:
         "rm -rf /",
         "ls\npwd",
         "bash -c pwd",
+        pytest.param(
+            "cat 'C:/private/data'",
+            marks=pytest.mark.skipif(
+                os.name == "nt",
+                reason="Windows 上 C:/ 是本地绝对路径, workspace-write 允许工作区外读取",
+            ),
+        ),
         "rm 'C:/private/data'",
     ],
 )
 def test_outside_or_unknown_bash(tmp_path: Path, command: str) -> None:
     check(tmp_path, "exec", "bash", {"command": command}, False)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="只在 Windows 上 C:/ 是本地绝对路径")
+def test_windows_outside_read_bash_is_allowed(tmp_path: Path) -> None:
+    check(tmp_path, "exec", "bash", {"command": "cat 'C:/private/data'"}, True)

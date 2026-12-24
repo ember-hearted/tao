@@ -150,6 +150,13 @@ type ToolUpdate = Callable[[ToolResult], None]
 type ToolCategory = Literal["read", "write", "exec"]
 
 
+@dataclass(slots=True)
+class ExecutionDeadline:
+    """宿主给的执行期限. 可变, 工具可在执行中改写."""
+
+    seconds: float
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolContext:
     # 工具的工作目录。与 path.root 一致; 保留字段以免旧调用方改签名。
@@ -166,6 +173,8 @@ class ToolContext:
     path: PathContext | None = None
     # 可选的 argv 包装。沙箱关闭时为 None, 工具按原命令启动。
     wrap_argv: ArgvWrapper | None = None
+    # 宿主托管的执行期限。有值时工具按它截止, 而不是自己的默认期限。
+    deadline: ExecutionDeadline | None = None
 
     def workspace_root(self) -> str:
         """本次调用的工作目录. 优先 PathContext, 否则退回 cwd 字段."""
@@ -252,6 +261,7 @@ def _optional_str_tuple(data: dict[str, JsonValue], key: str, lineno: int) -> tu
 __all__ = (
     "AbortHandle",
     "ConstrainedSampling",
+    "ExecutionDeadline",
     "JsonSchemaObject",
     "PathContext",
     "Tool",
