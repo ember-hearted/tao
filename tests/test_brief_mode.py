@@ -34,7 +34,7 @@ def test_brief_rewrites_only_the_last_answer_when_enabled(tmp_path: Path) -> Non
         assert not agent.brief
         async for _ in agent.run("默认"):
             pass
-        assert "人话模式" not in system_text(stream.requests[0].messages)
+        assert "Brief mode" not in system_text(stream.requests[0].messages)
         base_tools = {tool.name for tool in stream.requests[0].tools}
 
         agent.set_brief(True)
@@ -42,17 +42,17 @@ def test_brief_rewrites_only_the_last_answer_when_enabled(tmp_path: Path) -> Non
         async for _ in agent.run("开启"):
             pass
         _, ordinary, rewrite = stream.requests
-        assert "人话模式" not in system_text(ordinary.messages)
+        assert "Brief mode" not in system_text(ordinary.messages)
         assert {tool.name for tool in ordinary.tools} == base_tools
         prompt = system_text(rewrite.messages)
-        assert "人话模式" in prompt and "先给结论" in prompt
-        assert "不要拷贝" in prompt and "以图文为主" in prompt
-        assert "少用大面积文字" in prompt
-        assert "不要复述" in prompt
-        assert "只输出改写后的完整答复" not in prompt
+        assert "Brief mode" in prompt and "lead with the conclusion" in prompt
+        assert "Do not copy" in prompt and "Prefer visuals" in prompt
+        assert "Use little large-block text" in prompt
+        assert "Do not repeat" in prompt
+        assert "Output only the rewritten full reply" not in prompt
         assert rewrite.messages[-1].content == "原答复"
         assert not rewrite.tools
-        assert "先给结论" not in str(agent.messages)
+        assert "lead with the conclusion" not in str(agent.messages)
         assert not agent.error_message
         await agent.close()
 
@@ -62,7 +62,7 @@ def test_brief_rewrites_only_the_last_answer_when_enabled(tmp_path: Path) -> Non
         reopened.set_brief(False)
         async for _ in reopened.run("关闭"):
             pass
-        assert "人话模式" not in system_text(closing.requests[-1].messages)
+        assert "Brief mode" not in system_text(closing.requests[-1].messages)
         await reopened.close()
 
         cold = lead(tmp_path, FauxStream([]))
@@ -102,9 +102,9 @@ def test_rewrite_system_is_logged_once_before_answer_and_never_replayed(tmp_path
             "assistant/message",
         ]
         assert events[-1].parent_id == events[-3].id == final.parent_id
-        assert "先给结论" not in str(store.history_messages())
-        assert "先给结论" not in str(store.messages())
-        assert "先给结论" not in str(agent.relay.events_since(0))
+        assert "lead with the conclusion" not in str(store.history_messages())
+        assert "lead with the conclusion" not in str(store.messages())
+        assert "lead with the conclusion" not in str(agent.relay.events_since(0))
 
         next_stream = FauxStream([FauxStep(text="继续")])
         reopened = lead(tmp_path, next_stream)
@@ -112,8 +112,8 @@ def test_rewrite_system_is_logged_once_before_answer_and_never_replayed(tmp_path
         async for _ in reopened.run("下一轮"):
             pass
         assert len(next_stream.requests) == 1
-        assert "先给结论" not in str(next_stream.requests[0].messages)
-        assert "先给结论" not in reopened.prompt_text
+        assert "lead with the conclusion" not in str(next_stream.requests[0].messages)
+        assert "lead with the conclusion" not in reopened.prompt_text
         await reopened.close()
 
     asyncio.run(scenario())
@@ -149,17 +149,17 @@ def test_brief_applies_to_main_agent_only_and_composes_with_management(
             pass
         first = parent_stream.requests[0]
         prompt = system_text(first.messages)
-        assert "超管模式" in prompt
-        assert all("人话模式" not in system_text(r.messages) for r in parent_stream.requests[:-1])
+        assert "Management mode" in prompt
+        assert all("Brief mode" not in system_text(r.messages) for r in parent_stream.requests[:-1])
         rewrite_prompt = system_text(parent_stream.requests[-1].messages)
-        assert "人话模式" in rewrite_prompt
-        assert "不要拷贝" in rewrite_prompt and "以图文为主" in rewrite_prompt
-        assert "只输出改写后的完整答复" not in rewrite_prompt
+        assert "Brief mode" in rewrite_prompt
+        assert "Do not copy" in rewrite_prompt and "Prefer visuals" in rewrite_prompt
+        assert "Output only the rewritten full reply" not in rewrite_prompt
         assert not parent_stream.requests[-1].tools
         assert not agent.error_message
         assert "dispatch_task" in {tool.name for tool in first.tools}
         await agent.wait_for_idle()
-        assert "人话模式" not in str(child.requests[-1].messages)
+        assert "Brief mode" not in str(child.requests[-1].messages)
         await agent.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))
@@ -174,17 +174,17 @@ def test_brief_switch_while_streaming_survives_reopen(tmp_path: Path) -> None:
                 agent.set_brief(True)
         assert agent.brief
         assert len(stream.requests) == 2
-        assert "人话模式" in system_text(stream.requests[-1].messages)
-        assert "人话模式" not in system_text(stream.requests[0].messages)
+        assert "Brief mode" in system_text(stream.requests[-1].messages)
+        assert "Brief mode" not in system_text(stream.requests[0].messages)
         await agent.close()
         next_stream = FauxStream([FauxStep(text="接续"), FauxStep(text="接着做")])
         reopened = lead(tmp_path, next_stream)
         async for _ in reopened.run("继续"):
             pass
         messages = next_stream.requests[0].messages
-        assert "人话模式" not in system_text(messages)
-        assert "人话模式" in system_text(next_stream.requests[-1].messages)
-        assert str(messages).count("人话模式已开启") == 1
+        assert "Brief mode" not in system_text(messages)
+        assert "Brief mode" in system_text(next_stream.requests[-1].messages)
+        assert str(messages).count("Brief mode is enabled") == 1
         await reopened.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 5))

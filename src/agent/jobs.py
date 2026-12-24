@@ -89,7 +89,9 @@ class _Job:
             result = self.task.result()
         header = f"[job_id={self.id} status={status}]"
         if status == "running":
-            header += " Running in the background. Use job_output to read it; do not start it again."
+            header += (
+                " Running in the background. Use job_output to read it; do not start it again."
+            )
         payload = result.structured_content
         if isinstance(payload, dict):
             data = {**payload, **data}

@@ -57,16 +57,23 @@ from app.settings import changeset_auto_config
 
 _METHOD_TEXT = """Changeset writing rules:
 - State user-visible outcomes first, then the implementation mechanism.
-- Bind every claim to session evidence: first call changeset_evidence to get evidence ids, then record with changeset_record; evidence in results may cite only those ids.
+- Bind every claim to session evidence: first call changeset_evidence to get evidence ids, then \
+record with changeset_record; evidence in results may cite only those ids.
 - Write unknown for anything not verified; do not invent numbers.
 - State costs, existing capabilities reused, and out-of-scope changes.
 - Explain symptom, cause, and fix; do not write a step-by-step log.
 - Use short sentences, cut filler, and avoid exclamation marks.
 - Commit messages use type(scope): subject.
-- PR/MR body headings in order: ## Why, ## What changed, ## Scope, ## Tradeoffs, ## Blast Radius, ## Verification; drop empty sections.
-- The commit message and PR/MR body are generated from the same recorded changeset; if the record is stale, regenerate it before publishing.
-- Review is independent of development notes: verify git changes, requirements, and evidence yourself and do not reuse the development notes' conclusions; when a finding contradicts the changeset, state it directly in the finding, and cite only ids returned by changeset_evidence; record the verdict and findings with review_record.
-- Manual actions use the review board's "Changeset review" or /cmd changeset; when changeset_auto is enabled, creating a PR automatically generates the changeset and runs an independent review."""
+- PR/MR body headings in order: ## Why, ## What changed, ## Scope, ## Tradeoffs, ## Blast Radius, \
+## Verification; drop empty sections.
+- The commit message and PR/MR body are generated from the same recorded changeset; if the record \
+is stale, regenerate it before publishing.
+- Review is independent of development notes: verify git changes, requirements, and evidence \
+yourself and do not reuse the development notes' conclusions; when a finding contradicts the \
+changeset, state it directly in the finding, and cite only ids returned by changeset_evidence; \
+record the verdict and findings with review_record.
+- Manual actions use the review board's "Changeset review" or /cmd changeset; when changeset_auto \
+is enabled, creating a PR automatically generates the changeset and runs an independent review."""
 
 _MISSING_CHANGESET = "还没有记录变更说明。评审台「变更评审」可生成变更说明, 或让助手先取证据记录。"
 
@@ -332,7 +339,7 @@ class RecordTool:
         version_key = cast(str, version_block.get("key")) if isinstance(version_block, dict) else ""
         title = parsed.get("title")
         return make_result(
-            f"Recorded changeset \"{title if isinstance(title, str) else ''}\", "
+            f'Recorded changeset "{title if isinstance(title, str) else ""}", '
             f"version {version_key}. View with /cmd changes.",
             structured_content=cast("JsonValue", parsed),
         )

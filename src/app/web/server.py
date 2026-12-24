@@ -174,11 +174,11 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                     raise WebRequestError(400, "limit 必须是正整数")
             before = _first(query, "before")
             before = before if before not in (None, "") else None
-            path = _first(query, "path")
+            session_path = _first(query, "path")
             result = (
-                self.app.history(path, limit=limit, before=before)
+                self.app.history(session_path, limit=limit, before=before)
                 if limit is not None or before is not None
-                else self.app.history(path)
+                else self.app.history(session_path)
             )
             self._send_json(200, result)
             return

@@ -700,12 +700,15 @@ class PromptSkillsTest(unittest.TestCase):
     def test_section_lists_names_and_descriptions(self) -> None:
         section = skills_section(self.catalog)
         self.assertIn("<skills>", section)
-        self.assertIn("用 skill 工具按名字加载它", section)
+        self.assertIn("load that skill by name with the skill tool", section)
         self.assertIn("- alpha: 第一条技能描述", section)
         self.assertIn("- plain", section)
         lines = section.splitlines()
         self.assertEqual(lines[0], "<skills>")
-        self.assertLess(section.index("用 skill 工具按名字加载它"), section.index("- alpha:"))
+        self.assertLess(
+            section.index("load that skill by name with the skill tool"),
+            section.index("- alpha:"),
+        )
         self.assertEqual(lines[-1], "</skills>")
 
     def test_build_default_sections_renders_skills(self) -> None:

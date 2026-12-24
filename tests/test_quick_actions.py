@@ -278,9 +278,12 @@ def test_loop_end_rewrite_keeps_full_answer_without_brief(tmp_path: Path) -> Non
             pass
         prompt = system_text(stream.requests[-1].messages)
         assert "format-keep" in prompt
-        assert "只输出改写后的完整答复" in prompt
-        assert "人话模式" not in prompt
-        assert "不要复述、扩写或逐段改写上一条答复" not in prompt
+        assert "Output only the rewritten full reply" in prompt
+        assert "Brief mode" not in prompt
+        assert (
+            "Do not repeat, expand, or rewrite the previous answer paragraph by paragraph"
+            not in prompt
+        )
         await agent.close()
 
     asyncio.run(scenario())
@@ -316,10 +319,12 @@ def test_multiple_final_switches_share_one_rewrite_in_registration_order(tmp_pat
         assert "format-" not in str(regular.messages)
         prompt = system_text(rewrite.messages)
         assert (
-            prompt.index("人话模式") < prompt.index("format-first") < prompt.index("format-second")
+            prompt.index("Brief mode")
+            < prompt.index("format-first")
+            < prompt.index("format-second")
         )
         assert "format-off" not in prompt and "回答只给一句话." not in prompt
-        assert "不要复述" in prompt and "只输出改写后的完整答复" not in prompt
+        assert "Do not repeat" in prompt and "Output only the rewritten full reply" not in prompt
         assert [m.role for m in rewrite.messages] == ["system", "user"]
         assert rewrite.messages[1].content == "草稿"
         assert not rewrite.tools

@@ -162,8 +162,8 @@ class AutoTitleTest(unittest.TestCase):
         prompt = title_request.messages[0]
         self.assertIsInstance(prompt, UserMessage)
         assert isinstance(prompt, UserMessage) and isinstance(prompt.content, str)
-        self.assertIn("用户: 修一下登录", prompt.content)
-        self.assertIn("助手: 已经改了登录", prompt.content)
+        self.assertIn("User: 修一下登录", prompt.content)
+        self.assertIn("Assistant: 已经改了登录", prompt.content)
         self.turn(runtime, "还有吗")
         self.assertEqual(len(stream.requests), 4)
         current = session_title(self.path)
@@ -226,7 +226,9 @@ class AutoTitleTest(unittest.TestCase):
                 timestamp=2,
             )
         )
-        store.append_message(UserMessage(content="(之前的对话摘要)\n摘要", timestamp=0))
+        store.append_message(
+            UserMessage(content="(previous conversation summary)\n摘要", timestamp=0)
+        )
         store.append_message(UserMessage(content="第二问", timestamp=3))
         self.assertEqual(count_turns(store.branch()), 2)
 

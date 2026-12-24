@@ -280,9 +280,8 @@ def _read_image(operations: ReadOperations, absolute: str, mime: str) -> ToolRes
     note = f"Read image file [{mime}]"
     if len(data) > MAX_IMAGE_BYTES:
         return make_result(
-            f"{note}\nImage is {format_size(len(data))}, exceeding the "
-            f"{format_size(MAX_IMAGE_BYTES)} limit, so it was not attached; "
-            "use bash to shrink it and read again"
+            f"{note}\n图片 {format_size(len(data))}, 超过 {format_size(MAX_IMAGE_BYTES)} 上限, "
+            "未附加; 可用 bash 缩小后再读"
         )
     block = ImageContent(data=base64.b64encode(data).decode("ascii"), mime_type=mime)
     return make_result(note, images=(block,))

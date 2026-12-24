@@ -127,8 +127,8 @@ class TokenTest(unittest.TestCase):
         text = default_summarizer(
             [UserMessage(content="你好", timestamp=1), long_assistant("我来了", chars=0)]
         )
-        self.assertIn("用户: 你好", text)
-        self.assertIn("助手: 我来了", text)
+        self.assertIn("User: 你好", text)
+        self.assertIn("Assistant: 我来了", text)
 
 
 class SessionCompactionTest(unittest.TestCase):
@@ -156,7 +156,7 @@ class SessionCompactionTest(unittest.TestCase):
         )
         messages = store.messages()
         self.assertEqual(len(messages), 3)
-        self.assertEqual(messages[0].content, "(之前的对话摘要)\n前面聊了 m1 m2")
+        self.assertEqual(messages[0].content, "(previous conversation summary)\n前面聊了 m1 m2")
         self.assertEqual([messages[1].content, messages[2].content], ["m3", "m4"])
 
     def test_manual_compaction_ignores_threshold_and_keeps_history(self) -> None:
@@ -183,7 +183,9 @@ class SessionCompactionTest(unittest.TestCase):
                 messages = reopened.messages()
                 self.assertIsInstance(messages[0], SystemMessage)
                 self.assertEqual(
-                    messages[1].content, "(之前的对话摘要)\n用户: q0\n助手: a0\n用户: q1\n助手: a1"
+                    messages[1].content,
+                    "(previous conversation summary)\n"
+                    "User: q0\nAssistant: a0\nUser: q1\nAssistant: a1",
                 )
                 self.assertEqual(messages[2].content, "q2")
                 self.assertIsInstance(messages[3], AssistantMessage)
@@ -200,7 +202,7 @@ class SessionCompactionTest(unittest.TestCase):
         asyncio.run(collect(runtime.run("问题\n详细内容")))
         self.assertTrue(runtime.compact())
         self.assertIsInstance(runtime.messages[0], SystemMessage)
-        self.assertEqual(runtime.messages[1].content, "(之前的对话摘要)\n用户: 问题")
+        self.assertEqual(runtime.messages[1].content, "(previous conversation summary)\nUser: 问题")
         self.assertIsInstance(runtime.messages[2], AssistantMessage)
         self.assertFalse(runtime.compact())
 
@@ -218,9 +220,9 @@ class SessionCompactionTest(unittest.TestCase):
         ]
         view = sliding_context([project, *prompts, *recent], 2)
         self.assertEqual(view[1:], [project, *recent])
-        self.assertLessEqual(len(view[0].content), 4110)
-        self.assertIn("用户: 0", str(view[0].content))
-        self.assertIn("用户: 69", str(view[0].content))
+        self.assertLessEqual(len(view[0].content), 4096 + len("(previous conversation summary)\n"))
+        self.assertIn("User: 0", str(view[0].content))
+        self.assertIn("User: 69", str(view[0].content))
 
     def test_window_reopens_without_persisting_temporary_summary(self) -> None:
         session = self.store()
@@ -238,7 +240,7 @@ class SessionCompactionTest(unittest.TestCase):
         )
         asyncio.run(collect(runtime.run("现在")))
         request = stream.requests[0].messages
-        self.assertIn("用户: 目标", str(request[-2].content))
+        self.assertIn("User: 目标", str(request[-2].content))
         self.assertNotIn("xxxx", str(request[-2].content).splitlines()[1])
         self.assertEqual(request[-1].content, "现在")
         self.assertFalse(any(isinstance(e, CompactionEntry) for e in self.store().entries()))
@@ -282,7 +284,7 @@ class SessionCompactionTest(unittest.TestCase):
             if isinstance(message, UserMessage) and isinstance(message.content, str)
         ]
         joined = "\n".join(contents)
-        self.assertIn("(之前的对话摘要)\n前两条摘要", joined)
+        self.assertIn("(previous conversation summary)\n前两条摘要", joined)
         self.assertIn("原文3", joined)
         self.assertNotIn("原文1", joined)
         self.assertNotIn("原文2", joined)
@@ -328,7 +330,7 @@ class AgentCompactionTest(unittest.TestCase):
         if isinstance(head, UserMessage):
             self.assertIsInstance(head.content, str)
             content = cast(str, head.content)
-            self.assertTrue(content.startswith("(之前的对话摘要)"))
+            self.assertTrue(content.startswith("(previous conversation summary)"))
             self.assertIn("压缩了", content)
 
     def test_session_compaction_has_system_message_checkpoint(self) -> None:
@@ -415,7 +417,7 @@ class AgentCompactionTest(unittest.TestCase):
         summarize = llm_summarizer(broken, provider="p", model="m", signal=Signal())
         outcome = summarize([UserMessage(content="原话", timestamp=1)])
         text = outcome if isinstance(outcome, str) else outcome.text
-        self.assertIn("用户: 原话", text)
+        self.assertIn("User: 原话", text)
 
 
 class MemoryCompactionSpanTest(unittest.TestCase):

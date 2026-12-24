@@ -229,7 +229,7 @@ class TeamPlanTool(_TeamTool):
         except Exception as error:
             return _failure(error)
         return make_result(
-            "Plan saved; not executed.\n" + "\n".join(_describe(task) for task in tasks),
+            "已保存计划, 未执行。\n" + "\n".join(_describe(task) for task in tasks),
             structured_content={"tasks": [task.to_payload() for task in tasks]},
         )
 
@@ -259,7 +259,9 @@ class TeamTaskAddTool(_TeamTool):
             },
             "task_id": {
                 "type": "string",
-                "description": "Explicit id, optional; auto-generated as task-xxxxxxxx when omitted",
+                "description": (
+                    "Explicit id, optional; auto-generated as task-xxxxxxxx when omitted"
+                ),
             },
             "deps": {
                 "type": "array",
@@ -347,7 +349,7 @@ class TeamTaskClaimTool(_TeamTool):
             return _failure(error)
         text = f"claimed {_describe(claim.task)}"
         if claim.overlaps:
-            text += f"\nwarning: write_scopes overlaps with {', '.join(claim.overlaps)}"
+            text += f"\nwarning: write_scopes 与 {', '.join(claim.overlaps)} 重叠"
         structured = claim.task.to_payload()
         structured["overlaps"] = cast("JsonValue", list(claim.overlaps))
         return make_result(text, structured_content=structured)
@@ -597,7 +599,7 @@ class TeamTaskListTool(_TeamTool):
             + (f" queued_for={self.board.queued[task.id]}" if task.id in self.board.queued else "")
             for task in tasks
         ]
-        text = "\n".join(lines) if lines else "(no tasks)"
+        text = "\n".join(lines) if lines else "(没有任务)"
         structured: dict[str, JsonValue] = {
             "count": len(tasks),
             "tasks": [

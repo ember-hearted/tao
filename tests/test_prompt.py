@@ -155,9 +155,10 @@ class PromptBuildTest(unittest.TestCase):
                 "- Use bash for file operations such as ls, rg, and find",
                 "- 一次只跑一条命令",
                 "- Be concise in your responses",
-                "- Keep answers concise",
+                "- 回答保持简洁",
                 "- 自定义指引",
                 "- 额外规则",
+                "- Keep answers concise",
                 "- State paths clearly when handling files",
             ],
         )
@@ -174,7 +175,8 @@ class PromptBuildTest(unittest.TestCase):
 
     def test_rules_section_without_tools_is_the_fixed_pair(self) -> None:
         self.assertEqual(
-            rules_section(()), "<rules>\n- Keep answers concise\n- State paths clearly when handling files\n</rules>"
+            rules_section(()),
+            "<rules>\n- Keep answers concise\n- State paths clearly when handling files\n</rules>",
         )
 
     def test_build_default_sections_reads_guidelines_into_rules(self) -> None:

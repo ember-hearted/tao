@@ -32,7 +32,7 @@ from agent.permissions import Permissions
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
-from agent.session import JsonlBackend, SessionStore, session_id_from_path
+from agent.session import JsonlBackend, MessageEntry, SessionStore, session_id_from_path
 from agent.team import TeamBoard
 from ai.event import AgentEvent, AgentStart, RunIssue
 from ai.message import (
@@ -4335,7 +4335,7 @@ class SessionActionsTest(SessionTestCase):
             )
             self.assertEqual(status, 200, name)
             rows = {
-                cast(str, row["name"]): cast(dict[str, JsonValue], row)
+                cast(str, cast(dict[str, JsonValue], row)["name"]): cast(dict[str, JsonValue], row)
                 for row in cast(list[JsonValue], payload["sessions"])
             }
             self.assertEqual(rows[other.name]["title"], title)
@@ -4370,7 +4370,7 @@ class SessionActionsTest(SessionTestCase):
         status, payload = self.get_json(server, "/api/sessions")
         self.assertEqual(status, 200)
         rows = {
-            cast(str, row["name"]): cast(dict[str, JsonValue], row)
+            cast(str, cast(dict[str, JsonValue], row)["name"]): cast(dict[str, JsonValue], row)
             for row in cast(list[JsonValue], payload["sessions"])
         }
         self.assertEqual(rows[other.name]["title"], "同名")
@@ -4387,7 +4387,7 @@ class SessionActionsTest(SessionTestCase):
         self.assertTrue(self.initial.exists())
         self.assertFalse((self.sessions_dir / "今天.jsonl").exists())
         rows = {
-            cast(str, row["name"]): cast(dict[str, JsonValue], row)
+            cast(str, cast(dict[str, JsonValue], row)["name"]): cast(dict[str, JsonValue], row)
             for row in cast(list[JsonValue], payload["sessions"])
         }
         self.assertEqual(rows[self.initial.name]["title"], "今天")
@@ -4578,7 +4578,7 @@ class SessionActionsTest(SessionTestCase):
         status, listed = self.get_json(server, "/api/sessions")
         self.assertEqual(status, 200)
         rows = {
-            cast(str, row["name"]): cast(dict[str, JsonValue], row)
+            cast(str, cast(dict[str, JsonValue], row)["name"]): cast(dict[str, JsonValue], row)
             for row in cast(list[JsonValue], listed["sessions"])
         }
         self.assertEqual(rows[self.initial.name]["title"], "新名")
@@ -4839,7 +4839,8 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(response["output"], "已压缩历史上下文")
         self.assertEqual(self.stream.requests, [])
         self.assertIn(
-            "(之前的对话摘要)", str(SessionStore(self.initial, cwd=str(self.root)).messages())
+            "(previous conversation summary)",
+            str(SessionStore(self.initial, cwd=str(self.root)).messages()),
         )
         self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], before)
 
@@ -4934,7 +4935,7 @@ class HistoryTest(SessionTestCase):
 
     def test_history_pages_by_turns_with_limit_and_before(self) -> None:
         store = SessionStore(str(self.initial), cwd=str(self.root))
-        user_ids = []
+        user_ids: list[MessageEntry] = []
         for turn in range(1, 4):
             user_ids.append(store.append_message(UserMessage(content=f"问{turn}", timestamp=turn)))
             call = ToolCall(id=f"call-{turn}", name="read", arguments={"path": "a.txt"})
@@ -5703,7 +5704,11 @@ class WorkspacePickTest(ServerTest):
             def close(self) -> None:
                 return None
 
-        server.workspaces.build = cast(Any, lambda path, directory: FakeApp())
+        def build_app(path: Path, directory: Path) -> FakeApp:
+            del path, directory
+            return FakeApp()
+
+        server.workspaces.build = cast(Any, build_app)
 
         def choose() -> FolderPick:
             entered.set()

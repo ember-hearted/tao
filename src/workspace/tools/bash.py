@@ -120,11 +120,16 @@ class BashTool:
             "duration_ms": {"type": "number"},
             "full_output_path": {
                 "type": ["string", "null"],
-                "description": "Path to the full output file, only present when truncated; may be omitted",
+                "description": (
+                    "Path to the full output file, only present when truncated; may be omitted"
+                ),
             },
             "partial": {
                 "type": "boolean",
-                "description": "Intermediate result only for progress callbacks; the final result does not include it",
+                "description": (
+                    "Intermediate result only for progress callbacks; "
+                    "the final result does not include it"
+                ),
             },
         },
         "required": [],
@@ -134,7 +139,9 @@ class BashTool:
             "command": {"type": "string", "description": "The shell command to run"},
             "run_in_background": {
                 "type": "boolean",
-                "description": "Return a job id immediately; requires the host to enable background jobs",
+                "description": (
+                    "Return a job id immediately; requires the host to enable background jobs"
+                ),
             },
             "timeout": {
                 "type": "number",

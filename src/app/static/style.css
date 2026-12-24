@@ -3210,7 +3210,7 @@ svg {
 
 .settings--page {
   width: min(860px, calc(100vw - 32px));
-  height: min(640px, calc(100dvh - 40px));
+  height: min(720px, calc(100dvh - 40px));
   padding: 0;
   overflow: hidden;
 }

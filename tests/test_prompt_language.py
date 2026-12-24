@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unittest
+from typing import cast
 
 from agent.prompt import (
     DEFAULT_DOCS,
@@ -28,9 +29,11 @@ def _strings(value: object) -> list[str]:
     if isinstance(value, str):
         return [value]
     if isinstance(value, dict):
-        return [item for entry in value.values() for item in _strings(entry)]
+        values = cast("dict[str, object]", value)
+        return [item for entry in values.values() for item in _strings(entry)]
     if isinstance(value, (list, tuple)):
-        return [item for entry in value for item in _strings(entry)]
+        values = cast("list[object] | tuple[object, ...]", value)
+        return [item for entry in values for item in _strings(entry)]
     return []
 
 
@@ -42,9 +45,7 @@ class OutputLanguageSectionTest(unittest.TestCase):
         self.assertIn("Chinese", sections["output_language"])
         self.assertIn("English", output_language_section("en"))
         self.assertIn("same language", output_language_section("auto"))
-        self.assertGreater(
-            DEFAULT_SECTION_ORDERS["output_language"], DEFAULT_SECTION_ORDERS["cwd"]
-        )
+        self.assertGreater(DEFAULT_SECTION_ORDERS["output_language"], DEFAULT_SECTION_ORDERS["cwd"])
 
     def test_settings_accept_language_tokens(self) -> None:
         self.assertEqual(output_language_choice("auto"), "auto")

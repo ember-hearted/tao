@@ -168,7 +168,7 @@ class ProjectContextInjectionTest(unittest.TestCase):
         self.assertEqual(len(reminders), 2)
         removal = reminders[1]
         self.assertEqual(project_context_hash(removal), PROJECT_CONTEXT_NONE_HASH)
-        self.assertIn("项目上下文文件已删除", removal)
+        self.assertIn("Project context files were deleted", removal)
         self.assertIn('hash="none"', removal)
 
     def test_new_context_after_empty_start_is_injected(self) -> None:

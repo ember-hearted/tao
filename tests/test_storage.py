@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agent.session import JsonlBackend, SessionBackend, SessionStore
+from agent.session import HistoryPage, JsonlBackend, SessionBackend, SessionStore
 from agent.sql_sessions import PostgresBackend, SQLiteBackend
 from agent.titles import title_from_entries
 from ai.message import (
@@ -138,7 +138,7 @@ def test_history_paging_reads_backend_once_and_keeps_turns_whole(backend: Sessio
     backend.lines = counting_lines  # type: ignore[method-assign]
     reopened = SessionStore(path, backend=backend, cwd="repo")
     full = reopened.history()
-    pages = []
+    pages: list[HistoryPage] = []
     page = reopened.history_page(limit=4)
     while True:
         pages.append(page)

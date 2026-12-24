@@ -210,7 +210,7 @@ class ExtensionSectionTest(unittest.TestCase):
             )
             prompt = agent.prompt_text
             self.assertIn("扩展正文", prompt)
-            fixed_rule = "- 回答保持简洁"
+            fixed_rule = "- Keep answers concise"
             self.assertIn(fixed_rule, prompt)
             self.assertLess(prompt.index("基础身份"), prompt.index("扩展正文"))
             self.assertLess(prompt.index("扩展正文"), prompt.index(fixed_rule))

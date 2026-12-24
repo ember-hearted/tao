@@ -85,11 +85,13 @@ class WaitAgentTool:
             "targets": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "List of full subagent names, optional; defaults to all subagents",
+                "description": ("List of full subagent names, optional; defaults to all subagents"),
             },
             "timeout": {
                 "type": "number",
-                "description": "Maximum seconds to wait, optional; rows that time out return pending",
+                "description": (
+                    "Maximum seconds to wait, optional; rows that time out return pending"
+                ),
             },
         },
         required=(),
@@ -135,7 +137,7 @@ class WaitAgentTool:
 def _report(rows: Sequence[AgentWaitRow]) -> str:
     """每个子代理一段: 首行名字与状态, 有摘要再接一行缩进正文."""
     if not rows:
-        return "No subagents"
+        return "没有子代理"
     lines: list[str] = []
     for row in rows:
         lines.append(f"{row.name} {row.status}")

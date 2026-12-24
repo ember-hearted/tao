@@ -500,7 +500,9 @@ class EditTool:
                     "properties": {
                         "oldText": {
                             "type": "string",
-                            "description": "The exact unique, non-overlapping snippet in the original text",
+                            "description": (
+                                "The exact unique, non-overlapping snippet in the original text"
+                            ),
                         },
                         "newText": {"type": "string", "description": "Replacement text"},
                     },

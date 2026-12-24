@@ -325,12 +325,14 @@ def _command_allowed(command: JsonValue, root: Path) -> bool:
             if not segments[-1] or index + 1 >= len(tokens):
                 return False
             target = tokens[index + 1]
-            if token in {">", ">>"}:
-                if not _inside_workspace(target, root) and target != os.devnull:
-                    return False
-            elif token == ">&":
-                if not target.isdecimal() and not _inside_workspace(target, root):
-                    return False
+            if (
+                token in {">", ">>"}
+                and not _inside_workspace(target, root)
+                and target != os.devnull
+            ):
+                return False
+            if token == ">&" and not target.isdecimal() and not _inside_workspace(target, root):
+                return False
             index += 2
             continue
         if token and all(char in "|&;<>" for char in token):

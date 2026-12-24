@@ -71,15 +71,17 @@ def test_full_access(tmp_path: Path) -> None:
         Permissions(mode=cast(ApprovalMode, "danger-full-access"))
 
 
-@pytest.mark.parametrize(
-    "category,name", [("read", "read"), ("write", "edit"), ("exec", "remote")]
-)
+@pytest.mark.parametrize("category,name", [("read", "read"), ("write", "edit"), ("exec", "remote")])
 def test_review_low_and_medium_allow_without_confirm(
     category: ToolCategory, name: str, tmp_path: Path
 ) -> None:
     path = PathContext.from_cwd(str(tmp_path))
     review = AsyncMock(
-        side_effect=[verdict("low", "allow"), verdict("medium", "allow"), verdict("medium", "deny", "越权")]
+        side_effect=[
+            verdict("low", "allow"),
+            verdict("medium", "allow"),
+            verdict("medium", "deny", "越权"),
+        ]
     )
     confirm = AsyncMock(return_value=True)
     policy = Permissions(mode="auto-review", confirm=confirm)
@@ -142,9 +144,7 @@ def test_unattended_high_risk_denial(web: bool, tmp_path: Path) -> None:
     path = PathContext.from_cwd(str(tmp_path))
     review = AsyncMock(return_value=verdict("high", "deny", "需要确认"))
     policy = Permissions(mode="auto-review", confirm=WebInteraction().confirm if web else None)
-    denied = asyncio.run(
-        policy.authorize("write", "write", {"path": "../x"}, path, review=review)
-    )
+    denied = asyncio.run(policy.authorize("write", "write", {"path": "../x"}, path, review=review))
     assert denied and "AUTO_REVIEW_DENIED" in denied
     assert "需要确认" in denied and "没有确认通道" in denied
 

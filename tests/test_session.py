@@ -25,7 +25,13 @@ from agent.entry import (
     SessionEntry,
 )
 from agent.projection import SessionView
-from agent.session import SessionError, SessionStore, new_session_id, session_id_from_path
+from agent.session import (
+    MessageEntry,
+    SessionError,
+    SessionStore,
+    new_session_id,
+    session_id_from_path,
+)
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -360,7 +366,10 @@ class SessionStoreTest(unittest.TestCase):
         self.assertEqual(head.content, "检查点提示")
         self.assertEqual(head.sections, {"preamble": "压缩时的提示"})
         self.assertEqual(len(head.tools_added or []), 1)
-        self.assertEqual(cast(UserMessage, messages[1]).content, "(之前的对话摘要)\n前面聊了 m1 m2")
+        self.assertEqual(
+            cast(UserMessage, messages[1]).content,
+            "(previous conversation summary)\n前面聊了 m1 m2",
+        )
         tail = [cast(UserMessage, message).content for message in messages[2:]]
         self.assertEqual(tail, ["m3", "m4"])
         self.assertEqual(len(store.branch()), 5)
@@ -381,7 +390,10 @@ class SessionStoreTest(unittest.TestCase):
 
         messages = store.messages()
         self.assertIsInstance(messages[0], UserMessage)
-        self.assertEqual(cast(UserMessage, messages[0]).content, "(之前的对话摘要)\n新摘要")
+        self.assertEqual(
+            cast(UserMessage, messages[0]).content,
+            "(previous conversation summary)\n新摘要",
+        )
         self.assertEqual(
             [cast(UserMessage, message).content for message in messages[1:]], ["m4", "m5"]
         )
@@ -520,7 +532,7 @@ class SessionStoreTest(unittest.TestCase):
     def test_history_pages_keep_whole_turns_and_tool_pairs(self) -> None:
         store = self.store()
         store.append_message(SystemMessage(content="系统提示", timestamp=0))
-        users = []
+        users: list[MessageEntry] = []
         for turn in range(1, 4):
             users.append(store.append_message(UserMessage(content=f"第{turn}问", timestamp=turn)))
             call = ToolCall(id=f"call-{turn}", name="read", arguments={"path": "a.txt"})

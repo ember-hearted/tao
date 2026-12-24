@@ -131,10 +131,7 @@ class GrepTool:
 
     name = "grep"
     timeout_seconds = 30.0
-    timeout_hint = (
-        "Search did not finish, so results are incomplete. Use path to narrow the directory "
-        "or glob to limit file types, then retry."
-    )
+    timeout_hint = "搜索未完成, 结果不完整。请用 path 缩小目录范围或用 glob 限定文件类型后重试。"
     label = "grep"
     description = (
         "Prefer grep over shell grep or rg when searching file contents. "

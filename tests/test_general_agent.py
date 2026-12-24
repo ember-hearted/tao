@@ -358,11 +358,11 @@ def test_sliding_profile_preserves_tool_batch_and_full_history(tmp_path: Path) -
     _run(agent, "用工具")
     second = stream.requests[2].messages
     assert [m.role for m in second[-4:]] == ["user", "user", "assistant", "toolResult"]
-    assert second[-4].content == "(之前的对话摘要)\n用户: 旧问题\n助手: 旧答复"
+    assert second[-4].content == "(previous conversation summary)\nUser: 旧问题\nAssistant: 旧答复"
     assert second[-3].content == "用工具"
     assert "ECHO:hi" in _all_text(second)
     _run(agent, "后续")
-    assert "工具 echo 成功" in str(stream.requests[-1].messages[-2].content)
+    assert "Tool echo succeeded" in str(stream.requests[-1].messages[-2].content)
     assert "不在摘要里" in _all_text(agent.messages)
     assert "不在摘要里" not in _all_text(stream.requests[-1].messages)
 
@@ -383,7 +383,7 @@ def test_general_agent_enables_compaction_from_model_config(tmp_path: Path) -> N
     head = agent.messages[0]
     assert isinstance(head, UserMessage)
     assert isinstance(head.content, str)
-    assert head.content.startswith("(之前的对话摘要)")
+    assert head.content.startswith("(previous conversation summary)")
     configured = GeneralAgent(
         profile=_profile(),
         stream=FauxStream([]),

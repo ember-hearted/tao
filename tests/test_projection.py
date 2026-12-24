@@ -633,7 +633,7 @@ class CompactionProjectionTest(unittest.TestCase):
         view = SessionView.from_events(store.events())
         self.assertEqual(
             [cast(UserMessage, message).content for message in view.messages],
-            ["(之前的对话摘要)\n前面聊了 m1 m2", "m3", "m4"],
+            ["(previous conversation summary)\n前面聊了 m1 m2", "m3", "m4"],
         )
         self.assertFalse(view.busy)
 
@@ -688,7 +688,10 @@ class CompactionProjectionTest(unittest.TestCase):
         store.append_event(compaction_event(result.id, "摘要"))
 
         messages = SessionView.from_events(store.events()).messages
-        self.assertEqual(cast(UserMessage, messages[0]).content, "(之前的对话摘要)\n摘要")
+        self.assertEqual(
+            cast(UserMessage, messages[0]).content,
+            "(previous conversation summary)\n摘要",
+        )
         call = cast(AssistantMessage, messages[1])
         self.assertTrue(
             any(isinstance(block, ToolCall) and block.id == "c1" for block in call.content)
@@ -706,7 +709,7 @@ class CompactionProjectionTest(unittest.TestCase):
         store.append_event(compaction_event(last.id, "新摘要"))
 
         contents = self.contents(store)
-        self.assertEqual(contents, ["(之前的对话摘要)\n新摘要", "m5"])
+        self.assertEqual(contents, ["(previous conversation summary)\n新摘要", "m5"])
 
     def test_replace_then_summary_does_not_duplicate_summary(self) -> None:
         store = self.store()
@@ -720,7 +723,7 @@ class CompactionProjectionTest(unittest.TestCase):
         store.append_event(compaction_event(entries[2].id, "压缩摘要"))
 
         contents = self.contents(store)
-        self.assertEqual(contents, ["(之前的对话摘要)\n压缩摘要", "m3", "m4"])
+        self.assertEqual(contents, ["(previous conversation summary)\n压缩摘要", "m3", "m4"])
         self.assertNotIn("阶段 2 摘要", contents)
 
     def test_replace_after_summary_replaces_kept_region(self) -> None:
@@ -734,7 +737,10 @@ class CompactionProjectionTest(unittest.TestCase):
             replace_event("user/message", 3, 3, UserMessage(content="改写", timestamp=9))
         )
 
-        self.assertEqual(self.contents(store), ["(之前的对话摘要)\n摘要", "改写", "m4"])
+        self.assertEqual(
+            self.contents(store),
+            ["(previous conversation summary)\n摘要", "改写", "m4"],
+        )
 
     def test_unclosed_start_marks_busy_and_keeps_following_event(self) -> None:
         store = self.store()
@@ -898,7 +904,7 @@ class GoldenSessionViewTest(unittest.TestCase):
         view = self.assert_golden(store)
         self.assertEqual(
             [cast(UserMessage, message).content for message in view.messages],
-            ["(之前的对话摘要)\n前面聊了 m1 m2", "m3", "m4"],
+            ["(previous conversation summary)\n前面聊了 m1 m2", "m3", "m4"],
         )
 
     def test_compaction_with_system_checkpoint_matches_legacy(self) -> None:
@@ -982,7 +988,7 @@ class GoldenSessionViewTest(unittest.TestCase):
         view = self.assert_golden(store)
         self.assertEqual(
             [cast(UserMessage, message).content for message in view.messages],
-            ["(之前的对话摘要)\n新摘要", "m5"],
+            ["(previous conversation summary)\n新摘要", "m5"],
         )
 
     def setUp(self) -> None:

@@ -40,7 +40,8 @@ class WriteTool:
     )
     prompt_snippet: str | None = "Create or fully overwrite a file"
     prompt_guidelines: str | None = (
-        "Use write only for new files or full rewrites.\nParent directories are created automatically."
+        "Use write only for new files or full rewrites.\n"
+        "Parent directories are created automatically."
     )
     constrained_sampling: ConstrainedSampling | None = None
     read_only = False

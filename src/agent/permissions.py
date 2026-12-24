@@ -141,8 +141,6 @@ class Permissions:
                 return None
             if verdict is False:
                 return f"AUTO_REVIEW_DENIED: 自动审批拒绝; 拒绝执行 {name}"
-            if not isinstance(verdict, ReviewResult):
-                return f"AUTO_REVIEW_DENIED: 自动审批输出无效; 拒绝执行 {name}"
             if verdict.failed:
                 detail = verdict.reason or "自动审批失败"
                 return f"AUTO_REVIEW_DENIED: {detail}; 拒绝执行 {name}"

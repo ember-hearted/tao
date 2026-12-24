@@ -120,8 +120,7 @@ class _ScheduleTool:
 class ScheduleCreateTool(_ScheduleTool):
     name: str = "schedule_create"
     description: str = (
-        "Create a scheduled task; when due, deliver prompt as a user message to the "
-        "target session."
+        "Create a scheduled task; when due, deliver prompt as a user message to the target session."
     )
     prompt_snippet: str | None = "schedule_create: create a scheduled task"
     prompt_guidelines: str | None = (
@@ -243,9 +242,7 @@ class ScheduleViewTool(_ScheduleTool):
 
 class ScheduleEditTool(_ScheduleTool):
     name: str = "schedule_edit"
-    description: str = (
-        "Modify a scheduled task (update), or pause, resume, or delete it."
-    )
+    description: str = "Modify a scheduled task (update), or pause, resume, or delete it."
     prompt_snippet: str | None = "schedule_edit: modify or manage scheduled tasks"
     prompt_guidelines: str | None = None
     read_only: bool = False

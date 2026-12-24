@@ -12,7 +12,9 @@ from ai.message import StopReason, SystemMessage, ToolCall, Usage, UserMessage
 from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest, TextDelta, ThinkingDelta
 
 
-def done(text: str = '{"risk":"low","decision":"allow"}', reason: StopReason = "stop") -> StreamDone:
+def done(
+    text: str = '{"risk":"low","decision":"allow"}', reason: StopReason = "stop"
+) -> StreamDone:
     return StreamDone(content=text, tool_calls=[], stop_reason=reason, usage=Usage())
 
 

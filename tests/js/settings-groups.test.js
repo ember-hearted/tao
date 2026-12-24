@@ -103,7 +103,7 @@ test("settings panes group controls under left aligned titles without scrollbars
       {
         index: "03",
         title: "审批与隔离",
-        controls: ["default-approval", "sandbox", "worktree-location"],
+        controls: ["default-approval", "auto-review", "sandbox", "worktree-location"],
       },
       {
         index: "04",
@@ -118,7 +118,7 @@ test("settings panes group controls under left aligned titles without scrollbars
     assert.deepEqual(result.models[0].controls, ["provider", "model", "thinking"]);
     assert.equal(result.toolsGroup, "模型配置");
     assert.equal(result.desktop.aligned, true);
-    assert.deepEqual(result.desktop.rows, Array(9).fill({ sameRow: true, rightAligned: true }));
+    assert.deepEqual(result.desktop.rows, Array(10).fill({ sameRow: true, rightAligned: true }));
     assert.ok(result.desktop.overflowX <= 1);
     assert.ok(result.desktop.overflowY <= 1, `桌面设置页出现纵向滚动: ${result.desktop.overflowY}`);
     assert.equal(result.desktop.hiddenScrollbar, true);

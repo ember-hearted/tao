@@ -208,7 +208,9 @@ def tools_section(tools: Sequence[ToolLike]) -> str:
         "Put temporary files such as exploration scripts and probe output under ./temp/ in "
         "the workspace; create the directory when needed and do not write them to the project root."
     )
-    return "\n".join(("<tools>", *lines, "", "Other tools may also appear as the session continues.", "</tools>"))
+    return "\n".join(
+        ("<tools>", *lines, "", "Other tools may also appear as the session continues.", "</tools>")
+    )
 
 
 def rules_section(tools: Sequence[ToolLike], *, extra: Sequence[str] = ()) -> str:
@@ -514,8 +516,8 @@ __all__ = (
     "DEFAULT_SECTION_ORDERS",
     "FILE_TOOL_ORDER",
     "GLOBAL_CONTEXT_DIR",
-    "OUTPUT_LANGUAGE_DEFAULT",
     "OUTPUT_LANGUAGES",
+    "OUTPUT_LANGUAGE_DEFAULT",
     "PROJECT_CONTEXT_FILE",
     "PROJECT_CONTEXT_KIND",
     "PROJECT_CONTEXT_LIMIT",

@@ -69,9 +69,7 @@ class _ImTool:
 
 class ImHistoryTool(_ImTool):
     name: str = "im_history"
-    description: str = (
-        "Read one page of an IM chat's history, paging by seq with before or after."
-    )
+    description: str = "Read one page of an IM chat's history, paging by seq with before or after."
     prompt_snippet: str | None = "im_history: read IM history"
     prompt_guidelines: str | None = None
     read_only: bool = True
@@ -211,8 +209,7 @@ class ImSendTool(_ImTool):
 class ImReplyTool(_ImTool):
     name: str = "im_reply"
     description: str = (
-        "Explicitly reply to an IM message; quote the original message id and post "
-        "markdown text."
+        "Explicitly reply to an IM message; quote the original message id and post markdown text."
     )
     prompt_snippet: str | None = "im_reply: reply to an IM message"
     prompt_guidelines: str | None = None
