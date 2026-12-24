@@ -1,14 +1,19 @@
-import base64
+import io
 import os
+import tarfile
 import tempfile
 import unittest
+import zipfile
+from collections.abc import Mapping
 from pathlib import Path
+from textwrap import dedent
 
 from app.web.file_reader import (
     Preview,
     PreviewError,
     containing_directory,
     read_preview,
+    read_raw,
     resolve_directory,
     resolve_file,
 )
@@ -22,6 +27,13 @@ class FileReaderTest(unittest.TestCase):
         self.root = Path(temp.name).resolve() / "work"
         self.root.mkdir()
         self.file = self.root / "notes.txt"
+
+    def write_zip(self, name: str, entries: Mapping[str, str | bytes]) -> Path:
+        target = self.root / name
+        with zipfile.ZipFile(target, "w") as archive:
+            for entry, content in entries.items():
+                archive.writestr(entry, content)
+        return target
 
     def test_absolute_path_and_line(self) -> None:
         self.file.write_bytes("一\r\n二\n三".encode())
@@ -140,33 +152,314 @@ class FileReaderTest(unittest.TestCase):
         with self.assertRaises(PreviewError):
             read_preview(self.root, self.file.name)
 
-    def test_binary(self) -> None:
-        for data in (b"abc\0", b"\xff", b"\xe4\xb8", b"\x01\x02"):
-            self.file.write_bytes(data)
-            with self.assertRaises(PreviewError):
-                read_preview(self.root, self.file.name)
+    def test_utf8_bom(self) -> None:
+        text = "第一行\n第二行\n"
+        self.file.write_bytes(b"\xef\xbb\xbf" + text.encode())
+        result = read_preview(self.root, self.file.name)
+        self.assertEqual(
+            (result.kind, result.data, result.offset, result.next_offset, result.line),
+            ("text", text, 0, None, 1),
+        )
+        second = read_preview(self.root, self.file.name, line=2)
+        self.assertEqual((second.data, second.line), ("第二行\n", 2))
 
-    def test_images(self) -> None:
-        for ext, mime, data in (
-            ("PNG", "png", b"\x89PNG\r\n\x1a\n"),
-            ("jpg", "jpeg", b"\xff\xd8\xff"),
-            ("gif", "gif", b"GIF89a"),
-            ("webp", "webp", b"RIFF1234WEBP"),
+    def test_utf16_and_utf32_bom(self) -> None:
+        text = "第一行\n第二行\n第三行"
+        for codec, bom, name in (
+            ("utf-16-le", b"\xff\xfe", "le16.txt"),
+            ("utf-16-be", b"\xfe\xff", "be16.txt"),
+            ("utf-32-le", b"\xff\xfe\x00\x00", "le32.txt"),
+            ("utf-32-be", b"\x00\x00\xfe\xff", "be32.txt"),
         ):
-            target = self.root / f"pic.{ext}"
+            target = self.root / name
+            payload = bom + text.encode(codec)
+            target.write_bytes(payload)
+            result = read_preview(self.root, target.name)
+            self.assertEqual(
+                (result.kind, result.data, result.offset, result.next_offset, result.size),
+                ("text", text, 0, None, len(payload)),
+                name,
+            )
+            second = read_preview(self.root, target.name, line=2)
+            self.assertEqual(
+                (second.data, second.offset, second.next_offset, second.line),
+                ("第二行\n第三行", 0, None, 2),
+                name,
+            )
+
+    def test_gb18030_and_latin1_fallbacks(self) -> None:
+        self.file.write_bytes("第一行\n第二行".encode("gb18030"))
+        result = read_preview(self.root, self.file.name)
+        self.assertEqual((result.kind, result.data), ("text", "第一行\n第二行"))
+        self.assertEqual(read_preview(self.root, self.file.name, line=2).data, "第二行")
+        latin = self.root / "latin.txt"
+        latin.write_bytes("café\nnaïve\n".encode("latin-1"))
+        result = read_preview(self.root, latin.name)
+        self.assertEqual((result.kind, result.data), ("text", "café\nnaïve\n"))
+
+    def test_gb18030_byte_paging(self) -> None:
+        text = "a" + "中" * 40000
+        self.file.write_bytes(text.encode("gb18030"))
+        first = read_preview(self.root, self.file.name)
+        self.assertEqual(first.data, "a" + "中" * 32767)
+        self.assertEqual(first.next_offset, 65535)
+        assert first.next_offset is not None
+        last = read_preview(self.root, self.file.name, offset=first.next_offset)
+        self.assertEqual(last.offset, 65535)
+        self.assertTrue(last.data.startswith("中"))
+        self.assertEqual(last.data, "中" * 7233)
+
+    def test_binary(self) -> None:
+        for data in (b"abc\0", b"\x01\x02", b"a\x7fb"):
+            self.file.write_bytes(data)
+            result = read_preview(self.root, self.file.name)
+            self.assertEqual(
+                (result.kind, result.data, result.mime, result.offset, result.next_offset),
+                ("binary", "", "application/octet-stream", 0, None),
+            )
+
+    def test_structured_files(self) -> None:
+        cases = (
+            ("data.csv", "csv", "text/csv", "a,b\n1,2\n"),
+            ("data.tsv", "tsv", "text/tab-separated-values", "a\tb\n1\t2\n"),
+            ("data.json", "json", "application/json", '{"a": [1, 2], "b": "中文"}'),
+        )
+        for name, kind, mime, text in cases:
+            target = self.root / name
+            target.write_bytes(text.encode())
+            result = read_preview(self.root, target.name)
+            self.assertEqual(
+                (result.kind, result.mime, result.data, result.offset, result.next_offset),
+                (kind, mime, text, 0, None),
+            )
+        big = self.root / "big.json"
+        big.write_bytes(b"x" * (512 * 1024 + 1))
+        result = read_preview(self.root, big.name)
+        self.assertEqual((result.kind, result.mime), ("text", "text/plain"))
+        self.assertEqual(result.offset, 0)
+        self.assertIsNotNone(result.next_offset)
+
+    def test_media_metadata(self) -> None:
+        cases = (
+            ("doc.pdf", b"%PDF-1.4\n%%EOF", "pdf", "application/pdf"),
+            ("song.mp3", b"ID3\x04\x00", "audio", "audio/mpeg"),
+            ("clip.mp4", b"\x00\x00\x00\x18ftypmp42", "video", "video/mp4"),
+        )
+        for name, data, kind, mime in cases:
+            target = self.root / name
             target.write_bytes(data)
             result = read_preview(self.root, target.name)
-            self.assertEqual((result.kind, result.mime), ("image", f"image/{mime}"))
-            self.assertEqual(base64.b64decode(result.data), data)
-            self.assertIsNone(result.next_offset)
-            target.write_bytes(b"not an image")
-            with self.assertRaises(PreviewError):
-                read_preview(self.root, target.name)
+            self.assertEqual(
+                (result.kind, result.mime, result.data, result.offset, result.next_offset),
+                (kind, mime, "", 0, None),
+            )
 
-    def test_image_limit(self) -> None:
+    def test_images(self) -> None:
+        cases = (
+            ("pic.PNG", "image/png", b"\x89PNG\r\n\x1a\n"),
+            ("pic.jpg", "image/jpeg", b"\xff\xd8\xff"),
+            ("pic.gif", "image/gif", b"GIF89a"),
+            ("pic.webp", "image/webp", b"RIFF1234WEBP"),
+            ("pic.bmp", "image/bmp", b"BM"),
+            ("pic.ico", "image/x-icon", b"\x00\x00\x01\x00"),
+            ("pic.avif", "image/avif", b"\x00\x00\x00\x1cftypavif"),
+        )
+        for name, mime, data in cases:
+            target = self.root / name
+            target.write_bytes(data)
+            result = read_preview(self.root, target.name)
+            self.assertEqual(
+                (result.kind, result.mime, result.data, result.offset, result.next_offset),
+                ("image", mime, "", 0, None),
+            )
+        target = self.root / "mismatch.png"
+        target.write_bytes(b"not an image")
+        self.assertEqual(read_preview(self.root, target.name).kind, "text")
+
+    def test_large_image_preview_and_raw(self) -> None:
         target = self.root / "big.gif"
         with target.open("wb") as stream:
             stream.write(b"GIF87a")
             stream.truncate((5 << 20) + 1)
+        result = read_preview(self.root, target.name)
+        self.assertEqual((result.kind, result.mime, result.data), ("image", "image/gif", ""))
+        raw = read_raw(self.root, target.name)
+        self.assertEqual((raw.kind, raw.mime, raw.size), ("image", "image/gif", (5 << 20) + 1))
+
+    def test_docx_extraction(self) -> None:
+        xml = dedent(
+            """\
+            <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p><w:r><w:t>第一段</w:t></w:r></w:p>
+                <w:p><w:r><w:t>第二段</w:t></w:r></w:p>
+                <w:tbl>
+                  <w:tr>
+                    <w:tc><w:p><w:r><w:t>名称</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>值</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                  <w:tr>
+                    <w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc>
+                  </w:tr>
+                </w:tbl>
+              </w:body>
+            </w:document>
+            """
+        )
+        target = self.write_zip("doc.docx", {"word/document.xml": xml})
+        result = read_preview(self.root, target.name)
+        self.assertEqual(
+            (result.kind, result.offset, result.next_offset, result.line),
+            ("document", 0, None, 1),
+        )
+        for expected in ("第一段", "第二段", "| 名称 | 值 |", "| --- | --- |", "| a | 1 |"):
+            self.assertIn(expected, result.data)
+
+    def test_xlsx_shared_strings(self) -> None:
+        entries = {
+            "xl/sharedStrings.xml": dedent(
+                """\
+                <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                  <si><t>名称</t></si>
+                  <si><t>数量</t></si>
+                  <si><t>苹果</t></si>
+                  <si><r><t>香</t></r><r><t>蕉</t></r></si>
+                </sst>
+                """
+            ),
+            "xl/workbook.xml": dedent(
+                """\
+                <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                    xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+                  <sheets><sheet name="水果" sheetId="1" r:id="rId1"/></sheets>
+                </workbook>
+                """
+            ),
+            "xl/_rels/workbook.xml.rels": dedent(
+                """\
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                  <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+                </Relationships>
+                """
+            ),
+            "xl/worksheets/sheet1.xml": dedent(
+                """\
+                <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                  <sheetData>
+                    <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+                    <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>3</v></c></row>
+                    <row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3"><v>4</v></c></row>
+                  </sheetData>
+                </worksheet>
+                """
+            ),
+        }
+        target = self.write_zip("sheet.xlsx", entries)
+        result = read_preview(self.root, target.name)
+        self.assertEqual(
+            (result.kind, result.mime),
+            (
+                "document",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ),
+        )
+        for expected in ("## 水果", "| 名称 | 数量 |", "| 苹果 | 3 |", "| 香蕉 | 4 |"):
+            self.assertIn(expected, result.data)
+
+    def test_pptx_slides(self) -> None:
+        slide = dedent(
+            """\
+            <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+              <p:cSld><p:spTree><p:sp><p:txBody>
+                <a:p><a:r><a:t>{title}</a:t></a:r></a:p>
+                <a:p><a:r><a:t>{body}</a:t></a:r></a:p>
+              </p:txBody></p:sp></p:spTree></p:cSld>
+            </p:sld>
+            """
+        )
+        target = self.write_zip(
+            "deck.pptx",
+            {
+                "ppt/slides/slide2.xml": slide.format(title="第二页", body="正文二"),
+                "ppt/slides/slide1.xml": slide.format(title="标题", body="正文"),
+            },
+        )
+        result = read_preview(self.root, target.name)
+        self.assertEqual(result.kind, "document")
+        for expected in ("## 幻灯片 1", "## 幻灯片 2", "标题", "正文", "第二页", "正文二"):
+            self.assertIn(expected, result.data)
+        self.assertLess(result.data.index("## 幻灯片 1"), result.data.index("## 幻灯片 2"))
+
+    def test_archive_listings(self) -> None:
+        zip_target = self.write_zip("bundle.zip", {"a.txt": "abc", "dir/": ""})
+        result = read_preview(self.root, zip_target.name)
+        self.assertEqual((result.kind, result.mime), ("document", "application/zip"))
+        self.assertIn("a.txt", result.data)
+        self.assertIn("dir/", result.data)
+        tar_target = self.root / "bundle.tar"
+        with tarfile.open(tar_target, "w") as archive:
+            info = tarfile.TarInfo("one.txt")
+            payload = b"abc"
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        result = read_preview(self.root, tar_target.name)
+        self.assertEqual((result.kind, result.mime), ("document", "application/x-tar"))
+        self.assertIn("one.txt", result.data)
+
+    def test_corrupt_archive_falls_back_to_binary(self) -> None:
+        for name in ("bad.zip", "bad.docx", "bad.xlsx", "bad.tar"):
+            target = self.root / name
+            target.write_bytes(b"PK\x03\x04broken or not an archive")
+            result = read_preview(self.root, target.name)
+            self.assertEqual((result.kind, result.data), ("binary", ""), name)
+
+    def test_xml_doctype_rejected(self) -> None:
+        xml = dedent(
+            """\
+            <?xml version="1.0"?>
+            <!DOCTYPE w:document [<!ENTITY x "y">]>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body><w:p><w:r><w:t>&x;</w:t></w:r></w:p></w:body>
+            </w:document>
+            """
+        )
+        target = self.write_zip("unsafe.docx", {"word/document.xml": xml})
+        result = read_preview(self.root, target.name)
+        self.assertEqual((result.kind, result.data), ("binary", ""))
+
+    def test_extraction_cap(self) -> None:
+        paragraph = "字" * 200000
+        xml = (
+            '<?xml version="1.0"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body><w:p><w:r><w:t>{paragraph}</w:t></w:r></w:p></w:body></w:document>"
+        )
+        target = self.write_zip("large.docx", {"word/document.xml": xml})
+        result = read_preview(self.root, target.name)
+        self.assertEqual(result.kind, "document")
+        self.assertTrue(result.data.endswith("…(内容已截断)"))
+        self.assertLessEqual(len(result.data.encode("utf-8")), 512 * 1024)
+
+    def test_raw_rejects_text_and_documents(self) -> None:
+        self.file.write_bytes(b"hello")
         with self.assertRaises(PreviewError):
-            read_preview(self.root, target.name)
+            read_raw(self.root, self.file.name)
+        target = self.write_zip("bundle.zip", {"a.txt": "abc"})
+        with self.assertRaises(PreviewError):
+            read_raw(self.root, target.name)
+
+    def test_raw_returns_binary_and_media_metadata(self) -> None:
+        blob = self.root / "blob.bin"
+        blob.write_bytes(b"\x00\x01\x02")
+        raw = read_raw(self.root, blob.name)
+        self.assertEqual(
+            (raw.kind, raw.mime, raw.size, raw.path),
+            ("binary", "application/octet-stream", 3, "blob.bin"),
+        )
+        image = self.root / "pic.svg"
+        image.write_bytes(b"<svg xmlns='http://www.w3.org/2000/svg'></svg>")
+        raw = read_raw(self.root, image.name)
+        self.assertEqual((raw.kind, raw.mime), ("image", "image/svg+xml"))

@@ -18,6 +18,7 @@ import sys
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import replace
+from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TextIO, cast
@@ -33,6 +34,7 @@ from workspace.tools.read import MAX_IMAGE_BYTES
 from ..agents import resolve_agent_skills, resolve_profile, write_extension_errors
 from ..host import AgentHost
 from ..repl import StreamFactory, _build_runtime, _session_path, live_stream_factory
+from .file_reader import RawFile
 from .handlers import HOST, FileUpload, ServeOptions, SessionSwitch, WebApp, WebRequestError
 from .interactions import WebInteraction
 from .sse import dispatch
@@ -44,6 +46,7 @@ MAX_IMAGES = 4
 MAX_FILES = 8
 MAX_REQUEST_BYTES = 32 << 20
 MAX_FILE_BYTES = 10 << 20
+_RAW_CHUNK = 64 * 1024
 _ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 _STATIC_TYPES: dict[str, str] = {
@@ -97,6 +100,39 @@ def _first(values: Mapping[str, list[str]], key: str) -> str | None:
 
 def _static_type(path: Path) -> str:
     return _STATIC_TYPES.get(path.suffix.lower(), "application/octet-stream")
+
+
+def _parse_range(value: str, size: int) -> tuple[int, int] | None:
+    if value[: len("bytes=")].lower() != "bytes=":
+        return None
+    spec = value[len("bytes=") :].strip()
+    if "," in spec or "-" not in spec:
+        return None
+    start_text, end_text = spec.split("-", 1)
+    try:
+        if not start_text:
+            if not end_text:
+                return None
+            suffix = int(end_text)
+            if suffix <= 0 or size == 0:
+                return None
+            return max(0, size - suffix), size - 1
+        start = int(start_text)
+        if start < 0 or start >= size:
+            return None
+        end = int(end_text) if end_text else size - 1
+        if end < start:
+            return None
+        return start, min(end, size - 1)
+    except ValueError:
+        return None
+
+
+def _etag_matches(value: str, etag: str) -> bool:
+    return any(
+        item.strip() in ("*", etag) or item.strip().removeprefix("W/") == etag
+        for item in value.split(",")
+    )
 
 
 class WebRequestHandler(BaseHTTPRequestHandler):
@@ -156,6 +192,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/workspaces":
             self._send_json(200, self.workspaces.listing())
             return
+        if path == "/api/files/raw":
+            self._raw_file(query)
+            return
         if path == "/api/sessions":
             if _first(query, "archived") in ("1", "true"):
                 self._send_json(200, self.app.sessions(archived=True))
@@ -209,6 +248,111 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return
         raise WebRequestError(404, f"没有这个接口: {path}")
 
+    def _same_origin(self) -> bool:
+        host = self.headers.get("Host")
+        origin = self.headers.get("Origin")
+        return self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin" and (
+            origin is None or origin in (f"http://{host}", f"https://{host}")
+        )
+
+    def _local_host(self, host: str | None) -> bool:
+        port = cast(WebServer, self.server).port
+        return self.client_address[0] == "127.0.0.1" and host in (
+            f"127.0.0.1:{port}",
+            f"localhost:{port}",
+        )
+
+    def _raw_file(self, query: dict[str, list[str]]) -> None:
+        if not self._same_origin():
+            raise WebRequestError(403, "只能通过同源请求操作")
+        if not self._local_host(self.headers.get("Host")):
+            raise WebRequestError(403, "文件预览只允许本机连接")
+        has_path = "path" in query
+        has_attachment = "attachment" in query
+        if has_path == has_attachment:
+            raise WebRequestError(400, "请指定文件路径或附件 ID")
+        key = "path" if has_path else "attachment"
+        values = query[key]
+        if len(values) != 1:
+            raise WebRequestError(400, "请指定文件路径或附件 ID")
+        payload: dict[str, JsonValue] = {"session_id": _first(query, "session_id"), key: values[0]}
+        self._send_raw(self.app.raw_file(payload))
+
+    def _send_raw_headers(
+        self,
+        raw: RawFile,
+        *,
+        length: int | None,
+        extra: Mapping[str, str] | None = None,
+    ) -> None:
+        self.send_header("Content-Type", raw.mime)
+        if length is not None:
+            self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", raw.etag)
+        self.send_header("Last-Modified", formatdate(raw.modified, usegmt=True))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Disposition", "inline")
+        if raw.mime == "image/svg+xml":
+            self.send_header(
+                "Content-Security-Policy",
+                "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+            )
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+
+    def _send_raw(self, raw: RawFile) -> None:
+        etag = raw.etag
+        if_none_match = self.headers.get("If-None-Match")
+        if if_none_match is not None and _etag_matches(if_none_match, etag):
+            self.send_response(304)
+            self._send_raw_headers(raw, length=None)
+            self.end_headers()
+            return
+        range_header = self.headers.get("Range")
+        if range_header is not None:
+            parsed = _parse_range(range_header, raw.size)
+            if parsed is None:
+                self.send_response(416)
+                self._send_raw_headers(
+                    raw,
+                    length=0,
+                    extra={"Content-Range": f"bytes */{raw.size}"},
+                )
+                self.end_headers()
+                return
+            start, end = parsed
+            status = 206
+            length = end - start + 1
+            extra = {"Content-Range": f"bytes {start}-{end}/{raw.size}"}
+        else:
+            start, end = 0, raw.size - 1
+            status = 200
+            length = raw.size
+            extra = None
+        stream = None
+        if length:
+            try:
+                stream = raw.target.open("rb")
+            except OSError:
+                raise WebRequestError(400, "文件无法读取") from None
+        try:
+            self.send_response(status)
+            self._send_raw_headers(raw, length=length, extra=extra)
+            self.end_headers()
+            if stream is not None and length:
+                stream.seek(start)
+                remaining = length
+                while remaining:
+                    block = stream.read(min(_RAW_CHUNK, remaining))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    remaining -= len(block)
+        finally:
+            if stream is not None:
+                stream.close()
+
     def _stream_events(self, query: dict[str, list[str]]) -> None:
         """选线协议与起点后交给 SSE 接线; 帧写入不在路由层."""
         try:
@@ -252,20 +396,11 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             "/api/workspaces",
             "/api/workspaces/pick",
         ):
-            origin = self.headers.get("Origin")
             host = self.headers.get("Host")
-            if (
-                self.headers.get_content_type() != "application/json"
-                or self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin"
-                or (origin is not None and origin not in (f"http://{host}", f"https://{host}"))
-            ):
+            if self.headers.get_content_type() != "application/json" or not self._same_origin():
                 raise WebRequestError(403, "只能通过同源 JSON 请求操作")
             if path in ("/api/files/preview", "/api/files/open", "/api/sessions/open-dir"):
-                port = cast(WebServer, self.server).port
-                if self.client_address[0] != "127.0.0.1" or host not in (
-                    f"127.0.0.1:{port}",
-                    f"localhost:{port}",
-                ):
+                if not self._local_host(host):
                     label = "文件预览" if path == "/api/files/preview" else "系统打开"
                     raise WebRequestError(403, f"{label}只允许本机连接")
                 if path == "/api/files/preview":
