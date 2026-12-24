@@ -160,6 +160,8 @@ class PromptBuildTest(unittest.TestCase):
                 "- 额外规则",
                 "- Keep answers concise",
                 "- State paths clearly when handling files",
+                "- Before acting on a user request, restate the user's goal and the problem it "
+                "solves in your own words, then proceed",
             ],
         )
 
@@ -173,11 +175,19 @@ class PromptBuildTest(unittest.TestCase):
         self.assertIn("- Keep answers concise", lines)
         self.assertIn("- State paths clearly when handling files", lines)
 
-    def test_rules_section_without_tools_is_the_fixed_pair(self) -> None:
+    def test_rules_section_without_tools_is_the_fixed_rules(self) -> None:
         self.assertEqual(
             rules_section(()),
-            "<rules>\n- Keep answers concise\n- State paths clearly when handling files\n</rules>",
+            "<rules>\n- Keep answers concise\n- State paths clearly when handling files\n"
+            "- Before acting on a user request, restate the user's goal and the problem it "
+            "solves in your own words, then proceed\n</rules>",
         )
+
+    def test_fixed_rules_restate_the_request_before_acting(self) -> None:
+        rules = rules_section(()).splitlines()
+        restate = [rule for rule in rules if "restate" in rule and "own words" in rule]
+        self.assertEqual(len(restate), 1)
+        self.assertIn("Before acting", restate[0])
 
     def test_build_default_sections_reads_guidelines_into_rules(self) -> None:
         sections = build_default_sections(
