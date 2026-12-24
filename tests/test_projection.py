@@ -991,6 +991,18 @@ class GoldenSessionViewTest(unittest.TestCase):
             ["(previous conversation summary)\n新摘要", "m5"],
         )
 
+    def test_context_edit_matches_legacy(self) -> None:
+        store = self.store()
+        first = store.append_message(UserMessage(content="旧内容", timestamp=1))
+        second = store.append_message(UserMessage(content="要删掉", timestamp=2))
+        store.append_context_edit(first.id, {"content": "新内容"})
+        store.append_context_edit(second.id, None)
+
+        view = self.assert_golden(store)
+        self.assertEqual(
+            [cast(UserMessage, message).content for message in view.messages], ["新内容"]
+        )
+
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
         self.path = Path(self._tmp.name) / "s.jsonl"
