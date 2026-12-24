@@ -35,6 +35,7 @@ class Snapshot:
     provider: str = ""
     thinking: str = ""
     approval: str = ""
+    auto_review: bool = False
     stats: Row = field(default_factory=dict[str, JsonValue])
     draft_thinking: str = ""
     queued: list[Row] = field(default_factory=list[Row])
@@ -146,6 +147,7 @@ class Client:
             provider=_string(row, "provider", ""),
             thinking=_string(row, "thinking", ""),
             approval=_string(row, "approval", ""),
+            auto_review=row.get("auto_review") is True,
             stats=cached.stats if cached else _row(row.get("stats", {})),
             draft_thinking=_string(row, "draft_thinking", ""),
             queued=_rows(row.get("queued", [])),

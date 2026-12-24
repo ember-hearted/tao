@@ -43,7 +43,7 @@ profile = AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_
 
 TUI 用 `/approval`，行式终端用 `/settings approval workspace-write`。行式终端会同时保存默认值。运行中可以提交变更，审批和沙箱等本轮结束再重建，Web 和 TUI 还会等待后台作业和子代理结束。待答的审批必须单独回应。模型与思考档位的生效时机见[运行时切换](providers.md#运行时切换)。
 
-Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、SSE 格式、执行沙箱和 Worktree 位置到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。`workspace-write` 允许工作区内常规开发，越界或风险不明时确认。`bypass` 跳过审批。实验性的 `auto-review` 可能误放行，且会额外调用模型。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
+Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、自动审批档位显示、SSE 格式、执行沙箱和 Worktree 位置到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。`workspace-write` 工作区内完全放行，工作区外读取允许，非读取操作直接拒绝。`bypass` 跳过审批。`auto-review` 由 AI 审批，仅高危操作询问用户，可能误放行且会额外调用模型；设置 `auto_review` 默认关闭，关闭时选择器不显示这一档，已有会话继续生效。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
 
 Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`，创建时把 `/.worktree/` 写入主仓库 `.git/info/exclude`，不改 `.gitignore`，工作区变更里也不会列出它。用设置页「Worktree 位置」、`/settings worktree home` 或设置文件顶层的 `worktree` 可以改到用户目录 `~/.tao-worktrees`，默认值是 `workspace`。已有 Worktree 会话按创建时的位置恢复，切换设置不影响它们。
 

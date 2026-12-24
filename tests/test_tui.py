@@ -327,18 +327,37 @@ def test_selectors_filter_keep_draft_and_submit_only_on_enter() -> None:
 
 
 def test_approval_picker_lists_primary_modes_and_hides_legacy_values() -> None:
-    service = Interactive(replace(IDLE, approval="ask", running=True, can_steer=True))
+    service = Interactive(
+        replace(IDLE, approval="ask", auto_review=True, running=True, can_steer=True)
+    )
     screen = _Screen(service.current)
     screen._submit(service, "/approval")
     frame = screen.frame(90, 12)
     for mode in ("read-only", "workspace-write", "bypass", "auto-review", "> ask"):
         assert mode in frame
+    assert "工作区放行" in frame and "高危" in frame
     assert "full-access" not in frame and "danger-full-access" not in frame
     assert "实验" not in frame and "兼容" not in frame
-    assert "误放行" in frame
     for key in ("up", "\r"):
         screen.key(service, key, 12)
     assert service.requests == [("existing", "/settings approval auto-review")]
+
+
+def test_approval_picker_hides_auto_review_unless_enabled_or_current() -> None:
+    hidden = Interactive(replace(IDLE, approval="ask", auto_review=False))
+    screen = _Screen(hidden.current)
+    screen._submit(hidden, "/approval")
+    frame = screen.frame(90, 12)
+    assert "auto-review" not in frame and "工作区放行" in frame
+    current = Interactive(replace(IDLE, approval="auto-review", auto_review=False))
+    screen = _Screen(current.current)
+    screen._submit(current, "/approval")
+    frame = screen.frame(90, 12)
+    assert "auto-review" in frame and "> auto-review" in frame
+    current.requests.clear()
+    for key in ("up", "\r"):
+        screen.key(current, key, 12)
+    assert current.requests == [("existing", "/settings approval bypass")]
 
 
 def test_session_lists_mark_pr_without_changing_load_target() -> None:

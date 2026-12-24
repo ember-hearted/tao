@@ -71,7 +71,7 @@ from ai.stream import (
 from ai.tool import AbortHandle, Tool, ToolContext, ToolResult
 
 from .permissions import Permissions
-from .review import review_action
+from .review import ReviewResult, review_action
 
 # 工具进度的节流窗口. 第一个部分结果立即发, 之后至少隔这么久.
 TOOL_UPDATE_THROTTLE_MS = 100
@@ -1031,7 +1031,7 @@ async def _prepare_tool_call(
     snapshot = deepcopy(call.arguments) if bind_args else call.arguments
     path = PathContext.from_cwd(config.cwd)
 
-    async def review() -> bool:
+    async def review() -> ReviewResult:
         return await review_action(
             stream=config.stream,
             instruction=config.review_input or "",

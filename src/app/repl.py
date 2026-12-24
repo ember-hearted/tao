@@ -63,6 +63,8 @@ from .settings import (
     DEFAULT_WORKTREE_MODE,
     WORKTREE_USAGE,
     approval_mode,
+    auto_review_choice,
+    auto_review_config,
     auto_title_choice,
     auto_title_config,
     changeset_auto_choice,
@@ -130,6 +132,8 @@ _HELP = (
     f"                      {APPROVAL_WARNING}\n"
     "                      兼容 ask (默认)、allow; 旧值 full-access、\n"
     "                      danger-full-access 并入 bypass\n"
+    "  /settings auto_review <on|off>\n"
+    "                      显示自动审批档位, 默认隐藏\n"
     "  /settings sandbox <on|off>\n"
     "                      开关执行沙箱, 默认关闭\n"
     "  /settings auto_title <on|off>\n"
@@ -195,6 +199,7 @@ class _Settings:
     auto_title_rounds: int = DEFAULT_AUTO_TITLE_ROUNDS
     worktree: str = DEFAULT_WORKTREE_MODE
     changeset_auto: bool = False
+    auto_review: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -400,11 +405,12 @@ def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
         sandbox += f" (待生效: {'开' if settings.pending_sandbox else '关'})"
     auto_title = "开" if settings.auto_title else "关"
     changeset_auto = "开" if settings.changeset_auto else "关"
+    auto_review = "开" if settings.auto_review else "关"
     out.write(
         f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n"
         f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
         f"auto_title_rounds: {settings.auto_title_rounds}\nworktree: {settings.worktree}\n"
-        f"changeset_auto: {changeset_auto}\n"
+        f"changeset_auto: {changeset_auto}\nauto_review: {auto_review}\n"
     )
     out.flush()
 
@@ -650,10 +656,28 @@ async def _handle_settings(
         out.write(f"changeset_auto: {'开' if enabled else '关'}\n")
         out.flush()
         return runtime
+    if name == "auto_review":
+        try:
+            enabled = auto_review_choice(argument)
+        except ValueError as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        try:
+            save_defaults(auto_review=enabled)
+        except (OSError, ValueError) as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        settings.auto_review = enabled
+        out.write(f"auto_review: {'开' if enabled else '关'}\n")
+        out.flush()
+        return runtime
     err.write(
         "用法: /settings [thinking <off|low|medium|high> | model <provider>/<model> | "
         f"approval {APPROVAL_USAGE} | sandbox <on|off> | auto_title <on|off> | "
-        f"auto_title_rounds <1-99> | worktree {WORKTREE_USAGE} | changeset_auto <on|off>]\n"
+        f"auto_title_rounds <1-99> | worktree {WORKTREE_USAGE} | changeset_auto <on|off> | "
+        "auto_review <on|off>]\n"
     )
     err.flush()
     return runtime
@@ -1006,6 +1030,7 @@ async def run_repl(
         auto_title_rounds=rounds,
         worktree=worktree_config(),
         changeset_auto=changeset_auto_config(),
+        auto_review=auto_review_config(),
     )
     gate = _ConfirmGate(err, options.cwd)
     profile = resolve_profile(options.agent, options.cwd)

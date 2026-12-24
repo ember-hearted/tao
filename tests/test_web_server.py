@@ -5388,7 +5388,7 @@ class RunWebTest(ServerTest):
             call = ToolCall(id=mode, name="write", arguments={"path": str(target), "content": mode})
             steps.append(FauxStep(tool_calls=(call,), stop_reason="toolUse"))
             if mode == "auto-review":
-                steps.append(FauxStep(text="APPROVE"))
+                steps.append(FauxStep(text='{"risk":"low","decision":"allow"}'))
             steps.append(FauxStep(text="done"))
         stream = FauxStream(steps)
         options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))

@@ -12,6 +12,7 @@ from ai.message import JsonValue
 from ai.path import PathContext
 from ai.tool import ToolCategory
 
+from .review import ReviewResult
 from .rules import DEFAULT_RULES, RuleCall, RulePipeline
 
 ApprovalMode = Literal[
@@ -46,6 +47,7 @@ def normalize_approval(value: object) -> ApprovalMode | None:
 
 type ToolApproval = Literal["allow", "ask", "deny"]
 type ConfirmTool = Callable[[str, dict[str, JsonValue]], bool | Awaitable[bool]]
+type ReviewCall = Callable[[], Awaitable[ReviewResult | bool]]
 
 
 class ConfirmationUnavailable(RuntimeError):
@@ -105,7 +107,7 @@ class Permissions:
         args: dict[str, JsonValue],
         path: PathContext | None = None,
         *,
-        review: Callable[[], Awaitable[bool]] | None = None,
+        review: ReviewCall | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> str | None:
         if self.mode == "read-only" and category != "read":
@@ -123,17 +125,35 @@ class Permissions:
             if decision == "ask":
                 policy = "ask"
             elif self.mode == "workspace-write":
-                policy = self.approvals.get(name, "allow")
+                policy = "allow"
+        if self.mode == "workspace-write" and path is None:
+            if category == "read":
+                return None
+            return "工作区放行需要工作区路径才能确认操作范围"
         if self.mode == "auto-review":
             if review is None:
-                reason = "未配置自动审核"
+                return f"AUTO_REVIEW_DENIED: 未配置自动审批; 拒绝执行 {name}"
+            try:
+                verdict: ReviewResult | bool = await review()
+            except Exception:
+                return f"AUTO_REVIEW_DENIED: 自动审批异常; 拒绝执行 {name}"
+            if verdict is True:
+                return None
+            if verdict is False:
+                return f"AUTO_REVIEW_DENIED: 自动审批拒绝; 拒绝执行 {name}"
+            if not isinstance(verdict, ReviewResult):
+                return f"AUTO_REVIEW_DENIED: 自动审批输出无效; 拒绝执行 {name}"
+            if verdict.failed:
+                detail = verdict.reason or "自动审批失败"
+                return f"AUTO_REVIEW_DENIED: {detail}; 拒绝执行 {name}"
+            if verdict.decision == "allow" and verdict.risk in {"low", "medium"}:
+                return None
+            if verdict.risk == "high" and verdict.decision == "deny":
+                reason = verdict.reason or "高危操作需要人工审批"
+                policy = "ask"
             else:
-                try:
-                    if await review() is True:
-                        return None
-                    reason = "自动审核拒绝"
-                except Exception:
-                    reason = "自动审核异常"
+                detail = verdict.reason or "自动审批拒绝"
+                return f"AUTO_REVIEW_DENIED: {detail}; 拒绝执行 {name}"
         if policy == "allow":
             return None
         if cancelled is not None and cancelled():
@@ -149,6 +169,7 @@ class Permissions:
             else:
                 return None if outcome is True else f"用户拒绝对 {name} 的执行"
         if self.mode == "auto-review":
-            return f"AUTO_REVIEW_DENIED: {reason}, 当前外壳没有确认通道, 拒绝执行 {name}"
+            detail = reason or "需要人工审批"
+            return f"AUTO_REVIEW_DENIED: {detail}, 当前外壳没有确认通道, 拒绝执行 {name}"
         detail = f" ({reason})" if reason else ""
         return f"工具 {name} 需要人工审批, 但当前外壳没有确认通道{detail}"

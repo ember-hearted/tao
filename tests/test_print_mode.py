@@ -133,7 +133,7 @@ class PrintModeTest(unittest.TestCase):
         stream = FauxStream(
             [
                 FauxStep(tool_calls=(call,), stop_reason="toolUse"),
-                FauxStep(text="DENY"),
+                FauxStep(text='{"risk":"medium","decision":"deny","reason":"未授权"}'),
                 FauxStep(text="未写入"),
             ]
         )
