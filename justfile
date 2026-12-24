@@ -17,8 +17,9 @@ typecheck: typecheck-py
 
 
 # ---- 单元测试 ----
+# 全量测试用 xdist 拉满核心; 单文件调试直接 uv run pytest <路径>.
 test-py:
-    uv --directory . run pytest
+    uv --directory . run pytest -n auto
 test: test-py
 
 # ---- 前端行为测试 (node --test, 无依赖) ----
@@ -123,12 +124,12 @@ push *args:
     export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o ServerAliveInterval=30 -o ServerAliveCountMax=20"
     git push {{args}}
 
-# 跳过本地 just check 兜底, 直接推送; 全量检查由 GitHub Actions 在 PR 和 main 上跑.
+# 跳过本地 pre-push 钩子, 全量门禁交给 GitHub Actions 在 PR 和 main 上跑.
 push-ci *args:
     #!/usr/bin/env sh
     set -eu
     export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o ServerAliveInterval=30 -o ServerAliveCountMax=20"
-    git push {{args}}
+    git push --no-verify {{args}}
 
 # ---- 开发流: 分支模式 (不用 worktree) ----
 # 在主工作区开分支 -> 开发 -> 提 PR; 偏好正本见 PERSONAL.md

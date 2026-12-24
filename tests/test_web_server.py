@@ -110,7 +110,7 @@ def activate(api: ExtensionAPI) -> None:
 
 
 class SlowTool:
-    """执行前等一会儿的只读工具, 让测试在运行中发 steer 与 abort."""
+    """停在里面等测试放行的只读工具, 让测试在运行中发 steer 与 abort."""
 
     name: str = "slow"
     label: str = "slow"
@@ -124,8 +124,8 @@ class SlowTool:
     output_schema: JsonValue = None
     parameters = JsonSchemaObject(properties={}, required=())
 
-    def __init__(self, delay: float = 0.3) -> None:
-        self.delay = delay
+    def __init__(self, gate: threading.Event) -> None:
+        self.gate = gate
 
     def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
         return args if isinstance(args, dict) else {}
@@ -138,7 +138,9 @@ class SlowTool:
         on_update: ToolUpdate | None = None,
     ) -> ToolResult:
         del tool_call_id, params, context, on_update
-        await asyncio.sleep(self.delay)
+        deadline = time.monotonic() + 30.0
+        while not self.gate.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
         return ToolResult(content=[TextContent(text="done")])
 
 
@@ -151,7 +153,7 @@ class EventStream:
         path: str = "/api/events?format=tao/v1",
         headers: Mapping[str, str] | None = None,
     ) -> None:
-        self._connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10.0)
+        self._connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=30.0)
         self._connection.request("GET", path, headers=dict(headers or {}))
         self._response = self._connection.getresponse()
         self.status = self._response.status
@@ -204,7 +206,7 @@ class EventStream:
     def names(self) -> list[str]:
         return [cast(str, event["event"]) for event in self.snapshot()]
 
-    def wait(self, name: str, timeout: float = 5.0) -> dict[str, JsonValue]:
+    def wait(self, name: str, timeout: float = 15.0) -> dict[str, JsonValue]:
         deadline = time.monotonic() + timeout
         with self._condition:
             while True:
@@ -216,7 +218,7 @@ class EventStream:
                     raise AssertionError(f"没等到事件 {name}; 已收到 {self.names()}")
                 self._condition.wait(remaining)
 
-    def wait_closed(self, timeout: float = 5.0) -> None:
+    def wait_closed(self, timeout: float = 15.0) -> None:
         deadline = time.monotonic() + timeout
         with self._condition:
             while not self._closed:
@@ -319,7 +321,7 @@ class ServerTest(unittest.TestCase):
         body: bytes | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
-        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5.0)
+        connection = http.client.HTTPConnection("127.0.0.1", server.port, timeout=15.0)
         try:
             request_headers = dict(headers or {})
             if body is not None:
@@ -352,10 +354,14 @@ class ServerTest(unittest.TestCase):
         return FauxStream(steps)
 
     def slow_runtime(
-        self, delay: float = 0.3, answer: str = "不该出现", more: tuple[str, ...] = ()
+        self,
+        answer: str = "不该出现",
+        more: tuple[str, ...] = (),
+        *,
+        gate: threading.Event,
     ) -> tuple[Runtime, FauxStream]:
         stream = self.slow_stream(answer, more)
-        return self.runtime(stream, tools={"slow": SlowTool(delay)}), stream
+        return self.runtime(stream, tools={"slow": SlowTool(gate)}), stream
 
 
 def test_web_forbids_native_dropdowns() -> None:
@@ -701,7 +707,7 @@ class OverviewTest(ServerTest):
                 schedule=schedule,
             )
             await agent.subagent_manager.spawn(task="调研", name="scout")
-            await agent.subagent_manager.wait_agent(names=["lead/scout"], timeout=5.0)
+            await agent.subagent_manager.wait_agent(names=["lead/scout"], timeout=30.0)
             return agent
 
         agent = asyncio.run(prepare())
@@ -1060,13 +1066,15 @@ class ChatTest(ServerTest):
         self.assertEqual(thinking, "想一下")
 
     def test_second_chat_while_running_is_a_conflict(self) -> None:
-        runtime, _ = self.slow_runtime(delay=0.2, answer="不该出现")
+        gate = threading.Event()
+        runtime, _ = self.slow_runtime(answer="不该出现", gate=gate)
         server = self.start(runtime)
         self.assertEqual(self.post_json(server, "/api/chat", {"text": "第一问"})[0], 200)
         status, payload = self.post_json(server, "/api/chat", {"text": "第二问"})
         self.assertEqual(status, 409)
         self.assertIn("运行中", cast(str, payload["error"]))
         self.post_json(server, "/api/abort")
+        gate.set()
 
     def test_skill_command_expands_the_body(self) -> None:
         stream = FauxStream([FauxStep(text="好")])
@@ -1720,13 +1728,15 @@ class AttachmentsTest(ServerTest):
             self.assertFalse(self.attachments.exists())
 
     def test_busy_turn_does_not_store_rejected_files(self) -> None:
-        runtime, _ = self.slow_runtime(delay=0.5, answer="好")
+        gate = threading.Event()
+        runtime, _ = self.slow_runtime(answer="好", gate=gate)
         server = self.start(runtime)
         self.assertEqual(self.post_json(server, "/api/chat", {"text": "第一问"})[0], 200)
         status, _ = self.post_json(server, "/api/chat", {"text": "第二问", "files": [self.file()]})
         self.assertEqual(status, 409)
         self.assertFalse(self.attachments.exists())
         self.post_json(server, "/api/abort")
+        gate.set()
 
     def test_skill_slash_with_files_is_allowed(self) -> None:
         stream = FauxStream([FauxStep(text="好")])
@@ -1791,7 +1801,8 @@ class SteerAbortTest(ServerTest):
         self.assertIn("没有运行中", cast(str, payload["error"]))
 
     def test_steer_waits_in_follow_up_until_the_turn_finishes(self) -> None:
-        runtime, stream = self.slow_runtime(delay=0.35, answer="本轮先答完", more=("排队收到了",))
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="本轮先答完", more=("排队收到了",), gate=gate)
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
@@ -1809,6 +1820,7 @@ class SteerAbortTest(ServerTest):
             payload["queued_messages"],
             [{"id": payload["id"], "text": "稍后", "mode": "follow_up"}],
         )
+        gate.set()
         events.wait("agent_end")
         self.assertEqual(len(stream.requests), 3)
         after_tool = [
@@ -1835,13 +1847,15 @@ class SteerAbortTest(ServerTest):
                 FauxStep(text="排队跟上"),
             ]
         )
-        runtime = self.runtime(stream, tools={"slow": SlowTool(0.3)})
+        gate = threading.Event()
+        runtime = self.runtime(stream, tools={"slow": SlowTool(gate=gate)})
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
         self.post_json(server, "/api/chat", {"text": "第一问"})
         events.wait("tool_start")
         self.assertEqual(self.post_json(server, "/api/steer", {"text": "别打断"})[0], 200)
+        gate.set()
         events.wait("agent_end")
         self.assertEqual(len(stream.requests), 4)
         for index in (1, 2):
@@ -1859,7 +1873,8 @@ class SteerAbortTest(ServerTest):
         self.assertEqual(queued, ["第一问", "别打断"])
 
     def test_promote_moves_follow_up_into_steering(self) -> None:
-        runtime, stream = self.slow_runtime(delay=0.35, answer="收到")
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="收到", gate=gate)
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
@@ -1879,6 +1894,7 @@ class SteerAbortTest(ServerTest):
             [item.content for item in runtime.pending.steering if isinstance(item, UserMessage)],
             ["插队这句"],
         )
+        gate.set()
         events.wait("agent_end")
         self.assertEqual(len(stream.requests), 2)
         users = [
@@ -1889,7 +1905,8 @@ class SteerAbortTest(ServerTest):
         self.assertEqual(users, ["第一问", "插队这句"])
 
     def test_queue_changes_apply_to_the_actual_request_and_history(self) -> None:
-        runtime, stream = self.slow_runtime(delay=0.65, answer="收到", more=("跟上",))
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="收到", more=("跟上",), gate=gate)
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
@@ -1912,6 +1929,7 @@ class SteerAbortTest(ServerTest):
                 {"id": first, "text": "甲", "mode": "follow_up"},
             ],
         )
+        gate.set()
         events.wait("agent_end")
         self.assertEqual(
             [m.content for m in stream.requests[1].messages if isinstance(m, UserMessage)],
@@ -1925,7 +1943,8 @@ class SteerAbortTest(ServerTest):
         self.assertEqual(status, 409)
 
     def test_edit_and_remove_work_on_follow_up_and_steering(self) -> None:
-        runtime, stream = self.slow_runtime(delay=0.7, answer="收到", more=("跟上",))
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="收到", more=("跟上",), gate=gate)
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
@@ -1959,6 +1978,7 @@ class SteerAbortTest(ServerTest):
                 {"id": follow, "text": "改过的甲", "mode": "follow_up"},
             ],
         )
+        gate.set()
         events.wait("agent_end")
         self.assertEqual(
             [m.content for m in stream.requests[1].messages if isinstance(m, UserMessage)],
@@ -1970,7 +1990,8 @@ class SteerAbortTest(ServerTest):
         )
 
     def test_aborted_follow_up_is_returned_without_leaking_to_next_request(self) -> None:
-        runtime, _ = self.slow_runtime(delay=0.35, answer="收到")
+        gate = threading.Event()
+        runtime, _ = self.slow_runtime(answer="收到", gate=gate)
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
@@ -1978,13 +1999,17 @@ class SteerAbortTest(ServerTest):
         events.wait("tool_start")
         self.post_json(server, "/api/steer", {"text": "尚未发送"})
         self.post_json(server, "/api/abort", {})
+        gate.set()
         self.assertIn("尚未发送", str(events.wait("queue_returned")))
         self.assertFalse(runtime.pending.steering)
         self.assertFalse(runtime.pending.follow_up)
 
     def test_inline_skill_in_queued_message(self) -> None:
         stream = self.slow_stream("收到", more=("技能跟上",))
-        runtime = self.runtime(stream, skills=(self.write_skill(),), tools={"slow": SlowTool(0.3)})
+        gate = threading.Event()
+        runtime = self.runtime(
+            stream, skills=(self.write_skill(),), tools={"slow": SlowTool(gate=gate)}
+        )
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
@@ -1992,6 +2017,7 @@ class SteerAbortTest(ServerTest):
         events.wait("tool_start")
         text = "排队 /skill:demo 接着看"
         self.assertEqual(self.post_json(server, "/api/steer", {"text": text})[0], 200)
+        gate.set()
         events.wait("agent_end")
         self.assertNotIn(
             "# 步骤\n先做这个.\n\n" + text,
@@ -2003,7 +2029,8 @@ class SteerAbortTest(ServerTest):
         )
 
     def test_abort_stops_the_running_turn(self) -> None:
-        runtime, stream = self.slow_runtime(delay=0.3, answer="不该出现")
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="不该出现", gate=gate)
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
@@ -2012,6 +2039,7 @@ class SteerAbortTest(ServerTest):
         status, payload = self.post_json(server, "/api/abort")
         self.assertEqual(status, 200)
         self.assertTrue(payload["ok"])
+        gate.set()
         events.wait("agent_end")
         self.assertEqual(text_deltas(events.snapshot()), "")
         self.assertEqual(len(stream.requests), 1)
@@ -2120,16 +2148,19 @@ class SettingsTest(ServerTest):
         self.assertIn("流工厂", cast(str, payload["error"]))
 
     def test_settings_are_applied_while_running(self) -> None:
-        runtime, _ = self.slow_runtime(delay=0.2, answer="不该出现")
+        gate = threading.Event()
+        runtime, _ = self.slow_runtime(answer="不该出现", gate=gate)
         server = self.start(runtime, stream_factory=self.factory)
         self.post_json(server, "/api/chat", {"text": "问"})
         status, payload = self.post_json(server, "/api/settings", {"thinking": "high"})
         self.assertEqual(status, 200)
         self.assertEqual(payload["thinking"], "high")
         self.post_json(server, "/api/abort")
+        gate.set()
 
     def test_switch_during_tool_routes_next_request(self) -> None:
-        runtime, old = self.slow_runtime(delay=0.5)
+        gate = threading.Event()
+        runtime, old = self.slow_runtime(gate=gate)
         new = FauxStream([FauxStep(text="来自新流")])
         server = self.start(runtime, stream_factory=lambda p, m: new)
         events = EventStream(server, "/api/events?format=tao/v1")
@@ -2139,6 +2170,7 @@ class SettingsTest(ServerTest):
         target = {"provider": "other", "model": "next", "thinking": "high"}
         self.assertEqual(self.post_json(server, "/api/settings", target)[0], 200)
         events.wait("settings_changed")
+        gate.set()
         events.wait("agent_end")
         self.assertEqual(len(old.requests), 1)
         self.assertEqual(len(new.requests), 1)
@@ -2972,7 +3004,8 @@ class ModelsConfigTest(ServerTest):
         self.assertEqual(runtime.context_window, 500_000)
 
     def test_validate_models_while_running(self) -> None:
-        runtime, _ = self.slow_runtime(delay=0.2, answer="不该出现")
+        gate = threading.Event()
+        runtime, _ = self.slow_runtime(answer="不该出现", gate=gate)
         server = self.start(runtime)
         self.post_json(server, "/api/chat", {"text": "问"})
 
@@ -2981,6 +3014,7 @@ class ModelsConfigTest(ServerTest):
         self.assertEqual(status, 200, payload)
         self.assertIn("providers", payload)
         self.post_json(server, "/api/abort")
+        gate.set()
 
 
 class EventsTest(ServerTest):
@@ -4978,7 +5012,8 @@ class SessionActionsTest(SessionTestCase):
         self.assertTrue(outside.exists())
 
     def test_running_current_session_accepts_rename_but_rejects_archive(self) -> None:
-        runtime = self.runtime(self.slow_stream(), tools={"slow": SlowTool(0.4)})
+        gate = threading.Event()
+        runtime = self.runtime(self.slow_stream(), tools={"slow": SlowTool(gate=gate)})
         app = WebApp(
             runtime,
             provider="faux",
@@ -5007,6 +5042,7 @@ class SessionActionsTest(SessionTestCase):
         }
         self.assertEqual(rows[self.initial.name]["title"], "新名")
         self.post_json(server, "/api/abort", {})
+        gate.set()
 
 
 class HistoryTest(SessionTestCase):
