@@ -196,6 +196,10 @@ class FileReaderTest(unittest.TestCase):
         latin.write_bytes("café\nnaïve\n".encode("latin-1"))
         result = read_preview(self.root, latin.name)
         self.assertEqual((result.kind, result.data), ("text", "café\nnaïve\n"))
+        isolated = self.root / "isolated.txt"
+        isolated.write_bytes("naïve\npiñata\n".encode("latin-1"))
+        result = read_preview(self.root, isolated.name)
+        self.assertEqual((result.kind, result.data), ("text", "naïve\npiñata\n"))
 
     def test_gb18030_byte_paging(self) -> None:
         text = "a" + "中" * 40000
@@ -208,6 +212,20 @@ class FileReaderTest(unittest.TestCase):
         self.assertEqual(last.offset, 65535)
         self.assertTrue(last.data.startswith("中"))
         self.assertEqual(last.data, "中" * 7233)
+
+    def test_ascii_head_then_gb18030_paging(self) -> None:
+        self.file.write_bytes(("x" * 65536 + "的的").encode("gb18030"))
+        first = read_preview(self.root, self.file.name)
+        self.assertEqual((first.data, first.next_offset), ("x" * 65536, 65536))
+        assert first.next_offset is not None
+        last = read_preview(self.root, self.file.name, offset=first.next_offset)
+        self.assertEqual((last.data, last.next_offset), ("的的", None))
+
+    def test_text_with_weak_magic_stays_text(self) -> None:
+        for text in ("BMW is a car\n", "ID3 tags explained\n", "fLaC codec\n", "OggS stream\n"):
+            self.file.write_text(text)
+            result = read_preview(self.root, self.file.name)
+            self.assertEqual((result.kind, result.data), ("text", text), text)
 
     def test_binary(self) -> None:
         for data in (b"abc\0", b"\x01\x02", b"a\x7fb"):
@@ -300,7 +318,7 @@ class FileReaderTest(unittest.TestCase):
                     <w:tc><w:p><w:r><w:t>值</w:t></w:r></w:p></w:tc>
                   </w:tr>
                   <w:tr>
-                    <w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc>
+                    <w:tc><w:p><w:r><w:t>a|b</w:t><w:br/><w:t>c</w:t></w:r></w:p></w:tc>
                     <w:tc><w:p><w:r><w:t>1</w:t></w:r></w:p></w:tc>
                   </w:tr>
                 </w:tbl>
@@ -314,7 +332,13 @@ class FileReaderTest(unittest.TestCase):
             (result.kind, result.offset, result.next_offset, result.line),
             ("document", 0, None, 1),
         )
-        for expected in ("第一段", "第二段", "| 名称 | 值 |", "| --- | --- |", "| a | 1 |"):
+        for expected in (
+            "第一段",
+            "第二段",
+            "| 名称 | 值 |",
+            "| --- | --- |",
+            "| a\\|b c | 1 |",
+        ):
             self.assertIn(expected, result.data)
 
     def test_xlsx_shared_strings(self) -> None:
@@ -392,6 +416,30 @@ class FileReaderTest(unittest.TestCase):
         for expected in ("## 幻灯片 1", "## 幻灯片 2", "标题", "正文", "第二页", "正文二"):
             self.assertIn(expected, result.data)
         self.assertLess(result.data.index("## 幻灯片 1"), result.data.index("## 幻灯片 2"))
+
+    def test_xlsx_bounds_cells_and_rows(self) -> None:
+        rows = ['<row r="1"><c r="A1"><v>head</v></c><c r="ZZZZZZ1"><v>far</v></c></row>']
+        rows.extend(
+            f'<row r="{index}"><c r="A{index}"><v>{index}</v></c></row>' for index in range(2, 620)
+        )
+        entries = {
+            "xl/workbook.xml": dedent(
+                """\
+                <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                  <sheets><sheet name="big" sheetId="1"/></sheets>
+                </workbook>
+                """
+            ),
+            "xl/worksheets/sheet1.xml": (
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f"<sheetData>{''.join(rows)}</sheetData></worksheet>"
+            ),
+        }
+        target = self.write_zip("bounded.xlsx", entries)
+        result = read_preview(self.root, target.name)
+        self.assertEqual(result.kind, "document")
+        self.assertTrue(result.data.startswith("## big"))
+        self.assertLessEqual(len(result.data.encode("utf-8")), 512 * 1024)
 
     def test_archive_listings(self) -> None:
         zip_target = self.write_zip("bundle.zip", {"a.txt": "abc", "dir/": ""})

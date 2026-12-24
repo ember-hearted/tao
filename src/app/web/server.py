@@ -14,6 +14,7 @@ import binascii
 import contextlib
 import json
 import os
+import stat
 import sys
 from collections.abc import Mapping
 from copy import copy
@@ -332,10 +333,28 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             extra = None
         stream = None
         if length:
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            fd = -1
             try:
-                stream = raw.target.open("rb")
+                fd = os.open(raw.target, flags)
+                stream = os.fdopen(fd, "rb")
+                fd = -1
+                info = os.fstat(stream.fileno())
             except OSError:
+                if stream is not None:
+                    stream.close()
+                elif fd >= 0:
+                    os.close(fd)
                 raise WebRequestError(400, "文件无法读取") from None
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_size != raw.size
+                or info.st_mtime_ns != raw.mtime_ns
+                or info.st_dev != raw.dev
+                or info.st_ino != raw.ino
+            ):
+                stream.close()
+                raise WebRequestError(409, "文件已变化。请重新打开")
         try:
             self.send_response(status)
             self._send_raw_headers(raw, length=length, extra=extra)

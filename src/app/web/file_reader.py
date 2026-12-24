@@ -7,6 +7,7 @@ import stat
 import tarfile
 import zipfile
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import BinaryIO
 from xml.etree import ElementTree
@@ -18,7 +19,12 @@ _STRUCTURED_LIMIT = 512 * 1024
 _WIDE_LIMIT = 8 * 1024 * 1024
 _DOCUMENT_LIMIT = 512 * 1024
 _ENTRY_LIMIT = 8 * 1024 * 1024
+_DOCUMENT_INPUT_LIMIT = 16 * 1024 * 1024
 _ARCHIVE_ENTRIES = 2000
+_SHEET_LIMIT = 10
+_XLSX_ROWS = 500
+_XLSX_COLUMNS = 50
+_SLIDE_LIMIT = 100
 _TRUNCATED = "\n\n…(内容已截断)"
 _PNG = b"\x89PNG\r\n\x1a\n"
 _BLOCKED = {
@@ -34,6 +40,9 @@ _BLOCKED = {
 }
 _CONTROLS = re.compile(rb"[\x00-\x08\x0b\x0e-\x1f\x7f]")
 _TEXT_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0e-\x1f\x7f]")
+_ACCENTED = re.compile(r"[\u00c0-\u00ff]")
+_CJK = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_CJK_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]{2,}")
 _STRUCTURED = {
     ".csv": ("csv", "text/csv"),
     ".tsv": ("tsv", "text/tab-separated-values"),
@@ -109,6 +118,8 @@ class RawFile:
     mime: str
     size: int
     mtime_ns: int
+    dev: int
+    ino: int
 
     @property
     def etag(self) -> str:
@@ -242,17 +253,38 @@ def _bom_encoding(head: bytes) -> tuple[str, int] | None:
     return None
 
 
+def _latin_plausible(head: bytes) -> bool:
+    if not _ACCENTED.search(head.decode("latin-1")):
+        return False
+    try:
+        text = codecs.getincrementaldecoder("gb18030")("strict").decode(head, final=False)
+    except UnicodeDecodeError:
+        return True
+    non_ascii = [char for char in text if ord(char) > 0x7F]
+    if not non_ascii:
+        return True
+    if any(_CJK.fullmatch(char) is None for char in non_ascii):
+        return True
+    if _CJK_RUN.search(text):
+        return False
+    high = sum(1 for byte in head if byte >= 0x80)
+    return high * 5 <= len(non_ascii) * 6
+
+
 def _detect_encoding(head: bytes) -> tuple[str, int] | None:
     if _CONTROLS.search(head):
         return None
-    for encoding in ("utf-8", "gb18030"):
-        decoder = codecs.getincrementaldecoder(encoding)("strict")
-        try:
-            decoder.decode(head, final=False)
-        except UnicodeDecodeError:
-            continue
-        return encoding, 0
-    return "latin-1", 0
+    try:
+        codecs.getincrementaldecoder("utf-8")("strict").decode(head, final=False)
+    except UnicodeDecodeError:
+        pass
+    else:
+        return "utf-8", 0
+    try:
+        codecs.getincrementaldecoder("gb18030")("strict").decode(head, final=False)
+    except UnicodeDecodeError:
+        return "latin-1", 0
+    return ("latin-1" if _latin_plausible(head) else "gb18030"), 0
 
 
 def _text_encoding(head: bytes) -> tuple[str, int] | None:
@@ -273,18 +305,27 @@ def _decode_any(raw: bytes) -> tuple[str, str, int] | None:
         return text, encoding, bom_len
     if _CONTROLS.search(raw):
         return None
-    for encoding in ("utf-8", "gb18030"):
-        try:
-            text = raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    else:
         if _TEXT_CONTROLS.search(text):
             return None
-        return text, encoding, 0
-    text = raw.decode("latin-1")
+        return text, "utf-8", 0
+    try:
+        text = raw.decode("gb18030")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+        if _TEXT_CONTROLS.search(text):
+            return None
+        return text, "latin-1", 0
+    encoding = "latin-1" if _latin_plausible(raw) else "gb18030"
+    if encoding == "latin-1":
+        text = raw.decode("latin-1")
     if _TEXT_CONTROLS.search(text):
         return None
-    return text, "latin-1", 0
+    return text, encoding, 0
 
 
 def _decode_chunk(data: bytes, encoding: str, final: bool) -> tuple[str, int] | None:
@@ -446,7 +487,11 @@ def _slice_lines(text: str, line: int) -> str:
     return text[start:]
 
 
-def _image_mime(head: bytes) -> str | None:
+def _weak_magic(head: bytes, suffix: str, suffixes: tuple[str, ...]) -> bool:
+    return suffix in suffixes or _CONTROLS.search(head) is not None
+
+
+def _image_mime(head: bytes, suffix: str) -> str | None:
     if head.startswith(_PNG):
         return "image/png"
     if head.startswith(b"\xff\xd8\xff"):
@@ -455,9 +500,11 @@ def _image_mime(head: bytes) -> str | None:
         return "image/gif"
     if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
-    if head.startswith(b"BM"):
+    if head.startswith(b"BM") and _weak_magic(head, suffix, (".bmp",)):
         return "image/bmp"
-    if head.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00")):
+    if head.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00")) and _weak_magic(
+        head, suffix, (".ico", ".cur")
+    ):
         return "image/x-icon"
     if len(head) >= 12 and head[4:8] == b"ftyp" and head[8:12] in (b"avif", b"avis"):
         return "image/avif"
@@ -468,7 +515,7 @@ def _media_kind(target: Path, head: bytes) -> tuple[str, str] | None:
     suffix = target.suffix.lower()
     if head.startswith(b"%PDF-"):
         return "pdf", "application/pdf"
-    image = _image_mime(head)
+    image = _image_mime(head, suffix)
     if image is not None:
         return "image", image
     if suffix == ".svg" and b"<svg" in head.lower():
@@ -479,17 +526,21 @@ def _media_kind(target: Path, head: bytes) -> tuple[str, str] | None:
             return "audio", "audio/wav"
         if form == b"AVI ":
             return "video", "video/x-msvideo"
-    if head.startswith(b"OggS"):
+    if head.startswith(b"OggS") and _weak_magic(head, suffix, (".ogg", ".oga", ".ogv", ".opus")):
         if suffix == ".ogv":
             return "video", "video/ogg"
         return "audio", "audio/ogg"
-    if head.startswith(b"fLaC"):
+    if head.startswith(b"fLaC") and _weak_magic(head, suffix, (".flac",)):
         return "audio", "audio/flac"
-    if head.startswith(b"FORM") and head[8:12] == b"AIFF":
+    if (
+        head.startswith(b"FORM")
+        and head[8:12] == b"AIFF"
+        and _weak_magic(head, suffix, (".aif", ".aiff"))
+    ):
         return "audio", "audio/aiff"
-    if head.startswith(b"ID3"):
+    if head.startswith(b"ID3") and _weak_magic(head, suffix, (".mp3",)):
         return "audio", "audio/mpeg"
-    if head.startswith(b"FLV"):
+    if head.startswith(b"FLV") and _weak_magic(head, suffix, (".flv",)):
         return "video", "video/x-flv"
     if head.startswith(b"\x1aE\xdf\xa3"):
         if suffix == ".webm":
@@ -575,12 +626,7 @@ def _read_zip_entry(archive: zipfile.ZipFile, name: str) -> bytes:
 
 
 def _escape_cell(value: str) -> str:
-    return (
-        value.replace("|", "\\|")
-        .replace("\r\n", "<br>")
-        .replace("\n", "<br>")
-        .replace("\r", "<br>")
-    )
+    return value.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
 
 
 def _markdown_table(rows: list[list[str]]) -> str:
@@ -643,13 +689,14 @@ def _docx_table(node: ElementTree.Element) -> str:
                     text = _docx_paragraph(paragraph, headings=False)
                     if text:
                         paragraphs.append(text)
-            cells.append("<br>".join(paragraphs))
+            cells.append(" ".join(paragraphs))
         rows.append(cells)
     return _markdown_table(rows)
 
 
-def _extract_docx(target: Path) -> str:
-    with zipfile.ZipFile(target) as archive:
+def _extract_docx(stream: BinaryIO) -> str:
+    stream.seek(0)
+    with zipfile.ZipFile(stream) as archive:
         root = _xml_root(_read_zip_entry(archive, "word/document.xml"))
     body = _first_child(root, "body")
     if body is None:
@@ -710,12 +757,16 @@ def _xlsx_sheets(archive: zipfile.ZipFile, names: set[str]) -> list[tuple[str, s
             else f"xl/worksheets/sheet{index}.xml"
         )
         sheets.append((name, path))
+        if len(sheets) >= _SHEET_LIMIT:
+            break
     return sheets
 
 
 def _column_index(reference: str) -> int | None:
     match = re.match(r"([A-Za-z]+)", reference)
     if not match:
+        return None
+    if len(match.group(1)) > 3:
         return None
     index = 0
     for char in match.group(1).upper():
@@ -752,6 +803,8 @@ def _xlsx_rows(root: ElementTree.Element, shared: list[str]) -> list[list[str]]:
         return []
     rows: list[list[str]] = []
     for row_node in sheet_data:
+        if len(rows) >= _XLSX_ROWS:
+            break
         if _local(row_node.tag) != "row":
             continue
         cells: dict[int, str] = {}
@@ -763,31 +816,44 @@ def _xlsx_rows(root: ElementTree.Element, shared: list[str]) -> list[list[str]]:
             column = _column_index(reference) if reference else None
             if column is None:
                 column = next_column
-            cells[column] = _xlsx_cell(cell, shared)
             next_column = column + 1
+            if column < _XLSX_COLUMNS:
+                cells[column] = _xlsx_cell(cell, shared)
         if cells:
-            width = max(cells) + 1
+            width = min(max(cells) + 1, _XLSX_COLUMNS)
             rows.append([cells.get(index, "") for index in range(width)])
     return rows
 
 
-def _extract_xlsx(target: Path) -> str:
-    with zipfile.ZipFile(target) as archive:
+def _extract_xlsx(stream: BinaryIO) -> str:
+    stream.seek(0)
+    with zipfile.ZipFile(stream) as archive:
         names = set(archive.namelist())
         shared = _xlsx_shared_strings(archive, names)
         sheets = _xlsx_sheets(archive, names)
         if not sheets:
             raise ValueError("worksheets missing")
         sections: list[str] = []
+        total = 0
+        consumed = 0
         for name, path in sheets:
+            size = archive.getinfo(path).file_size
+            if consumed + size > _DOCUMENT_INPUT_LIMIT:
+                break
+            consumed += size
             root = _xml_root(_read_zip_entry(archive, path))
             table = _markdown_table(_xlsx_rows(root, shared)) or "(空)"
-            sections.append(f"## {name}\n\n{table}")
+            section = f"## {name}\n\n{table}"
+            sections.append(section)
+            total += len(section.encode("utf-8"))
+            if total > _DOCUMENT_LIMIT:
+                break
     return "\n\n".join(sections)
 
 
-def _extract_pptx(target: Path) -> str:
-    with zipfile.ZipFile(target) as archive:
+def _extract_pptx(stream: BinaryIO) -> str:
+    stream.seek(0)
+    with zipfile.ZipFile(stream) as archive:
         slides: list[tuple[int, str]] = []
         for name in archive.namelist():
             match = re.fullmatch(r"ppt/slides/slide(\d+)\.xml", name)
@@ -795,9 +861,15 @@ def _extract_pptx(target: Path) -> str:
                 slides.append((int(match.group(1)), name))
         if not slides:
             raise ValueError("slides missing")
-        slides.sort()
+        slides = sorted(slides)[:_SLIDE_LIMIT]
         sections: list[str] = []
+        total = 0
+        consumed = 0
         for index, name in slides:
+            size = archive.getinfo(name).file_size
+            if consumed + size > _DOCUMENT_INPUT_LIMIT:
+                break
+            consumed += size
             root = _xml_root(_read_zip_entry(archive, name))
             paragraphs: list[str] = []
             for node in root.iter():
@@ -807,7 +879,11 @@ def _extract_pptx(target: Path) -> str:
                 if text:
                     paragraphs.append(text)
             body = "\n\n".join(paragraphs)
-            sections.append(f"## 幻灯片 {index}" + (f"\n\n{body}" if body else ""))
+            section = f"## 幻灯片 {index}" + (f"\n\n{body}" if body else "")
+            sections.append(section)
+            total += len(section.encode("utf-8"))
+            if total > _DOCUMENT_LIMIT:
+                break
     return "\n\n".join(sections)
 
 
@@ -817,19 +893,27 @@ def _archive_listing(entries: list[tuple[str, int, bool]]) -> str:
         suffix = "/" if is_dir else ""
         lines.append(f"- {name}{suffix} ({size} bytes)")
     if len(entries) > _ARCHIVE_ENTRIES:
-        lines.append(f"- …(还有 {len(entries) - _ARCHIVE_ENTRIES} 项)")
+        lines.append("- …(还有更多条目)")
     return "\n".join(lines) if lines else "(空归档)"
 
 
-def _extract_zip_listing(target: Path) -> str:
-    with zipfile.ZipFile(target) as archive:
-        entries = [(info.filename, info.file_size, info.is_dir()) for info in archive.infolist()]
+def _extract_zip_listing(stream: BinaryIO) -> str:
+    stream.seek(0)
+    with zipfile.ZipFile(stream) as archive:
+        entries = [
+            (info.filename, info.file_size, info.is_dir())
+            for info in islice(archive.infolist(), _ARCHIVE_ENTRIES + 1)
+        ]
     return _archive_listing(entries)
 
 
-def _extract_tar_listing(target: Path) -> str:
-    with tarfile.open(target, "r:*") as archive:
-        entries = [(member.name, member.size, member.isdir()) for member in archive.getmembers()]
+def _extract_tar_listing(stream: BinaryIO) -> str:
+    stream.seek(0)
+    with tarfile.open(fileobj=stream, mode="r:*") as archive:
+        entries = [
+            (member.name, member.size, member.isdir())
+            for member in islice(archive, _ARCHIVE_ENTRIES + 1)
+        ]
     return _archive_listing(entries)
 
 
@@ -841,19 +925,19 @@ def _cap_document(text: str) -> str:
     return encoded[:budget].decode("utf-8", "ignore") + _TRUNCATED
 
 
-def _extract_document(target: Path) -> str | None:
-    lower = target.name.lower()
+def _extract_document(name: str, stream: BinaryIO) -> str | None:
+    lower = name.lower()
     try:
         if lower.endswith(".docx"):
-            return _extract_docx(target)
+            return _extract_docx(stream)
         if lower.endswith(".xlsx"):
-            return _extract_xlsx(target)
+            return _extract_xlsx(stream)
         if lower.endswith(".pptx"):
-            return _extract_pptx(target)
+            return _extract_pptx(stream)
         if lower.endswith(".zip"):
-            return _extract_zip_listing(target)
+            return _extract_zip_listing(stream)
         if lower.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
-            return _extract_tar_listing(target)
+            return _extract_tar_listing(stream)
     except Exception:
         return None
     return None
@@ -871,7 +955,7 @@ def read_preview(root: Path, path: str, *, offset: int = 0, line: int | None = N
                 raise PreviewError("偏移量超出文件范围")
             document_mime = _document_mime(target.name)
             if document_mime is not None:
-                text = _extract_document(target)
+                text = _extract_document(target.name, stream)
                 if text is None:
                     return _binary_preview(relative, size)
                 return Preview(
@@ -928,6 +1012,12 @@ def read_preview(root: Path, path: str, *, offset: int = 0, line: int | None = N
             encoding = _text_encoding(head)
             if encoding is None:
                 return _binary_preview(relative, size)
+            if offset and encoding[0] == "utf-8" and head.isascii():
+                stream.seek(offset)
+                probe = stream.read(min(_HEAD, size - offset))
+                alternative = _detect_encoding(probe) if probe else None
+                if alternative is not None:
+                    encoding = alternative
             name, bom_length = encoding
             return _text(stream, relative, size, offset, line, name, bom_length)
     except PreviewError:
@@ -942,46 +1032,38 @@ def read_raw(root: Path, path: str) -> RawFile:
     try:
         with stream:
             size = info.st_size
+            identity = (info.st_dev, info.st_ino)
+
+            def result(kind: str, mime: str) -> RawFile:
+                return RawFile(
+                    target,
+                    relative,
+                    kind,
+                    mime,
+                    size,
+                    info.st_mtime_ns,
+                    *identity,
+                )
+
             if _document_mime(target.name) is not None:
                 raise PreviewError("此文件类型不支持直接读取")
             head = stream.read(min(size, _HEAD))
             media = _media_kind(target, head)
             if media is not None:
                 kind, mime = media
-                return RawFile(target, relative, kind, mime, size, info.st_mtime_ns)
+                return result(kind, mime)
             encoding = _text_encoding(head)
             if encoding is None:
-                return RawFile(
-                    target,
-                    relative,
-                    "binary",
-                    "application/octet-stream",
-                    size,
-                    info.st_mtime_ns,
-                )
+                return result("binary", "application/octet-stream")
             if encoding[0] in ("utf-16", "utf-32"):
                 if size > _WIDE_LIMIT:
-                    return RawFile(
-                        target,
-                        relative,
-                        "binary",
-                        "application/octet-stream",
-                        size,
-                        info.st_mtime_ns,
-                    )
+                    return result("binary", "application/octet-stream")
                 stream.seek(0)
                 raw = stream.read()
                 if len(raw) != size:
                     raise PreviewError("文件已变化。请重新读取")
                 if _decode_any(raw) is None:
-                    return RawFile(
-                        target,
-                        relative,
-                        "binary",
-                        "application/octet-stream",
-                        size,
-                        info.st_mtime_ns,
-                    )
+                    return result("binary", "application/octet-stream")
             raise PreviewError("此文件类型不支持直接读取")
     except PreviewError:
         raise
