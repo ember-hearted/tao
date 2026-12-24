@@ -45,6 +45,8 @@ TUI 用 `/approval`，行式终端用 `/settings approval workspace-write`。行
 
 Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、SSE 格式、执行沙箱和 Worktree 位置到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。`workspace-write` 允许工作区内常规开发，越界或风险不明时确认。`bypass` 跳过审批。实验性的 `auto-review` 可能误放行，且会额外调用模型。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
 
+沙箱执行器按平台选择：Linux 用 `bubblewrap`；macOS 用系统自带 `sandbox-exec` 的 Seatbelt 配置，允许读取，写入只限工作区与临时目录；Windows 用 WSL 里的 `bubblewrap`，需要盘符路径和可用的 WSL。找不到执行器时命令被拒绝，不退回不受限执行。只读沙箱以只读方式绑定工作区与临时目录。
+
 Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`，创建时把 `/.worktree/` 写入主仓库 `.git/info/exclude`，不改 `.gitignore`，工作区变更里也不会列出它。用设置页「Worktree 位置」、`/settings worktree home` 或设置文件顶层的 `worktree` 可以改到用户目录 `~/.tao-worktrees`，默认值是 `workspace`。已有 Worktree 会话按创建时的位置恢复，切换设置不影响它们。
 
 自动更新会话标题默认关闭，用设置页开关、`/settings auto_title on` 或设置文件里的 `auto_title` 打开，间隔轮数写在 `auto_title_rounds`（1 到 99，默认 3）。开启后每完成这么多轮对话，用当前模型把整段对话起成一个短标题作为 `session_info` 写回会话，会话列表显示更新后的标题。手动改过文件名的会话仍以文件名为准。
