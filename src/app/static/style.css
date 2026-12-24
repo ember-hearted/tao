@@ -30,8 +30,7 @@
   --flow-mid: rgb(217 119 87 / 42%);
   --accent-border: rgb(217 119 87 / 46%);
   --accent-ink: #23140f;
-  --selection-bg: rgb(217 119 87 / 55%);
-  --selection-ink: #fffdf8;
+  --selection-bg: rgb(217 119 87 / 28%);
   --ok: #9ec9a9;
   --ok-soft: rgb(158 201 169 / 14%);
   --error: #e35a72;
@@ -108,8 +107,7 @@
   --flow-mid: rgb(217 119 87 / 34%);
   --accent-border: rgb(217 119 87 / 42%);
   --accent-ink: #fffaf6;
-  --selection-bg: rgb(217 119 87 / 30%);
-  --selection-ink: #211f1c;
+  --selection-bg: rgb(217 119 87 / 18%);
   --ok: #3f7b58;
   --ok-soft: rgb(63 123 88 / 10%);
   --error: #b3303c;
@@ -204,12 +202,10 @@ svg {
 
 ::selection {
   background: var(--selection-bg);
-  color: var(--selection-ink);
 }
 
 ::-moz-selection {
   background: var(--selection-bg);
-  color: var(--selection-ink);
 }
 
 :focus-visible {

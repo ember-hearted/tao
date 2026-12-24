@@ -3,9 +3,51 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const path = require("node:path");
 
 const ROOT = path.join(__dirname, "..", "..", "src", "app", "static");
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+};
+
+function startServer() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    if (url.pathname.startsWith("/api/")) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    const relative = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
+    const file = path.normalize(path.join(ROOT, relative));
+    if (!file.startsWith(ROOT)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    fs.readFile(file, (error, data) => {
+      if (error) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": TYPES[path.extname(file)] || "application/octet-stream" });
+      res.end(data);
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+function listen(server) {
+  const address = server.address();
+  return `http://127.0.0.1:${address.port}/`;
+}
 
 function block(css, pattern) {
   return pattern.exec(css)?.[1] || "";
@@ -30,29 +72,98 @@ function contrast(first, second) {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
-function selectionContrast(theme) {
-  const background = hex(/--stage-bg:\s*(#[0-9a-f]{6})/i.exec(theme)[1]);
-  const ink = hex(/--selection-ink:\s*(#[0-9a-f]{6})/i.exec(theme)[1]);
+function selectionContrast(theme, token) {
+  const stage = hex(/--stage-bg:\s*(#[0-9a-f]{6})/i.exec(theme)[1]);
+  const ink = hex(new RegExp(`${token}:\\s*(#[0-9a-f]{6})`, "i").exec(theme)[1]);
   const match = /--selection-bg:\s*rgb\(([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\/\s*([\d.]+)%\)/.exec(theme);
   assert.ok(match, "selection background uses rgb with an alpha percentage");
   const alpha = Number(match[4]) / 100;
   const blended = [1, 2, 3].map((index) => {
     const foreground = Number(match[index]);
-    const under = background[index - 1];
+    const under = stage[index - 1];
     return Math.round(foreground * alpha + under * (1 - alpha));
   });
   return contrast(blended, ink);
 }
 
-test("text selection palette works for both themes across all selectable areas", () => {
+test("text selection palette uses a soft background without forcing ink color", () => {
   const css = fs.readFileSync(path.join(ROOT, "style.css"), "utf8");
   const dark = block(css, /:root\s*\{([\s\S]*?)\n\}/);
   const light = block(css, /:root\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/);
-  assert.ok(dark.includes("--selection-bg:") && dark.includes("--selection-ink:"));
-  assert.ok(light.includes("--selection-bg:") && light.includes("--selection-ink:"));
-  assert.match(css, /::selection\s*\{[^}]*background:\s*var\(--selection-bg\)[^}]*color:\s*var\(--selection-ink\)/s);
-  assert.match(css, /::-moz-selection\s*\{[^}]*background:\s*var\(--selection-bg\)[^}]*color:\s*var\(--selection-ink\)/s);
+  assert.ok(dark.includes("--selection-bg:"));
+  assert.ok(light.includes("--selection-bg:"));
+  assert.doesNotMatch(css, /--selection-ink/);
+  const selection = block(css, /::selection\s*\{([\s\S]*?)\}/);
+  assert.match(selection, /background:\s*var\(--selection-bg\)/);
+  assert.doesNotMatch(selection, /\bcolor\s*:/);
+  const moz = block(css, /::-moz-selection\s*\{([\s\S]*?)\}/);
+  assert.match(moz, /background:\s*var\(--selection-bg\)/);
+  assert.doesNotMatch(moz, /\bcolor\s*:/);
   assert.doesNotMatch(css, /::selection\s*\{[^}]*background:\s*var\(--accent\)/s);
-  assert.ok(selectionContrast(dark) >= 4.5);
-  assert.ok(selectionContrast(light) >= 4.5);
+  assert.match(dark, /--selection-bg:\s*rgb\(217 119 87 \/ 28%\)/);
+  assert.match(light, /--selection-bg:\s*rgb\(217 119 87 \/ 18%\)/);
+  for (const token of ["--text", "--muted", "--ink"]) {
+    assert.ok(selectionContrast(dark, token) >= 4.5, `dark ${token} contrast`);
+    assert.ok(selectionContrast(light, token) >= 4.5, `light ${token} contrast`);
+  }
+});
+
+test("input, message and file link selection use the theme token", { timeout: 60000 }, async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
+    });
+    const result = await evaluate(page.cdp, `(() => {
+      resetChat();
+      fileSession = "local";
+      renderHistory([
+        { role: "user", text: "用户消息可选择", files: [{ name: "sample.txt", id: "ref" }] },
+        { role: "assistant", text: "看 src/app.js:2:3 这里" },
+      ]);
+      const input = document.getElementById("input");
+      const userText = document.querySelector(".msg--user .msg__body");
+      const assistantText = document.querySelector(".msg--agent .text");
+      const fileLink = chatEl.querySelector("button.file-link");
+      const probe = document.createElement("div");
+      probe.style.backgroundColor = "var(--selection-bg)";
+      document.body.append(probe);
+      const sample = () => {
+        const expected = getComputedStyle(probe).backgroundColor;
+        const pick = (element) => getComputedStyle(element, "::selection").backgroundColor;
+        return {
+          expected,
+          input: pick(input),
+          user: pick(userText),
+          assistant: pick(assistantText),
+          link: pick(fileLink),
+          inputUserSelect: getComputedStyle(input).userSelect,
+          messageUserSelect: getComputedStyle(assistantText).userSelect,
+          linkUserSelect: getComputedStyle(fileLink).userSelect,
+        };
+      };
+      applyTheme("dark", false);
+      const dark = sample();
+      applyTheme("light", false);
+      const light = sample();
+      probe.remove();
+      return { dark, light };
+    })()`);
+    for (const [name, theme] of Object.entries(result)) {
+      for (const key of ["input", "user", "assistant", "link"]) {
+        assert.equal(theme[key], theme.expected, `${name} ${key} selection`);
+      }
+      assert.equal(theme.inputUserSelect, "auto");
+      assert.equal(theme.messageUserSelect, "auto");
+      assert.equal(theme.linkUserSelect, "text");
+    }
+    assert.match(result.dark.expected, /^rgba\(217, 119, 87, 0\.28\)$/);
+    assert.match(result.light.expected, /^rgba\(217, 119, 87, 0\.18\)$/);
+  } finally {
+    if (page) await page.dispose();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
