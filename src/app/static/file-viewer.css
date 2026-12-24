@@ -102,6 +102,7 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
 .file-viewer button[data-close] { font-size: 1.3rem; line-height: 1; border: 0; background: none; }
 .file-viewer footer { flex-wrap: wrap; color: var(--muted); }
 .file-viewer footer span { flex: 1 1 8em; overflow-wrap: anywhere; }
+.file-viewer footer span.error { color: var(--error); }
 .fv-page {
   background: var(--bg);
   border-block: 1px solid var(--line);
@@ -110,6 +111,7 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
   padding-block: 14px;
 }
 .fv-page > button, .fv-page > article { margin-inline: 16px; }
+.fv-page > button + button { margin-inline-start: 8px; }
 .fv-source { display: flex; width: max-content; min-width: 100%; }
 .fv-source pre { margin: 0; padding: 0 14px; font: .875rem/1.65 var(--font-mono); tab-size: 4; }
 .fv-source pre:first-child {

@@ -630,7 +630,6 @@ class SessionBackend(Protocol):
     def exists(self, path: Path) -> bool: ...
     def touch(self, path: Path) -> None: ...
     def discard(self, path: Path) -> None: ...
-    def rename(self, source: Path, target: Path) -> None: ...
     def is_archived(self, path: Path) -> bool: ...
     def set_archived(self, path: Path, archived: bool) -> None: ...
 
@@ -692,12 +691,6 @@ class JsonlBackend:
                     marker.rmdir()
         with _append_locks_guard:
             _path_seqs.pop(_path_key(path), None)
-
-    def rename(self, source: Path, target: Path) -> None:
-        with _lock_for(source):
-            if self.is_archived(source) or self.is_archived(target):
-                raise OSError("请先恢复已归档会话")
-            source.rename(target)
 
     def _archive_marker(self, path: Path) -> Path:
         return path.with_name(path.name + ".archived")
@@ -797,7 +790,16 @@ class SessionStore:
         self._load()
         assert self._entries is not None
         return all(
-            isinstance(entry, (ModelChangeEntry, ThinkingLevelChangeEntry, UsageEntry, CustomEntry))
+            isinstance(
+                entry,
+                (
+                    ModelChangeEntry,
+                    ThinkingLevelChangeEntry,
+                    UsageEntry,
+                    CustomEntry,
+                    SessionInfoEntry,
+                ),
+            )
             or (
                 isinstance(entry, MessageEntry)
                 and (

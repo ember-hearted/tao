@@ -8,6 +8,7 @@ import pytest
 
 from agent.session import JsonlBackend, SessionBackend, SessionStore
 from agent.sql_sessions import PostgresBackend, SQLiteBackend
+from agent.titles import title_from_entries
 from ai.message import UserMessage
 
 
@@ -30,29 +31,28 @@ def test_session_backend(backend: SessionBackend) -> None:
     fork = session.fork(first.id)
     assert len(SessionStore(fork.path, backend=backend, cwd="repo").messages()) == 1
     assert len(backend.files()) == 2
-    renamed = path.with_name("b.jsonl")
-    backend.rename(path, renamed)
-    reopened = SessionStore(renamed, backend=backend, cwd="repo")
+    session.set_session_info("改过的标题")
+    reopened = SessionStore(path, backend=backend, cwd="repo")
     assert reopened.header == session.header
     assert reopened.messages() == session.messages()
     assert reopened.recover().events == session.events()
-    assert not backend.exists(path)
-    records = backend.lines(renamed)
+    title = title_from_entries(reopened.entries())
+    assert title is not None and title.text == "改过的标题" and title.source == "info"
+    assert not backend.exists(path.with_name("b.jsonl"))
+    records = backend.lines(path)
     for _ in range(2):
-        backend.set_archived(renamed, True)
-        assert backend.exists(renamed) and backend.is_archived(renamed)
+        backend.set_archived(path, True)
+        assert backend.exists(path) and backend.is_archived(path)
         assert [row[2] for row in backend.files()] == [fork.path]
-        assert [row[2] for row in backend.files(archived=True)] == [renamed]
+        assert [row[2] for row in backend.files(archived=True)] == [path]
         assert len(backend.files(archived=None)) == 2
-        with pytest.raises(OSError):
-            backend.rename(renamed, path)
-        assert backend.lines(renamed) == records
+        assert backend.lines(path) == records
     for _ in range(2):
-        backend.set_archived(renamed, False)
-        assert not backend.is_archived(renamed)
+        backend.set_archived(path, False)
+        assert not backend.is_archived(path)
         assert len(backend.files()) == 2
         assert not backend.files(archived=True)
-        assert backend.lines(renamed) == records
+        assert backend.lines(path) == records
 
 
 def test_session_is_empty_ignores_metadata(backend: SessionBackend) -> None:
@@ -62,6 +62,8 @@ def test_session_is_empty_ignores_metadata(backend: SessionBackend) -> None:
     session.append_model_change("faux", "faux-1")
     assert SessionStore(path, backend=backend, cwd="repo").is_empty()
     session.append_custom("tao.management", True)
+    assert SessionStore(path, backend=backend, cwd="repo").is_empty()
+    session.set_session_info("只有标题")
     assert SessionStore(path, backend=backend, cwd="repo").is_empty()
     session.append_message(UserMessage(content="你好", timestamp=1))
     assert not SessionStore(path, backend=backend, cwd="repo").is_empty()

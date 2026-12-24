@@ -276,3 +276,25 @@ class SessionListTitleTest(unittest.TestCase):
         self.assertEqual(by_name[renamed.name]["title"], "记录")
         self.assertIsNone(by_name[empty.name]["title"])
         self.assertIsNone(by_name[unwritten.name]["title"])
+
+    def test_explicit_content_title_beats_the_legacy_file_name(self) -> None:
+        legacy = self.write_user("旧名字.jsonl", "第一条")
+        SessionStore(legacy, cwd=str(self.root)).set_session_info("内容里的标题")
+        runtime = Runtime(
+            stream=FauxStream([]),
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+        )
+        app = WebApp(
+            runtime,
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            session_path=str(legacy),
+            session_backend=JsonlBackend(self.sessions_dir),
+        )
+        self.addCleanup(app.close)
+        rows = cast(list[dict[str, JsonValue]], app.sessions()["sessions"])
+        self.assertEqual(rows[0]["title"], "内容里的标题")
+        self.assertEqual(rows[0]["name"], legacy.name)
