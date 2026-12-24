@@ -1,0 +1,140 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+
+const ROOT = path.join(__dirname, "..", "..", "src", "app", "static");
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+};
+
+function startServer() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+    if (url.pathname.startsWith("/api/")) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    const relative = decodeURIComponent(url.pathname === "/" ? "/index.html" : url.pathname);
+    const file = path.normalize(path.join(ROOT, relative));
+    if (!file.startsWith(ROOT)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+    fs.readFile(file, (error, data) => {
+      if (error) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": TYPES[path.extname(file)] || "application/octet-stream" });
+      res.end(data);
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+function listen(server) {
+  const address = server.address();
+  return `http://127.0.0.1:${address.port}/`;
+}
+
+test("Ctrl+Enter sends and promotes while Enter keeps queueing", { timeout: 60000 }, async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      readyExpression: "typeof sendCurrent === 'function' && typeof source !== 'undefined' && source !== null",
+    });
+    const result = await evaluate(page.cdp, `(async () => {
+      setBusy(true);
+      const calls = [];
+      let queued = 0;
+      const oldPost = postJson;
+      const oldSchedule = scheduleActivityRefresh;
+      postJson = async (url, payload) => {
+        calls.push([url, payload]);
+        if (url === "/api/steer") {
+          const id = "q" + (queued += 1);
+          return {
+            ok: true,
+            id,
+            queued_messages: [{ id, text: payload.text, mode: "follow_up" }],
+          };
+        }
+        if (url === "/api/queue") {
+          return {
+            ok: true,
+            queued_messages: [{ id: payload.id, text: "消息", mode: "steer" }],
+          };
+        }
+        return { ok: true };
+      };
+      scheduleActivityRefresh = () => {};
+      const press = async (options) => {
+        inputEl.value = "消息";
+        inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+          ...options,
+        }));
+        await new Promise(resolve => setTimeout(resolve, 40));
+      };
+      const queueRows = () => [...document.querySelectorAll("#queue .queue-row")]
+        .map(row => [row.dataset.mode, row.firstElementChild.textContent.trim()]);
+      try {
+        await press({});
+        const plainCalls = calls.map(([url]) => url);
+        const plainQueue = queueRows();
+        calls.length = 0;
+        await press({ ctrlKey: true });
+        const ctrlCalls = calls.map(([url, payload]) =>
+          url === "/api/queue"
+            ? { url, id: payload.id, action: payload.action }
+            : { url, text: payload.text });
+        const ctrlQueue = queueRows();
+        calls.length = 0;
+        await press({ metaKey: true });
+        const metaCalls = calls.map(([url]) => url);
+        return {
+          plainCalls,
+          plainQueue,
+          ctrlCalls,
+          ctrlQueue,
+          metaCalls,
+          hint: composerHint.textContent,
+        };
+      } finally {
+        postJson = oldPost;
+        scheduleActivityRefresh = oldSchedule;
+        setBusy(false);
+      }
+    })()`);
+    assert.deepEqual(result.plainCalls, ["/api/steer"]);
+    assert.deepEqual(result.plainQueue, [["follow_up", "排队 1 · 消息"]]);
+    assert.deepEqual(result.ctrlCalls, [
+      { url: "/api/steer", text: "消息" },
+      { url: "/api/queue", id: "q2", action: "promote" },
+    ]);
+    assert.deepEqual(result.ctrlQueue, [["steer", "插队中 1 · 消息"]]);
+    assert.deepEqual(result.metaCalls, ["/api/steer", "/api/queue"]);
+    assert.match(result.hint, /Ctrl\+Enter 插队/);
+  } finally {
+    if (page) await page.dispose();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
