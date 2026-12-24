@@ -2,6 +2,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  rvCostValues,
+  rvDirectories,
   parsePrSections,
   resolveEvidence,
   resolveOutcomes,
@@ -102,6 +104,27 @@ test('revision items list failed and unknown outcomes, review findings, and extr
     '需求外改动：样式',
   ]);
   assert.deepEqual(revisionItems(null, null), []);
+});
+
+test('cost bars only compare exact numbers with the same unit', () => {
+  assert.deepEqual(rvCostValues({ baseline: '100 ms', current: '20.5ms' }), [100, 20.5]);
+  assert.deepEqual(rvCostValues({ baseline: '0 条', current: '20 条' }), [0, 20]);
+  assert.equal(rvCostValues({ baseline: '1 s', current: '200 ms' }), null);
+  assert.equal(rvCostValues({ baseline: '未记录', current: '3 个失败' }), null);
+  assert.equal(rvCostValues({ baseline: '约 12', current: '8' }), null);
+});
+
+test('directory totals rank by churn and separate missing counts from zero', () => {
+  const files = [
+    { path: 'root.md', added: 1, deleted: 0 },
+    { path: 'src/web/a.js', added: 2, deleted: 3 },
+    { path: 'src/web/b.js', added: 0, deleted: 2 },
+    { path: 'src/web/icon.png', added: null, deleted: null },
+  ];
+  assert.deepEqual(rvDirectories(files), [
+    { dir: 'src/web/', files: files.slice(1), added: 2, deleted: 5, missing: 1 },
+    { dir: './', files: files.slice(0, 1), added: 1, deleted: 0, missing: 0 },
+  ]);
 });
 
 test('PR body sections split by level two headings and fall back to one text block', () => {
