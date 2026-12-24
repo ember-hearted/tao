@@ -1003,6 +1003,29 @@ class GoldenSessionViewTest(unittest.TestCase):
             [cast(UserMessage, message).content for message in view.messages], ["新内容"]
         )
 
+    def test_user_context_edit_source_text_matches_legacy(self) -> None:
+        store = self.store()
+        first = store.append_message(
+            UserMessage(content="旧内容", source_text="旧原文", timestamp=1)
+        )
+        store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="要删掉")],
+                provider="p",
+                model="m",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=2,
+            )
+        )
+        store.edit_user_message(first.id, [TextContent(text="新内容")], source_text="新原文")
+
+        view = self.assert_golden(store)
+        edited = cast(UserMessage, view.messages[0])
+        self.assertEqual(edited.source_text, "新原文")
+        self.assertEqual(edited.content, [TextContent(text="新内容")])
+        self.assertEqual(len(view.messages), 1)
+
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
         self.path = Path(self._tmp.name) / "s.jsonl"

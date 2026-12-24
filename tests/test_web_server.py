@@ -3029,7 +3029,8 @@ class EventsTest(ServerTest):
             self.post_json(server, "/api/chat", {"text": "继续"})
             events.wait("agent_end")
             self.assertEqual(text_deltas(events.snapshot()), "静置后的回答")
-            self.assertEqual(events.wait("agent_start")["id"], 1)
+            self.assertEqual(events.wait("user_entry")["id"], 1)
+            self.assertEqual(events.wait("agent_start")["id"], 2)
 
     def test_restart_resets_stale_browser_cursor(self) -> None:
         server = self.start(self.runtime(FauxStream([FauxStep(text="新回答")])))
@@ -4126,6 +4127,79 @@ class SessionsTest(SessionTestCase):
             list[dict[str, JsonValue]], self.get_json(server, "/api/history")[1]["messages"]
         )
         self.assertEqual([row["text"] for row in rows], ["已编辑的问题", "检查中", "文件"])
+
+    def test_edit_user_message_resends_in_place_and_drops_old_replies(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        first = store.append_message(UserMessage(content="第一问", timestamp=1))
+        store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="旧回答")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=2,
+            )
+        )
+        server = self.start_with_sessions(stream=FauxStream([FauxStep(text="新回答")]))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, payload = self.post_json(
+            server,
+            "/api/chat",
+            {"text": "改过的问题", "interactive": True, "edit_entry_id": first.id},
+        )
+        self.assertEqual(status, 200, payload)
+        entry = event_data(events.wait("user_entry"))["entry_id"]
+        self.assertEqual(entry, first.id)
+        events.wait("agent_end")
+        request = str(self.stream.requests[-1].messages)
+        self.assertIn("改过的问题", request)
+        self.assertNotIn("第一问", request)
+        self.assertNotIn("旧回答", request)
+        rows = cast(
+            list[dict[str, JsonValue]], self.get_json(server, "/api/history")[1]["messages"]
+        )
+        self.assertEqual([row["text"] for row in rows], ["改过的问题", "新回答"])
+        self.assertEqual(rows[0]["entry_id"], first.id)
+        reopened = self.start_with_sessions(stream=FauxStream([]))
+        rows = cast(
+            list[dict[str, JsonValue]], self.get_json(reopened, "/api/history")[1]["messages"]
+        )
+        self.assertEqual([row["text"] for row in rows], ["改过的问题", "新回答"])
+
+    def test_edit_user_message_rejects_bad_targets_and_publishes_user_entry(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        user = store.append_message(UserMessage(content="问题", timestamp=1))
+        reply = store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="回答")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=2,
+            )
+        )
+        server = self.start_with_sessions()
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        for ident in (reply.id, "missing", ""):
+            status, _ = self.post_json(
+                server, "/api/chat", {"text": "新问题", "edit_entry_id": ident}
+            )
+            self.assertEqual(status, 400)
+        status, payload = self.post_json(server, "/api/chat", {"text": "再问"})
+        self.assertEqual(status, 200, payload)
+        entry = event_data(events.wait("user_entry"))["entry_id"]
+        events.wait("agent_end")
+        self.assertIsInstance(entry, str)
+        rows = cast(
+            list[dict[str, JsonValue]], self.get_json(server, "/api/history")[1]["messages"]
+        )
+        self.assertEqual(rows[-2]["role"], "user")
+        self.assertEqual(rows[-2]["entry_id"], entry)
+        self.assertNotEqual(entry, user.id)
 
     def test_open_switches_history_and_emits_session_changed(self) -> None:
         other = self.write_session("20261211-110000.jsonl", "旧问题")

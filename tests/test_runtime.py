@@ -7,6 +7,7 @@ import unittest
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 
 from agent.projection import AdapterDefaults, RequestHeader, SessionView
 from agent.runtime import Runtime
@@ -88,6 +89,40 @@ class RuntimeProjectionTest(unittest.TestCase):
             self.assertIn("你是测试助手", resumed.prompt_text)
             self.assertIsInstance(resumed.messages[0], SystemMessage)
             self.assertIsInstance(resumed.messages[1], UserMessage)
+
+
+class RuntimeEditTest(unittest.TestCase):
+    def test_run_with_edit_entry_id_replaces_in_place_and_drops_tail(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SessionStore(root / "s.jsonl", cwd=tmp)
+            runtime = build(
+                FauxStream([FauxStep(text="旧回答"), FauxStep(text="新回答")]),
+                session=store,
+                cwd=tmp,
+            )
+            asyncio.run(collect(runtime.run("旧问题")))
+            view = store.history()
+            user_id = next(
+                entry_id
+                for entry_id, message in zip(view.message_ids, view.messages, strict=True)
+                if isinstance(message, UserMessage) and entry_id is not None
+            )
+            self.assertEqual(runtime.last_user_entry_id, user_id)
+
+            asyncio.run(collect(runtime.run("改过的问题", edit_entry_id=user_id)))
+            self.assertEqual(runtime.last_user_entry_id, user_id)
+            body = [
+                message
+                for message in runtime.messages
+                if isinstance(message, (UserMessage, AssistantMessage))
+            ]
+            self.assertEqual(len(body), 2)
+            self.assertIsInstance(body[0], UserMessage)
+            self.assertIsInstance(body[1], AssistantMessage)
+            self.assertEqual(cast(UserMessage, body[0]).content, "改过的问题")
+            self.assertNotIn("旧回答", str(body))
+            self.assertNotIn("旧问题", str(body))
 
 
 class RuntimeSessionIdTest(unittest.TestCase):

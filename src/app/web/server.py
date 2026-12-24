@@ -456,6 +456,19 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 raise WebRequestError(400, "interactive 必须为布尔值")
             if not isinstance(payload.get("worktree", False), bool):
                 raise WebRequestError(400, "worktree 必须为布尔值")
+            edit_entry_id = payload.get("edit_entry_id")
+            if edit_entry_id is not None and not isinstance(edit_entry_id, str):
+                raise WebRequestError(400, "edit_entry_id 必须是字符串")
+            if edit_entry_id is not None:
+                if worktree_chat:
+                    raise WebRequestError(400, "重新编辑不支持创建 Worktree")
+                return self.app.chat(
+                    text,
+                    images,
+                    interactive=interactive,
+                    files=files,
+                    edit_entry_id=edit_entry_id,
+                )
             if worktree_chat:
                 session = payload.get("worktree_session")
                 if not isinstance(session, str) or not session:

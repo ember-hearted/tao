@@ -35,6 +35,7 @@
 - `.tao/skills` 不是默认根, 用 `--skills`. 工作区在本仓库时, `src/agent/prompt.py` 才读本文件并附 docs 段
 - 会话工作目录属于会话, 不绑进程 cwd. 相对路径从该会话的根解析
 - 会话 `~/.tao/sessions`. 任务 `<cwd>/.tao/schedule.json`. IM `<cwd>/.tao/im`
+- 重新编辑或重发用户消息走 `/api/chat` 的 `edit_entry_id`: 只追加 `context/edit`, 原位改该条内容并删掉它之后的旧消息, 下一轮从这条消息重新开始. 旧行留在日志里, 不改写
 - 模型 `src/ai/providers/models.json`. 覆盖 `~/.tao/models.json` (`TAO_MODELS_FILE`)
 - bash 注入 `TAO_SESSION_ID`、`TAO_SESSION_PROVIDER`、`TAO_SESSION_MODEL`、`TAO_WORKSPACE`、`TAO_TEMP_DIR`。运行时子进程统一由 `ai.process.spawn` 启动。Windows 管道子进程用 `CREATE_NO_WINDOW`; Bash 继承或分配隐藏控制台, 避免 Git Bash 拉起的原生程序另开窗口。`allow` 下普通命令自动执行, 点名 `.tao`、`/proc/`、凭据或密钥变量时仍要确认; `bypass` 跳过确认与这类拦截
 

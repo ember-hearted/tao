@@ -408,6 +408,75 @@ class SessionStoreTest(unittest.TestCase):
         messages = self.store().messages()
         self.assertEqual([cast(UserMessage, message).content for message in messages], ["新内容"])
 
+    def test_edit_user_message_replaces_in_place_and_drops_tail(self) -> None:
+        store = self.store()
+        first = store.append_message(UserMessage(content="旧问题", timestamp=1))
+        store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="旧回答")],
+                provider="p",
+                model="m",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=2,
+            )
+        )
+        store.append_message(UserMessage(content="追问", timestamp=3))
+        store.append_message(UserMessage(content="注入通知", timestamp=4, settings_notice=True))
+
+        edits = store.edit_user_message(first.id, "新问题", source_text="新原文")
+        self.assertEqual(edits[0].target_id, first.id)
+        self.assertEqual(edits[0].replacement, {"content": "新问题", "source_text": "新原文"})
+        self.assertEqual(len(edits), 4)
+
+        reloaded = self.store()
+        view = reloaded.history()
+        self.assertEqual(view.message_ids, [first.id])
+        message = view.messages[0]
+        self.assertIsInstance(message, UserMessage)
+        self.assertEqual(cast(UserMessage, message).content, "新问题")
+        self.assertEqual(cast(UserMessage, message).source_text, "新原文")
+        self.assertEqual(
+            [cast(UserMessage, item).content for item in reloaded.messages()], ["新问题"]
+        )
+        # 旧行仍在日志里, 只是不再进入上下文与历史.
+        self.assertIn(
+            "旧回答",
+            json.dumps([entry.to_dict() for entry in reloaded.entries()], ensure_ascii=False),
+        )
+
+    def test_edit_user_message_rejects_ineligible_targets(self) -> None:
+        store = self.store()
+        notice = store.append_message(
+            UserMessage(content="通知", timestamp=1, settings_notice=True)
+        )
+        store.append_message(UserMessage(content="问题", timestamp=2))
+        reply = store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="回答")],
+                provider="p",
+                model="m",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=3,
+            )
+        )
+        for target in (notice.id, reply.id, "missing"):
+            with self.assertRaises(SessionError):
+                store.edit_user_message(target, "新内容")
+        compacted = SessionStore(self.root / "c.jsonl", cwd="C:/repo")
+        old = compacted.append_message(UserMessage(content="更早的问题", timestamp=4))
+        kept = compacted.append_message(UserMessage(content="保留的问题", timestamp=5))
+        compacted.append_compaction(summary="旧摘要", first_kept_entry_id=kept.id, tokens_before=10)
+        compacted.append_message(UserMessage(content="最新", timestamp=6))
+        with self.assertRaises(SessionError):
+            compacted.edit_user_message(old.id, "新内容")
+        compacted.edit_user_message(kept.id, "改过的问题")
+        self.assertEqual(
+            [cast(UserMessage, item).content for item in compacted.messages()],
+            ["(previous conversation summary)\n旧摘要", "改过的问题"],
+        )
+
     def test_fork_clone_tree_and_labels(self) -> None:
         store = self.store()
         first = store.append_message(UserMessage(content="a", timestamp=1))

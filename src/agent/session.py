@@ -45,7 +45,7 @@ from ai.message import (
 )
 from ai.tool import ToolDeclaration
 
-from .compaction import build_summary_message
+from .compaction import build_summary_message, user_turn
 from .entry import (
     CURRENT_SESSION_VERSION,
     BranchSummaryEntry,
@@ -447,27 +447,48 @@ def _decode_tool_result_content(raw: JsonValue) -> list[ToolResultContent]:
 
 
 def _edited_message(message: Message, edit: ContextEditEntry | None) -> Message | None:
-    """应用一次 context_edit。None 表示把目标条目从上下文里删掉。"""
+    """应用一次 context_edit。None 表示把目标条目从上下文里删掉。
+
+    用户消息支持 content 与 source_text 两个字段, 其余消息只换 content。
+    source_text 为 null 表示清掉旧的原文, 否则历史界面会继续显示编辑前的文字。
+    """
     if edit is None:
         return message
     replacement = edit.replacement
     if replacement is None:
         return None
-    raw = replacement.get("content")
-    if raw is None:
+    if not replacement:
         return message
     try:
         match message:
             case UserMessage():
-                return replace(message, content=_decode_user_content(raw))
+                content = message.content
+                source_text = message.source_text
+                if "content" in replacement:
+                    content = _decode_user_content(replacement["content"])
+                if "source_text" in replacement:
+                    source_text = _decode_source_text(replacement["source_text"])
+                return replace(message, content=content, source_text=source_text)
             case AssistantMessage():
+                raw = replacement.get("content")
+                if raw is None:
+                    return message
                 return replace(message, content=_decode_assistant_content(raw))
             case ToolResultMessage():
+                raw = replacement.get("content")
+                if raw is None:
+                    return message
                 return replace(message, content=_decode_tool_result_content(raw))
             case _:
                 return message
     except ValueError as error:
         raise SessionError(f"context_edit 目标 {edit.target_id} 内容替换失败: {error}") from error
+
+
+def _decode_source_text(raw: JsonValue) -> str | None:
+    if raw is None or isinstance(raw, str):
+        return raw
+    raise ValueError("source_text 应为字符串或 null")
 
 
 def _recover_events(lines: list[str]) -> tuple[list[Event], list[str], int | None]:
@@ -1017,6 +1038,45 @@ class SessionStore:
             id="", parent_id=None, at="", target_id=target_id, replacement=replacement
         )
         return cast("ContextEditEntry", self.append_entry(entry))
+
+    def edit_user_message(
+        self,
+        target_id: str,
+        content: str | list[TextContent | ImageContent],
+        *,
+        source_text: str | None = None,
+    ) -> list[ContextEditEntry]:
+        """原位改写 target_id 这条用户消息, 并把它之后的旧消息从上下文里删掉。
+
+        只追加 context_edit 事件, 不改写已有行: 旧消息仍留在日志里, 但不再进
+        上下文与历史。目标必须在当前分支的模型上下文里且是人类发出的消息。
+        """
+        with self._lock:
+            self._load()
+            target = self.get_entry(target_id)
+            if target is None:
+                raise SessionError(f"没有这条条目: {target_id}")
+            if not isinstance(target, MessageEntry) or not isinstance(target.message, UserMessage):
+                raise SessionError("只能重新编辑用户消息")
+            if not user_turn(target.message):
+                raise SessionError("注入的通知不能重新编辑")
+            if target_id not in self.context().message_ids:
+                raise SessionError("这条消息不在当前上下文中, 不能重新编辑")
+            branch = self.branch()
+            index = next(i for i, entry in enumerate(branch) if entry.id == target_id)
+            replacement: dict[str, JsonValue] = {
+                "content": (
+                    content if isinstance(content, str) else [block.to_dict() for block in content]
+                ),
+                "source_text": source_text,
+            }
+            edits = [self.append_context_edit(target_id, replacement)]
+            for entry in branch[index + 1 :]:
+                if isinstance(entry, CustomMessageEntry) or (
+                    isinstance(entry, MessageEntry) and not isinstance(entry.message, SystemMessage)
+                ):
+                    edits.append(self.append_context_edit(entry.id, None))
+            return edits
 
     def add_label(self, target_id: str, label: str | None) -> LabelEntry:
         """给条目起个名字。label 为 None 表示清掉。"""

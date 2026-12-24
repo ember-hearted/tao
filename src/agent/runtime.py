@@ -358,6 +358,8 @@ class Runtime:
         self._subagent_waiters: list[asyncio.Event] = []
         # 会话首条提示还没落盘时暂存这里; 落盘前它不算消息历史.
         self._pending_prompt: SystemMessage | None = None
+        # 最近一次落盘的用户消息条目 id, 供外壳把本地气泡对到会话条目.
+        self._user_entry_id: str | None = None
         self._session = session
         self._session_id = session_id
         if self._session_id is None and session is not None:
@@ -638,6 +640,17 @@ class Runtime:
         if self._session:
             return self._session.history()
         return ContextView(messages=self.messages, summary=None, entries=[])
+
+    def context(self) -> ContextView:
+        """当前发给模型的上下文视图, message_ids 与 history() 同样是条目 id."""
+        if self._session:
+            return self._session.context()
+        return ContextView(messages=self.messages, summary=None, entries=[])
+
+    @property
+    def last_user_entry_id(self) -> str | None:
+        """最近一轮的用户消息条目 id; 没有用户消息时为 None."""
+        return self._user_entry_id
 
     def history_messages(self) -> list[Message]:
         """面向用户的会话历史, 不受请求滑窗与磁盘压缩影响."""
@@ -950,18 +963,24 @@ class Runtime:
         user_text: str | list[TextContent | ImageContent] | UserMessage | None = None,
         *,
         trusted_input: bool = True,
+        edit_entry_id: str | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """跑一次 run. 给了用户内容就先记一条用户消息, 有会话就同时落盘.
 
         内容可以是纯文本, 也可以是文本块与图片块的有序列表 (Web 外壳发图时用).
         项目上下文在用户内容之前注入或更新; 每个 run 都重读文件, 只在不一致时
         才追加一条 user 角色 system-reminder.
+
+        edit_entry_id 给定时把那条用户消息原位改成 user_text 并删掉它之后的旧消息,
+        不追加新消息; 那一轮从被编辑的消息重新开始.
         """
         self._ensure_session_prompt()
-        self._refresh_project_context()
+        if edit_entry_id is None:
+            self._refresh_project_context()
         # 只在输入边界提取授权。项目提示、摘要、工具通知也可能是 user 角色。
         review_input = "" if trusted_input else None
         human_turn = False
+        self._user_entry_id = None
         if user_text is not None:
             message = (
                 user_text
@@ -980,7 +999,14 @@ class Runtime:
                     if isinstance(source, str)
                     else "\n".join(block.text for block in source if isinstance(block, TextContent))
                 )
-            self._persist(message)
+            if edit_entry_id is None:
+                self._user_entry_id = self._persist(message)
+            else:
+                self.edit_user_message(edit_entry_id, message)
+                self._user_entry_id = edit_entry_id
+                # 被删掉的旧消息里可能含项目上下文提醒, 按剩余历史重算再补.
+                self._project_context_hash = _last_project_context_hash(self.messages)
+                self._refresh_project_context()
         # 每轮先折叠一次窗外历史. 工具循环只需处理窗口内新增的插话.
         snapshot = self._request_context(self.messages)
         if self._auto_compact(snapshot):
@@ -997,9 +1023,11 @@ class Runtime:
             if isinstance(event, RunIssue):
                 self._log_event("run/issue", event.to_dict())
             elif isinstance(event, MessageEnd):
-                self._persist(event.message)
-                if self._session is not None and isinstance(event.message, AssistantMessage):
-                    event = replace(event, entry_id=self._session.leaf)
+                entry_id = self._persist(event.message)
+                if self._session is not None and isinstance(
+                    event.message, (AssistantMessage, UserMessage)
+                ):
+                    event = replace(event, entry_id=entry_id)
             yield event
         if human_turn and not self.aborted:
             await self._maybe_auto_title()
@@ -1022,6 +1050,12 @@ class Runtime:
         if current is not None and current.text == title:
             return
         session.set_session_info(title)
+
+    def edit_user_message(self, target_id: str, message: UserMessage) -> None:
+        """把 target_id 这条用户消息原位改成 message 的内容, 删掉它之后的旧消息."""
+        self._require_session().edit_user_message(
+            target_id, message.content, source_text=message.source_text
+        )
 
     def _require_session(self) -> SessionStore:
         if self._session is None:
@@ -1195,11 +1229,12 @@ class Runtime:
         self._memory_events.append(entry.to_event(seq=seq, surface_op=surface_op))
         self._memory_leaf = ident
 
-    def _persist(self, message: Message) -> None:
+    def _persist(self, message: Message) -> str:
         if self._session is not None:
-            self._session.append_message(message)
-        else:
-            self._append_memory(message)
+            return self._session.append_message(message).id
+        self._append_memory(message)
+        assert self._memory_leaf is not None
+        return self._memory_leaf
 
 
 def _positive_rounds(value: int | None) -> int | None:
