@@ -56,8 +56,8 @@
 
 1. 开发时只跑相关测试，如 `uv run pytest --no-cov tests/test_docs.py`。局部测试不代表全量覆盖率达标。
 2. 改了前端，推送前另跑 `just web-test`，pre-push 不含这项。
-3. 推送用 `just push` 或 `just push-ci`。`just push` 走本地门禁：已安装 pre-push 时由 hook 跑 `uv run pyright` 和全量 `uv run pytest -q`，未安装时先跑 `just check` 并复核自动修复。`just push-ci` 只执行 `git push`，全量门禁交给 GitHub Actions 在 PR 和 `main` 上运行，适合本地只跑了相关测试后使用。两者都会为长检查期间的 SSH 连接保活，避免连接被远端断开。
-4. 后台执行推送，命令超时至少设为 600 秒。用原任务 ID 查询结果，仍在运行时不要重推。连接中断后先核对远端分支与本地提交再重推，不用 `--no-verify` 绕过门禁。
+3. 推送用 `just push` 或 `just push-ci`。`just push` 走本地门禁：已安装 pre-push 时由 hook 跑 `uv run pyright` 和全量并行 `uv run pytest -q -n auto`，未安装时先跑 `just check` 并复核自动修复。`just push-ci` 跳过本地 pre-push 钩子直接推，全量门禁交给 GitHub Actions 在 PR 和 `main` 上运行，适合本地只跑了相关测试后使用。两者都会为长检查期间的 SSH 连接保活，避免连接被远端断开。
+4. 后台执行推送，命令超时至少设为 600 秒。用原任务 ID 查询结果，仍在运行时不要重推。连接中断后先核对远端分支与本地提交再重推，不手敲 `--no-verify` 绕过钩子（要走 CI 门禁就用 `just push-ci`）。
 
 - `just check` = lint + typecheck + `scripts/check_docs.py` + `scripts/check_comments.py` + pytest. lint 会 `ruff check --fix` 并 `ruff format` (改文件). 只检查用 `uv run ruff check .` 和 `uv run ruff format --check .`
 - `just web-test` = `node --test tests/js/*.js`. pytest 门槛 80%, `pyproject.toml` 的 `--cov-fail-under=80`
@@ -66,7 +66,7 @@
 - `scripts/check_comments.py` 扫描 `src/` 的 `.py`/`.js`/`.css`: 禁止装饰分隔注释, 非空行不少于 30 的文件纯注释密度不超过 20%
 - GitHub Actions (`.github/workflows/ci.yml`) 在 push 到 `main` 与 pull request 时自动跑 lint、format、pyright、docs、comments、pytest 和 `just web-test` 的等价命令
 
-当前门禁: 1672 passed, 9 skipped, 覆盖率 91.19% (21199 statements, 1867 miss). pyright 无错误. ruff 通过.
+当前门禁: 1747 passed, 13 skipped, 覆盖率 91.49% (21809 statements, 1856 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 
