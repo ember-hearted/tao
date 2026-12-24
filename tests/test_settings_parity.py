@@ -106,16 +106,20 @@ class SettingsRegistryTest(unittest.TestCase):
     def test_registry_lists_approval_and_sandbox_for_web_and_tui(self) -> None:
         keys = {item.key: item for item in UI_SETTINGS}
         self.assertIn("approval", keys)
+        self.assertIn("auto_review", keys)
         self.assertIn("sandbox", keys)
         self.assertIn("worktree", keys)
         self.assertIn("changeset_auto", keys)
         self.assertEqual(keys["sandbox"].kind, "toggle")
         self.assertEqual(keys["sandbox"].default, False)
+        self.assertEqual(keys["auto_review"].kind, "toggle")
+        self.assertEqual(keys["auto_review"].default, False)
         self.assertEqual(keys["worktree"].kind, "select")
         self.assertEqual(keys["worktree"].default, "workspace")
         self.assertEqual(keys["changeset_auto"].kind, "toggle")
         self.assertEqual(keys["changeset_auto"].default, False)
         self.assertEqual(keys["approval"].surfaces, ("web", "tui"))
+        self.assertEqual(keys["auto_review"].surfaces, ("web", "tui"))
         self.assertEqual(keys["sandbox"].surfaces, ("web", "tui"))
         self.assertEqual(keys["worktree"].surfaces, ("web", "tui"))
         self.assertEqual(keys["changeset_auto"].surfaces, ("web", "tui"))
@@ -261,6 +265,7 @@ class SettingsParityTest(unittest.TestCase):
         current = self.api(server, "POST", "/api/settings", {})[1]
         commands = {
             "approval": "/settings approval allow",
+            "auto_review": "/settings auto_review on",
             "sandbox": "/settings sandbox on",
             "auto_title": "/settings auto_title on",
             "auto_title_rounds": "/settings auto_title_rounds 2",
@@ -283,6 +288,7 @@ class SettingsParityTest(unittest.TestCase):
             self.assertEqual(status, 200, payload)
         settings = self.api(server, "POST", "/api/settings", {})[1]
         self.assertEqual(settings["approval"], "allow")
+        self.assertIs(settings["auto_review"], True)
         self.assertIs(settings["sandbox"], True)
         self.assertIs(settings["auto_title"], True)
         self.assertEqual(settings["auto_title_rounds"], 2)
@@ -294,6 +300,7 @@ class SettingsParityTest(unittest.TestCase):
         self.assertEqual(load_settings()["sandbox"], True)
         self.assertEqual(load_settings()["worktree"], "home")
         self.assertIs(load_settings()["changeset_auto"], True)
+        self.assertIs(load_settings()["auto_review"], True)
 
     def test_worktree_setting_updates_state_and_file(self) -> None:
         server = self.start_server()

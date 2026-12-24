@@ -27,12 +27,18 @@ def test_auto_review_uses_only_original_input_and_request_route(tmp_path: Path) 
                 tool_calls=(ToolCall(id="r", name="read", arguments={"path": "note"}),),
                 stop_reason="toolUse",
             ),
-            FauxStep(text="APPROVE"),
+            FauxStep(text='{"risk":"low","decision":"allow"}'),
             write_step(),
-            FauxStep(text="APPROVE"),
+            FauxStep(text='{"risk":"low","decision":"allow"}'),
         ]
     )
-    new = FauxStream([write_step(), FauxStep(text="DENY"), FauxStep(text="完成")])
+    new = FauxStream(
+        [
+            write_step(),
+            FauxStep(text='{"risk":"high","decision":"deny","reason":"需要确认"}'),
+            FauxStep(text="完成"),
+        ]
+    )
     checks: list[str] = []
 
     def reject(name: str, args: object) -> bool:

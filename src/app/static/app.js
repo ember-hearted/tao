@@ -4111,9 +4111,9 @@ const fillApproval = createPicker(approvalPicker);
 const fillDefaultApproval = createPicker(defaultApproval);
 const approvalOptions = [
   { value: "read-only", label: "只读", title: "不允许写文件和执行命令" },
-  { value: "workspace-write", label: "工作区写入", title: "允许在工作区内写入，敏感操作需确认" },
+  { value: "workspace-write", label: "工作区放行", title: "工作区内完全放行，工作区外非读取操作直接拒绝" },
   { value: "bypass", label: "完全放开", title: "跳过审批，不询问也不拦截敏感命令" },
-  { value: "auto-review", label: "自动审查", title: "自动审查可能误放行危险操作，不能替代沙箱" },
+  { value: "auto-review", label: "自动审批", title: "AI 审批，仅高危操作询问用户，可能误放行且额外消耗模型额度" },
 ];
 const compatibleApprovals = [
   { value: "ask", label: "按需审批", title: "写文件和执行命令前询问，确认后执行" },
@@ -4125,8 +4125,13 @@ function approvalMode(value) {
   return legacyApprovals[value] || value;
 }
 
-function approvalChoices(value) {
-  return approvalOptions.concat(compatibleApprovals.filter(item => item.value === approvalMode(value)));
+let autoReviewEnabled = false;
+
+function approvalChoices(value, enabled = autoReviewEnabled) {
+  const mode = approvalMode(value);
+  const primary = approvalOptions.filter(item =>
+    item.value !== "auto-review" || enabled || mode === "auto-review");
+  return primary.concat(compatibleApprovals.filter(item => item.value === mode));
 }
 let approvalLocked = true;
 let approvalSaving = false;
@@ -4134,6 +4139,7 @@ let currentApproval = "ask";
 
 function syncApproval(data) {
   toolLabels = data.tool_labels || {};
+  autoReviewEnabled = data.auto_review === true;
   currentApproval = approvalMode(data.pending_approval || data.approval);
   approvalLocked = data.approval_locked;
   const choices = approvalChoices(currentApproval);
@@ -4231,7 +4237,11 @@ async function openSettings(tab = "general") {
       { value: "compact", label: "简洁" },
       { value: "detailed", label: "详细" },
     ], detailedStats ? "detailed" : "compact");
-    fillDefaultApproval(approvalChoices(data.default_approval), approvalMode(data.default_approval));
+    autoReviewEnabled = data.auto_review === true;
+    fillDefaultApproval(
+      approvalChoices(data.default_approval, autoReviewEnabled),
+      approvalMode(data.default_approval),
+    );
     defaultApproval.disabled = data.approval_locked;
     defaultApproval.dataset.initial = data.default_approval;
     const sandboxToggle = byId("sandbox");
@@ -4246,6 +4256,9 @@ async function openSettings(tab = "general") {
     const changesetAutoToggle = settingsPanel.querySelector('[data-setting="changeset_auto"]');
     changesetAutoToggle.checked = data.changeset_auto === true;
     changesetAutoToggle.dataset.initial = changesetAutoToggle.checked ? "1" : "0";
+    const autoReviewToggle = settingsPanel.querySelector('[data-setting="auto_review"]');
+    autoReviewToggle.checked = data.auto_review === true;
+    autoReviewToggle.dataset.initial = autoReviewToggle.checked ? "1" : "0";
     fillThinking(
       ["", "off", "low", "medium", "high"].map((value) => ({ value, label: value || "未指定" })),
       data.thinking || "",
@@ -4471,6 +4484,10 @@ async function saveSettings() {
   if (changesetAuto.checked !== (changesetAuto.dataset.initial === "1")) {
     payload.changeset_auto = changesetAuto.checked;
   }
+  const autoReview = settingsPanel.querySelector('[data-setting="auto_review"]');
+  if (autoReview.checked !== (autoReview.dataset.initial === "1")) {
+    payload.auto_review = autoReview.checked;
+  }
   try {
     if (modelsPayload !== null) {
       await postJson("/api/models", modelsPayload);
@@ -4479,6 +4496,7 @@ async function saveSettings() {
     }
     const data = await postJson("/api/settings", payload);
     updateModelChip(data);
+    syncApproval(data);
     detailedStats = byId("stats-view").value === "detailed";
     try {
       localStorage.setItem("tao.statsView", byId("stats-view").value);

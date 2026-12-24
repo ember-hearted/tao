@@ -21,7 +21,7 @@ from ai.sse import EventRelay
 from workspace.tools.bash import BashTool
 
 APPROVAL_USAGE = "<" + "|".join(PRIMARY_MODES) + ">"
-APPROVAL_WARNING = "bypass 跳过审批; auto-review 自动审查为实验功能, 可能误放行危险操作。"
+APPROVAL_WARNING = "bypass 跳过审批; auto-review 由 AI 审批, 高危操作仍询问用户, 但可能误放行。"
 
 SettingKind = Literal["select", "toggle", "number"]
 SettingSurface = Literal["web", "tui"]
@@ -47,6 +47,7 @@ class SettingSpec:
 # Web 设置弹窗与 TUI /settings 共用这一份清单. 新增设置先加到这里, 再接到各界面.
 UI_SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("approval", "默认审批模式", "select", ("web", "tui"), "ask"),
+    SettingSpec("auto_review", "显示自动审批档位", "toggle", ("web", "tui"), False),
     SettingSpec("sandbox", "执行沙箱", "toggle", ("web", "tui"), False),
     SettingSpec("auto_title", "自动更新会话标题", "toggle", ("web", "tui"), False),
     SettingSpec(
@@ -143,6 +144,30 @@ def changeset_auto_config() -> bool:
     return config.get("changeset_auto") is True
 
 
+def auto_review_flag(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("auto_review 应为 true 或 false")
+    return value
+
+
+def auto_review_choice(value: str) -> bool:
+    token = value.strip().lower()
+    if token in {"on", "true", "1", "开"}:
+        return True
+    if token in {"off", "false", "0", "关"}:
+        return False
+    raise ValueError("用法: /settings auto_review <on|off>")
+
+
+def auto_review_config() -> bool:
+    """读用户设置里的自动审批档位开关; 文件不可读或格式坏时按隐藏处理."""
+    try:
+        config = load_settings()
+    except (OSError, ValueError):
+        return False
+    return config.get("auto_review") is True
+
+
 def parse_auto_title_rounds(value: object) -> int:
     """自动标题轮数: 1 到 99 的整数, 也收字符串形式的命令参数."""
     message = f"auto_title_rounds 应为 1 到 {AUTO_TITLE_ROUNDS_MAX} 的整数"
@@ -214,6 +239,7 @@ def save_defaults(
     auto_title_rounds: int | None = None,
     worktree: str | None = None,
     changeset_auto: bool | None = None,
+    auto_review: bool | None = None,
 ) -> None:
     data = load_settings()
     if wire is not None:
@@ -230,6 +256,8 @@ def save_defaults(
         data["worktree"] = worktree_mode(worktree)
     if changeset_auto is not None:
         data["changeset_auto"] = changeset_auto_flag(changeset_auto)
+    if auto_review is not None:
+        data["auto_review"] = auto_review_flag(auto_review)
     path = settings_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)

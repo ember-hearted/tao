@@ -91,6 +91,9 @@ from ..repl import (
 from ..settings import (
     WORKTREE_USAGE,
     approval_mode,
+    auto_review_choice,
+    auto_review_config,
+    auto_review_flag,
     auto_title_choice,
     auto_title_config,
     auto_title_flag,
@@ -129,7 +132,7 @@ HELP_TEXT = (
     "  /compact            立即压缩历史上下文\n"
     "  /help               显示这段帮助\n"
     "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox/\n"
-    "                      auto_title/worktree/changeset_auto\n"
+    "                      auto_title/worktree/changeset_auto/auto_review\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /<技能名> [要求]    可在消息中途插入技能, 保留完整原文\n"
@@ -732,6 +735,7 @@ class WebApp:
         self._worktree = worktree_config()
         self._changeset_auto = changeset_auto_config()
         self._default_changeset_auto = self._changeset_auto
+        self._auto_review = auto_review_config()
         runtime.set_auto_title_rounds(rounds if enabled else None)
         self._services = services
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1145,6 +1149,7 @@ class WebApp:
             "provider": self.provider,
             "thinking": self.runtime.thinking_level or "",
             "approval": self.runtime.approval_mode,
+            "auto_review": self._auto_review,
             "sandbox": self._sandbox,
             "commands": commands,
             "stats": stats,
@@ -1879,11 +1884,12 @@ class WebApp:
             sandbox += f" (待生效: {'开' if self._active.pending_sandbox else '关'})"
         auto_title = "开" if self._auto_title else "关"
         changeset_auto = "开" if self._changeset_auto else "关"
+        auto_review = "开" if self._auto_review else "关"
         return (
             f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}\n"
             f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
             f"auto_title_rounds: {self._auto_title_rounds}\nworktree: {self._worktree}\n"
-            f"changeset_auto: {changeset_auto}"
+            f"changeset_auto: {changeset_auto}\nauto_review: {auto_review}"
         )
 
     def _builtin_output(self, text: str) -> str:
@@ -2022,6 +2028,12 @@ class WebApp:
                         except ValueError as error:
                             raise WebRequestError(400, str(error)) from error
                         await self._update_settings({"changeset_auto": enabled})
+                    case [_, "auto_review", choice]:
+                        try:
+                            enabled = auto_review_choice(choice)
+                        except ValueError as error:
+                            raise WebRequestError(400, str(error)) from error
+                        await self._update_settings({"auto_review": enabled})
                     case _:
                         raise WebRequestError(
                             400,
@@ -2029,7 +2041,8 @@ class WebApp:
                             "/settings approval <模式>、/settings sandbox <on|off>、"
                             "/settings auto_title <on|off>、/settings auto_title_rounds <1-99>、"
                             f"/settings worktree {WORKTREE_USAGE} 或 "
-                            "/settings changeset_auto <on|off>",
+                            "/settings changeset_auto <on|off>、"
+                            "/settings auto_review <on|off>",
                         )
             return {"ok": True, "output": self._settings_output()}
         if message in ("/help", "/commands", "/quit"):
@@ -2434,6 +2447,7 @@ class WebApp:
             "worktree": self._worktree,
             "changeset_auto": self._changeset_auto,
             "default_changeset_auto": self._default_changeset_auto,
+            "auto_review": self._auto_review,
             "tool_labels": dict(self.runtime.tool_labels),
             "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
             "management_available": isinstance(self.runtime, GeneralAgent)
@@ -2632,6 +2646,13 @@ class WebApp:
                 raise WebRequestError(400, str(error)) from error
         else:
             changeset_auto = self._changeset_auto
+        if "auto_review" in payload:
+            try:
+                auto_review = auto_review_flag(payload["auto_review"])
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+        else:
+            auto_review = self._auto_review
         if "approval" in payload or "default_approval" in payload:
             if self._approval_locked:
                 raise WebRequestError(403, "审批模式已由启动配置锁定")
@@ -2706,8 +2727,16 @@ class WebApp:
         change_auto = (auto_title, auto_title_rounds) != (self._auto_title, self._auto_title_rounds)
         change_worktree = worktree != self._worktree
         change_changeset = changeset_auto != self._changeset_auto
+        change_auto_review = auto_review != self._auto_review
         stream = self._model_stream(*target) if target is not None else None
-        if change_format or change_approval or change_auto or change_worktree or change_changeset:
+        if (
+            change_format
+            or change_approval
+            or change_auto
+            or change_worktree
+            or change_changeset
+            or change_auto_review
+        ):
             try:
                 save_defaults(
                     wire=wire if change_format else None,
@@ -2716,6 +2745,7 @@ class WebApp:
                     auto_title_rounds=auto_title_rounds if change_auto else None,
                     worktree=worktree if change_worktree else None,
                     changeset_auto=changeset_auto if change_changeset else None,
+                    auto_review=auto_review if change_auto_review else None,
                 )
             except (OSError, ValueError) as error:
                 raise WebRequestError(400, str(error)) from error
@@ -2729,6 +2759,8 @@ class WebApp:
             if change_changeset:
                 self._changeset_auto = changeset_auto
                 self._default_changeset_auto = changeset_auto
+            if change_auto_review:
+                self._auto_review = auto_review
         if "sandbox" in payload:
             await self._set_sandbox(sandbox_flag(payload["sandbox"]))
         if target is not None and stream is not None:
@@ -2743,6 +2775,7 @@ class WebApp:
             or change_auto
             or change_worktree
             or change_changeset
+            or change_auto_review
         ):
             self._publish(WireEvent(type="settings_changed", data={}))
         return self.settings()

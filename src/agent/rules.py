@@ -1,6 +1,6 @@
 """工具执行前的规则层. 工具只负责做事, 能不能跑由这里决定.
 
-旧模式只限制写路径. workspace-write 对越界或敏感调用要求单次确认.
+旧模式只限制写路径. workspace-write 放行工作区, 越界的非读取操作直接拒绝.
 """
 
 from __future__ import annotations
@@ -91,102 +91,287 @@ _SENSITIVE = re.compile(
     r"id_(?:rsa|ed25519)|.*\.(?:pem|key|p12)|\.?credentials(?:\..*)?|secrets?(?:\..*)?",
     re.I,
 )
-_SIMPLE_COMMANDS = {
+_READ_ONLY_COMMANDS = {
+    "basename",
     "cat",
-    "cp",
+    "date",
+    "diff",
+    "dirname",
+    "du",
     "echo",
+    "file",
+    "find",
     "grep",
     "head",
     "ls",
-    "mkdir",
-    "mv",
     "printf",
     "pwd",
+    "readlink",
+    "realpath",
     "rg",
+    "sleep",
     "sort",
+    "stat",
     "tail",
-    "touch",
+    "tree",
+    "true",
+    "false",
+    "uniq",
     "wc",
-    "pytest",
-    "ruff",
+    "which",
+    "whoami",
 }
+_WRITE_COMMANDS = {
+    "awk",
+    "chmod",
+    "chown",
+    "chgrp",
+    "cp",
+    "install",
+    "ln",
+    "mkdir",
+    "mkfifo",
+    "mv",
+    "rm",
+    "rmdir",
+    "sed",
+    "split",
+    "tar",
+    "tee",
+    "touch",
+    "truncate",
+    "unzip",
+    "zip",
+}
+_DEV_COMMANDS = {
+    "black",
+    "bun",
+    "cargo",
+    "cmake",
+    "deno",
+    "eslint",
+    "go",
+    "hatch",
+    "java",
+    "javac",
+    "jest",
+    "just",
+    "make",
+    "meson",
+    "mocha",
+    "mypy",
+    "ninja",
+    "node",
+    "npm",
+    "npx",
+    "nox",
+    "perl",
+    "php",
+    "pip",
+    "pip3",
+    "pnpm",
+    "poetry",
+    "prettier",
+    "pyright",
+    "pytest",
+    "python",
+    "python3",
+    "ruby",
+    "ruff",
+    "rustc",
+    "tox",
+    "tsc",
+    "uv",
+    "vite",
+    "vitest",
+    "yarn",
+}
+_INTERPRETERS = {"bun", "deno", "node", "perl", "php", "python", "python3", "ruby"}
+_GIT_READ = {
+    "blame",
+    "count-objects",
+    "describe",
+    "diff",
+    "for-each-ref",
+    "fsck",
+    "grep",
+    "log",
+    "ls-files",
+    "reflog",
+    "rev-parse",
+    "show",
+    "show-ref",
+    "shortlog",
+    "status",
+}
+_GIT_COMMANDS = _GIT_READ | {
+    "add",
+    "apply",
+    "branch",
+    "checkout",
+    "cherry-pick",
+    "clean",
+    "commit",
+    "config",
+    "gc",
+    "init",
+    "merge",
+    "mv",
+    "rebase",
+    "reset",
+    "restore",
+    "revert",
+    "rm",
+    "stash",
+    "switch",
+    "tag",
+    "worktree",
+}
+_EXTERNAL_SUBCOMMANDS = {
+    "adduser",
+    "deploy",
+    "login",
+    "logout",
+    "owner",
+    "publish",
+    "token",
+    "unpublish",
+}
+_REDIRECTS = {">", ">>", "<"}
+_SEPARATORS = {"|", "||", "&&", ";"}
 
 
-def _local_command(command: JsonValue, root: Path) -> bool:
-    """只识别简单命令. 不模拟 shell 展开、管道、目录切换或脚本行为, 不提供隔离."""
-    if not isinstance(command, str) or re.search(r"[\r\n;&|`$(){}*?\[\\~<]", command):
+def _inside_workspace(raw: str, root: Path) -> bool:
+    if _foreign_path(raw):
         return False
-    if re.search(
-        r"API[_-]?KEY|TOKEN|PASSWORD|SECRET|DSH_CREDENTIALS|TAO_MODELS_FILE|PRIVATE_KEY",
-        command,
-        re.I,
-    ):
+    try:
+        expanded = Path(raw).expanduser() if raw.startswith("~") else Path(raw)
+        target = expanded if expanded.is_absolute() else root / expanded
+        return target.resolve().is_relative_to(root)
+    except (OSError, RuntimeError, ValueError):
         return False
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=">")
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    words = list(lexer)
-    if not words:
+
+
+def _path_tokens(token: str) -> tuple[str, ...]:
+    if token.startswith("-"):
+        if "=" not in token:
+            return ()
+        value = token.split("=", 1)[1]
+        return (value,) if value else ()
+    return (token,)
+
+
+def _command_segment(segment: list[str], root: Path) -> bool:
+    while segment and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", segment[0]):
+        segment = segment[1:]
+    if not segment:
         return False
-    if words[0] == "git" and len(words) > 1 and words[1] in {"status", "diff", "log", "ls-files"}:
-        words = words[2:]
-    elif words[:2] == ["uv", "run"] and len(words) > 2 and words[2] in {"pytest", "ruff"}:
-        words = words[3:]
-    elif words[0] in _SIMPLE_COMMANDS:
-        words = words[1:]
+    head, *rest = segment
+    read_only = False
+    if "/" in head or "\\" in head:
+        if _foreign_path(head) or not _inside_workspace(head, root):
+            return False
+        target = Path(head).expanduser() if head.startswith("~") else Path(head)
+        if not (target if target.is_absolute() else root / target).resolve().is_file():
+            return False
+    elif head in _READ_ONLY_COMMANDS:
+        read_only = True
+    elif head in _WRITE_COMMANDS or head in _DEV_COMMANDS:
+        if rest and rest[0] in _EXTERNAL_SUBCOMMANDS:
+            return False
+    elif head == "git":
+        if not rest or rest[0].startswith("-") or rest[0] not in _GIT_COMMANDS:
+            return False
+        read_only = rest[0] in _GIT_READ
     else:
         return False
-    for word in words:
-        if word in {">", ">>"}:
-            continue
-        if word.startswith(("--pre", "--ext-diff", "--exec", "--upload")):
-            return False
-        value = word.split("=", 1)[-1] if word.startswith("-") else word
-        if value.startswith("-") and ("/" in value or "." in value):
-            return False
-        if (os.name == "nt" and value.startswith("/")) or _foreign_path(value):
-            return False
-        if _protected_target(root / value, root, workspace=True):
-            return False
+    if head in _INTERPRETERS and any(item in {"-c", "-e", "--eval", "-"} for item in rest):
+        return False
+    for token in rest:
+        for raw in _path_tokens(token):
+            if _foreign_path(raw):
+                return False
+            if not read_only and not _inside_workspace(raw, root):
+                return False
     return True
+
+
+def _command_allowed(command: JsonValue, root: Path) -> bool:
+    """只放行能解析的工作区命令. 不模拟 shell 展开, 也不隔离真正执行的子进程."""
+    if not isinstance(command, str) or not command.strip():
+        return False
+    if re.search(r"[$`\r\n]|[<>]\(", command):
+        return False
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;<>")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    segments: list[list[str]] = [[]]
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _SEPARATORS:
+            if not segments[-1] or index + 1 >= len(tokens):
+                return False
+            segments.append([])
+            index += 1
+            continue
+        if token in _REDIRECTS or token == ">&":
+            if not segments[-1] or index + 1 >= len(tokens):
+                return False
+            target = tokens[index + 1]
+            if token in {">", ">>"}:
+                if not _inside_workspace(target, root) and target != os.devnull:
+                    return False
+            elif token == ">&":
+                if not target.isdecimal() and not _inside_workspace(target, root):
+                    return False
+            index += 2
+            continue
+        if token and all(char in "|&;<>" for char in token):
+            return False
+        segments[-1].append(token)
+        index += 1
+    return all(_command_segment(segment, root) for segment in segments if segment)
 
 
 def _foreign_path(value: str) -> bool:
     return os.name != "nt" and (bool(PureWindowsPath(value).drive) or "\\" in value)
 
 
-def _workspace_local(call: RuleCall, root: Path) -> bool:
-    if call.category == "exec":
-        return call.name == "bash" and _local_command(call.args.get("command"), root)
-    raw = call.args.get("path", ".")
-    if not isinstance(raw, str) or _foreign_path(raw.removeprefix("@")):
-        return False
+def _workspace_write(call: RuleCall, root: Path) -> tuple[RuleDecision, str | None]:
+    if call.category == "read":
+        return "allow", None
     if call.category == "write":
         target = write_target(call)
         if target is None:
-            return False
-        if (
-            call.name == "write"
-            and call.args.get("temporary") is True
-            and not Path(target).resolve().is_relative_to(root / "temp")
-        ):
-            return False
-    else:
-        target = call.path.resolve_read(raw) if call.name == "read" else call.path.resolve(raw)
-    return not _protected_target(Path(target), root, workspace=True)
+            return "deny", "无法确认写入目标在工作区内, 已拒绝"
+        if _inside_workspace(target, root):
+            return "allow", None
+        return "deny", "拒绝写入工作区外的文件"
+    if call.category == "exec":
+        if call.name != "bash":
+            return "deny", "拒绝执行工作区外的操作"
+        if not _command_allowed(call.args.get("command"), root):
+            return "deny", "拒绝执行工作区外或无法确定范围的命令"
+        return "allow", None
+    return "deny", "拒绝执行工作区外的操作"
 
 
 class WriteBoundaryRule:
-    """旧模式保留写入硬边界, workspace-write 在边界处改为请求确认."""
+    """旧模式保留写入硬边界, workspace-write 在工作区内放行."""
 
     def decide(self, call: RuleCall) -> tuple[RuleDecision, str | None]:
         if call.mode == "workspace-write":
             try:
-                if _workspace_local(call, Path(call.path.root).resolve()):
-                    return "allow", None
+                return _workspace_write(call, Path(call.path.root).resolve())
             except (OSError, ValueError, RuntimeError):
-                return "ask", "无法解析工作区路径或命令"
-            return "ask", "调用涉及工作区外、敏感或无法确定范围的操作"
+                return "deny", "无法解析工作区路径或命令"
         if call.mode in {"bypass", "auto-review"}:
             return "allow", None
         if call.category != "write":

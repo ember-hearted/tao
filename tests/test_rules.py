@@ -13,18 +13,19 @@ from ai.tool import ToolCategory
 
 
 def check(
-    root: Path, category: ToolCategory, name: str, args: dict[str, JsonValue], ask: bool
+    root: Path, category: ToolCategory, name: str, args: dict[str, JsonValue], allowed: bool
 ) -> None:
     confirm = AsyncMock(return_value=True)
     path = PathContext.from_cwd(str(root))
-    policy = Permissions(mode="workspace-write", approvals={name: "allow"}, confirm=confirm)
-    assert asyncio.run(policy.authorize(category, name, args, path)) is None
-    if ask:
-        confirm.assert_awaited_once_with(name, args)
-        unattended = Permissions(mode="workspace-write")
-        assert asyncio.run(unattended.authorize(category, name, args, path))
-    else:
-        confirm.assert_not_called()
+    policy = Permissions(mode="workspace-write", confirm=confirm)
+    denied = asyncio.run(policy.authorize(category, name, args, path))
+    confirm.assert_not_called()
+    if allowed:
+        assert denied is None
+        return
+    assert denied
+    unattended = Permissions(mode="workspace-write")
+    assert asyncio.run(unattended.authorize(category, name, args, path))
 
 
 @pytest.mark.parametrize(
@@ -33,26 +34,28 @@ def check(
 def test_paths(tmp_path: Path, category: ToolCategory, name: str) -> None:
     work = tmp_path / "work"
     work.mkdir()
-    for local in ("x", "src/a.py", str(work / "notes"), (work / "notes").as_uri()):
-        check(work, category, name, {"path": local}, False)
-    for risky in (
-        "../x",
-        "@../x",
-        tmp_path.as_uri(),
+    for local in (
+        "x",
+        "src/a.py",
+        str(work / "notes"),
+        (work / "notes").as_uri(),
         ".env.local",
         ".git/config",
         ".tao/key",
-        "~/.ssh/id_rsa",
     ):
-        check(work, category, name, {"path": risky}, True)
+        check(work, category, name, {"path": local}, True)
+    outside = ("../x", "@../x", tmp_path.as_uri(), "~/.ssh/id_rsa")
+    for risky in outside:
+        check(work, category, name, {"path": risky}, category == "read")
 
 
 def test_special_calls(tmp_path: Path) -> None:
-    check(tmp_path, "read", "ls", {}, False)
-    check(tmp_path, "exec", "remote.run", {}, True)
-    check(tmp_path, "write", "publish", {}, True)
-    check(tmp_path, "write", "write", {"temporary": True, "path": "demo.py"}, False)
-    check(tmp_path, "write", "write", {"temporary": True, "path": "../demo.py"}, True)
+    check(tmp_path, "read", "ls", {}, True)
+    check(tmp_path, "exec", "remote.run", {}, False)
+    check(tmp_path, "write", "publish", {}, False)
+    check(tmp_path, "write", "write", {"temporary": True, "path": "demo.py"}, True)
+    check(tmp_path, "write", "write", {"temporary": True, "path": "sub/demo.py"}, True)
+    check(tmp_path, "write", "write", {"temporary": True, "path": "../../demo.py"}, False)
 
 
 def test_symlink(tmp_path: Path) -> None:
@@ -63,39 +66,52 @@ def test_symlink(tmp_path: Path) -> None:
     except OSError:
         pytest.skip("symlink unavailable")
     check(work, "read", "read", {"path": "alias/note"}, True)
-    check(work, "write", "edit", {"path": "alias/note"}, True)
+    check(work, "write", "edit", {"path": "alias/note"}, False)
     check(work, "exec", "bash", {"command": "cat alias/note"}, True)
-
-
-@pytest.mark.parametrize(
-    "command",
-    ["pwd", "git status", "uv run pytest -q", "echo ok>note", "cat 'a b'", "mkdir -p src"],
-)
-def test_local_bash(tmp_path: Path, command: str) -> None:
-    check(tmp_path, "exec", "bash", {"command": command}, False)
+    check(work, "exec", "bash", {"command": "rm alias/note"}, False)
 
 
 @pytest.mark.parametrize(
     "command",
     [
-        "echo hi && pwd",
+        "pwd",
+        "git status",
+        "uv run pytest -q",
+        "echo ok>note",
+        "cat 'a b'",
+        "mkdir -p src",
+        "git add a.txt",
+        "npm test",
+        "python -m pytest",
+        "ls | wc -l",
         "ls; cat ../x",
-        "ls | wc",
+        "cat /etc/passwd",
+        "cat ~/.ssh/config",
+        "rm -rf src",
+        "echo hi && pwd",
         "cat .env",
         "cat .tao/config",
-        "echo $TOKEN",
+    ],
+)
+def test_workspace_bash(tmp_path: Path, command: str) -> None:
+    check(tmp_path, "exec", "bash", {"command": command}, True)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
         "echo ok>../x",
-        "cat /etc/passwd",
+        "echo $TOKEN",
         "git push",
         "echo $(pwd)",
         "echo 'bad",
         "curl example.org",
-        "rm -rf src",
+        "rm -rf ../x",
+        "rm -rf /",
         "ls\npwd",
         "bash -c pwd",
-        "cat ~/.ssh/config",
         "cat 'C:/private/data'",
     ],
 )
-def test_risky_bash(tmp_path: Path, command: str) -> None:
-    check(tmp_path, "exec", "bash", {"command": command}, True)
+def test_outside_or_unknown_bash(tmp_path: Path, command: str) -> None:
+    check(tmp_path, "exec", "bash", {"command": command}, False)

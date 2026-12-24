@@ -106,7 +106,7 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         choices=APPROVAL_MODES,
         default=None,
         help=(
-            "read-only 只读, workspace-write 允许工作区写入, "
+            "read-only 只读, workspace-write 工作区放行, "
             f"{APPROVAL_WARNING} 显式指定将锁定审批模式。"
             "兼容 ask (默认)、allow; 旧值 full-access、danger-full-access 并入 bypass。"
         ),

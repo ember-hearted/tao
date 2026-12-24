@@ -26,7 +26,7 @@ _LOCAL = {
     "/tasks": "查看任务",
     "/sessions": "列出会话编号",
     "/load": "切换到指定编号或 ID",
-    "/settings": "查看或修改模型、审批、沙箱、自动标题与变更评审",
+    "/settings": "查看或修改模型、审批、沙箱、自动标题、变更评审与自动审批档位",
     "/compact": "立即压缩上下文",
     "/cancel": "中止当前轮次  Ctrl+C",
     "/quit": "断开终端  Ctrl+D",
@@ -153,11 +153,16 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
         current = snapshot.approval
         details = {
             "read-only": "只读, 禁止写入和执行",
-            "workspace-write": "允许工作区写入",
+            "workspace-write": "工作区放行, 工作区外非读取直接拒绝",
             "bypass": "跳过审批, 可能执行危险命令",
-            "auto-review": "自动审查, 可能误放行危险操作",
+            "auto-review": "AI 审批, 仅高危操作询问用户",
         }
-        choices = [Choice(mode, mode, details[mode]) for mode in PRIMARY_MODES]
+        modes = [
+            mode
+            for mode in PRIMARY_MODES
+            if mode != "auto-review" or snapshot.auto_review or current == "auto-review"
+        ]
+        choices = [Choice(mode, mode, details[mode]) for mode in modes]
         if current and current not in PRIMARY_MODES:
             choices.append(Choice(current, current))
     elif command == "/actions":
