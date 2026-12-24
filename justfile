@@ -123,6 +123,11 @@ push *args:
     export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o ServerAliveInterval=30 -o ServerAliveCountMax=20"
     git push {{args}}
 
+# 跳过本地 just check 兜底, 直接推送; 全量检查由 GitHub Actions 在 PR 和 main 上跑.
+push-ci *args:
+    export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o ServerAliveInterval=30 -o ServerAliveCountMax=20"
+    git push {{args}}
+
 # ---- 开发流: 分支模式 (不用 worktree) ----
 # 在主工作区开分支 -> 开发 -> 提 PR; 偏好正本见 PERSONAL.md
 branch name:
