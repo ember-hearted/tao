@@ -1,10 +1,10 @@
 """内置 Changeset 扩展: 让会话产出带证据的变更说明与独立评审.
 
 注册提示段 changeset_method、工具 changeset_evidence、changeset_record 与
-review_record、快捷动作 changeset-generate 与 review-run, 以及命令
-changes、commit、pr、mr、review 与统一入口 changeset. 设置 changeset_auto
-打开后, 成功的 PR 创建会触发后台子代理生成变更说明并做独立评审, 主代理
-不收到注入提示. 扩展通过 api.session_entries() 读当前会话条目, 通过
+review_record, 以及命令 changes、commit、pr、mr、review 与统一入口 changeset.
+手动操作走评审台「变更评审」或 /cmd changeset. 设置 changeset_auto 打开后,
+成功的 PR 创建会触发后台子代理生成变更说明并做独立评审, 主代理不收到注入
+提示. 扩展通过 api.session_entries() 读当前会话条目, 通过
 api.append_record() 写入 tao.changeset 与 tao.review 记录.
 """
 
@@ -20,8 +20,6 @@ from typing import Literal, cast
 import app.changeset
 from agent.extensions import (
     ExtensionAPI,
-    QuickAction,
-    QuickActionContext,
     RegisteredCommand,
     RegisteredSection,
 )
@@ -43,8 +41,10 @@ from app.changeset import (
     ChangesetError,
     Requirement,
     change_version,
+    changeset_task_prompt,
     collect_evidence,
     current_records,
+    is_fresh_record,
     is_pr_create_command,
     parse_changeset,
     parse_review,
@@ -70,46 +70,10 @@ _METHOD_TEXT = """变更说明写法:
 - 评审独立于开发说明: 自己核对 git 改动、需求与证据, 不复用开发说明的结论;
   发现与变更说明矛盾时在 finding 里指出, 证据只引用 changeset_evidence 返回的 id;
   结论与发现用 review_record 记录。
-- 手动操作用 /cmd changeset; 设置 changeset_auto 打开后, 创建 PR 会自动生成变更说明并做独立评审。"""
+- 手动操作用评审台「变更评审」或 /cmd changeset; 设置 changeset_auto 打开后,
+  创建 PR 会自动生成变更说明并做独立评审。"""
 
-_GENERATE_PROMPT = (
-    "请为本次改动生成结构化变更说明。先调用 changeset_evidence 取会话证据 id, "
-    "再调用 changeset_record 记录。写清用户可见的结果与实现机制, 以及代价、"
-    "复用的现有能力和范围外的改动。结果只引用 changeset_evidence 返回的证据 id。"
-    "没验证过的条目写 unknown, 不要编造数字。本轮不要修改项目文件。"
-    "完成后简要总结, 并提示可用 /cmd changes 查看, 也可在评审台回看。"
-)
-
-_REVIEW_PROMPT = (
-    "请独立评审当前改动。不要相信已记录的开发变更说明的结论, 自己检查 git 改动、"
-    "原始需求与会话证据, 核对实现、复用和范围。先用 changeset_evidence 取证据 id, "
-    "再用 review_record 记录结论与发现。开发说明与事实矛盾时在 finding 里直接指出; "
-    "没验证的写清楚, 不要编造证据或数字。本轮不要修改项目文件。"
-    "完成后简述结论, 并提示可用 /cmd review 与评审台查看。"
-)
-
-
-def _auto_review_prompt(base: str) -> str:
-    return (
-        f"PR 已创建。请按范围 base={base} 独立评审当前改动。"
-        "不要相信已记录的开发变更说明的结论, 自己核对 git 改动、原始需求与会话证据。"
-        "先调用 changeset_evidence 取证据 id, 再用 review_record 记录结论与发现, "
-        f'base: "{base}", 证据只引用 changeset_evidence 返回的 id。'
-        "开发说明与事实矛盾时在 finding 里直接指出; 没验证的写清楚, 不要编造证据或数字。"
-        "本轮不要修改项目文件。完成后简要总结, 并提示可用 /cmd changeset 查看。"
-    )
-
-
-def _auto_flow_prompt(base: str) -> str:
-    return (
-        f"PR 已创建。请按范围 base={base} 完成变更说明与独立评审。"
-        "先调用 changeset_evidence 取会话证据 id, 再调用 changeset_record 记录变更说明, "
-        f'base: "{base}", 结果只引用 changeset_evidence 返回的证据 id。'
-        "随后做独立评审: 不要复用开发变更说明的结论, 自己核对 git diff、原始需求与证据, "
-        f'再调用 review_record 记录, base: "{base}", 证据只引用 changeset_evidence 返回的 id。'
-        "本轮不要修改项目文件。完成后简要总结, 并提示可用 /cmd changeset 查看或操作。"
-    )
-
+_MISSING_CHANGESET = "还没有记录变更说明。评审台「变更评审」可生成变更说明, 或让助手先取证据记录。"
 
 _RECORD_PROPERTIES: dict[str, JsonValue] = {
     "title": {"type": "string", "description": "一句话标题"},
@@ -460,20 +424,6 @@ class ReviewRecordTool:
         )
 
 
-def _quick_action_handler(ctx: QuickActionContext) -> None:
-    ctx.send_message(_GENERATE_PROMPT)
-
-
-def _review_action_handler(ctx: QuickActionContext) -> None:
-    ctx.send_message(_REVIEW_PROMPT)
-
-
-def _fresh_record(record: object) -> bool:
-    if not isinstance(record, dict):
-        return False
-    return cast("dict[str, JsonValue]", record).get("stale") is not True
-
-
 async def _spawn_auto_flow(api: ExtensionAPI, base: str) -> None:
     """按当前记录状态启动后台评审子代理; 设置关闭或记录已齐全时跳过."""
     if not changeset_auto_config():
@@ -484,11 +434,11 @@ async def _spawn_auto_flow(api: ExtensionAPI, base: str) -> None:
         return
     version = await asyncio.to_thread(change_version, Path(api.cwd), base)
     records = current_records(entries, version.key, requirement.source)
-    changeset_fresh = _fresh_record(records.get("changeset"))
-    review_fresh = _fresh_record(records.get("review"))
+    changeset_fresh = is_fresh_record(records.get("changeset"))
+    review_fresh = is_fresh_record(records.get("review"))
     if changeset_fresh and review_fresh:
         return
-    prompt = _auto_review_prompt(base) if changeset_fresh else _auto_flow_prompt(base)
+    prompt = changeset_task_prompt(base, review_only=changeset_fresh, prefix="PR 已创建。")
     await api.spawn_subagent(prompt)
 
 
@@ -531,7 +481,7 @@ def _changes_command(
         records = current_records(entries, version.key, source)
         record = records.get("changeset")
         if not isinstance(record, dict):
-            return "还没有记录变更说明。点击「生成变更说明」, 或让助手先取证据再记录。"
+            return _MISSING_CHANGESET
         stale = record.get("stale") is True
         return render_changeset(cast("dict[str, JsonValue]", record), requirement, stale=stale)
 
@@ -554,7 +504,7 @@ async def _load_record(
     records = current_records(entries, version.key, source)
     record = records.get("changeset")
     if not isinstance(record, dict):
-        return None, None, "还没有记录变更说明。点击「生成变更说明」, 或让助手先取证据再记录。"
+        return None, None, _MISSING_CHANGESET
     if record.get("stale") is True:
         return None, None, "变更说明已过期, 当前改动或需求已变化, 请重新生成变更说明后再发布。"
     return cast("dict[str, JsonValue]", record), requirement, ""
@@ -626,7 +576,7 @@ def _review_command(
         records = current_records(entries, version.key, source)
         review = records.get("review")
         if not isinstance(review, dict):
-            return "还没有评审记录。点击「独立评审」, 或让助手核对改动后记录。"
+            return "还没有评审记录。在评审台点击「变更评审」做独立评审, 或让助手核对改动后记录。"
         stale = review.get("stale") is True
         return render_review(cast("dict[str, JsonValue]", review), requirement, stale=stale)
 
@@ -673,24 +623,6 @@ def activate(api: ExtensionAPI) -> None:
     api.register_tool(RecordTool(api))
     api.register_tool(ReviewRecordTool(api))
     api.on("after_tool_call", _after_tool_call(api))
-    api.register_quick_action(
-        QuickAction(
-            id="changeset-generate",
-            label="生成变更说明",
-            kind="button",
-            description="让助手先取会话证据, 再记录一份结构化变更说明",
-            handler=_quick_action_handler,
-        )
-    )
-    api.register_quick_action(
-        QuickAction(
-            id="review-run",
-            label="独立评审",
-            kind="button",
-            description="让助手独立核对改动与需求, 记录评审结论和发现",
-            handler=_review_action_handler,
-        )
-    )
     api.register_command(
         RegisteredCommand(
             name="changeset",

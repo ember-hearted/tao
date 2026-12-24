@@ -6532,8 +6532,18 @@ const reviews = createReviewBoard({
     inputEl.focus();
     showToast("已加入会话草稿，请核对后发送");
   },
-  generate() {
-    runQuickAction("changeset-generate");
+  async run(base) {
+    const seq = historySeq;
+    try {
+      const data = await postJson("/api/changeset/run", { base });
+      if (seq !== historySeq) return;
+      const sends = Array.isArray(data.send)
+        ? data.send.filter((text) => typeof text === "string" && text.trim())
+        : [];
+      for (const text of sends) await sendQuickText(text);
+    } catch (error) {
+      if (seq === historySeq) showToast(error.message, true);
+    }
   },
 });
 

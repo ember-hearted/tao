@@ -147,16 +147,17 @@ function parsePrSections(body) {
   return sections.map(item => ({ title: item.title, text: item.lines.join("\n").trim() }));
 }
 
-function createReviewBoard({ getJson, session, prepare, draft, generate }) {
+function createReviewBoard({ getJson, session, prepare, draft, run }) {
   const $ = id => document.getElementById(id);
   const board = $("review-board"), content = $("review-content"), sources = $("review-source");
   const status = $("review-status"), dialog = $("review-dialog");
   const choices = $("review-choices"), question = $("review-question");
-  const confirmButton = $("review-confirm");
+  const confirmButton = $("review-confirm"), runButton = $("review-run");
   let ticket = 0, request = null, approval = null, activeRecord = null;
 
   function selectSource(value) {
     for (const item of sources.children) item.setAttribute("aria-pressed", String(item.value === value));
+    runButton.hidden = value === "pr";
   }
   const source = () => sources.querySelector('[aria-pressed="true"]')?.value || "worktree";
 
@@ -445,7 +446,7 @@ function createReviewBoard({ getJson, session, prepare, draft, generate }) {
     head.append(node("h1", "", "本次改动"));
     head.append(node("small", "rv-meta", [version.key ? `版本 ${version.key}` : "版本未知", version.detail].filter(Boolean).join(" · ")));
     const box = panel("还没有变更说明", "未记录");
-    box.append(node("p", "rv-dim", "点击上方「生成变更说明」，或让 Agent 根据当前改动记录一份变更说明。"));
+    box.append(node("p", "rv-dim", "点击上方「变更评审」，或让 Agent 根据当前改动记录一份变更说明。"));
     const blocks = [head, requirementBlock(requirementView(payload)), box];
     if (payload.review) blocks.push(reviewPanel(payload.review, null));
     content.replaceChildren(...blocks);
@@ -590,9 +591,11 @@ function createReviewBoard({ getJson, session, prepare, draft, generate }) {
     selectSource(item.value);
     load();
   };
-  $("review-generate").onclick = () => {
+  runButton.onclick = () => {
+    const base = source();
+    if (base === "pr") return;
     leave();
-    if (typeof generate === "function") generate();
+    if (typeof run === "function") run(base);
   };
   function updated() {
     if (!board.hidden) status.textContent = "会话已有新结果，点击刷新或切换来源重新读取。";
