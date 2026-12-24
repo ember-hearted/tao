@@ -223,7 +223,8 @@ class FileReaderTest(unittest.TestCase):
 
     def test_text_with_weak_magic_stays_text(self) -> None:
         for text in ("BMW is a car\n", "ID3 tags explained\n", "fLaC codec\n", "OggS stream\n"):
-            self.file.write_text(text)
+            # 按字节写, 避免 Windows 文本模式把 \n 换成 \r\n.
+            self.file.write_bytes(text.encode("utf-8"))
             result = read_preview(self.root, self.file.name)
             self.assertEqual((result.kind, result.data), ("text", text), text)
 

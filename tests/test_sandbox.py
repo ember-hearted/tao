@@ -125,14 +125,15 @@ def test_macos_uses_seatbelt_profile_with_read_and_scoped_writes(
     assert wrapped[1] == "-p"
     assert wrapped[3:] == argv
     profile = wrapped[2]
-    root = str(work.resolve())
+    root = str(work.resolve()).replace("\\", "\\\\")
+    temp_root = str(temp.resolve()).replace("\\", "\\\\")
     assert "(deny default)" in profile
     assert "(allow process-exec*)" in profile
     assert "(allow signal (target same-sandbox))" in profile
     assert "(allow system-socket)" in profile
     assert "(allow file-read*)" in profile
     assert f'(subpath "{root}")' in profile
-    assert f'(subpath "{temp.resolve()}")' in profile
+    assert f'(subpath "{temp_root}")' in profile
     assert '(literal "/dev/null")' in profile
 
 
