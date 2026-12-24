@@ -645,6 +645,8 @@ class ExtensionLoadingTest(unittest.TestCase):
         draft = ExtensionDraft()
 
         self.assertEqual(draft.cwd, ".")
+        self.assertIsNone(draft.session_backend)
+        self.assertIsNone(draft.session_path)
         self.assertEqual(draft.session_entries(), [])
         with self.assertRaises(RuntimeError) as caught:
             draft.append_record("tao.test", {"a": 1})
@@ -682,6 +684,8 @@ class ExtensionLoadingTest(unittest.TestCase):
         draft = ExtensionDraft(host)
 
         self.assertEqual(draft.cwd, "/repo")
+        self.assertIs(draft.session_backend, store.backend)
+        self.assertEqual(draft.session_path, str(store.path))
         entries = draft.session_entries()
         self.assertEqual(len(entries), 1)
         self.assertEqual(host.session_entries(), entries)
