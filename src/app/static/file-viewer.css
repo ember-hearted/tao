@@ -38,6 +38,21 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
   box-shadow: 0 8px 24px rgb(0 0 0 / 14%);
 }
 .file-open-menu[hidden], .file-open-menu [hidden], .file-viewer button[hidden] { display: none; }
+.file-open-path {
+  flex: 1 0 100%;
+  max-width: 100%;
+  color: var(--ink);
+  font: 11.5px/1.4 var(--font-mono);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.file-open-actions {
+  display: flex;
+  flex: 1 0 100%;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .file-open-menu:has(.fv-options:not([hidden])) { width: min(92vw, 17rem); }
 .fv-options {
   flex: 1 0 100%;
@@ -77,7 +92,7 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
 .file-open-status:empty { display: none; }
 .file-open-status.error { color: var(--error); }
 @media (max-width: 820px) {
-  .file-open-menu { flex-wrap: wrap; }
+  .file-open-actions { flex-wrap: wrap; }
   .file-open-menu button { min-height: 44px; min-width: 44px; }
 }
 .file-viewer {

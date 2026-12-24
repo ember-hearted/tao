@@ -125,6 +125,11 @@ function createFileViewer({ container, request, rawUrl, markdown, copyText, open
   menu.hidden = true;
   menu.setAttribute("role", "toolbar");
   menu.setAttribute("aria-label", "文件操作");
+  const openPath = document.createElement("span");
+  openPath.className = "file-open-path";
+  openPath.dir = "auto";
+  const openRow = document.createElement("span");
+  openRow.className = "file-open-actions";
   const openApp = document.createElement("button");
   openApp.type = "button";
   openApp.textContent = "打开所在位置";
@@ -143,7 +148,8 @@ function createFileViewer({ container, request, rawUrl, markdown, copyText, open
     <button type="button" data-choose>选择其他应用…</button>
     <button type="button" data-settings>打开方式设置</button>`;
   options.querySelector("[data-settings]").hidden = !settings;
-  menu.append(openApp, more, options, openStatus);
+  openRow.append(openApp, more, openStatus);
+  menu.append(openPath, openRow, options);
   expand(false);
   document.body.append(menu);
 
@@ -163,6 +169,19 @@ function createFileViewer({ container, request, rawUrl, markdown, copyText, open
     openStatus.classList.remove("error");
   }
 
+  function triggerLabel(trigger) {
+    const path = trigger.dataset.filePath;
+    if (path) {
+      const line = Number(trigger.dataset.line || 1);
+      const column = Number(trigger.dataset.column || 1);
+      if (!Number.isFinite(line) || line < 1) return path;
+      if (line > 1 || column > 1) return `${path}:${line}${column > 1 ? `:${column}` : ""}`;
+      return path;
+    }
+    const name = trigger.textContent.trim();
+    return name || trigger.dataset.attachment || "附件";
+  }
+
   function hideMenu() {
     cancelHide();
     window.clearTimeout(successTimer);
@@ -170,6 +189,7 @@ function createFileViewer({ container, request, rawUrl, markdown, copyText, open
     openSeq += 1;
     menuTrigger = null;
     menu.hidden = true;
+    openPath.textContent = "";
     resetMenuButton();
     if (menu.parentNode !== document.body) document.body.append(menu);
   }
@@ -231,6 +251,7 @@ function createFileViewer({ container, request, rawUrl, markdown, copyText, open
     }
     hideMenu();
     menuTrigger = trigger;
+    openPath.textContent = triggerLabel(trigger);
     menu.hidden = false;
     placeMenu();
     menuScroll = { top: container.scrollTop, left: container.scrollLeft };

@@ -123,6 +123,7 @@ test("file paths show a floating open-location menu on hover, focus and keyboard
         inBody: menu.parentElement === document.body,
         fixed: getComputedStyle(menu).position,
         text: menu.querySelector('button').textContent,
+        path: menu.querySelector('.file-open-path').textContent,
         near: Math.abs(menuRect.left - after.left) <= 2 && Math.abs(menuRect.top - (after.bottom + 6)) <= 2,
         insideViewport: menuRect.left >= 0 && menuRect.right <= innerWidth
           && menuRect.top >= 0 && menuRect.bottom <= innerHeight,
@@ -143,7 +144,8 @@ test("file paths show a floating open-location menu on hover, focus and keyboard
       hidden: false,
       inBody: true,
       fixed: "fixed",
-        text: "打开所在位置",
+      text: "打开所在位置",
+      path: "src/app.js:2:3",
       near: true,
       insideViewport: true,
       layout: hover.shown.layout,
@@ -288,6 +290,7 @@ test("file paths show a floating open-location menu on hover, focus and keyboard
       const after = chip.getBoundingClientRect();
       const result = {
         hidden: menu.hidden,
+        path: menu.querySelector('.file-open-path').textContent,
         inside: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
         near: rect.left <= after.right && rect.right >= after.left,
         unchanged: before.top === after.top && before.left === after.left && before.width === after.width,
@@ -295,7 +298,15 @@ test("file paths show a floating open-location menu on hover, focus and keyboard
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       return { ...result, closed: menu.hidden, titles: document.body.querySelectorAll('[title]').length };
     })()`);
-    assert.deepEqual(narrow, { hidden: false, inside: true, near: true, unchanged: true, closed: true, titles: 0 });
+    assert.deepEqual(narrow, {
+      hidden: false,
+      path: "sample.txt",
+      inside: true,
+      near: true,
+      unchanged: true,
+      closed: true,
+      titles: 0,
+    });
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));

@@ -30,7 +30,7 @@
   --flow-mid: rgb(217 119 87 / 42%);
   --accent-border: rgb(217 119 87 / 46%);
   --accent-ink: #23140f;
-  --selection-bg: rgb(217 119 87 / 22%);
+  --selection-bg: #4a332b;
   --ok: #9ec9a9;
   --ok-soft: rgb(158 201 169 / 14%);
   --error: #e35a72;
@@ -107,7 +107,7 @@
   --flow-mid: rgb(217 119 87 / 34%);
   --accent-border: rgb(217 119 87 / 42%);
   --accent-ink: #fffaf6;
-  --selection-bg: rgb(217 119 87 / 18%);
+  --selection-bg: #f4e2d9;
   --ok: #3f7b58;
   --ok-soft: rgb(63 123 88 / 10%);
   --error: #b3303c;
@@ -1748,13 +1748,16 @@ svg {
   font-weight: 600;
 }
 
+/* 行高对齐正文, 且不留内边距与边框, 避免选中高亮被代码样式切断. */
 .msg--agent .text code {
-  padding: 1px 6px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
   background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--line);
   color: var(--ink);
-  font: 11.5px/1.5 var(--font-mono);
+  font: 11.5px var(--font-mono);
+  line-height: 26.25px;
 }
 
 .msg--agent .text pre {
@@ -1772,6 +1775,7 @@ svg {
   border: 0;
   border-radius: 0;
   background: none;
+  box-shadow: none;
   color: var(--text);
   font: 11.5px/1.65 var(--font-mono);
   white-space: pre;
