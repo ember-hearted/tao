@@ -80,6 +80,11 @@ class ExtensionDraft:
             raise RuntimeError("当前宿主不支持会话记录写入")
         self._host.append_record(kind, data)
 
+    async def spawn_subagent(self, task: str, *, name: str | None = None) -> str:
+        if self._host is None:
+            raise RuntimeError("当前宿主不支持子代理")
+        return await self._host.spawn_subagent(task, name=name)
+
     def register_tool(self, tool: Tool) -> None:
         if tool.name in self._tools:
             raise ValueError(f"工具名重复: {tool.name}")

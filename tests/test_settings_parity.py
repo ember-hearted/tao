@@ -108,13 +108,17 @@ class SettingsRegistryTest(unittest.TestCase):
         self.assertIn("approval", keys)
         self.assertIn("sandbox", keys)
         self.assertIn("worktree", keys)
+        self.assertIn("changeset_auto", keys)
         self.assertEqual(keys["sandbox"].kind, "toggle")
         self.assertEqual(keys["sandbox"].default, False)
         self.assertEqual(keys["worktree"].kind, "select")
         self.assertEqual(keys["worktree"].default, "workspace")
+        self.assertEqual(keys["changeset_auto"].kind, "toggle")
+        self.assertEqual(keys["changeset_auto"].default, False)
         self.assertEqual(keys["approval"].surfaces, ("web", "tui"))
         self.assertEqual(keys["sandbox"].surfaces, ("web", "tui"))
         self.assertEqual(keys["worktree"].surfaces, ("web", "tui"))
+        self.assertEqual(keys["changeset_auto"].surfaces, ("web", "tui"))
 
     def test_web_settings_dialog_has_no_explanatory_copy(self) -> None:
         html = (STATIC / "index.html").read_text(encoding="utf-8")
@@ -261,6 +265,7 @@ class SettingsParityTest(unittest.TestCase):
             "auto_title": "/settings auto_title on",
             "auto_title_rounds": "/settings auto_title_rounds 2",
             "worktree": "/settings worktree home",
+            "changeset_auto": "/settings changeset_auto on",
             "thinking": "/settings thinking high",
             "provider": f"/settings model {current['provider']}/{current['model']}",
             "model": f"/settings model {current['provider']}/{current['model']}",
@@ -282,11 +287,13 @@ class SettingsParityTest(unittest.TestCase):
         self.assertIs(settings["auto_title"], True)
         self.assertEqual(settings["auto_title_rounds"], 2)
         self.assertEqual(settings["worktree"], "home")
+        self.assertIs(settings["changeset_auto"], True)
         self.assertEqual(settings["thinking"], "high")
         self.assertEqual(settings["provider"], current["provider"])
         self.assertEqual(settings["model"], current["model"])
         self.assertEqual(load_settings()["sandbox"], True)
         self.assertEqual(load_settings()["worktree"], "home")
+        self.assertIs(load_settings()["changeset_auto"], True)
 
     def test_worktree_setting_updates_state_and_file(self) -> None:
         server = self.start_server()

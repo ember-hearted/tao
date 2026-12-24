@@ -176,6 +176,7 @@ class AgentHandle:
     task: asyncio.Task[None] | None = None
     run_status: SubagentLifecycle = "idle"
     notified: bool = False
+    silent: bool = False
     assignment: TeamTask | None = None
 
     def end(self) -> None:
@@ -640,7 +641,32 @@ class SubagentManager:
             if mode != "spawn" or preset is not None:
                 raise AgentRegistryError("超管模式按职责派单, 不支持手动 fork 或指定 preset")
             return self.dispatch(name or "worker", task).name
-        chosen = name if name is not None else self._auto_name()
+        return self._spawn_unmanaged(
+            parent, task=task, name=name, mode=mode, preset=preset, silent=False
+        )
+
+    async def spawn_background(self, task: str, *, name: str | None = None) -> str:
+        """派生一个后台专用子代理并在后台开跑, 立即返回全名.
+
+        复用 spawn 的名字、深度、活跃上限校验与 scoped context, 但不受
+        超管模式影响、不写任务板; 收尾时不向父会话追加通知.
+        """
+        parent = self._require_parent()
+        return self._spawn_unmanaged(
+            parent, task=task, name=name, mode="spawn", preset=None, silent=True
+        )
+
+    def _spawn_unmanaged(
+        self,
+        parent: AgentHandle,
+        *,
+        task: str,
+        name: str | None,
+        mode: SpawnMode,
+        preset: str | None,
+        silent: bool,
+    ) -> str:
+        chosen = name if name is not None else self._auto_name("reviewer" if silent else "scout")
         full_name = f"{self._parent}/{chosen}"
         if full_name in self._offline:
             raise AgentRegistryError(f"子代理已注册: {full_name!r}")
@@ -667,6 +693,7 @@ class SubagentManager:
             sandbox=self._sandbox,
         )
         handle.description = _limit_description(task)
+        handle.silent = silent
         self._start(parent, handle, task)
         return handle.descriptor.name
 
@@ -911,11 +938,11 @@ class SubagentManager:
         )
         return AgentHandle(descriptor=descriptor, runtime=runtime, session=session, scope=scope)
 
-    def _auto_name(self) -> str:
-        """从 scout 起依次挑一个没被占用的短名."""
+    def _auto_name(self, prefix: str = "scout") -> str:
+        """从指定前缀起依次挑一个没被占用的短名."""
         index = 1
         while True:
-            candidate = "scout" if index == 1 else f"scout-{index}"
+            candidate = prefix if index == 1 else f"{prefix}-{index}"
             if (
                 self._registry.get(f"{self._parent}/{candidate}") is None
                 and f"{self._parent}/{candidate}" not in self._offline
@@ -1019,11 +1046,20 @@ class SubagentManager:
         """记一句收尾, 向父会话追加通知, 最后唤醒父的等待者.
 
         通知按句柄去重: 同一个句柄收尾两次只发一条, 计数也只减一次.
+        silent 句柄不通知父会话, 但同样释放计数并回收句柄与活跃名额.
         """
         if not handle.settle(status):
             return
         name = handle.descriptor.name
         self._tasks.pop(name, None)
+        if handle.silent:
+            handle.end()
+            self._offline[name] = handle.descriptor
+            self._finished[name] = self._wait_info(handle)
+            self._registry.archive(name)
+            parent_runtime._subagent_settled()
+            self.flush_idle_results()
+            return
         notice = SubagentNotice(
             name=name,
             status=status,

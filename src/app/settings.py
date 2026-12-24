@@ -57,6 +57,7 @@ UI_SETTINGS: tuple[SettingSpec, ...] = (
         DEFAULT_AUTO_TITLE_ROUNDS,
     ),
     SettingSpec("worktree", "Worktree 位置", "select", ("web", "tui"), DEFAULT_WORKTREE_MODE),
+    SettingSpec("changeset_auto", "PR 后自动评审", "toggle", ("web", "tui"), False),
     SettingSpec("format", "默认 SSE 格式", "select", ("web",), "ag-ui"),
     SettingSpec("thinking", "思考档位", "select", ("web", "tui"), None),
     SettingSpec("provider", "provider", "select", ("web", "tui"), ""),
@@ -116,6 +117,30 @@ def auto_title_choice(value: str) -> bool:
     if token in {"off", "false", "0", "关"}:
         return False
     raise ValueError("用法: /settings auto_title <on|off>")
+
+
+def changeset_auto_flag(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("changeset_auto 应为 true 或 false")
+    return value
+
+
+def changeset_auto_choice(value: str) -> bool:
+    token = value.strip().lower()
+    if token in {"on", "true", "1", "开"}:
+        return True
+    if token in {"off", "false", "0", "关"}:
+        return False
+    raise ValueError("用法: /settings changeset_auto <on|off>")
+
+
+def changeset_auto_config() -> bool:
+    """读用户设置里的自动变更评审开关; 文件不可读或格式坏时按关闭处理."""
+    try:
+        config = load_settings()
+    except (OSError, ValueError):
+        return False
+    return config.get("changeset_auto") is True
 
 
 def parse_auto_title_rounds(value: object) -> int:
@@ -188,6 +213,7 @@ def save_defaults(
     auto_title: bool | None = None,
     auto_title_rounds: int | None = None,
     worktree: str | None = None,
+    changeset_auto: bool | None = None,
 ) -> None:
     data = load_settings()
     if wire is not None:
@@ -202,6 +228,8 @@ def save_defaults(
         data["auto_title_rounds"] = parse_auto_title_rounds(auto_title_rounds)
     if worktree is not None:
         data["worktree"] = worktree_mode(worktree)
+    if changeset_auto is not None:
+        data["changeset_auto"] = changeset_auto_flag(changeset_auto)
     path = settings_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)

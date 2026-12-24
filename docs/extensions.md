@@ -128,7 +128,7 @@ def activate(api: ExtensionAPI) -> None:
 
 ## activate(api)
 
-`activate(api)` 收到的对象满足 `agent.extensions.ExtensionAPI` 协议, 提供九个成员:
+`activate(api)` 收到的对象满足 `agent.extensions.ExtensionAPI` 协议, 提供十个成员:
 
 | 成员 | 作用 |
 | --- | --- |
@@ -141,8 +141,11 @@ def activate(api: ExtensionAPI) -> None:
 | `cwd` | 当前工作目录 |
 | `session_entries()` | 返回当前会话分支的条目列表 |
 | `append_record(kind, data)` | 向当前会话追加一条自定义记录 `kind`, 数据为 `data` |
+| `spawn_subagent(task, *, name=None)` | 让宿主在后台派生一个子代理, 立即返回全名; 默认短名用 `reviewer` 前缀 |
 
-`cwd`、`session_entries()`、`append_record(kind, data)` 来自会话宿主. `Runtime` 没有会话时 `cwd` 退回 `"."`, `session_entries()` 返回空列表, `append_record` 抛 `RuntimeError("当前宿主不支持会话记录写入")`. 写记录类扩展只在带会话的宿主上有用. 直接构造 `ExtensionDraft()` 且不传宿主时行为相同.
+`cwd`、`session_entries()`、`append_record(kind, data)` 与 `spawn_subagent(task, *, name=None)` 来自会话宿主. `Runtime` 没有会话时 `cwd` 退回 `"."`, `session_entries()` 返回空列表, `append_record` 抛 `RuntimeError("当前宿主不支持会话记录写入")`, `spawn_subagent` 抛 `RuntimeError("当前宿主不支持子代理")`. 写记录类扩展只在带会话的宿主上有用. 直接构造 `ExtensionDraft()` 且不传宿主时行为相同.
+
+`spawn_subagent` 只有带会话、启用子代理且扩展从路径加载的 `GeneralAgent` 才接入后台子代理管理器, 子代理与父代理共享同一份 profile tools、扩展注册表、技能、权限与沙箱; 传入预加载的 `ExtensionRegistry`、关闭子代理或其它宿主没有这个能力时同样抛 `RuntimeError("当前宿主不支持子代理")`. 接入后的子代理收尾时不向父会话追加完成通知, 也不写任务板.
 
 `RegisteredCommand`、`RegisteredSection` 与 `QuickAction` 是 keyword-only 数据类, 构造时必须写参数名. `api.on` 接受的钩子名见[钩子](#钩子). 钩子处理器、命令处理函数和快捷动作处理器可以同步也可以异步.
 
@@ -451,6 +454,7 @@ def activate(api: ExtensionAPI) -> None:
 - **快捷槽没有自定义按钮**: 扩展必须加载成功并调用 `api.register_quick_action`; 检查启动 stderr 与 `/api/settings` 返回的 `quick_actions`. 重复 id 会让后加载的扩展整体被拒绝.
 - **快捷动作返回 409**：确认网页和终端的当前会话，重新打开动作列表。
 - **`append_record` 报 `当前宿主不支持会话记录写入`**: 当前 Runtime 或 `ExtensionDraft` 没有绑定会话. 带会话运行应用外壳, 或先用 `SessionHost(cwd=..., session=store)` 构造宿主.
+- **`spawn_subagent` 报 `当前宿主不支持子代理`**: 宿主没有接入子代理管理器. 用带会话、启用子代理且从路径加载扩展的 `GeneralAgent` 运行; 预加载 `ExtensionRegistry`、`profile.subagents = False` 或直接构造 `ExtensionDraft()` 都不会接入.
 
 ## 相关文档
 

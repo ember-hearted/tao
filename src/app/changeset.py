@@ -97,6 +97,10 @@ _MAX_SCOPE = 40
 _MAX_SUBJECT = 500
 _CLI_TIMEOUT = 20
 _URL_PATTERN = re.compile(r"https?://\S+")
+_PR_CREATE = re.compile(
+    r"(?:^|&&|[;\n])\s*gh(?:\.exe)?\s+(?:(?:-R|--repo)\s+\S+\s+)?pr\s+create(?:\s|$)"
+)
+_PR_URL = re.compile(r"https://github\.com/[\w-]+/[\w.-]+/pull/[1-9][0-9]*", re.ASCII)
 
 
 class ChangesetError(ValueError):
@@ -676,6 +680,26 @@ def _last_url(text: str) -> str:
     return found[-1].rstrip(".,;:)]}>\"'")
 
 
+def is_pr_create_command(command: object) -> bool:
+    """命令是否可能创建 GitHub PR; 排除 --dry-run 与 || 串联."""
+    return (
+        isinstance(command, str)
+        and _PR_CREATE.search(command) is not None
+        and "--dry-run" not in command
+        and "||" not in command
+    )
+
+
+def pr_url_from_output(output: str) -> str | None:
+    """输出里最后一个整行匹配 GitHub PR 地址的行."""
+    latest: str | None = None
+    for line in output.splitlines():
+        url = line.strip()
+        if _PR_URL.fullmatch(url):
+            latest = url
+    return latest
+
+
 def publish_pr(cwd: Path, title: str, body: str) -> str:
     """用本机 gh 创建或更新当前分支的 PR, 返回结果文案。"""
     cwd = Path(cwd)
@@ -1060,6 +1084,15 @@ def latest_review(entries: Sequence[SessionEntry]) -> dict[str, JsonValue] | Non
     return _latest(entries, REVIEW_KIND, parse_review)
 
 
+def latest_review_verdict(entries: Sequence[SessionEntry]) -> str | None:
+    """最新一条可解析 Review 的结论; 没有记录时返回 None。"""
+    record = latest_review(entries)
+    if record is None:
+        return None
+    verdict = record.get("verdict")
+    return verdict if isinstance(verdict, str) else None
+
+
 def _with_stale(
     record: dict[str, JsonValue] | None,
     version_key: str,
@@ -1096,10 +1129,13 @@ __all__ = (
     "commit_subject",
     "current_records",
     "fork_point",
+    "is_pr_create_command",
     "latest_changeset",
     "latest_review",
+    "latest_review_verdict",
     "parse_changeset",
     "parse_review",
+    "pr_url_from_output",
     "publish_mr",
     "publish_pr",
     "record_changeset",

@@ -69,6 +69,9 @@ from ..changeset import (
     ChangeVersion,
     change_version,
     current_records,
+    is_pr_create_command,
+    latest_review_verdict,
+    pr_url_from_output,
     requirement_from,
 )
 from ..repl import (
@@ -89,6 +92,9 @@ from ..settings import (
     auto_title_choice,
     auto_title_config,
     auto_title_flag,
+    changeset_auto_choice,
+    changeset_auto_config,
+    changeset_auto_flag,
     parse_auto_title_rounds,
     sandbox_choice,
     sandbox_flag,
@@ -121,7 +127,7 @@ HELP_TEXT = (
     "  /compact            立即压缩历史上下文\n"
     "  /help               显示这段帮助\n"
     "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox/\n"
-    "                      auto_title/worktree\n"
+    "                      auto_title/worktree/changeset_auto\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /<技能名> [要求]    可在消息中途插入技能, 保留完整原文\n"
@@ -332,10 +338,6 @@ def _session_file_name(raw: JsonValue) -> str:
     return name + _SESSION_SUFFIX
 
 
-_PR_CREATE = re.compile(
-    r"(?:^|&&|[;\n])\s*gh(?:\.exe)?\s+(?:(?:-R|--repo)\s+\S+\s+)?pr\s+create(?:\s|$)"
-)
-_PR_URL = re.compile(r"https://github\.com/[\w-]+/[\w.-]+/pull/[1-9][0-9]*", re.ASCII)
 _JOB_HEADER = re.compile(r"\[job_id=([0-9a-f]+) status=(running|completed)\]")
 
 
@@ -352,13 +354,7 @@ def _created_pr(entries: Sequence[SessionEntry]) -> str | None:
             for block in message.content:
                 if not isinstance(block, ToolCall) or block.name != "bash":
                     continue
-                command = block.arguments.get("command")
-                if (
-                    isinstance(command, str)
-                    and _PR_CREATE.search(command)
-                    and "--dry-run" not in command
-                    and "||" not in command
-                ):
+                if is_pr_create_command(block.arguments.get("command")):
                     calls.add(block.id)
         if not isinstance(message, ToolResultMessage):
             continue
@@ -378,9 +374,8 @@ def _created_pr(entries: Sequence[SessionEntry]) -> str | None:
             jobs.remove(job[1])
         else:
             continue
-        for line in output.splitlines():
-            if _PR_URL.fullmatch(line.strip()):
-                latest = line.strip()
+        if (url := pr_url_from_output(output)) is not None:
+            latest = url
     return latest
 
 
@@ -403,6 +398,8 @@ def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]
     fields["empty"] = store.is_empty()
     if url := _created_pr(entries):
         fields["pr_url"] = url
+    if (verdict := latest_review_verdict(entries)) is not None:
+        fields["review_verdict"] = verdict
     return fields
 
 
@@ -731,6 +728,8 @@ class WebApp:
         self._default_auto_title = enabled
         self._auto_title_rounds = rounds
         self._worktree = worktree_config()
+        self._changeset_auto = changeset_auto_config()
+        self._default_changeset_auto = self._changeset_auto
         runtime.set_auto_title_rounds(rounds if enabled else None)
         self._services = services
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1153,6 +1152,11 @@ class WebApp:
                         "id": key,
                         "title": row["title"] or row["name"],
                         **({"pr_url": row["pr_url"]} if "pr_url" in row else {}),
+                        **(
+                            {"review_verdict": row["review_verdict"]}
+                            if "review_verdict" in row
+                            else {}
+                        ),
                     }
                     for key, row in self._client_sessions().items()
                 ]
@@ -1844,10 +1848,12 @@ class WebApp:
         if self._active.pending_sandbox is not None:
             sandbox += f" (待生效: {'开' if self._active.pending_sandbox else '关'})"
         auto_title = "开" if self._auto_title else "关"
+        changeset_auto = "开" if self._changeset_auto else "关"
         return (
             f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}\n"
             f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
-            f"auto_title_rounds: {self._auto_title_rounds}\nworktree: {self._worktree}"
+            f"auto_title_rounds: {self._auto_title_rounds}\nworktree: {self._worktree}\n"
+            f"changeset_auto: {changeset_auto}"
         )
 
     def _builtin_output(self, text: str) -> str:
@@ -1980,13 +1986,20 @@ class WebApp:
                         except ValueError as error:
                             raise WebRequestError(400, str(error)) from error
                         await self._update_settings({"worktree": mode})
+                    case [_, "changeset_auto", choice]:
+                        try:
+                            enabled = changeset_auto_choice(choice)
+                        except ValueError as error:
+                            raise WebRequestError(400, str(error)) from error
+                        await self._update_settings({"changeset_auto": enabled})
                     case _:
                         raise WebRequestError(
                             400,
                             "用法: /settings thinking <档位>、/settings model <供应商>/<模型>、"
                             "/settings approval <模式>、/settings sandbox <on|off>、"
-                            "/settings auto_title <on|off>、/settings auto_title_rounds <1-99> "
-                            f"或 /settings worktree {WORKTREE_USAGE}",
+                            "/settings auto_title <on|off>、/settings auto_title_rounds <1-99>、"
+                            f"/settings worktree {WORKTREE_USAGE} 或 "
+                            "/settings changeset_auto <on|off>",
                         )
             return {"ok": True, "output": self._settings_output()}
         if message in ("/help", "/commands", "/quit"):
@@ -2389,6 +2402,8 @@ class WebApp:
             "default_auto_title": self._default_auto_title,
             "auto_title_rounds": self._auto_title_rounds,
             "worktree": self._worktree,
+            "changeset_auto": self._changeset_auto,
+            "default_changeset_auto": self._default_changeset_auto,
             "tool_labels": dict(self.runtime.tool_labels),
             "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
             "management_available": isinstance(self.runtime, GeneralAgent)
@@ -2580,6 +2595,13 @@ class WebApp:
                 raise WebRequestError(400, str(error)) from error
         else:
             worktree = self._worktree
+        if "changeset_auto" in payload:
+            try:
+                changeset_auto = changeset_auto_flag(payload["changeset_auto"])
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+        else:
+            changeset_auto = self._changeset_auto
         if "approval" in payload or "default_approval" in payload:
             if self._approval_locked:
                 raise WebRequestError(403, "审批模式已由启动配置锁定")
@@ -2653,8 +2675,9 @@ class WebApp:
         change_approval = default != self._default_approval
         change_auto = (auto_title, auto_title_rounds) != (self._auto_title, self._auto_title_rounds)
         change_worktree = worktree != self._worktree
+        change_changeset = changeset_auto != self._changeset_auto
         stream = self._model_stream(*target) if target is not None else None
-        if change_format or change_approval or change_auto or change_worktree:
+        if change_format or change_approval or change_auto or change_worktree or change_changeset:
             try:
                 save_defaults(
                     wire=wire if change_format else None,
@@ -2662,6 +2685,7 @@ class WebApp:
                     auto_title=auto_title if change_auto else None,
                     auto_title_rounds=auto_title_rounds if change_auto else None,
                     worktree=worktree if change_worktree else None,
+                    changeset_auto=changeset_auto if change_changeset else None,
                 )
             except (OSError, ValueError) as error:
                 raise WebRequestError(400, str(error)) from error
@@ -2672,6 +2696,9 @@ class WebApp:
                 self._set_auto_title(auto_title, auto_title_rounds)
             if change_worktree:
                 self._worktree = worktree
+            if change_changeset:
+                self._changeset_auto = changeset_auto
+                self._default_changeset_auto = changeset_auto
         if "sandbox" in payload:
             await self._set_sandbox(sandbox_flag(payload["sandbox"]))
         if target is not None and stream is not None:
@@ -2680,7 +2707,13 @@ class WebApp:
             self._active.provider, self._active.model = target
         if level is not None:
             self.runtime.set_thinking_level(level)
-        if stream is not None or level is not None or change_auto or change_worktree:
+        if (
+            stream is not None
+            or level is not None
+            or change_auto
+            or change_worktree
+            or change_changeset
+        ):
             self._publish(WireEvent(type="settings_changed", data={}))
         return self.settings()
 

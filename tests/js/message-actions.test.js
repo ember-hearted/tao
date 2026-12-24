@@ -316,6 +316,33 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
     await page.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
     assert.equal(await evaluate(page.cdp, 'tipEl.checkVisibility() && tipEl.textContent'), 'PR #42');
 
+    const reviewTag = await evaluate(page.cdp, `(() => {
+      const row = { path: 'review.jsonl', title: '评审会话', bytes: 200 };
+      const url = 'https://github.com/example/test-repo/pull/42';
+      const item = sessionRow({ ...row, pr_url: url, review_verdict: 'revise' });
+      sessionList.replaceChildren(item);
+      const tag = item.querySelector('.conv__review');
+      return {
+        text: tag?.textContent,
+        verdict: tag?.dataset.verdict,
+        tip: tag?.dataset.tip,
+        nextToPr: tag?.previousElementSibling?.classList.contains('conv__pr'),
+        plain: sessionRow(row).querySelector('.conv__review') === null,
+        invalid: sessionRow({ ...row, review_verdict: 'bogus' }).querySelector('.conv__review') === null,
+        labels: ['accept', 'revise', 'reject'].map((verdict) =>
+          sessionRow({ ...row, review_verdict: verdict }).querySelector('.conv__review')?.textContent),
+      };
+    })()`);
+    assert.deepEqual(reviewTag, {
+      text: '评审 要求修改',
+      verdict: 'revise',
+      tip: '评审 要求修改',
+      nextToPr: true,
+      plain: true,
+      invalid: true,
+      labels: ['评审 接受', '评审 要求修改', '评审 拒绝'],
+    });
+
     const menus = await evaluate(page.cdp, `(() => {
       const row = { path: 'test.jsonl', title: '测试', bytes: 200 };
       const snapshots = [];

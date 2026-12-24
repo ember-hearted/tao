@@ -596,8 +596,33 @@ svg {
   color: var(--accent-text);
 }
 
+.conv__review {
+  flex: none;
+  align-self: center;
+  margin-right: 2px;
+  padding: 1px 5px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: 10px/1.5 var(--font-mono);
+  white-space: nowrap;
+}
+
+.conv__review[data-verdict="accept"] {
+  color: var(--ok);
+}
+
+.conv__review[data-verdict="revise"] {
+  color: var(--accent-text);
+}
+
+.conv__review[data-verdict="reject"] {
+  color: var(--error);
+}
+
 .conv.is-renaming .conv__acts,
-.conv.is-renaming .conv__pr {
+.conv.is-renaming .conv__pr,
+.conv.is-renaming .conv__review {
   display: none;
 }
 

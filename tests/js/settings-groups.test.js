@@ -30,7 +30,7 @@ test("settings panes group controls under left aligned titles without scrollbars
         approval: "ask", default_approval: "allow", approval_locked: false,
         formats: ["ag-ui"], format: "ag-ui", provider: "local", model: "a", thinking: "low",
         sandbox: false, default_sandbox: false, auto_title: true, auto_title_rounds: 3,
-        worktree: "workspace",
+        worktree: "workspace", changeset_auto: false, default_changeset_auto: false,
       };
       postJson = async () => settings;
       getJson = async () => ({ providers: [{ id: "local", models: [{ id: "a" }] }] });
@@ -105,6 +105,11 @@ test("settings panes group controls under left aligned titles without scrollbars
         title: "审批与隔离",
         controls: ["default-approval", "sandbox", "worktree-location"],
       },
+      {
+        index: "04",
+        title: "变更评审",
+        controls: ["changeset-auto"],
+      },
     ]);
     assert.deepEqual(result.models.map(group => [group.index, group.title]), [
       ["01", "当前模型"],
@@ -113,7 +118,7 @@ test("settings panes group controls under left aligned titles without scrollbars
     assert.deepEqual(result.models[0].controls, ["provider", "model", "thinking"]);
     assert.equal(result.toolsGroup, "模型配置");
     assert.equal(result.desktop.aligned, true);
-    assert.deepEqual(result.desktop.rows, Array(7).fill({ sameRow: true, rightAligned: true }));
+    assert.deepEqual(result.desktop.rows, Array(8).fill({ sameRow: true, rightAligned: true }));
     assert.ok(result.desktop.overflowX <= 1);
     assert.ok(result.desktop.overflowY <= 1, `桌面设置页出现纵向滚动: ${result.desktop.overflowY}`);
     assert.equal(result.desktop.hiddenScrollbar, true);

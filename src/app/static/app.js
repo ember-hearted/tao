@@ -153,6 +153,7 @@ let modelMenuQuery = "";
 let attachments = [];
 let readingAttachments = false;
 let activityData = null;
+let subagentStates = "";
 let activityError = "";
 let activityTab = "subagents";
 let activityPinned = readActivityPinned();
@@ -1194,6 +1195,15 @@ function sessionRow(row) {
     link.setAttribute("aria-label", `打开已提交的 ${link.dataset.tip}`);
     item.append(link);
   }
+  const verdict = typeof row.review_verdict === "string" ? row.review_verdict : "";
+  if (verdict === "accept" || verdict === "revise" || verdict === "reject") {
+    const review = document.createElement("span");
+    review.className = "conv__review";
+    review.dataset.verdict = verdict;
+    review.textContent = `评审 ${verdictLabel(verdict)}`;
+    review.dataset.tip = review.textContent;
+    item.append(review);
+  }
   item.append(acts);
   return item;
 }
@@ -1381,6 +1391,7 @@ function showSession(path, { reloadCurrent = false } = {}) {
   reviews.reset();
   if (agentView) switchAgent("lead");
   activityData = null;
+  subagentStates = "";
   hideMenu();
   closeActivity();
   closeModelMenu();
@@ -4232,6 +4243,9 @@ async function openSettings(tab = "general") {
     autoTitleToggle.dataset.initial = autoTitleToggle.checked ? "1" : "0";
     autoTitleRounds.value = String(data.auto_title_rounds ?? 3);
     autoTitleRounds.dataset.initial = autoTitleRounds.value;
+    const changesetAutoToggle = settingsPanel.querySelector('[data-setting="changeset_auto"]');
+    changesetAutoToggle.checked = data.changeset_auto === true;
+    changesetAutoToggle.dataset.initial = changesetAutoToggle.checked ? "1" : "0";
     fillThinking(
       ["", "off", "low", "medium", "high"].map((value) => ({ value, label: value || "未指定" })),
       data.thinking || "",
@@ -4452,6 +4466,10 @@ async function saveSettings() {
   }
   if (autoTitleRounds.value !== autoTitleRounds.dataset.initial) {
     payload.auto_title_rounds = rounds;
+  }
+  const changesetAuto = settingsPanel.querySelector('[data-setting="changeset_auto"]');
+  if (changesetAuto.checked !== (changesetAuto.dataset.initial === "1")) {
+    payload.changeset_auto = changesetAuto.checked;
   }
   try {
     if (modelsPayload !== null) {
@@ -5931,6 +5949,16 @@ async function refreshActivity() {
     byId("workspace-switch").dataset.tip = "切换或添加工作区 · " + (raw.workspace?.path || "");
     renderInteraction(raw.pending_interaction, raw.session_id, raw.git?.cwd || raw.workspace?.path);
     activityData = normalizeActivity(raw);
+    const nextSubagentStates = activityData.subagents
+      .map(item => `${item.name}:${item.status}`)
+      .join("|");
+    if (nextSubagentStates !== subagentStates) {
+      subagentStates = nextSubagentStates;
+      if (initialised) {
+        loadSessions();
+        reviews.updated();
+      }
+    }
     renderPlanDock(activityData.plan);
     if (agentView && !agentView.timer) {
       const status = activityData.subagents.find(item => item.name === agentView.name)?.status;

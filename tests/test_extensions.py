@@ -649,6 +649,31 @@ class ExtensionLoadingTest(unittest.TestCase):
         with self.assertRaises(RuntimeError) as caught:
             draft.append_record("tao.test", {"a": 1})
         self.assertEqual(str(caught.exception), "当前宿主不支持会话记录写入")
+        with self.assertRaises(RuntimeError) as spawned:
+            asyncio.run(draft.spawn_subagent("做事"))
+        self.assertEqual(str(spawned.exception), "当前宿主不支持子代理")
+
+    def test_session_host_delegates_spawn_subagent_to_injected_spawner(self) -> None:
+        calls: list[tuple[str, str | None]] = []
+        host = SessionHost(cwd=".", session=None)
+
+        async def spawner(task: str, *, name: str | None = None) -> str:
+            calls.append((task, name))
+            return "lead/reviewer"
+
+        with self.assertRaises(RuntimeError) as missing:
+            asyncio.run(host.spawn_subagent("做事"))
+        self.assertEqual(str(missing.exception), "当前宿主不支持子代理")
+        host.set_spawner(spawner)
+        draft = ExtensionDraft(host)
+        self.assertEqual(asyncio.run(draft.spawn_subagent("审一遍")), "lead/reviewer")
+        self.assertEqual(
+            asyncio.run(draft.spawn_subagent("再评审", name="custom")), "lead/reviewer"
+        )
+        self.assertEqual(calls, [("审一遍", None), ("再评审", "custom")])
+        host.set_spawner(None)
+        with self.assertRaises(RuntimeError):
+            asyncio.run(draft.spawn_subagent("做事"))
 
     def test_host_exposes_session_entries_and_append_record(self) -> None:
         store = SessionStore(self.root / "session.jsonl", cwd=str(self.root))
