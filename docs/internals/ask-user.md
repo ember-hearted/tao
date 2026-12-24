@@ -61,7 +61,7 @@ Bash 另有执行限制。直接访问受保护配置、进程环境或密钥变
 
 ## 运行时与生命周期
 
-- [GeneralAgent](../../src/agent/general.py) 通过 [Interaction](../../src/agent/ask_user.py) 接收外壳的两个回调。`ask_user(Question)` 返回字符串或 `None`，`confirm(name, args)` 返回布尔值。仅交互主会话提供内置 `ask_user`，包括超管模式。它是只读工具，默认放行，显式按名策略优先。`print`、定时任务、IM 投递和子代理不使用前台交互通道。
+- [GeneralAgent](../../src/agent/general.py) 通过 [Interaction](../../src/agent/ask_user.py) 接收外壳的两个回调。`ask_user(Question)` 返回字符串或 `None`，`confirm(name, args)` 返回布尔值。仅交互主会话提供内置 `ask_user`，包括超管模式。它是只读工具，默认放行，显式按名策略优先。`print`、定时任务、IM 投递和子代理不使用前台交互通道。扩展能用 `ExtensionAPI.ask_user` 走同一条提问通道，只提问，不发起审批。
 - [循环](../../src/agent/loop.py) 在执行前拒绝混合调用批，逐条返回 `TOOL_REQUIRES_SINGLE_CALL`。仅按顺序执行不够，模型要等整批结束才能读到回答。
 - 普通提问沿用 [JobManager](../../src/agent/jobs.py) 的工具期限，超时返回 `TOOL_TIMEOUT`。审批发生在计时之前，Web 单独等待 5 分钟，超时不放行。停止本轮会唤醒等待者，进程重启不恢复待答请求或许可。
 

@@ -128,7 +128,7 @@ def activate(api: ExtensionAPI) -> None:
 
 ## activate(api)
 
-`activate(api)` 收到的对象满足 `agent.extensions.ExtensionAPI` 协议, 提供十二个成员:
+`activate(api)` 收到的对象满足 `agent.extensions.ExtensionAPI` 协议, 提供十四个成员:
 
 | 成员 | 作用 |
 | --- | --- |
@@ -144,10 +144,17 @@ def activate(api: ExtensionAPI) -> None:
 | `session_entries()` | 返回当前会话分支的条目列表 |
 | `append_record(kind, data)` | 向当前会话追加一条自定义记录 `kind`, 数据为 `data` |
 | `spawn_subagent(task, *, name=None)` | 让宿主在后台派生一个子代理, 立即返回全名; 默认短名用 `reviewer` 前缀 |
+| `ask_user(question)` | 用一个 `agent.ask_user.Question` 向前台用户提问, 返回回答文本; 用户跳过返回 `None` |
+| `complete(instructions, prompt)` | 用当前会话模型做一次不带工具的补全; 失败、超时或空结果返回 `None` |
 
-`cwd`、`session_entries()`、`append_record(kind, data)` 与 `spawn_subagent(task, *, name=None)` 来自会话宿主. `Runtime` 没有会话时 `cwd` 退回 `"."`, `session_entries()` 返回空列表, `append_record` 抛 `RuntimeError("当前宿主不支持会话记录写入")`, `spawn_subagent` 抛 `RuntimeError("当前宿主不支持子代理")`. 写记录类扩展只在带会话的宿主上有用. 直接构造 `ExtensionDraft()` 且不传宿主时行为相同.
+`cwd`、`session_entries()`、`append_record(kind, data)`、`spawn_subagent(task, *, name=None)`、
+`ask_user(question)` 与 `complete(instructions, prompt)` 来自会话宿主. `Runtime` 没有会话时 `cwd` 退回 `"."`, `session_entries()` 返回空列表, `append_record` 抛 `RuntimeError("当前宿主不支持会话记录写入")`, `spawn_subagent` 抛 `RuntimeError("当前宿主不支持子代理")`, `ask_user` 抛 `RuntimeError("当前宿主不支持向用户提问")`, `complete` 抛 `RuntimeError("当前宿主不支持模型补全")`. 写记录类扩展只在带会话的宿主上有用. 直接构造 `ExtensionDraft()` 且不传宿主时行为相同.
 
 `spawn_subagent` 只有带会话、启用子代理且扩展从路径加载的 `GeneralAgent` 才接入后台子代理管理器, 子代理与父代理共享同一份 profile tools、扩展注册表、技能、权限与沙箱; 传入预加载的 `ExtensionRegistry`、关闭子代理或其它宿主没有这个能力时同样抛 `RuntimeError("当前宿主不支持子代理")`. 接入后的子代理收尾时不向父会话追加完成通知, 也不写任务板.
+
+`ask_user` 与内置 `ask_user` 工具共用同一条前台提问通道, 卡片和终端输出形式相同. 只有带交互通道、从路径加载扩展的 `GeneralAgent` 才接入; `print`、后台定时任务、IM 投递、未声明 `interactive` 的 Web 请求或传入预加载 `ExtensionRegistry` 的 `GeneralAgent` 没有这个能力, 抛 `RuntimeError("当前宿主不支持向用户提问")`. `ask_user` 只提问, 不发起权限审批. 内置 Changeset 扩展在自动评审拿不准用户意图时用它确认.
+
+`complete` 用当前会话模型的流做一次不带工具的单轮补全: 第一条是 `instructions` 系统消息, 第二条是 `prompt` 用户消息. 30 秒超时; 模型失败、超时、空结果或其它异常都返回 `None`, 不报错, 也不落盘到会话. 同样只有从路径加载扩展的 `GeneralAgent` 接入, 其它宿主抛 `RuntimeError("当前宿主不支持模型补全")`. 它会额外消耗一次模型用量.
 
 `RegisteredCommand`、`RegisteredSection` 与 `QuickAction` 是 keyword-only 数据类, 构造时必须写参数名. `api.on` 接受的钩子名见[钩子](#钩子). 钩子处理器、命令处理函数和快捷动作处理器可以同步也可以异步.
 
