@@ -247,3 +247,53 @@ test("message nav lists all history and clicking an older entry loads its page",
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("历史里的注入说明带 entry_id 时仍能渲染, 也不进消息导航", { timeout: 60000 }, async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      readyExpression:
+        "typeof renderHistory === 'function' && typeof rebuildMessageNav === 'function'",
+    });
+    const result = await evaluate(page.cdp, `(async () => {
+      resetChat();
+      const injection =
+        '<system-reminder kind="project-context" hash="abc">正文</system-reminder>';
+      historyNav = [
+        { entry_id: "ctx1", text: injection },
+        { entry_id: "u1", text: "问题" },
+      ];
+      let error = "";
+      try {
+        renderHistory([
+          { role: "user", entry_id: "ctx1", text: injection },
+          { role: "user", entry_id: "u1", text: "问题" },
+          { role: "assistant", entry_id: "a1", text: "回答" },
+        ]);
+      } catch (caught) {
+        error = caught.message;
+      }
+      rebuildMessageNav();
+      const list = document.querySelector("#message-nav .message-nav__list");
+      return {
+        error,
+        users: [...chatEl.querySelectorAll(":scope > .msg--user")].map(
+          (box) => box.dataset.entryId || "",
+        ),
+        injections: [...chatEl.querySelectorAll(".inject__sum")].map((node) => node.textContent),
+        navLabels: [...list.children].map((button) => button.getAttribute("aria-label")),
+      };
+    })()`);
+    assert.equal(result.error, "");
+    assert.deepEqual(result.users, ["u1"]);
+    assert.equal(result.injections.length, 1);
+    assert.equal(result.injections[0].includes("project-context"), true);
+    assert.deepEqual(result.navLabels, ["第 1 条：问题"]);
+  } finally {
+    if (page) await page.dispose();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
