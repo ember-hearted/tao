@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Literal, cast
 from uuid import uuid4
@@ -14,6 +14,7 @@ from ai.message import JsonValue, Message, TextContent, UserMessage
 from ai.tool import (
     AbortHandle,
     ConstrainedSampling,
+    ExecutionDeadline,
     JsonSchemaObject,
     Tool,
     ToolCategory,
@@ -60,6 +61,7 @@ class _Job:
     notify: bool = False
     partial: ToolResult | None = None
     progress: ToolUpdate | None = None
+    promoted: bool = False
 
     def update(self, result: ToolResult) -> None:
         self.partial = result
@@ -89,9 +91,15 @@ class _Job:
             result = self.task.result()
         header = f"[job_id={self.id} status={status}]"
         if status == "running":
-            header += (
-                " Running in the background. Use job_output to read it; do not start it again."
-            )
+            if self.promoted:
+                header += (
+                    " Command passed its time limit and is still running."
+                    " Use job_output to read it; do not start it again."
+                )
+            else:
+                header += (
+                    " Running in the background. Use job_output to read it; do not start it again."
+                )
         payload = result.structured_content
         if isinstance(payload, dict):
             data = {**payload, **data}
@@ -164,8 +172,25 @@ class JobManager:
                     raise TimeoutError(f"{tool.name} 执行超时 ({timeout:g} 秒)。{hint}") from error
                 raise
 
-        if not can_detach or not self.enabled or not (background or self.policy.auto_background):
+        if not can_detach or not self.enabled:
             return await invoke(context)
+        limits = getattr(tool, "timeouts", None)
+        soft: float | None = None
+        hard: float | None = None
+        if getattr(tool, "manages_timeout", False) is True and callable(limits):
+            limits_fn = cast("Callable[[dict[str, JsonValue]], tuple[float, float]]", limits)
+            soft, hard = limits_fn(args)
+        wait_budget: float | None
+        if soft is None:
+            if not (background or self.policy.auto_background):
+                return await invoke(context)
+            wait_budget = None if background else self.policy.yield_timeout
+        elif background:
+            wait_budget = None
+        elif self.policy.auto_background:
+            wait_budget = min(self.policy.yield_timeout, soft)
+        else:
+            wait_budget = soft
         if sum(not j.task.done() for j in self._jobs.values()) >= self.policy.max_background_jobs:
             raise RuntimeError("已达到并发任务上限, 请先用 job_list 查看任务")
         # 先保留槽位再启动, 防止超出容量后留下无法管理的进程.
@@ -179,6 +204,8 @@ class JobManager:
         async def run() -> ToolResult:
             try:
                 ctx = replace(context, on_update=job.update)
+                if hard is not None:
+                    ctx = replace(ctx, deadline=ExecutionDeadline(seconds=hard))
                 return await invoke(ctx)
             except TimeoutError as error:
                 return make_result(
@@ -190,9 +217,9 @@ class JobManager:
         task = asyncio.create_task(run(), name=f"job-{job_id}")
         job = _Job(job_id, tool.name, task, progress=context.on_update)
         self._jobs[job_id] = job
-        if not background:
+        if wait_budget is not None:
             try:
-                await asyncio.wait([task], timeout=self.policy.yield_timeout)
+                await asyncio.wait([task], timeout=wait_budget)
             except asyncio.CancelledError:
                 await self.kill(job_id)
                 raise
@@ -205,6 +232,7 @@ class JobManager:
                 return task.result()
         job.progress = None
         job.notify = True
+        job.promoted = wait_budget is not None and soft is not None and wait_budget >= soft
         return job.snapshot()
 
     def _find(self, job_id: str) -> _Job:

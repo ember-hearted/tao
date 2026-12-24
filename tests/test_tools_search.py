@@ -566,6 +566,23 @@ class GrepToolTest(TreeTest):
         self.assertFalse(result.is_error)
         self.assertEqual(result_text(result), "a.txt:2: beta")
 
+    def test_anchors_match_inner_lines(self) -> None:
+        self.write("a.txt", "alpha\nbeta\ngamma\n")
+        start = run_tool(GrepTool(), str(self.root), pattern="^beta")
+        self.assertEqual(result_text(start), "a.txt:2: beta")
+        end = run_tool(GrepTool(), str(self.root), pattern="beta$")
+        self.assertEqual(result_text(end), "a.txt:2: beta")
+
+    def test_crlf_line_still_matches_end_anchor(self) -> None:
+        self.write_bytes("a.txt", b"alpha\r\nbeta\r\n")
+        result = run_tool(GrepTool(), str(self.root), pattern="beta$")
+        self.assertEqual(result_text(result), "a.txt:2: beta")
+
+    def test_backslash_a_matches_each_line(self) -> None:
+        self.write("a.txt", "alpha\nbeta\n")
+        result = run_tool(GrepTool(), str(self.root), pattern=r"\Abeta")
+        self.assertEqual(result_text(result), "a.txt:2: beta")
+
     def test_nested_path_is_relative_to_cwd(self) -> None:
         self.write("nested/c.txt", "alpha\nbeta\nhit here\n")
         result = run_tool(GrepTool(), str(self.root), pattern="hit")
