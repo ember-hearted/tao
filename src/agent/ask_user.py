@@ -50,9 +50,15 @@ class Interaction(Protocol):
 class AskUserTool:
     name = "ask_user"
     label = "询问用户"
-    description = "单独提问。无 options 时接受文本, 否则单选。不得索要权限或密钥。"
-    prompt_snippet: str | None = "询问用户, 等待文本或单选回答"
-    prompt_guidelines: str | None = "缺少关键条件才单独调用 ask_user。跳过后不要重复问。"
+    description = (
+        "Ask the user a question. Accepts free text without options, otherwise a single "
+        "choice. Do not request permissions or secrets."
+    )
+    prompt_snippet: str | None = "Ask the user and wait for a text or single-choice answer"
+    prompt_guidelines: str | None = (
+        "Call ask_user separately only when a key condition is missing. "
+        "Do not ask again after the user skips."
+    )
     category: ToolCategory = "read"
     read_only = True
     execution_mode: Literal["sequential", "parallel"] = "sequential"
@@ -92,5 +98,11 @@ class AskUserTool:
         if context.signal.aborted:
             return make_result("操作已中止", is_error=True, details={"code": "TOOL_ABORTED"})
         if answer is None:
-            return make_result("用户跳过了这个问题, 不要重复询问", details={"status": "skipped"})
-        return make_result(f"用户回答: {answer}", details={"status": "answered", "answer": answer})
+            return make_result(
+                "The user skipped this question; do not ask it again.",
+                details={"status": "skipped"},
+            )
+        return make_result(
+            f"User answer: {answer}",
+            details={"status": "answered", "answer": answer},
+        )

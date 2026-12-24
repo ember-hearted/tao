@@ -4172,6 +4172,7 @@ const fillThinking = createPicker(thinkingEl);
 const fillStatsView = createPicker(byId("stats-view"));
 const fillFormats = createPicker(byId("sse-format"));
 const fillWorktree = createPicker(byId("worktree-location"));
+const fillOutputLanguage = createPicker(byId("output-language"));
 
 function modelOptionLabel(model) {
   const name = typeof model.name === "string" ? model.name.trim() : "";
@@ -4221,6 +4222,13 @@ async function openSettings(tab = "general") {
     const model = typeof data.model === "string" ? data.model : "";
     renderSettingsSelections(provider, model);
     fillFormats(data.formats.map((value) => ({ value, label: value })), data.format);
+    const outputLanguage = byId("output-language");
+    fillOutputLanguage([
+      { value: "auto", label: "跟随用户" },
+      { value: "zh", label: "中文" },
+      { value: "en", label: "English" },
+    ], data.output_language || "auto");
+    outputLanguage.dataset.initial = data.output_language || "auto";
     const worktreeLocation = byId("worktree-location");
     fillWorktree([
       { value: "workspace", label: "工作区 .worktree", title: "放在仓库根目录的 .worktree" },
@@ -4447,6 +4455,10 @@ async function saveSettings() {
   const worktreeLocation = byId("worktree-location");
   if (worktreeLocation.value !== worktreeLocation.dataset.initial) {
     payload.worktree = worktreeLocation.value;
+  }
+  const outputLanguage = byId("output-language");
+  if (outputLanguage.value !== outputLanguage.dataset.initial) {
+    payload.output_language = outputLanguage.value;
   }
   const sandbox = byId("sandbox");
   if (sandbox.checked !== (sandbox.dataset.initial === "1")) payload.sandbox = sandbox.checked;

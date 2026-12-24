@@ -89,6 +89,7 @@ from ..repl import (
     _session_is_empty,
 )
 from ..settings import (
+    OUTPUT_LANGUAGE_USAGE,
     WORKTREE_USAGE,
     approval_mode,
     auto_title_choice,
@@ -97,6 +98,9 @@ from ..settings import (
     changeset_auto_choice,
     changeset_auto_config,
     changeset_auto_flag,
+    output_language_choice,
+    output_language_config,
+    output_language_mode,
     parse_auto_title_rounds,
     sandbox_choice,
     sandbox_flag,
@@ -129,7 +133,7 @@ HELP_TEXT = (
     "  /compact            立即压缩历史上下文\n"
     "  /help               显示这段帮助\n"
     "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox/\n"
-    "                      auto_title/worktree/changeset_auto\n"
+    "                      auto_title/worktree/output_language/changeset_auto\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /<技能名> [要求]    可在消息中途插入技能, 保留完整原文\n"
@@ -729,6 +733,8 @@ class WebApp:
         self._auto_title = enabled
         self._default_auto_title = enabled
         self._auto_title_rounds = rounds
+        self._output_language = output_language_config()
+        self._default_output_language = self._output_language
         self._worktree = worktree_config()
         self._changeset_auto = changeset_auto_config()
         self._default_changeset_auto = self._changeset_auto
@@ -1883,7 +1889,7 @@ class WebApp:
             f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}\n"
             f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
             f"auto_title_rounds: {self._auto_title_rounds}\nworktree: {self._worktree}\n"
-            f"changeset_auto: {changeset_auto}"
+            f"changeset_auto: {changeset_auto}\noutput_language: {self._output_language}"
         )
 
     def _builtin_output(self, text: str) -> str:
@@ -2016,6 +2022,12 @@ class WebApp:
                         except ValueError as error:
                             raise WebRequestError(400, str(error)) from error
                         await self._update_settings({"worktree": mode})
+                    case [_, "output_language", choice]:
+                        try:
+                            language = output_language_choice(choice)
+                        except ValueError as error:
+                            raise WebRequestError(400, str(error)) from error
+                        await self._update_settings({"output_language": language})
                     case [_, "changeset_auto", choice]:
                         try:
                             enabled = changeset_auto_choice(choice)
@@ -2028,7 +2040,8 @@ class WebApp:
                             "用法: /settings thinking <档位>、/settings model <供应商>/<模型>、"
                             "/settings approval <模式>、/settings sandbox <on|off>、"
                             "/settings auto_title <on|off>、/settings auto_title_rounds <1-99>、"
-                            f"/settings worktree {WORKTREE_USAGE} 或 "
+                            f"/settings worktree {WORKTREE_USAGE}、"
+                            f"/settings output_language {OUTPUT_LANGUAGE_USAGE} 或 "
                             "/settings changeset_auto <on|off>",
                         )
             return {"ok": True, "output": self._settings_output()}
@@ -2432,6 +2445,8 @@ class WebApp:
             "default_auto_title": self._default_auto_title,
             "auto_title_rounds": self._auto_title_rounds,
             "worktree": self._worktree,
+            "output_language": self._output_language,
+            "default_output_language": self._default_output_language,
             "changeset_auto": self._changeset_auto,
             "default_changeset_auto": self._default_changeset_auto,
             "tool_labels": dict(self.runtime.tool_labels),
@@ -2632,6 +2647,13 @@ class WebApp:
                 raise WebRequestError(400, str(error)) from error
         else:
             changeset_auto = self._changeset_auto
+        if "output_language" in payload:
+            try:
+                output_language = output_language_mode(payload["output_language"])
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+        else:
+            output_language = self._output_language
         if "approval" in payload or "default_approval" in payload:
             if self._approval_locked:
                 raise WebRequestError(403, "审批模式已由启动配置锁定")
@@ -2705,9 +2727,17 @@ class WebApp:
         change_approval = default != self._default_approval
         change_auto = (auto_title, auto_title_rounds) != (self._auto_title, self._auto_title_rounds)
         change_worktree = worktree != self._worktree
+        change_output_language = output_language != self._output_language
         change_changeset = changeset_auto != self._changeset_auto
         stream = self._model_stream(*target) if target is not None else None
-        if change_format or change_approval or change_auto or change_worktree or change_changeset:
+        if (
+            change_format
+            or change_approval
+            or change_auto
+            or change_worktree
+            or change_output_language
+            or change_changeset
+        ):
             try:
                 save_defaults(
                     wire=wire if change_format else None,
@@ -2715,6 +2745,7 @@ class WebApp:
                     auto_title=auto_title if change_auto else None,
                     auto_title_rounds=auto_title_rounds if change_auto else None,
                     worktree=worktree if change_worktree else None,
+                    output_language=output_language if change_output_language else None,
                     changeset_auto=changeset_auto if change_changeset else None,
                 )
             except (OSError, ValueError) as error:
@@ -2726,6 +2757,8 @@ class WebApp:
                 self._set_auto_title(auto_title, auto_title_rounds)
             if change_worktree:
                 self._worktree = worktree
+            if change_output_language:
+                self._set_output_language(output_language)
             if change_changeset:
                 self._changeset_auto = changeset_auto
                 self._default_changeset_auto = changeset_auto
@@ -2742,6 +2775,7 @@ class WebApp:
             or level is not None
             or change_auto
             or change_worktree
+            or change_output_language
             or change_changeset
         ):
             self._publish(WireEvent(type="settings_changed", data={}))
@@ -2755,6 +2789,13 @@ class WebApp:
         effective = rounds if enabled else None
         for session in (self._active, *self._background.values()):
             session.runtime.set_auto_title_rounds(effective)
+
+    def _set_output_language(self, language: str) -> None:
+        """把新的输出语言同步给当前与后台会话, 下一条请求生效."""
+        self._output_language = language
+        self._default_output_language = language
+        for session in (self._active, *self._background.values()):
+            session.runtime.set_output_language(language)
 
     def run_quick_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         """执行一个扩展注册的快捷动作, 返回前端效果与更新后的设置."""

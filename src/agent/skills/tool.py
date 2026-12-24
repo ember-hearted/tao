@@ -31,8 +31,11 @@ class SkillTool:
 
     name = "skill"
     label = "skill"
-    description = "按名字加载技能正文. 任务匹配某条技能描述时才调用, 未知名字会列出可用技能."
-    prompt_snippet: str | None = "按名字加载技能正文"
+    description = (
+        "Load a skill body by name. Call only when a task matches a skill's description; "
+        "unknown names list the available skills."
+    )
+    prompt_snippet: str | None = "Load a skill body by name"
     prompt_guidelines: str | None = (
         "Use skill to load a skill's full instructions before acting on its trigger."
     )
@@ -43,7 +46,10 @@ class SkillTool:
     output_schema: JsonValue = None
     parameters = JsonSchemaObject(
         properties={
-            "name": {"type": "string", "description": "技能名, 见系统提示的 skills 段"},
+            "name": {
+                "type": "string",
+                "description": "Skill name, see the skills section of the system prompt",
+            },
         },
         required=("name",),
     )

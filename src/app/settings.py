@@ -14,6 +14,7 @@ from agent.jobs import seconds
 from agent.mcp import McpServer
 from agent.permissions import PRIMARY_MODES, ApprovalMode, normalize_approval
 from agent.profile import AgentProfile
+from agent.prompt import OUTPUT_LANGUAGE_DEFAULT, OUTPUT_LANGUAGES
 from agent.session import JsonlBackend, SessionBackend
 from agent.sql_sessions import PostgresBackend, SQLiteBackend
 from ai.redis_relay import RedisRelay
@@ -31,6 +32,7 @@ AUTO_TITLE_ROUNDS_MAX = 99
 WORKTREE_MODES = ("workspace", "home")
 DEFAULT_WORKTREE_MODE = "workspace"
 WORKTREE_USAGE = "<" + "|".join(WORKTREE_MODES) + ">"
+OUTPUT_LANGUAGE_USAGE = "<" + "|".join(OUTPUT_LANGUAGES) + ">"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +59,13 @@ UI_SETTINGS: tuple[SettingSpec, ...] = (
         DEFAULT_AUTO_TITLE_ROUNDS,
     ),
     SettingSpec("worktree", "Worktree 位置", "select", ("web", "tui"), DEFAULT_WORKTREE_MODE),
+    SettingSpec(
+        "output_language",
+        "输出语言",
+        "select",
+        ("web", "tui"),
+        OUTPUT_LANGUAGE_DEFAULT,
+    ),
     SettingSpec("changeset_auto", "PR 后自动评审", "toggle", ("web", "tui"), False),
     SettingSpec("format", "默认 SSE 格式", "select", ("web",), "ag-ui"),
     SettingSpec("thinking", "思考档位", "select", ("web", "tui"), None),
@@ -205,6 +214,46 @@ def worktree_config() -> str:
         return DEFAULT_WORKTREE_MODE
 
 
+def output_language_mode(value: object) -> str:
+    if not isinstance(value, str) or value.strip() not in OUTPUT_LANGUAGES:
+        raise ValueError(f"output_language 应为 {' 或 '.join(OUTPUT_LANGUAGES)}")
+    return value.strip()
+
+
+def output_language_choice(value: str) -> str:
+    token = value.strip().lower()
+    aliases = {
+        "auto": "auto",
+        "follow": "auto",
+        "follow-user": "auto",
+        "跟随": "auto",
+        "跟随用户": "auto",
+        "zh": "zh",
+        "cn": "zh",
+        "chinese": "zh",
+        "中文": "zh",
+        "en": "en",
+        "english": "en",
+        "英文": "en",
+    }
+    language = aliases.get(token)
+    if language is None:
+        raise ValueError(f"用法: /settings output_language {OUTPUT_LANGUAGE_USAGE}")
+    return language
+
+
+def output_language_config() -> str:
+    """读用户设置里的输出语言; 文件不可读或值无效时回落到跟随用户."""
+    try:
+        config = load_settings()
+    except (OSError, ValueError):
+        return OUTPUT_LANGUAGE_DEFAULT
+    try:
+        return output_language_mode(config.get("output_language", OUTPUT_LANGUAGE_DEFAULT))
+    except ValueError:
+        return OUTPUT_LANGUAGE_DEFAULT
+
+
 def save_defaults(
     *,
     wire: str | None = None,
@@ -213,6 +262,7 @@ def save_defaults(
     auto_title: bool | None = None,
     auto_title_rounds: int | None = None,
     worktree: str | None = None,
+    output_language: str | None = None,
     changeset_auto: bool | None = None,
 ) -> None:
     data = load_settings()
@@ -228,6 +278,8 @@ def save_defaults(
         data["auto_title_rounds"] = parse_auto_title_rounds(auto_title_rounds)
     if worktree is not None:
         data["worktree"] = worktree_mode(worktree)
+    if output_language is not None:
+        data["output_language"] = output_language_mode(output_language)
     if changeset_auto is not None:
         data["changeset_auto"] = changeset_auto_flag(changeset_auto)
     path = settings_file()

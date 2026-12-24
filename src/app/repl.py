@@ -30,6 +30,7 @@ from agent.im import ImService
 from agent.loop import ThreadedStream
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
+from agent.prompt import OUTPUT_LANGUAGE_DEFAULT
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
 from agent.session import (
@@ -67,6 +68,8 @@ from .settings import (
     auto_title_config,
     changeset_auto_choice,
     changeset_auto_config,
+    output_language_choice,
+    output_language_config,
     parse_auto_title_rounds,
     sandbox_choice,
     save_defaults,
@@ -138,6 +141,8 @@ _HELP = (
     "                      每多少轮对话更新一次标题\n"
     f"  /settings worktree {WORKTREE_USAGE}\n"
     "                      Worktree 存放位置, 默认工作区 .worktree\n"
+    "  /settings output_language <auto|zh|en>\n"
+    "                      模型回复语言, 改后下一条请求生效\n"
     "  /settings changeset_auto <on|off>\n"
     "                      开关 PR 后自动变更评审, 默认关闭\n"
     "  /commands           列出扩展命令\n"
@@ -195,6 +200,7 @@ class _Settings:
     auto_title_rounds: int = DEFAULT_AUTO_TITLE_ROUNDS
     worktree: str = DEFAULT_WORKTREE_MODE
     changeset_auto: bool = False
+    output_language: str = OUTPUT_LANGUAGE_DEFAULT
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -404,7 +410,7 @@ def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
         f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n"
         f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
         f"auto_title_rounds: {settings.auto_title_rounds}\nworktree: {settings.worktree}\n"
-        f"changeset_auto: {changeset_auto}\n"
+        f"changeset_auto: {changeset_auto}\noutput_language: {settings.output_language}\n"
     )
     out.flush()
 
@@ -650,10 +656,29 @@ async def _handle_settings(
         out.write(f"changeset_auto: {'开' if enabled else '关'}\n")
         out.flush()
         return runtime
+    if name == "output_language":
+        try:
+            language = output_language_choice(argument)
+        except ValueError as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        try:
+            save_defaults(output_language=language)
+        except (OSError, ValueError) as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        settings.output_language = language
+        runtime.set_output_language(language)
+        out.write(f"output_language: {language}\n")
+        out.flush()
+        return runtime
     err.write(
         "用法: /settings [thinking <off|low|medium|high> | model <provider>/<model> | "
         f"approval {APPROVAL_USAGE} | sandbox <on|off> | auto_title <on|off> | "
-        f"auto_title_rounds <1-99> | worktree {WORKTREE_USAGE} | changeset_auto <on|off>]\n"
+        f"auto_title_rounds <1-99> | worktree {WORKTREE_USAGE} | "
+        "output_language <auto|zh|en> | changeset_auto <on|off>]\n"
     )
     err.flush()
     return runtime
@@ -943,6 +968,7 @@ def _build_runtime(
         schedule=schedule,
         im=im,
         auto_title_rounds=rounds if enabled else None,
+        output_language=output_language_config(),
     )
 
 
@@ -1006,6 +1032,7 @@ async def run_repl(
         auto_title_rounds=rounds,
         worktree=worktree_config(),
         changeset_auto=changeset_auto_config(),
+        output_language=output_language_config(),
     )
     gate = _ConfirmGate(err, options.cwd)
     profile = resolve_profile(options.agent, options.cwd)

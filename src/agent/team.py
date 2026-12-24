@@ -150,9 +150,9 @@ class TeamTask:
                 else f"{self.subject}\n{self.description}"
             )
         if self.write_scopes:
-            detail += f"\n写入范围: {', '.join(self.write_scopes)}"
+            detail += f"\nWrite scope: {', '.join(self.write_scopes)}"
         if self.acceptance:
-            detail += f"\n验收标准: {self.acceptance}"
+            detail += f"\nAcceptance criteria: {self.acceptance}"
         return detail
 
     def to_payload(self) -> dict[str, JsonValue]:

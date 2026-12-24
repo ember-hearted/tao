@@ -280,8 +280,9 @@ def _read_image(operations: ReadOperations, absolute: str, mime: str) -> ToolRes
     note = f"Read image file [{mime}]"
     if len(data) > MAX_IMAGE_BYTES:
         return make_result(
-            f"{note}\n图片 {format_size(len(data))}, 超过 {format_size(MAX_IMAGE_BYTES)} 上限, "
-            "未附加; 可用 bash 缩小后再读"
+            f"{note}\nImage is {format_size(len(data))}, exceeding the "
+            f"{format_size(MAX_IMAGE_BYTES)} limit, so it was not attached; "
+            "use bash to shrink it and read again"
         )
     block = ImageContent(data=base64.b64encode(data).decode("ascii"), mime_type=mime)
     return make_result(note, images=(block,))
@@ -294,14 +295,18 @@ class ReadTool:
     timeout_seconds = 15.0
     label = "read"
     description = (
-        "读文件优先用 read, 替代 cat、head、sed。"
-        "读文件内容. 支持文本与图片(jpg, png, gif, webp, bmp), 图片作为附件发送. "
-        f"文本最多返回 {DEFAULT_MAX_LINES} 行或 {DEFAULT_MAX_BYTES // 1024}KB, 先到者截断. "
-        "大文件用 offset/limit, 需要整篇时按提示的 offset 继续."
+        "Prefer read over cat, head, and sed. "
+        "Read file contents. Supports text and images (jpg, png, gif, webp, bmp); "
+        "images are sent as attachments. "
+        f"Text is returned up to {DEFAULT_MAX_LINES} lines or {DEFAULT_MAX_BYTES // 1024}KB, "
+        "whichever comes first. For large files use offset/limit, and continue from the "
+        "suggested offset when you need the whole file."
     )
-    prompt_snippet: str | None = "读文件内容"
+    prompt_snippet: str | None = "Read file contents"
     prompt_guidelines: str | None = (
-        "看文件用 read, 不要用 cat 或 sed.\n大文件用 offset 与 limit 分段读.\n图片会作为附件返回."
+        "Use read to inspect files instead of cat or sed.\n"
+        "Use offset and limit to read large files in chunks.\n"
+        "Images are returned as attachments."
     )
     constrained_sampling: ConstrainedSampling | None = None
     read_only = True
@@ -322,9 +327,13 @@ class ReadTool:
     }
     parameters = JsonSchemaObject(
         properties={
-            "path": {"type": "string", "description": "文件路径, 相对或绝对"},
-            "offset": {"type": "integer", "minimum": 1, "description": "从第几行开始读, 从 1 计"},
-            "limit": {"type": "integer", "minimum": 1, "description": "最多读几行"},
+            "path": {"type": "string", "description": "File path, relative or absolute"},
+            "offset": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Starting line, counting from 1",
+            },
+            "limit": {"type": "integer", "minimum": 1, "description": "Maximum lines to read"},
         },
         required=("path",),
     )
