@@ -45,12 +45,13 @@ def prune_tool_results(
             if message.is_error:
                 if chars <= ERROR_CHARS:
                     continue
-                marker = f"\n[长报错已裁剪: 原 {chars} 字符]\n"
+                marker = f"\n[Long error truncated: original {chars} characters]\n"
                 half = (ERROR_CHARS - len(marker)) // 2
                 preview = text[:half] + marker + text[-half:]
             elif chars > max_chars:
                 preview = (
-                    text[: min(PREVIEW_CHARS, max_chars)] + f"\n[旧工具结果已裁剪: 原 {chars} 字符]"
+                    text[: min(PREVIEW_CHARS, max_chars)]
+                    + f"\n[Old tool result truncated: original {chars} characters]"
                 )
             else:
                 continue

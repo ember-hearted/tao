@@ -1127,20 +1127,28 @@ def changeset_task_prompt(base: str, *, review_only: bool, prefix: str = "") -> 
     """评审台「变更评审」发给会话的任务提示; 已有新鲜变更说明时只做独立评审。"""
     if review_only:
         return (
-            f"{prefix}请按范围 base={base} 独立评审当前改动。"
-            "不要相信已记录的开发变更说明的结论, 自己核对 git 改动、原始需求与会话证据。"
-            "先调用 changeset_evidence 取证据 id, 再用 review_record 记录结论与发现, "
-            f'base: "{base}", 证据只引用 changeset_evidence 返回的 id。'
-            "开发说明与事实矛盾时在 finding 里直接指出; 没验证的写清楚, 不要编造证据或数字。"
-            "本轮不要修改项目文件。完成后简要总结, 并提示可用 /cmd changeset 查看。"
+            f"{prefix}Independently review the current changes for scope base={base}. "
+            "Do not trust the conclusions of the recorded development changeset; verify "
+            "the git changes, original requirement, and session evidence yourself. "
+            "First call changeset_evidence to get evidence ids, then record the verdict "
+            "and findings with review_record, "
+            f'base: "{base}", citing only ids returned by changeset_evidence. '
+            "If the development notes contradict the facts, point it out directly in a "
+            "finding; state clearly what was not verified, and do not invent evidence or "
+            "numbers. Do not modify project files in this turn. When done, summarize "
+            "briefly and mention that /cmd changeset is available."
         )
     return (
-        f"{prefix}请按范围 base={base} 完成变更说明与独立评审。"
-        "先调用 changeset_evidence 取会话证据 id, 再调用 changeset_record 记录变更说明, "
-        f'base: "{base}", 结果只引用 changeset_evidence 返回的证据 id。'
-        "随后做独立评审: 不要复用开发变更说明的结论, 自己核对 git diff、原始需求与证据, "
-        f'再调用 review_record 记录, base: "{base}", 证据只引用 changeset_evidence 返回的 id。'
-        "本轮不要修改项目文件。完成后简要总结, 并提示可用 /cmd changeset 查看或操作。"
+        f"{prefix}Produce the changeset and independent review for scope base={base}. "
+        "First call changeset_evidence to get session evidence ids, then call "
+        "changeset_record to record the changeset, "
+        f'base: "{base}", citing only evidence ids returned by changeset_evidence. '
+        "Then do an independent review: do not reuse the development changeset's "
+        "conclusions; verify the git diff, original requirement, and evidence yourself, "
+        f'then call review_record, base: "{base}", citing only ids returned by '
+        "changeset_evidence. Do not modify project files in this turn. When done, "
+        "summarize briefly and mention that /cmd changeset is available for viewing or "
+        "actions."
     )
 
 

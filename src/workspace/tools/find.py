@@ -84,12 +84,14 @@ class FindTool:
     timeout_seconds = 30.0
     label = "find"
     description = (
-        "按文件名或路径查找优先用 find, 替代 shell 扫盘。"
-        "按 glob 模式找文件. 含 / 的模式相对搜索目录匹配整条相对路径, "
-        "不含 / 的模式按名字在任意深度匹配. 尊重 .gitignore, 结果给相对当前目录的路径. "
-        f"最多返回 {DEFAULT_LIMIT} 条或 {DEFAULT_MAX_BYTES // 1024}KB, 先到者截断."
+        "Prefer find over scanning with the shell when searching by file name or path. "
+        "Find files by glob pattern. Patterns containing / match the full relative path "
+        "against the search directory; patterns without / match the name at any depth. "
+        "Respects .gitignore and returns paths relative to the current directory. "
+        f"Returns at most {DEFAULT_LIMIT} entries or {DEFAULT_MAX_BYTES // 1024}KB, "
+        "whichever comes first."
     )
-    prompt_snippet: str | None = "按 glob 模式找文件 (遵守 .gitignore)"
+    prompt_snippet: str | None = "Find files by glob pattern (respects .gitignore)"
     prompt_guidelines: str | None = None
     constrained_sampling: ConstrainedSampling | None = None
     read_only = True
@@ -111,13 +113,17 @@ class FindTool:
             "pattern": {
                 "type": "string",
                 "description": (
-                    "glob 模式, 相对搜索目录, 例如 'src/**/*.ts'; 不含 / 时按名字任意深度匹配"
+                    "Glob pattern relative to the search directory, for example "
+                    "'src/**/*.ts'; without / it matches names at any depth"
                 ),
             },
-            "path": {"type": "string", "description": "在哪个目录里找, 缺省当前目录"},
+            "path": {
+                "type": "string",
+                "description": "Directory to search, defaults to the current directory",
+            },
             "limit": {
                 "type": "number",
-                "description": f"最多返回多少条, 缺省 {DEFAULT_LIMIT}",
+                "description": f"Maximum number of results, defaults to {DEFAULT_LIMIT}",
             },
         },
         required=("pattern",),

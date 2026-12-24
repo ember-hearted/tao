@@ -463,13 +463,15 @@ class EditTool:
     timeout_seconds = 30.0
     label = "edit"
     description = (
-        "用一个或多个精确文本替换来编辑文件. 每个 edits[].oldText 必须在原文里唯一"
-        "且互不重叠. 相邻的多处改动合并成一次编辑; 改动前先用 read 看清原文."
+        "Edit a file using one or more exact text replacements. Each edits[].oldText must be "
+        "unique in the original text and replacements must not overlap. Merge adjacent changes "
+        "into one edit; read the original first with read."
     )
-    prompt_snippet: str | None = "用精确文本替换做局部修改"
+    prompt_snippet: str | None = "Make partial changes with exact text replacements"
     prompt_guidelines: str | None = (
-        "局部改动用 edit; 同一个文件的多处改动在一次调用里给完.\n"
-        "每个 edits[].oldText 必须在原文里唯一匹配, 不唯一就多带些上下文."
+        "Use edit for partial changes; pass all changes to the same file in one call.\n"
+        "Each edits[].oldText must match exactly once in the original; include more context "
+        "when it is not unique."
     )
     constrained_sampling: ConstrainedSampling | None = None
     read_only = False
@@ -485,18 +487,22 @@ class EditTool:
     }
     parameters = JsonSchemaObject(
         properties={
-            "path": {"type": "string", "description": "要编辑的文件路径, 相对或绝对"},
+            "path": {
+                "type": "string",
+                "description": "File path to edit, relative or absolute",
+            },
             "edits": {
                 "type": "array",
-                "description": "一次或多次精确替换, 每处针对原文匹配, 不是增量匹配",
+                "description": "One or more exact replacements, each matched against the "
+                "original, not applied incrementally",
                 "items": {
                     "type": "object",
                     "properties": {
                         "oldText": {
                             "type": "string",
-                            "description": "原文里唯一且不重叠的精确片段",
+                            "description": "The exact unique, non-overlapping snippet in the original text",
                         },
-                        "newText": {"type": "string", "description": "替换后的文本"},
+                        "newText": {"type": "string", "description": "Replacement text"},
                     },
                     "required": ["oldText", "newText"],
                 },

@@ -46,11 +46,12 @@ class SubagentTool:
     name = "subagent"
     label = "subagent"
     description = (
-        "派生一个后台子代理去独立完成一项任务. 立即返回子代理全名, 不阻塞当前轮次. "
-        "子代理成功, 失败或中止后, 父会话会收到一条 source=subagent 的用户消息, "
-        "带名字, 状态与输出摘要."
+        "Spawn a background subagent to complete a task independently. Returns the "
+        "subagent's full name immediately without blocking the current turn. "
+        "When the subagent succeeds, fails, or is aborted, the parent session receives a "
+        "source=subagent user message with its name, status, and output summary."
     )
-    prompt_snippet: str | None = "派一个子代理在独立上下文里跑任务"
+    prompt_snippet: str | None = "Spawn a subagent to run a task in an independent context"
     prompt_guidelines: str | None = (
         "Spawn a subagent for an independent task. It runs in the background and "
         "notifies the parent session when done; do not wait for it in this turn."
@@ -70,19 +71,25 @@ class SubagentTool:
     }
     parameters = JsonSchemaObject(
         properties={
-            "task": {"type": "string", "description": "交给子代理的完整任务文本"},
+            "task": {
+                "type": "string",
+                "description": "Full task text for the subagent",
+            },
             "name": {
                 "type": "string",
-                "description": "子代理短名, 可缺省; 小写字母开头, 只含小写字母数字连字符",
+                "description": "Short subagent name, optional; starts with a lowercase letter "
+                "and contains only lowercase letters, digits, and hyphens",
             },
             "mode": {
                 "type": "string",
                 "enum": ["spawn", "fork"],
-                "description": "spawn 建空会话, fork 复制父会话当前分支前缀",
+                "description": "spawn starts an empty session; fork copies the parent "
+                "session's current branch prefix",
             },
             "preset": {
                 "type": "string",
-                "description": "管理器里登记的具名配置, 可缺省; 决定子代理的工具与权限",
+                "description": "Named configuration registered in the manager, optional; "
+                "decides the subagent's tools and permissions",
             },
         },
         required=("task",),

@@ -270,6 +270,7 @@ class SettingsParityTest(unittest.TestCase):
             "auto_title": "/settings auto_title on",
             "auto_title_rounds": "/settings auto_title_rounds 2",
             "worktree": "/settings worktree home",
+            "output_language": "/settings output_language en",
             "changeset_auto": "/settings changeset_auto on",
             "thinking": "/settings thinking high",
             "provider": f"/settings model {current['provider']}/{current['model']}",
@@ -293,6 +294,7 @@ class SettingsParityTest(unittest.TestCase):
         self.assertIs(settings["auto_title"], True)
         self.assertEqual(settings["auto_title_rounds"], 2)
         self.assertEqual(settings["worktree"], "home")
+        self.assertEqual(settings["output_language"], "en")
         self.assertIs(settings["changeset_auto"], True)
         self.assertEqual(settings["thinking"], "high")
         self.assertEqual(settings["provider"], current["provider"])

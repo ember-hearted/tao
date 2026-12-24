@@ -33,10 +33,11 @@ class SendMessageTool:
     name = "send_message"
     label = "send_message"
     description = (
-        "给一个已存在的子代理投递一句话. 它正在跑时插话, 空闲时补一句并唤醒, "
-        "已收尾或离线时冷恢复后投递. 目标用 list_agents 里的全名."
+        "Deliver a message to an existing subagent. Steers it while it is running, wakes "
+        "it with a follow-up while idle, and cold-restores it when finished or offline. "
+        "Target the full name from list_agents."
     )
-    prompt_snippet: str | None = "给子代理投递一句话"
+    prompt_snippet: str | None = "Send a message to a subagent"
     prompt_guidelines: str | None = (
         "Message an existing subagent by full name. Running agents get the text "
         "after their current tool batch; finished agents are restored and woken."
@@ -57,9 +58,9 @@ class SendMessageTool:
         properties={
             "target": {
                 "type": "string",
-                "description": "子代理全名, 例如 lead/scout; 见 list_agents",
+                "description": "Full subagent name, for example lead/scout; see list_agents",
             },
-            "text": {"type": "string", "description": "投递给子代理的完整文本"},
+            "text": {"type": "string", "description": "Full text to deliver to the subagent"},
         },
         required=("target", "text"),
         additional_properties=False,

@@ -60,11 +60,13 @@ class LsTool:
     timeout_seconds = 15.0
     label = "ls"
     description = (
-        "列目录优先用 ls, 替代 shell ls 或 dir。"
-        "列出目录内容. 按名字排序, 目录名带结尾斜杠, 包含点文件. "
-        f"输出最多 {DEFAULT_LIMIT} 条或 {DEFAULT_MAX_BYTES // 1024}KB, 先到者截断."
+        "Prefer ls over shell ls or dir when listing directories. "
+        "List directory contents sorted by name; directory names keep a trailing slash and "
+        "dotfiles are included. "
+        f"Output is limited to {DEFAULT_LIMIT} entries or {DEFAULT_MAX_BYTES // 1024}KB, "
+        "whichever comes first."
     )
-    prompt_snippet: str | None = "列目录内容"
+    prompt_snippet: str | None = "List directory contents"
     prompt_guidelines: str | None = None
     constrained_sampling: ConstrainedSampling | None = None
     read_only = True
@@ -82,10 +84,13 @@ class LsTool:
     }
     parameters = JsonSchemaObject(
         properties={
-            "path": {"type": "string", "description": "要列出的目录, 缺省当前目录"},
+            "path": {
+                "type": "string",
+                "description": "Directory to list, defaults to the current directory",
+            },
             "limit": {
                 "type": "number",
-                "description": f"最多返回多少条, 缺省 {DEFAULT_LIMIT}",
+                "description": f"Maximum number of entries, defaults to {DEFAULT_LIMIT}",
             },
         },
     )

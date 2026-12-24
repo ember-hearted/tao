@@ -144,9 +144,11 @@ class TeamPlanTool(_TeamTool):
     name = "team_plan"
     label = "编排计划"
     description = (
-        "批量建立或调整会话计划, 不执行。每项用稳定 id, 新项必填 subject。"
-        "用 parent_id 拆分目标, deps 仅用于叶节点执行顺序。分组状态由子项汇总。"
-        "修改待办只传 id、expected_revision 和变更字段, 其余保留。整批校验通过后一起保存。"
+        "Batch create or adjust the session plan without executing it. Each item uses a "
+        "stable id; new items require subject. Use parent_id to split goals and deps only "
+        "for leaf execution order. Group status is aggregated from its children. To change "
+        "a todo, pass only id, expected_revision, and the changed fields; everything else "
+        "is preserved. The batch is validated and saved together."
     )
     prompt_guidelines: str | None = (
         "For multi-step work use team_plan before execution. Give each leaf an acceptance check. "
@@ -166,33 +168,42 @@ class TeamPlanTool(_TeamTool):
                     "additionalProperties": False,
                     "properties": {
                         "id": {"type": "string"},
-                        "subject": {"type": "string", "description": "目标或可交付成果"},
-                        "description": {"type": "string", "description": "执行说明与边界"},
-                        "acceptance": {"type": "string", "description": "可验证的验收标准"},
+                        "subject": {"type": "string", "description": "Goal or deliverable"},
+                        "description": {
+                            "type": "string",
+                            "description": "Execution notes and boundaries",
+                        },
+                        "acceptance": {
+                            "type": "string",
+                            "description": "Verifiable acceptance criteria",
+                        },
                         "parent_id": {
                             "type": ["string", "null"],
-                            "description": "上级目标 id, null 为根",
+                            "description": "Parent goal id; null means root",
                         },
                         "deps": {"type": "array", "items": {"type": "string"}},
                         "weight": {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 1000000,
-                            "description": "同级权重, 默认 1",
+                            "description": "Sibling weight, default 1",
                         },
                         "priority": {
                             "type": "integer",
                             "minimum": 0,
                             "maximum": 3,
-                            "description": "0 最高, 默认 2",
+                            "description": "0 is highest, default 2",
                         },
                         "blocked_reason": {
                             "type": ["string", "null"],
-                            "description": "待办阻塞原因, null 解除",
+                            "description": "Reason the todo is blocked; null clears it",
                         },
                         "write_scopes": {"type": "array", "items": {"type": "string"}},
                         "expected_revision": {"type": "integer", "minimum": 1},
-                        "remove": {"type": "boolean", "description": "移除待办, 保留历史"},
+                        "remove": {
+                            "type": "boolean",
+                            "description": "Remove the todo but keep its history",
+                        },
                     },
                 },
             }
@@ -218,7 +229,7 @@ class TeamPlanTool(_TeamTool):
         except Exception as error:
             return _failure(error)
         return make_result(
-            "已保存计划, 未执行。\n" + "\n".join(_describe(task) for task in tasks),
+            "Plan saved; not executed.\n" + "\n".join(_describe(task) for task in tasks),
             structured_content={"tasks": [task.to_payload() for task in tasks]},
         )
 
@@ -229,9 +240,9 @@ class TeamTaskAddTool(_TeamTool):
     name = "team_task_add"
     label = "team_task_add"
     description = (
-        "在 team 任务板上新增一条 pending 任务. 任务 id 可缺省自动生成; "
-        "deps 里的任务必须已存在且不构成环; write_scopes 是相对仓库根的写域前缀, "
-        "只在领取时用来警告重叠."
+        "Add a pending task to the team board. The task id may be omitted to auto-generate; "
+        "deps must refer to existing tasks and form no cycle; write_scopes are write-scope "
+        "prefixes relative to the repository root, used only to warn about overlap when claiming."
     )
     prompt_guidelines: str | None = (
         "Create shared work items with team_task_add. Record the returned task id "
@@ -241,21 +252,25 @@ class TeamTaskAddTool(_TeamTool):
     category: ToolCategory = "write"
     parameters = JsonSchemaObject(
         properties={
-            "subject": {"type": "string", "description": "任务标题, 简短可检索"},
-            "description": {"type": "string", "description": "任务详情与验收标准"},
+            "subject": {"type": "string", "description": "Task title, short and searchable"},
+            "description": {
+                "type": "string",
+                "description": "Task details and acceptance criteria",
+            },
             "task_id": {
                 "type": "string",
-                "description": "显式 id, 可缺省; 缺省自动生成 task-xxxxxxxx",
+                "description": "Explicit id, optional; auto-generated as task-xxxxxxxx when omitted",
             },
             "deps": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "必须先完成的任务 id 列表",
+                "description": "Task ids that must be completed first",
             },
             "write_scopes": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "相对仓库根的写域前缀, 只用于重叠警告",
+                "description": "Write-scope prefixes relative to the repository root, "
+                "used only for overlap warnings",
             },
         },
         required=("subject",),
@@ -288,9 +303,10 @@ class TeamTaskClaimTool(_TeamTool):
     name = "team_task_claim"
     label = "team_task_claim"
     description = (
-        "领取一条 pending 任务. 只有依赖全部 completed 才能领; 领取后 status 变 "
-        "in_progress, owner 是参数里写明的 agent 名, revision 加一. "
-        "若与别的进行中任务写域重叠, 结果里带 warning."
+        "Claim a pending task. Only claim when all dependencies are completed; after "
+        "claiming, status becomes in_progress, owner is the agent name given in the "
+        "parameters, and revision increments. If its write scope overlaps another "
+        "in_progress task, the result includes a warning."
     )
     prompt_guidelines: str | None = (
         "Claim a ready team task with team_task_claim before working on it. "
@@ -300,9 +316,15 @@ class TeamTaskClaimTool(_TeamTool):
     category: ToolCategory = "write"
     parameters = JsonSchemaObject(
         properties={
-            "task_id": {"type": "string", "description": "要领取的任务 id"},
-            "owner": {"type": "string", "description": "领取者 agent 名, 由模型显式声明"},
-            "expected_revision": {"type": "integer", "description": "任务当前 revision"},
+            "task_id": {"type": "string", "description": "Task id to claim"},
+            "owner": {
+                "type": "string",
+                "description": "Claiming agent name, explicitly declared by the model",
+            },
+            "expected_revision": {
+                "type": "integer",
+                "description": "Current task revision",
+            },
         },
         required=("task_id", "owner", "expected_revision"),
     )
@@ -325,7 +347,7 @@ class TeamTaskClaimTool(_TeamTool):
             return _failure(error)
         text = f"claimed {_describe(claim.task)}"
         if claim.overlaps:
-            text += f"\nwarning: write_scopes 与 {', '.join(claim.overlaps)} 重叠"
+            text += f"\nwarning: write_scopes overlaps with {', '.join(claim.overlaps)}"
         structured = claim.task.to_payload()
         structured["overlaps"] = cast("JsonValue", list(claim.overlaps))
         return make_result(text, structured_content=structured)
@@ -337,8 +359,8 @@ class TeamTaskCompleteTool(_TeamTool):
     name = "team_task_complete"
     label = "team_task_complete"
     description = (
-        "把一条 in_progress 任务标成 completed. 只有 owner 本人能完成; "
-        "owner 不匹配返回 OWNER_ONLY, revision 过期返回 STALE_REVISION."
+        "Mark an in_progress task as completed. Only the owner can complete it; an owner "
+        "mismatch returns OWNER_ONLY and a stale revision returns STALE_REVISION."
     )
     prompt_guidelines: str | None = (
         "Complete your team task with team_task_complete when it is done."
@@ -347,10 +369,16 @@ class TeamTaskCompleteTool(_TeamTool):
     category: ToolCategory = "write"
     parameters = JsonSchemaObject(
         properties={
-            "task_id": {"type": "string", "description": "已完成的任务 id"},
-            "owner": {"type": "string", "description": "完成者 agent 名, 必须是任务 owner"},
-            "result": {"type": "string", "description": "验收结果与证据"},
-            "expected_revision": {"type": "integer", "description": "任务当前 revision"},
+            "task_id": {"type": "string", "description": "Task id to complete"},
+            "owner": {
+                "type": "string",
+                "description": "Completing agent name, must be the task owner",
+            },
+            "result": {"type": "string", "description": "Acceptance result and evidence"},
+            "expected_revision": {
+                "type": "integer",
+                "description": "Current task revision",
+            },
         },
         required=("task_id", "owner", "expected_revision"),
     )
@@ -381,8 +409,8 @@ class TeamTaskReleaseTool(_TeamTool):
     name = "team_task_release"
     label = "team_task_release"
     description = (
-        "把自己领的任务放回 pending 并清掉 owner, 让别人可以领. "
-        "只有 owner 能释放; revision 过期返回 STALE_REVISION."
+        "Return a task you claimed to pending and clear owner so another agent can claim "
+        "it. Only the owner can release it; a stale revision returns STALE_REVISION."
     )
     prompt_guidelines: str | None = (
         "Release a team task you cannot finish with team_task_release so another "
@@ -392,9 +420,15 @@ class TeamTaskReleaseTool(_TeamTool):
     category: ToolCategory = "write"
     parameters = JsonSchemaObject(
         properties={
-            "task_id": {"type": "string", "description": "要放回的任务 id"},
-            "owner": {"type": "string", "description": "释放者 agent 名, 必须是任务 owner"},
-            "expected_revision": {"type": "integer", "description": "任务当前 revision"},
+            "task_id": {"type": "string", "description": "Task id to release"},
+            "owner": {
+                "type": "string",
+                "description": "Releasing agent name, must be the task owner",
+            },
+            "expected_revision": {
+                "type": "integer",
+                "description": "Current task revision",
+            },
         },
         required=("task_id", "owner", "expected_revision"),
     )
@@ -424,7 +458,8 @@ class TeamTaskReopenTool(_TeamTool):
     name = "team_task_reopen"
     label = "team_task_reopen"
     description = (
-        "把一条 completed 任务重开成 pending 并清掉 owner, 方便重新领取. 墓碑 retired 不能重开."
+        "Reopen a completed task to pending and clear owner so it can be claimed again. "
+        "A retired tombstone cannot be reopened."
     )
     prompt_guidelines: str | None = (
         "Reopen a completed team task with team_task_reopen only when more work is needed."
@@ -433,8 +468,11 @@ class TeamTaskReopenTool(_TeamTool):
     category: ToolCategory = "write"
     parameters = JsonSchemaObject(
         properties={
-            "task_id": {"type": "string", "description": "要重开的任务 id"},
-            "expected_revision": {"type": "integer", "description": "任务当前 revision"},
+            "task_id": {"type": "string", "description": "Task id to reopen"},
+            "expected_revision": {
+                "type": "integer",
+                "description": "Current task revision",
+            },
         },
         required=("task_id", "expected_revision"),
     )
@@ -463,8 +501,9 @@ class TeamTaskReassignTool(_TeamTool):
     name = "team_task_reassign"
     label = "team_task_reassign"
     description = (
-        "由 lead 把任务指派给另一个 agent. by 必须是调用者自己的 agent 名, "
-        "只有 lead 会被接受; pending 任务的依赖必须已完成; 指派后 status 变 in_progress."
+        "Reassign a task to another agent as the lead. by must be the caller's own agent "
+        "name and only lead is accepted; a pending task's dependencies must be completed; "
+        "after reassignment status becomes in_progress."
     )
     prompt_guidelines: str | None = (
         "Only the lead reassigns team tasks; pass by=lead and the new owner explicitly."
@@ -473,13 +512,16 @@ class TeamTaskReassignTool(_TeamTool):
     category: ToolCategory = "write"
     parameters = JsonSchemaObject(
         properties={
-            "task_id": {"type": "string", "description": "要重派的任务 id"},
-            "owner": {"type": "string", "description": "新的 owner agent 名"},
+            "task_id": {"type": "string", "description": "Task id to reassign"},
+            "owner": {"type": "string", "description": "New owner agent name"},
             "by": {
                 "type": "string",
-                "description": "发起重派的 agent 名, 只有 lead 被接受",
+                "description": "Agent name initiating the reassignment; only lead is accepted",
             },
-            "expected_revision": {"type": "integer", "description": "任务当前 revision"},
+            "expected_revision": {
+                "type": "integer",
+                "description": "Current task revision",
+            },
         },
         required=("task_id", "owner", "by", "expected_revision"),
     )
@@ -510,8 +552,8 @@ class TeamTaskListTool(_TeamTool):
     name = "team_task_list"
     label = "team_task_list"
     description = (
-        "列出任务板上的任务快照, 按登记顺序; 默认不含墓碑. "
-        "可按 status 与 owner 过滤, include_retired 为真时列墓碑."
+        "List task board snapshots in registration order, excluding tombstones by default. "
+        "Filter by status and owner; include_retired lists tombstones when true."
     )
     prompt_guidelines: str | None = (
         "List the team board with team_task_list to find ready tasks and current revisions."
@@ -524,10 +566,13 @@ class TeamTaskListTool(_TeamTool):
             "status": {
                 "type": "string",
                 "enum": ["pending", "in_progress", "completed", "retired"],
-                "description": "只看这个状态的任务",
+                "description": "Only tasks in this status",
             },
-            "owner": {"type": "string", "description": "只看这个 agent 名下的任务"},
-            "include_retired": {"type": "boolean", "description": "是否列出已删除的墓碑"},
+            "owner": {"type": "string", "description": "Only tasks owned by this agent name"},
+            "include_retired": {
+                "type": "boolean",
+                "description": "Whether to include removed tombstones",
+            },
         }
     )
 
@@ -552,7 +597,7 @@ class TeamTaskListTool(_TeamTool):
             + (f" queued_for={self.board.queued[task.id]}" if task.id in self.board.queued else "")
             for task in tasks
         ]
-        text = "\n".join(lines) if lines else "(没有任务)"
+        text = "\n".join(lines) if lines else "(no tasks)"
         structured: dict[str, JsonValue] = {
             "count": len(tasks),
             "tasks": [

@@ -58,10 +58,11 @@ class ListAgentsTool:
     name = "list_agents"
     label = "list_agents"
     description = (
-        "列出根代理与全部子代理. 每行给全名, 父名, 运行状态, 是否占活跃名额, "
-        "preset, 会话路径与任务描述. 状态取 idle/running/completed/failed/aborted."
+        "List the root agent and all subagents. Each row gives full name, parent, run "
+        "status, whether it occupies an active slot, preset, session path, and task "
+        "description. Status is idle/running/completed/failed/aborted."
     )
-    prompt_snippet: str | None = "列出子代理树与状态"
+    prompt_snippet: str | None = "List the subagent tree and status"
     prompt_guidelines: str | None = (
         "List subagents by full name before messaging or waiting on one."
     )

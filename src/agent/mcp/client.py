@@ -533,7 +533,7 @@ class McpTool:
         self.read_only = False
         self.category: ToolCategory = "exec"
         self.execution_mode: Literal["sequential", "parallel"] = "sequential"
-        self.prompt_snippet: str | None = f"调用 {server} 上的 MCP 工具 {spec.name}"
+        self.prompt_snippet: str | None = f"Call MCP tool {spec.name} on server {server}"
         self.prompt_guidelines: str | None = f"Call the MCP tool {spec.name} on server {server}."
 
     def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:

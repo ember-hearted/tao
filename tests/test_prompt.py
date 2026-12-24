@@ -111,7 +111,7 @@ class PromptBuildTest(unittest.TestCase):
     def test_default_preamble_speaks_for_a_generic_agent(self) -> None:
         sections = build_default_sections(cwd=str(self.root), tools=())
         self.assertEqual(sections["preamble"], DEFAULT_PREAMBLE)
-        self.assertIn("tao 运行时", sections["preamble"])
+        self.assertIn("tao runtime", sections["preamble"])
         self.assertNotIn("本地仓库", sections["preamble"])
 
     def test_default_docs_are_only_for_the_tao_repo(self) -> None:
@@ -122,7 +122,7 @@ class PromptBuildTest(unittest.TestCase):
         self.assertEqual(inside["docs"], DEFAULT_DOCS)
         for path in ("docs/README.md", "docs/internals/"):
             self.assertIn(path, inside["docs"])
-        self.assertIn("仓库根", inside["docs"])
+        self.assertIn("repository root", inside["docs"])
 
     def test_tools_section_uses_snippet_then_description_and_notes_more_tools(self) -> None:
         tools = [
@@ -135,7 +135,7 @@ class PromptBuildTest(unittest.TestCase):
         self.assertEqual(lines[2], "- write: 写新文件")
         self.assertEqual(lines[-1], "</tools>")
         self.assertEqual(lines[-3], "")
-        self.assertIn("还可能有别的工具随会话出现", lines[-2])
+        self.assertIn("Other tools may also appear as the session continues.", lines[-2])
 
     def test_rules_section_follows_pi_order_and_dedupes(self) -> None:
         tools = [
@@ -152,13 +152,13 @@ class PromptBuildTest(unittest.TestCase):
         self.assertEqual(
             lines[1:-1],
             [
-                "- 用 bash 做 ls、rg、find 这类文件操作",
+                "- Use bash for file operations such as ls, rg, and find",
                 "- 一次只跑一条命令",
                 "- Be concise in your responses",
-                "- 回答保持简洁",
+                "- Keep answers concise",
                 "- 自定义指引",
                 "- 额外规则",
-                "- 处理文件时说清路径",
+                "- State paths clearly when handling files",
             ],
         )
 
@@ -168,13 +168,13 @@ class PromptBuildTest(unittest.TestCase):
         self.assertTrue(section.startswith("<rules>\n"))
         self.assertTrue(section.endswith("\n</rules>"))
         lines = section.splitlines()
-        self.assertNotIn("- 用 bash 做 ls、rg、find 这类文件操作", lines)
-        self.assertIn("- 回答保持简洁", lines)
-        self.assertIn("- 处理文件时说清路径", lines)
+        self.assertNotIn("- Use bash for file operations such as ls, rg, and find", lines)
+        self.assertIn("- Keep answers concise", lines)
+        self.assertIn("- State paths clearly when handling files", lines)
 
     def test_rules_section_without_tools_is_the_fixed_pair(self) -> None:
         self.assertEqual(
-            rules_section(()), "<rules>\n- 回答保持简洁\n- 处理文件时说清路径\n</rules>"
+            rules_section(()), "<rules>\n- Keep answers concise\n- State paths clearly when handling files\n</rules>"
         )
 
     def test_build_default_sections_reads_guidelines_into_rules(self) -> None:
@@ -217,7 +217,7 @@ class PromptBuildTest(unittest.TestCase):
     def test_project_context_truncated(self) -> None:
         (self.root / "AGENTS.md").write_text("x" * (PROJECT_CONTEXT_LIMIT + 100), encoding="utf-8")
         context = load_project_context(str(self.root))
-        self.assertIn("截断", context)
+        self.assertIn("truncated", context)
         self.assertLess(len(context), PROJECT_CONTEXT_LIMIT + 300)
 
     def test_set_section_removes(self) -> None:

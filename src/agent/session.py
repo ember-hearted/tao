@@ -1113,7 +1113,10 @@ class SessionStore:
                         system.apply(entry.system_message)
                     add(entry.id, build_summary_message(entry.summary))
                 case BranchSummaryEntry():
-                    add(entry.id, UserMessage(content=f"(分支摘要)\n{entry.summary}", timestamp=0))
+                    add(
+                        entry.id,
+                        UserMessage(content=f"(branch summary)\n{entry.summary}", timestamp=0),
+                    )
                 case CustomMessageEntry():
                     edited = _edited_message(
                         UserMessage(content=entry.content, timestamp=0), edits.get(entry.id)
