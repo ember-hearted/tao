@@ -413,7 +413,7 @@ function createFileViewer({ container, request, rawUrl, markdown, copyText, open
     function drawFrame() {
       const frame = document.createElement("iframe");
       frame.className = "fv-frame";
-      frame.title = page.path;
+      frame.setAttribute("aria-label", page.path);
       frame.src = rawUrl(ref);
       body.append(frame);
     }
