@@ -608,6 +608,49 @@ def render_pr_body(record: dict[str, JsonValue], requirement: Requirement | None
     return "\n\n".join(sections)
 
 
+_VERDICT_NAMES = {"accept": "接受", "revise": "要求修改", "reject": "拒绝"}
+_SEVERITY_NAMES = {"high": "高", "medium": "中", "low": "低"}
+
+
+def render_review(
+    record: dict[str, JsonValue], requirement: Requirement | None, *, stale: bool
+) -> str:
+    """把一份已校验的 Review 渲染成命令输出用的纯文本。"""
+    version = record.get("version")
+    key = _record_text(version.get("key") if isinstance(version, dict) else "")
+    header = [f"版本: {key}"]
+    if stale:
+        header.append("状态: 已过期, 当前改动或需求已变化, 请重新评审。")
+    header.append("评审独立于开发变更说明, 冲突时以评审为准。")
+    blocks = ["\n".join(header)]
+
+    verdict = _record_text(record.get("verdict"))
+    blocks.append("结论\n" + _VERDICT_NAMES.get(verdict, "未定"))
+    reason = _record_text(record.get("reason"))
+    blocks.append("理由\n" + (reason or "未记录"))
+
+    findings = _record_rows(record.get("findings"))
+    if findings:
+        lines: list[str] = []
+        for row in findings:
+            severity = _record_text(row.get("severity"))
+            head = f"- [{_SEVERITY_NAMES.get(severity, '未分级')}] {_record_text(row.get('title'))}"
+            detail = _inline(_record_text(row.get("detail")))
+            refs = ", ".join(_record_strings(row.get("evidence"))) or "无"
+            parts = [head]
+            if detail:
+                parts.append(detail)
+            parts.append(f"证据 {refs}")
+            lines.append(" | ".join(parts))
+        blocks.append("发现\n" + "\n".join(lines))
+    else:
+        blocks.append("发现\n未记录")
+
+    requirement_lines = [requirement.text] if requirement is not None else ["未记录"]
+    blocks.append("需求\n" + "\n".join(requirement_lines))
+    return "\n\n".join(blocks)
+
+
 def _run_cli(argv: Sequence[str], cwd: Path, *, missing: str) -> tuple[int, str, str]:
     try:
         with spawn(list(argv), cwd=str(cwd), env=tool_environment()) as process:
@@ -1064,5 +1107,6 @@ __all__ = (
     "render_changeset",
     "render_commit",
     "render_pr_body",
+    "render_review",
     "requirement_from",
 )

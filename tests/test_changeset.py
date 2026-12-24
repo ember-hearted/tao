@@ -32,6 +32,7 @@ from app.changeset import (
     record_review,
     render_commit,
     render_pr_body,
+    render_review,
     requirement_from,
 )
 
@@ -438,6 +439,29 @@ def test_render_pr_body_puts_unknown_impact_in_blast_radius() -> None:
     assert "## Scope" not in body
     assert "## Blast Radius" in body
     assert "- [unknown] 未知模块: src/other.py (未确认)" in body
+
+
+def test_render_review_blocks_labels_findings_and_precedence() -> None:
+    record = parse_review(review_data())
+    requirement = Requirement(text="给列表加分页", source="e1", at="2026-01-01T00:00:00Z")
+    text = render_review(record, requirement, stale=False)
+    assert "评审独立于开发变更说明, 冲突时以评审为准。" in text
+    assert "结论\n接受" in text
+    assert "理由\n结果与需求一致" in text
+    assert "[低] 样式偏移" in text
+    assert "证据 ev-1" in text
+    assert "需求\n给列表加分页" in text
+    assert "已过期" not in text
+
+
+def test_render_review_handles_missing_parts_and_stale() -> None:
+    record = parse_review(review_data(reason="", findings=[], verdict="revise"))
+    text = render_review(record, None, stale=True)
+    assert "状态: 已过期" in text
+    assert "结论\n要求修改" in text
+    assert "理由\n未记录" in text
+    assert "发现\n未记录" in text
+    assert "需求\n未记录" in text
 
 
 def test_pass_without_actual_or_evidence_becomes_unknown() -> None:

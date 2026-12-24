@@ -30,6 +30,7 @@ def build_profile() -> AgentProfile:
             "team_task_list": "allow",
             "changeset_evidence": "allow",
             "changeset_record": "allow",
+            "review_record": "allow",
         },
         tools=(
             ReadTool(),
