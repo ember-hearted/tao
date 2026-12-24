@@ -128,7 +128,7 @@ def activate(api: ExtensionAPI) -> None:
 
 ## activate(api)
 
-`activate(api)` 收到的对象满足 `agent.extensions.ExtensionAPI` 协议, 提供十个成员:
+`activate(api)` 收到的对象满足 `agent.extensions.ExtensionAPI` 协议, 提供十二个成员:
 
 | 成员 | 作用 |
 | --- | --- |
@@ -139,6 +139,8 @@ def activate(api: ExtensionAPI) -> None:
 | `send_message(text)` | 记录一条扩展消息 |
 | `on(hook, handler)` | 给循环钩子挂一个处理器 |
 | `cwd` | 当前工作目录 |
+| `session_backend` | 当前会话后端, 没有会话时为 `None` |
+| `session_path` | 当前会话文件路径, 没有会话时为 `None` |
 | `session_entries()` | 返回当前会话分支的条目列表 |
 | `append_record(kind, data)` | 向当前会话追加一条自定义记录 `kind`, 数据为 `data` |
 | `spawn_subagent(task, *, name=None)` | 让宿主在后台派生一个子代理, 立即返回全名; 默认短名用 `reviewer` 前缀 |
@@ -276,7 +278,7 @@ def activate(api: ExtensionAPI) -> None:
 
 ## 快捷动作
 
-快捷动作通过 `api.register_quick_action` 注册, 显示在 Web 输入框上方的快捷槽里, 排在超管模式与人话模式之后. 每个快捷动作要么是点击触发一次的按钮, 要么是按会话保存状态的开关. TUI 通过 `/actions` 选择并执行动作，开关旁显示当前状态。`print` 与 `run` 不显示快捷槽。
+快捷动作通过 `api.register_quick_action` 注册, 显示在 Web 输入框上方的快捷槽里, 排在超管模式、PR 模式与人话模式之后. 每个快捷动作要么是点击触发一次的按钮, 要么是按会话保存状态的开关. TUI 通过 `/actions` 选择并执行动作，开关旁显示当前状态。`print` 与 `run` 不显示快捷槽。
 
 | 字段 | 说明 |
 | --- | --- |

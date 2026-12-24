@@ -31,6 +31,7 @@ def build_profile() -> AgentProfile:
             "changeset_evidence": "allow",
             "changeset_record": "allow",
             "review_record": "allow",
+            "pr_list": "allow",
         },
         tools=(
             ReadTool(),

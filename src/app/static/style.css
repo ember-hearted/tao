@@ -2494,6 +2494,18 @@ svg {
   font-size: 12px;
 }
 
+.mode-rail__sep {
+  flex: none;
+  align-self: center;
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+}
+
+.mode-rail__sep[hidden] {
+  display: none;
+}
+
 .mode-rail button:not([hidden]) {
   display: inline-flex;
   align-items: center;
@@ -2611,6 +2623,16 @@ svg {
 }
 
 .mode-more__menu[hidden] {
+  display: none;
+}
+
+.mode-more__sep {
+  height: 1px;
+  margin: 2px 4px;
+  background: var(--line);
+}
+
+.mode-more__sep[hidden] {
   display: none;
 }
 

@@ -282,10 +282,13 @@ lightScheme.addEventListener("change", (event) => {
 });
 
 const modeSwitch = byId("management-mode");
+const prSwitch = byId("pr-mode");
 const briefSwitch = byId("brief-mode");
 const childDialog = byId("child-dialog");
 let modeSaving = false;
 let modeAvailable = false;
+let prSaving = false;
+let prAvailable = false;
 let briefSaving = false;
 let briefAvailable = false;
 let modeDrag = null;
@@ -297,6 +300,12 @@ function syncMode(data) {
   modeSwitch.dataset.tip = modeAvailable
     ? "主代理对齐需求、拆分任务，子代理执行并回报"
     : "当前代理未启用子代理、任务板或派单权限";
+  prAvailable = data.pr_available === true;
+  prSwitch.disabled = prSaving || !prAvailable;
+  prSwitch.setAttribute("aria-checked", String(data.pr === true));
+  prSwitch.dataset.tip = prAvailable
+    ? "在主分支上获取、合并 PR，并管理对应的 Worktree 和会话归档"
+    : "PR 模式需要在主分支且非只读会话中使用";
   briefAvailable = data.brief_available === true;
   briefSwitch.disabled = briefSaving || !briefAvailable;
   briefSwitch.setAttribute("aria-checked", String(data.brief === true));
@@ -306,12 +315,28 @@ function syncMode(data) {
   syncQuickActions(data.quick_actions);
 }
 
+function modeSavingFlag(field) {
+  if (field === "brief") return briefSaving;
+  if (field === "pr") return prSaving;
+  return modeSaving;
+}
+
+function modeAvailableFlag(field) {
+  if (field === "brief") return briefAvailable;
+  if (field === "pr") return prAvailable;
+  return modeAvailable;
+}
+
+function setModeSaving(field, value) {
+  if (field === "brief") briefSaving = value;
+  else if (field === "pr") prSaving = value;
+  else modeSaving = value;
+}
+
 async function changeMode(button, field, enabled) {
   if (button.disabled || enabled === (button.getAttribute("aria-checked") === "true")) return;
   const seq = historySeq;
-  const isBrief = field === "brief";
-  if (isBrief) briefSaving = true;
-  else modeSaving = true;
+  setModeSaving(field, true);
   button.disabled = true;
   try {
     const data = await postJson("/api/settings", { [field]: enabled });
@@ -319,10 +344,8 @@ async function changeMode(button, field, enabled) {
   } catch (error) {
     showToast(error.message, true);
   } finally {
-    if (isBrief) briefSaving = false;
-    else modeSaving = false;
-    button.disabled =
-      isBrief ? briefSaving || !briefAvailable : modeSaving || !modeAvailable;
+    setModeSaving(field, false);
+    button.disabled = modeSavingFlag(field) || !modeAvailableFlag(field);
     if (!button.disabled && document.activeElement === document.body) {
       button.focus({ preventScroll: true });
     }
@@ -363,12 +386,15 @@ function bindModeSwitch(button, field) {
 }
 
 bindModeSwitch(modeSwitch, "management");
+bindModeSwitch(prSwitch, "pr");
 bindModeSwitch(briefSwitch, "brief");
 
 const modeRail = document.querySelector(".mode-rail");
+const modeRailSep = byId("mode-rail-sep");
 const modeMoreWrap = byId("mode-more-wrap");
 const modeMore = byId("mode-more");
 const modeMoreMenu = byId("mode-more-menu");
+const modeMoreSep = byId("mode-more-sep");
 const mobileRailQuery = window.matchMedia("(max-width: 640px)");
 let modeMoreOpen = false;
 const branchLabel = byId("git-branch");
@@ -412,16 +438,34 @@ function setModeMoreOpen(open) {
 }
 
 function railItems() {
-  return [modeSwitch, briefSwitch, ...[...quickButtons.values()].map((entry) => entry.button)];
+  return [
+    { button: modeSwitch, group: "mode" },
+    { button: prSwitch, group: "mode" },
+    { button: briefSwitch, group: "prompt" },
+    ...[...quickButtons.values()].map((entry) => ({ button: entry.button, group: "prompt" })),
+  ];
 }
 
 function layoutModeRail() {
   const mobile = mobileRailQuery.matches;
   const limit = worktreeSwitch.hidden ? (mobile ? 3 : 5) : (mobile ? 1 : 4);
   const items = railItems();
+  const shown = items.slice(0, limit);
   for (const [index, item] of items.entries()) {
-    if (index < limit) modeRail.insertBefore(item, modeMoreWrap);
-    else modeMoreMenu.append(item);
+    if (index < limit) modeRail.insertBefore(item.button, modeMoreWrap);
+    else modeMoreMenu.append(item.button);
+  }
+  const firstPrompt = shown.find((item) => item.group === "prompt");
+  if (firstPrompt) modeRail.insertBefore(modeRailSep, firstPrompt.button);
+  modeRailSep.hidden = !firstPrompt;
+  const hiddenItems = items.slice(limit);
+  const firstPromptInMenu = hiddenItems.find((item) => item.group === "prompt");
+  const hasModeInMenu = hiddenItems.some((item) => item.group === "mode");
+  if (firstPromptInMenu && hasModeInMenu) {
+    modeMoreMenu.insertBefore(modeMoreSep, firstPromptInMenu.button);
+    modeMoreSep.hidden = false;
+  } else {
+    modeMoreSep.hidden = true;
   }
   const overflow = items.length > limit;
   modeMoreWrap.hidden = !overflow;
@@ -709,6 +753,7 @@ function setBusy(value) {
   busy = value;
   if (!value) renderInteraction(null);
   modeSwitch.disabled = modeSaving || !modeAvailable;
+  prSwitch.disabled = prSaving || !prAvailable;
   briefSwitch.disabled = briefSaving || !briefAvailable;
   syncQuickActionDisabled();
   approvalPicker.disabled = approvalSaving || approvalLocked;
@@ -1521,6 +1566,7 @@ function showSession(path, { reloadCurrent = false } = {}) {
   approvalLocked = true;
   approvalPicker.disabled = true;
   modeSwitch.disabled = true;
+  prSwitch.disabled = true;
   briefSwitch.disabled = true;
   loadSettingsSummary();
   resetChat();
@@ -3713,7 +3759,7 @@ function applyEntry(entry) {
 }
 
 async function sendCurrent({ promote = false } = {}) {
-  if (creatingWorktree || agentView || modeSaving || briefSaving || approvalSaving) return;
+  if (creatingWorktree || agentView || modeSaving || prSaving || briefSaving || approvalSaving) return;
   if (readingAttachments) return showToast("附件读取中，请稍后发送", true);
   const text = inputEl.value.trim();
   const images = attachments
