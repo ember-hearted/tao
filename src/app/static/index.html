@@ -483,6 +483,7 @@
             <div class="composer__box">
               <label class="visually-hidden" for="input">消息</label>
               <div id="skill-mirror" aria-hidden="true"></div>
+              <div class="composer__attachments" id="attachments" hidden aria-live="polite"></div>
               <textarea
                 id="input"
                 rows="1"
@@ -493,7 +494,6 @@
                 spellcheck="false"
                 placeholder="输入消息"
               ></textarea>
-              <div class="composer__attachments" id="attachments" hidden aria-live="polite"></div>
             </div>
             <div class="composer__foot">
               <button type="button" id="approval" class="picker approval-picker" role="combobox" aria-label="当前会话审批模式" aria-expanded="false" disabled>

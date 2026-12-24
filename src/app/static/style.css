@@ -30,6 +30,8 @@
   --flow-mid: rgb(217 119 87 / 42%);
   --accent-border: rgb(217 119 87 / 46%);
   --accent-ink: #23140f;
+  --selection-bg: rgb(217 119 87 / 55%);
+  --selection-ink: #fffdf8;
   --ok: #9ec9a9;
   --ok-soft: rgb(158 201 169 / 14%);
   --error: #e35a72;
@@ -106,6 +108,8 @@
   --flow-mid: rgb(217 119 87 / 34%);
   --accent-border: rgb(217 119 87 / 42%);
   --accent-ink: #fffaf6;
+  --selection-bg: rgb(217 119 87 / 30%);
+  --selection-ink: #211f1c;
   --ok: #3f7b58;
   --ok-soft: rgb(63 123 88 / 10%);
   --error: #b3303c;
@@ -199,8 +203,13 @@ svg {
 }
 
 ::selection {
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--selection-bg);
+  color: var(--selection-ink);
+}
+
+::-moz-selection {
+  background: var(--selection-bg);
+  color: var(--selection-ink);
 }
 
 :focus-visible {
@@ -1850,7 +1859,8 @@ svg {
 }
 
 .msg--agent:has(.thinking[data-open="true"]:not([hidden])) .turn__body > .thinking__reasoning,
-.msg--agent:has(.thinking[data-open="true"]:not([hidden])) .turn__body > .tool {
+.msg--agent:has(.thinking[data-open="true"]:not([hidden])) .turn__body > .tool,
+.msg--agent:has(.thinking[data-open="true"]:not([hidden])) .turn__body > .text:not(.text--answer) {
   box-sizing: border-box;
   width: auto;
   max-width: calc(100% - var(--rail-x, 10px));
@@ -2744,8 +2754,8 @@ svg {
 .composer__attachments {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  padding: 8px 16px 0;
+  gap: 6px 8px;
+  padding: 8px var(--composer-inset) 0;
 }
 
 .composer__attachments[hidden] {
@@ -2754,24 +2764,30 @@ svg {
 
 .attachment {
   position: relative;
-  width: 64px;
-  height: 64px;
+  width: 44px;
+  height: 44px;
+}
+
+.attachment .msg__image {
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
 }
 
 .attachment__remove {
   position: absolute;
-  top: -7px;
-  right: -7px;
+  top: -5px;
+  right: -5px;
   display: grid;
-  width: 24px;
-  height: 24px;
+  width: 19px;
+  height: 19px;
   padding: 0;
   place-items: center;
   border: 1px solid var(--line);
   border-radius: 50%;
   background: var(--surface);
   color: var(--muted);
-  font: 14px/1 var(--font-mono);
+  font: 12px/1 var(--font-mono);
   cursor: pointer;
 }
 
@@ -2782,27 +2798,27 @@ svg {
 .attachment--file {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   width: auto;
-  max-width: 180px;
-  height: 40px;
-  padding: 0 26px 0 10px;
+  max-width: 150px;
+  height: 28px;
+  padding: 0 21px 0 8px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--surface);
 }
 
 .attachment--file .icon {
   flex: none;
-  width: 15px;
-  height: 15px;
+  width: 13px;
+  height: 13px;
   color: var(--muted);
 }
 
 .attachment__name {
   overflow: hidden;
   color: var(--ink);
-  font-size: 12px;
+  font-size: 11px;
   white-space: nowrap;
   text-overflow: ellipsis;
 }

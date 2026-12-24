@@ -13,6 +13,7 @@ const STORE_KEY = "tao.sidebar";
 const THEME_KEY = "tao.theme";
 const ACTIVITY_TAB_KEY = "tao.activity.tab";
 const ACTIVITY_PIN_KEY = "tao.activity.pinned";
+const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || "");
 
 const byId = (id) => document.getElementById(id);
 const markdown = window.LearnMarkdown;
@@ -704,7 +705,7 @@ function setBusy(value) {
   sendEl.setAttribute("aria-label", value ? "停止本轮" : "发送消息");
   sendEl.dataset.tip = value ? "停止本轮" : "发送消息";
   composerHint.innerHTML = value
-    ? "运行中 · Enter 排队 · 点停止中止本轮"
+    ? `运行中 · Enter 排队 · ${isMac ? "⌘" : "Ctrl"}+Enter 插队 · 点停止中止本轮`
     : "Enter 发送 · Shift+Enter 换行 · <kbd>/</kbd> 命令";
   if (value) {
     setConnection("busy");
@@ -1694,6 +1695,7 @@ function renderSkillText(node, text, draft = false) {
 
 function syncSkillMirror() {
   renderSkillText(skillMirror, inputEl.value, true);
+  skillMirror.style.top = inputEl.offsetTop + "px";
   skillMirror.style.height = inputEl.clientHeight + "px";
   skillMirror.scrollTop = inputEl.scrollTop;
 }
@@ -2098,14 +2100,16 @@ function syncStepWindow(turn) {
 function archiveStep(turn) {
   turn.nextStep = false;
   turn.reply = null;
-  if (!turn.body.childElementCount) return;
   finishStream(turn);
+  pruneEmptyText(turn);
+  if (!turn.body.childElementCount) return;
   const step = turn.steps.childElementCount + 1;
   const group = document.createElement("div");
   group.className = "process-group";
   const label = document.createElement("span");
   label.className = "process-group__step";
   label.textContent = "Step " + step;
+  for (const node of turn.body.children) node.classList.remove("text--answer");
   group.append(label, ...turn.body.children);
   turn.steps.append(group);
   turn.text = null;
@@ -2117,9 +2121,11 @@ function archiveStep(turn) {
 
 function foldFinalStep(turn) {
   finishStream(turn);
+  pruneEmptyText(turn);
   const children = [...turn.body.children];
   const answer = [...children].reverse().find((node) => node.classList.contains("text")) || null;
   const processNodes = children.filter((node) => node !== answer);
+  if (answer) answer.classList.add("text--answer");
   if (answer && turn.reply) appendReplyActions(turn, turn.reply);
   if (!processNodes.length) {
     turn.reasoningSegment = null;
@@ -2468,6 +2474,16 @@ function finishStream(turn) {
     setupFolds(turn.text);
   }
   turn.stream = null;
+  pruneEmptyText(turn);
+}
+
+function pruneEmptyText(turn) {
+  for (const node of [...turn.body.children]) {
+    if (!node.classList.contains("text")) continue;
+    if (node.textContent.trim() || node.querySelector("img, pre, hr, table")) continue;
+    node.remove();
+    if (turn.text === node) turn.text = null;
+  }
 }
 
 function appendDelta(data) {
@@ -3310,6 +3326,7 @@ function renderAttachments() {
     wrap.append(remove);
     attachmentsEl.append(wrap);
   });
+  syncSkillMirror();
 }
 
 function clearAttachments() {
@@ -3481,7 +3498,7 @@ function applyEntry(entry) {
   inputEl.focus();
 }
 
-async function sendCurrent() {
+async function sendCurrent({ promote = false } = {}) {
   if (creatingWorktree || agentView || modeSaving || briefSaving || approvalSaving) return;
   if (readingAttachments) return showToast("附件读取中，请稍后发送", true);
   const text = inputEl.value.trim();
@@ -3539,7 +3556,7 @@ async function sendCurrent() {
   autoGrow();
   clearAttachments();
   inputEl.focus();
-  const sent = await submitMessage(text, images, files);
+  const sent = await submitMessage(text, images, files, { promote });
   if (!sent && draft && draft.seq === historySeq && !inputEl.value && !attachments.length && !readingAttachments) {
     inputEl.value = draft.text;
     attachments = draft.attachments;
@@ -3602,7 +3619,7 @@ function delivery(box, state, text) {
   box.querySelector('[role="status"]').textContent = state === "sent" ? "" : text;
 }
 
-async function submitMessage(text, images = [], files = []) {
+async function submitMessage(text, images = [], files = [], { promote = false } = {}) {
   if (creatingWorktree || agentView || (!text && !images.length && !files.length)) return false;
   if (busy && (images.length || files.length || /^\/plan(?:\s|$)/.test(text))) {
     showToast("图片、附件和规划命令请等本轮结束后再发", true);
@@ -3639,7 +3656,20 @@ async function submitMessage(text, images = [], files = []) {
     }
     if (steer) {
       box.remove();
-      if (data.queued_messages && version === queueVersion) renderQueue(data.queued_messages);
+      if (promote && data.id) {
+        try {
+          const promoted = await postJson("/api/queue", { id: data.id, action: "promote" }, AbortSignal.timeout(15000));
+          if (seq !== historySeq) return true;
+          const queued = promoted?.queued_messages || data.queued_messages;
+          if (queued && version === queueVersion) renderQueue(queued);
+        } catch (error) {
+          if (seq !== historySeq) return true;
+          if (data.queued_messages && version === queueVersion) renderQueue(data.queued_messages);
+          showToast("插队未完成：" + error.message, true);
+        }
+      } else if (data.queued_messages && version === queueVersion) {
+        renderQueue(data.queued_messages);
+      }
       scheduleActivityRefresh(0);
     } else {
       delivery(box, "sent", "");
@@ -6150,6 +6180,7 @@ function bindEvents() {
         .join("");
       if (text && data.message.stop_reason !== "toolUse") {
         current.reply = { text, entryId: data.entry_id };
+        if (current.text) current.text.classList.add("text--answer");
       }
       if (data.message?.stop_reason === "aborted") current.stopped = true;
       if (data.message?.stop_reason === "error") current.failed = true;
@@ -6223,6 +6254,11 @@ inputEl.addEventListener("keydown", (event) => {
   if (menuVisible && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
     event.preventDefault();
     moveMenu(event.key === "ArrowDown" ? 1 : -1);
+    return;
+  }
+  if (event.key === "Enter" && !event.shiftKey && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    sendCurrent({ promote: true });
     return;
   }
   if (menuVisible && (event.key === "Enter" || event.key === "Tab") && !event.shiftKey) {
