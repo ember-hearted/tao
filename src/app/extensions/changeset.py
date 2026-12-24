@@ -2,16 +2,13 @@
 
 注册提示段 changeset_method、工具 changeset_evidence、changeset_record 与
 review_record, 以及命令 changes、commit、pr、mr、review 与统一入口 changeset.
-手动操作走评审台「变更评审」或 /cmd changeset. 设置 changeset_auto 打开后,
-成功的 PR 创建会触发后台子代理生成变更说明并做独立评审, 主代理不收到注入
-提示. 扩展通过 api.session_entries() 读当前会话条目, 通过
-api.append_record() 写入 tao.changeset 与 tao.review 记录.
+手动操作走评审台「变更评审」或 /cmd changeset. 扩展通过 api.session_entries()
+读当前会话条目, 通过 api.append_record() 写入 tao.changeset 与 tao.review 记录.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -23,10 +20,8 @@ from agent.extensions import (
     RegisteredCommand,
     RegisteredSection,
 )
-from agent.loop import AfterToolCallContext, AfterToolCallHook
-from ai.message import JsonValue, TextContent
+from ai.message import JsonValue
 from ai.tool import (
-    AbortHandle,
     ConstrainedSampling,
     JsonSchemaObject,
     ToolCategory,
@@ -41,19 +36,14 @@ from app.changeset import (
     ChangesetError,
     Requirement,
     change_version,
-    changeset_task_prompt,
     collect_evidence,
     current_records,
-    is_fresh_record,
-    is_pr_create_command,
     parse_changeset,
     parse_review,
-    pr_url_from_output,
     render_changeset,
     render_review,
     requirement_from,
 )
-from app.settings import changeset_auto_config
 
 _METHOD_TEXT = """Changeset writing rules:
 - State user-visible outcomes first, then the implementation mechanism.
@@ -72,8 +62,7 @@ is stale, regenerate it before publishing.
 yourself and do not reuse the development notes' conclusions; when a finding contradicts the \
 changeset, state it directly in the finding, and cite only ids returned by changeset_evidence; \
 record the verdict and findings with review_record.
-- Manual actions use the review board's "Changeset review" or /cmd changeset; when changeset_auto \
-is enabled, creating a PR automatically generates the changeset and runs an independent review."""
+- Manual actions use the review board's "Changeset review" or /cmd changeset."""
 
 _MISSING_CHANGESET = "还没有记录变更说明。评审台「变更评审」可生成变更说明, 或让助手先取证据记录。"
 
@@ -437,46 +426,6 @@ class ReviewRecordTool:
         )
 
 
-async def _spawn_auto_flow(api: ExtensionAPI, base: str) -> None:
-    """按当前记录状态启动后台评审子代理; 设置关闭或记录已齐全时跳过."""
-    if not changeset_auto_config():
-        return
-    entries = api.session_entries()
-    requirement = requirement_from(entries)
-    if requirement is None:
-        return
-    version = await asyncio.to_thread(change_version, Path(api.cwd), base)
-    records = current_records(entries, version.key, requirement.source)
-    changeset_fresh = is_fresh_record(records.get("changeset"))
-    review_fresh = is_fresh_record(records.get("review"))
-    if changeset_fresh and review_fresh:
-        return
-    prompt = changeset_task_prompt(base, review_only=changeset_fresh, prefix="PR created. ")
-    await api.spawn_subagent(prompt)
-
-
-def _after_tool_call(api: ExtensionAPI) -> AfterToolCallHook:
-    async def handler(context: AfterToolCallContext, signal: AbortHandle) -> None:
-        del signal
-        if context.is_error or context.tool_call.name != "bash":
-            return None
-        try:
-            if not is_pr_create_command(context.args.get("command")):
-                return None
-            output = "\n".join(
-                block.text for block in context.result.content if isinstance(block, TextContent)
-            )
-            if pr_url_from_output(output) is None:
-                return None
-            await _spawn_auto_flow(api, "branch")
-        except Exception:
-            # 钩子异常不能替换主代理的工具结果, 自动流程失败按跳过处理.
-            return None
-        return None
-
-    return handler
-
-
 def _changes_command(
     api: ExtensionAPI, usage: str = "/cmd changes [worktree|branch]"
 ) -> Callable[[str], Awaitable[str]]:
@@ -548,8 +497,6 @@ def _pr_command(
             result = await asyncio.to_thread(app.changeset.publish_pr, Path(api.cwd), title, body)
         except OSError as exc:
             return f"创建 PR 失败: {exc}"
-        with contextlib.suppress(Exception):
-            await _spawn_auto_flow(api, args.strip() or "worktree")
         return result
 
     return handler
@@ -635,7 +582,6 @@ def activate(api: ExtensionAPI) -> None:
     api.register_tool(EvidenceTool(api))
     api.register_tool(RecordTool(api))
     api.register_tool(ReviewRecordTool(api))
-    api.on("after_tool_call", _after_tool_call(api))
     api.register_command(
         RegisteredCommand(
             name="changeset",

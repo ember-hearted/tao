@@ -4624,9 +4624,6 @@ async function openSettings(tab = "general") {
     autoTitleToggle.dataset.initial = autoTitleToggle.checked ? "1" : "0";
     autoTitleRounds.value = String(data.auto_title_rounds ?? 3);
     autoTitleRounds.dataset.initial = autoTitleRounds.value;
-    const changesetAutoToggle = settingsPanel.querySelector('[data-setting="changeset_auto"]');
-    changesetAutoToggle.checked = data.changeset_auto === true;
-    changesetAutoToggle.dataset.initial = changesetAutoToggle.checked ? "1" : "0";
     const autoReviewToggle = settingsPanel.querySelector('[data-setting="auto_review"]');
     autoReviewToggle.checked = data.auto_review === true;
     autoReviewToggle.dataset.initial = autoReviewToggle.checked ? "1" : "0";
@@ -4862,10 +4859,6 @@ async function saveSettings() {
   }
   if (autoTitleRounds.value !== autoTitleRounds.dataset.initial) {
     payload.auto_title_rounds = rounds;
-  }
-  const changesetAuto = settingsPanel.querySelector('[data-setting="changeset_auto"]');
-  if (changesetAuto.checked !== (changesetAuto.dataset.initial === "1")) {
-    payload.changeset_auto = changesetAuto.checked;
   }
   const autoReview = settingsPanel.querySelector('[data-setting="auto_review"]');
   if (autoReview.checked !== (autoReview.dataset.initial === "1")) {
@@ -6988,10 +6981,10 @@ const reviews = createReviewBoard({
     inputEl.focus();
     showToast("已加入会话草稿，请核对后发送");
   },
-  async run(base) {
+  async run(base, action = "review") {
     const seq = historySeq;
     try {
-      const data = await postJson("/api/changeset/run", { base });
+      const data = await postJson("/api/changeset/run", { base, action });
       if (seq !== historySeq) return;
       const sends = Array.isArray(data.send)
         ? data.send.filter((text) => typeof text === "string" && text.trim())

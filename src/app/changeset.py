@@ -1123,6 +1123,23 @@ def is_fresh_record(record: JsonValue) -> bool:
     return isinstance(record, dict) and record.get("stale") is not True
 
 
+def changeset_pr_prompt(
+    base: str, record: dict[str, JsonValue], requirement: Requirement | None
+) -> str:
+    """评审台「通过评审并提 PR」发给会话的任务提示; 使用已记录的标题和正文."""
+    title = commit_subject(record)
+    body = render_pr_body(record, requirement)
+    return (
+        f"The user approved the reviewed changeset for scope base={base}. "
+        "Publish this approved change as a pull request. "
+        "Check git status and the current branch first. Keep the approved scope unchanged, "
+        "commit the current changes if needed, push the branch, and create or update the "
+        "GitHub pull request with the title and body below. Do not modify unrelated files, "
+        "and do not run another independent review. Return the PR URL when finished.\n\n"
+        f"Title: {title}\n\nPR body:\n{body}"
+    )
+
+
 def changeset_task_prompt(base: str, *, review_only: bool, prefix: str = "") -> str:
     """评审台「变更评审」发给会话的任务提示; 已有新鲜变更说明时只做独立评审。"""
     if review_only:
@@ -1159,6 +1176,7 @@ __all__ = (
     "ChangesetError",
     "Requirement",
     "change_version",
+    "changeset_pr_prompt",
     "changeset_task_prompt",
     "collect_evidence",
     "commit_subject",

@@ -197,7 +197,7 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
   const status = $("review-status"), dialog = $("review-dialog");
   const choices = $("review-choices"), question = $("review-question");
   const confirmButton = $("review-confirm"), runButton = $("review-run");
-  let ticket = 0, request = null, approval = null, activeRecord = null;
+  let ticket = 0, request = null, activeRecord = null;
 
   function selectSource(value) {
     for (const item of sources.children) item.setAttribute("aria-pressed", String(item.value === value));
@@ -477,9 +477,10 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     return box;
   }
 
-  function footer(record, review) {
+  function footer(record, review, base) {
     const foot = node("div", "rv-bar rv-footer");
-    const note = "本页标记，不会合并或发布。";
+    const stale = record.stale === true;
+    const note = stale ? "变更说明已过期，请先重新运行变更评审。" : "通过后会开始提交、推送并创建 PR。";
     const decision = node("small", "", note);
     decision.setAttribute("role", "status");
     const items = revisionItems(record, review);
@@ -508,21 +509,19 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
       };
       dialog.showModal();
     });
-    const approve = button("通过评审", () => {
-      approval = approval === record ? null : record;
-      showDecision();
+    const approve = button("通过评审并提 PR", () => {
+      if (approve.disabled) return;
+      approve.disabled = true;
+      decision.textContent = "正在开始提 PR…";
+      leave();
+      if (typeof run === "function") run(base, "pr");
     });
-    function showDecision() {
-      const approved = approval === record;
-      approve.setAttribute("aria-pressed", String(approved));
-      approve.textContent = approved ? "撤销通过" : "通过评审";
-      decision.textContent = approved ? "已在本页标记通过，未合并或发布。" : note;
-      change.disabled = approved;
-    }
-    showDecision();
+    approve.disabled = stale;
     const failed = rvList(record.outcomes).some(row => outcomeStatus(row && row.status) === "fail");
     const extra = rvList(record.impact).some(row => row && row.scope === "extra");
-    if (failed || extra || record.stale === true || (review && review.stale === true)) change.classList.add("rv-primary");
+    const issues = failed || extra || stale || (review && review.stale === true);
+    if (issues) change.classList.add("rv-primary");
+    else approve.classList.add("rv-primary");
     foot.append(decision, approve, change);
     return foot;
   }
@@ -545,7 +544,7 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     content.replaceChildren(...blocks);
   }
 
-  function renderChangeset(payload, scope) {
+  function renderChangeset(payload, scope, base = "worktree") {
     const state = changesetState(payload);
     if (state.kind === "error") {
       renderError(state.message);
@@ -582,7 +581,7 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     right.append(projectPanel(scope));
     left.append(impactPanel(record), implementationPanel(record));
     grid.append(left, right);
-    blocks.push(grid, fold(`全部证据 · ${rvList(record.evidence).length} 条`, evidencePanel(record)), footer(record, review));
+    blocks.push(grid, fold(`全部证据 · ${rvList(record.evidence).length} 条`, evidencePanel(record)), footer(record, review, base));
     content.replaceChildren(...blocks);
   }
 
@@ -981,7 +980,6 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     const current = session();
     const valid = () => id === ticket && current.seq === session().seq && !board.hidden;
     const base = source();
-    approval = null;
     activeRecord = null;
     board.scrollTop = 0;
     runButton.hidden = base === "pr";
@@ -1010,7 +1008,7 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
           if ((payload.path || "") !== (current.path || "")) throw Error("会话已变化，请刷新");
           const matches = scope && (scope.path || "") === (current.path || "") &&
             (!scope.head || !payload.version?.head || scope.head === payload.version.head);
-          renderChangeset(payload, matches ? scope : { error: "无法核对当前目录变更，请刷新。" });
+          renderChangeset(payload, matches ? scope : { error: "无法核对当前目录变更，请刷新。" }, "worktree");
         }
       }
       status.textContent = current.busy ? "会话仍在运行。完成后请刷新。" : "";
@@ -1033,7 +1031,6 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
   }
   function reset() {
     leave();
-    approval = null;
     activeRecord = null;
     selectSource("workbench");
     content.replaceChildren();
