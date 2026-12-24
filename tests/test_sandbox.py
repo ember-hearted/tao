@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import sys
 from collections.abc import Callable
@@ -131,8 +132,8 @@ def test_macos_uses_seatbelt_profile_with_read_and_scoped_writes(
     assert "(allow signal (target same-sandbox))" in profile
     assert "(allow system-socket)" in profile
     assert "(allow file-read*)" in profile
-    assert f'(subpath "{root}")' in profile
-    assert f'(subpath "{temp.resolve()}")' in profile
+    for path in (root, str(temp.resolve())):
+        assert f"(subpath {json.dumps(path, ensure_ascii=False)})" in profile
     assert '(literal "/dev/null")' in profile
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -97,6 +98,10 @@ def test_workspace_bash(tmp_path: Path, command: str) -> None:
     check(tmp_path, "exec", "bash", {"command": command}, True)
 
 
+def test_windows_drive_read_is_native_only_on_windows(tmp_path: Path) -> None:
+    check(tmp_path, "exec", "bash", {"command": "cat 'C:/private/data'"}, os.name == "nt")
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -110,7 +115,7 @@ def test_workspace_bash(tmp_path: Path, command: str) -> None:
         "rm -rf /",
         "ls\npwd",
         "bash -c pwd",
-        "cat 'C:/private/data'",
+        "rm 'C:/private/data'",
     ],
 )
 def test_outside_or_unknown_bash(tmp_path: Path, command: str) -> None:
