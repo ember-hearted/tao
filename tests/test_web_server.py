@@ -4517,6 +4517,19 @@ class SessionActionsTest(SessionTestCase):
         self.assertTrue(other.exists())
         self.assertEqual(self.session_names(server), [other.name])
 
+    def test_sessions_reuses_cached_metadata_without_rereading_files(self) -> None:
+        self.write_session(self.initial.name, "旧问题")
+        self.write_session("20261211-110000.jsonl", "另一份")
+        server = self.start_with_sessions()
+        status, _ = self.get_json(server, "/api/sessions")
+        self.assertEqual(status, 200)
+        with mock.patch.object(
+            JsonlBackend, "lines", side_effect=AssertionError("未变化时不应重读会话文件")
+        ):
+            status, listed = self.get_json(server, "/api/sessions")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(cast(list[JsonValue], listed["sessions"])), 2)
+
     def test_archive_rejects_paths_outside_the_sessions_dir(self) -> None:
         outside = self.root / "notes.jsonl"
         outside.write_text("", encoding="utf-8")
@@ -4896,6 +4909,94 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(status, 200)
         self.assertIsNone(payload["path"])
         self.assertEqual(payload["messages"], [])
+
+    def test_history_pages_by_turns_with_limit_and_before(self) -> None:
+        store = SessionStore(str(self.initial), cwd=str(self.root))
+        user_ids = []
+        for turn in range(1, 4):
+            user_ids.append(store.append_message(UserMessage(content=f"问{turn}", timestamp=turn)))
+            call = ToolCall(id=f"call-{turn}", name="read", arguments={"path": "a.txt"})
+            store.append_message(
+                AssistantMessage(
+                    content=[TextContent(text=f"答{turn}"), call],
+                    provider="faux",
+                    model="faux-1",
+                    usage=Usage(),
+                    stop_reason="toolUse",
+                    timestamp=turn,
+                )
+            )
+            store.append_message(
+                ToolResultMessage(
+                    tool_call_id=call.id,
+                    tool_name="read",
+                    content=[TextContent(text="内容")],
+                    is_error=False,
+                    timestamp=turn,
+                )
+            )
+        server = self.start_with_sessions()
+        status, newest = self.get_json(server, "/api/history?limit=4")
+        self.assertEqual(status, 200, newest)
+        rows = cast(list[dict[str, JsonValue]], newest["messages"])
+        self.assertEqual([row["role"] for row in rows], ["user", "assistant", "tool"])
+        self.assertEqual(rows[0]["text"], "问3")
+        self.assertTrue(newest["has_more"])
+        self.assertEqual(newest["cursor"], user_ids[2].id)
+        status, older = self.get_json(
+            server, f"/api/history?limit=4&before={quote(cast(str, newest['cursor']))}"
+        )
+        self.assertEqual(status, 200, older)
+        older_rows = cast(list[dict[str, JsonValue]], older["messages"])
+        self.assertEqual([row["role"] for row in older_rows], ["user", "assistant", "tool"])
+        self.assertEqual(older_rows[0]["text"], "问2")
+        self.assertTrue(older["has_more"])
+        self.assertEqual(older["cursor"], user_ids[1].id)
+        status, oldest = self.get_json(
+            server, f"/api/history?limit=4&before={quote(cast(str, older['cursor']))}"
+        )
+        self.assertEqual(status, 200, oldest)
+        oldest_rows = cast(list[dict[str, JsonValue]], oldest["messages"])
+        self.assertEqual([row["role"] for row in oldest_rows], ["user", "assistant", "tool"])
+        self.assertEqual(oldest_rows[0]["text"], "问1")
+        self.assertFalse(oldest["has_more"])
+        self.assertIsNone(oldest["cursor"])
+        # 不传分页参数仍返回完整历史, 旧调用方不需要改.
+        status, full = self.get_json(server, "/api/history")
+        self.assertEqual(status, 200)
+        self.assertFalse(full["has_more"])
+        self.assertIsNone(full["cursor"])
+        self.assertEqual(
+            [*oldest_rows, *older_rows, *rows],
+            cast(list[dict[str, JsonValue]], full["messages"]),
+        )
+
+    def test_history_rejects_bad_page_parameters(self) -> None:
+        self.write_session(self.initial.name, "问")
+        server = self.start_with_sessions()
+        for url in [
+            "/api/history?limit=0",
+            "/api/history?limit=abc",
+            "/api/history?limit=-2",
+            "/api/history?before=missing-entry",
+            "/api/history?limit=1&before=missing-entry",
+        ]:
+            status, payload = self.get_json(server, url)
+            self.assertEqual(status, 400, url)
+            self.assertIn("error", payload)
+
+    def test_history_pages_do_not_re_read_the_loaded_session(self) -> None:
+        self.write_session(self.initial.name, "已经加载")
+        server = self.start_with_sessions()
+        with mock.patch.object(
+            JsonlBackend, "lines", side_effect=AssertionError("history 不应重读会话文件")
+        ):
+            status, payload = self.get_json(server, "/api/history?limit=1")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            [row["text"] for row in cast(list[dict[str, JsonValue]], payload["messages"])],
+            ["已经加载"],
+        )
 
 
 class FakeWebServer:

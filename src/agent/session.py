@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -92,6 +93,15 @@ class ContextView:
     summary: str | None
     entries: list[SessionEntry]
     message_ids: list[str | None] = field(default_factory=list[str | None])
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HistoryPage:
+    """历史分页的一页。cursor 是更早一页的 before 游标, 没有更早内容时为 None。"""
+
+    view: ContextView
+    has_more: bool = False
+    cursor: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1078,6 +1088,16 @@ class SessionStore:
     def history_messages(self, leaf_id: str | None = None) -> list[Message]:
         return self.history(leaf_id).messages
 
+    def history_page(
+        self,
+        leaf_id: str | None = None,
+        *,
+        limit: int | None = None,
+        before: str | None = None,
+    ) -> HistoryPage:
+        """按轮次切当前历史, 最近一轮优先返回. 切页只切完整轮次."""
+        return page_history(self.history(leaf_id), limit=limit, before=before)
+
     def _replay_context(self, entries: list[SessionEntry]) -> ContextView:
         edits: dict[str, ContextEditEntry] = {}
         for entry in entries:
@@ -1238,8 +1258,92 @@ class SessionStore:
         return self.fork(leaf)
 
 
+def _history_visible(message: Message) -> bool:
+    """会出现在历史里的消息: 跳过系统提示和设置通知."""
+    if isinstance(message, SystemMessage):
+        return False
+    return not (isinstance(message, UserMessage) and message.settings_notice)
+
+
+def _history_recent_start(messages: Sequence[Message], end: int, limit: int) -> int:
+    """从 end 往前取不超过 limit 条可见消息, 但只从用户轮次的起点切开."""
+    starts = [
+        index
+        for index in range(end)
+        if _history_visible(messages[index]) and isinstance(messages[index], UserMessage)
+    ]
+    if not starts:
+        start = end
+        remaining = limit
+        for index in range(end - 1, -1, -1):
+            if _history_visible(messages[index]):
+                start = index
+                remaining -= 1
+                if remaining == 0:
+                    break
+        return start
+    start = starts[-1]
+    total = sum(1 for index in range(start, end) if _history_visible(messages[index]))
+    for position in range(len(starts) - 2, -1, -1):
+        segment_start = starts[position]
+        segment_end = starts[position + 1]
+        segment = sum(
+            1 for index in range(segment_start, segment_end) if _history_visible(messages[index])
+        )
+        if total >= limit or total + segment > limit:
+            return start
+        start = segment_start
+        total += segment
+    if starts[0] > 0 and total < limit:
+        leading = sum(1 for index in range(starts[0]) if _history_visible(messages[index]))
+        if total + leading <= limit:
+            start = 0
+    return start
+
+
+def page_history(
+    view: ContextView, *, limit: int | None = None, before: str | None = None
+) -> HistoryPage:
+    """把历史视图切成最近一页或 before 游标之前的一页.
+
+    messages 与 message_ids 一一对应; before 是上一页返回的 cursor, 指向
+    那一页最老的一条可见消息。limit 限制可见消息条数, 但单轮超过上限时
+    整轮保留, 不把工具调用和它的结果拆开。
+    """
+    messages = view.messages
+    ids = list(view.message_ids)
+    end = len(messages)
+    if before is not None:
+        if before not in ids:
+            raise SessionError(f"没有这条历史游标: {before}")
+        end = ids.index(before)
+    if limit is None:
+        start = 0
+    else:
+        if limit < 1:
+            raise SessionError("limit 必须是正整数")
+        start = _history_recent_start(messages, end, limit)
+    page = ContextView(
+        messages=messages[start:end],
+        summary=view.summary,
+        entries=view.entries,
+        message_ids=ids[start:end],
+    )
+    has_more = start > 0
+    cursor: str | None = None
+    if has_more:
+        for index in range(start, end):
+            if _history_visible(messages[index]) and ids[index] is not None:
+                cursor = ids[index]
+                break
+        if cursor is None:
+            raise SessionError("历史分页缺少游标")
+    return HistoryPage(view=page, has_more=has_more, cursor=cursor)
+
+
 __all__ = (
     "ContextView",
+    "HistoryPage",
     "JsonlBackend",
     "SessionBackend",
     "SessionError",
@@ -1248,6 +1352,7 @@ __all__ = (
     "SessionStore",
     "TreeNode",
     "new_session_id",
+    "page_history",
     "session_id_from_path",
     "sessions_dir",
 )

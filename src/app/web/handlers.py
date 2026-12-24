@@ -38,10 +38,12 @@ from agent.projection import RequestHeader
 from agent.runtime import Runtime
 from agent.schedule import ScheduleTarget
 from agent.session import (
+    HistoryPage,
     JsonlBackend,
     SessionBackend,
     SessionError,
     SessionStore,
+    page_history,
     session_id_from_path,
 )
 from agent.skills import SkillCatalog
@@ -738,6 +740,7 @@ class WebApp:
         self._thread: threading.Thread | None = None
         self._switching = False
         self._closed = False
+        self._session_cache: dict[Path, tuple[float, int, dict[str, JsonValue]]] = {}
         self._start_loop()
         if services is not None and self._loop is not None:
             asyncio.run_coroutine_threadsafe(services.start(), self._loop).result(timeout=5.0)
@@ -848,6 +851,15 @@ class WebApp:
     def _sessions_dir(self) -> Path:
         return self.session_backend.directory
 
+    def _session_fields_at(self, path: Path, mtime: float, size: int) -> dict[str, JsonValue]:
+        """按 (路径, 修改时间, 字节数) 缓存会话概览字段, 切换会话时不重复读整份记录."""
+        cached = self._session_cache.get(path)
+        if cached is not None and cached[0] == mtime and cached[1] == size:
+            return dict(cached[2])
+        fields = _session_fields(path, self.session_backend)
+        self._session_cache[path] = (mtime, size, fields)
+        return dict(fields)
+
     def sessions(self, *, archived: bool = False) -> dict[str, JsonValue]:
         """按归档状态列出会话, 最近的在前。"""
         current_path = self._session_file()
@@ -882,7 +894,7 @@ class WebApp:
                 {
                     "path": str(path),
                     "name": name,
-                    **_session_fields(path, self.session_backend),
+                    **self._session_fields_at(path, mtime, size),
                     "updated_at": stamp,
                     "bytes": size,
                     "current": current_path is not None and path == current_path,
@@ -1622,13 +1634,14 @@ class WebApp:
         """关闭未归档空会话; 空会话是临时草稿, 切换会话时自动丢弃."""
         keep_path = None if keep is None else keep.resolve()
         backend = self.session_backend
-        for _mtime, _name, path, _size in _primary_sessions(backend):
+        for mtime, _name, path, size in _primary_sessions(backend):
             resolved = path.resolve()
             if resolved == keep_path or self._busy_path(resolved):
                 continue
-            if _session_is_empty(resolved, backend, self.cwd):
+            if self._session_fields_at(resolved, mtime, size).get("empty"):
                 with contextlib.suppress(OSError):
                     backend.discard(resolved)
+                self._session_cache.pop(resolved, None)
 
     async def _activate(self, target: _Session) -> None:
         previous = self._active
@@ -1782,11 +1795,23 @@ class WebApp:
             raise WebRequestError(404, f"没有这个会话文件: {resolved.name}")
         return resolved
 
-    def history(self, raw_path: str | None = None) -> dict[str, JsonValue]:
-        """回放当前或指定会话文件的消息. 当前会话尚未落盘时返回空历史."""
-        return self._submit(self._history(raw_path))
+    def history(
+        self,
+        raw_path: str | None = None,
+        *,
+        limit: int | None = None,
+        before: str | None = None,
+    ) -> dict[str, JsonValue]:
+        """回放当前或指定会话文件的消息. 当前会话尚未落盘时返回空历史.
 
-    async def _history(self, raw_path: str | None) -> dict[str, JsonValue]:
+        limit 只取最近若干条消息并补齐到完整轮次; before 是上一页的 cursor.
+        两个都不传时保持旧行为, 返回完整历史.
+        """
+        return self._submit(self._history(raw_path, limit=limit, before=before))
+
+    async def _history(
+        self, raw_path: str | None, *, limit: int | None = None, before: str | None = None
+    ) -> dict[str, JsonValue]:
         if raw_path is None:
             if self.session_path is None:
                 return {
@@ -1794,24 +1819,45 @@ class WebApp:
                     "messages": [],
                     "last_event_id": self.events.latest_id,
                     "file_session": self._active.client_id,
+                    "has_more": False,
+                    "cursor": None,
                 }
             target = Path(self.session_path).resolve()
         else:
             target = self._session_path_from({"path": raw_path}, allow_archived=True)
         messages: list[JsonValue] = []
         current = target == self._session_file()
+        has_more = False
+        cursor: str | None = None
         if self.session_backend.exists(target):
-            view = SessionStore(target, cwd=self.cwd, backend=self.session_backend).history()
+            if current:
+                # Runtime 已经持有本次会话的 SessionStore; 分页直接从内存切,
+                # 不再为每次 /api/history 重读整个 JSONL 或重查数据库.
+                view = self.runtime.history()
+            else:
+                view = SessionStore(target, cwd=self.cwd, backend=self.session_backend).history()
+            try:
+                page = (
+                    page_history(view, limit=limit, before=before)
+                    if limit is not None or before is not None
+                    else HistoryPage(view=view)
+                )
+            except SessionError as error:
+                raise WebRequestError(400, str(error)) from error
+            has_more = page.has_more
+            cursor = page.cursor
             messages = _history_messages(
-                view.messages,
+                page.view.messages,
                 self._legacy_skill_source,
-                entry_ids=view.message_ids,
+                entry_ids=page.view.message_ids,
                 attachments=self._active.attachments if current else None,
             )
         history: dict[str, JsonValue] = {
             "path": str(target),
             "messages": messages,
             "last_event_id": self.events.latest_id,
+            "has_more": has_more,
+            "cursor": cursor,
         }
         history["tool_labels"] = dict(self.runtime.tool_labels)
         if current:

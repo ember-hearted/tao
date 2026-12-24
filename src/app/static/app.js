@@ -34,6 +34,11 @@ const toastsEl = byId("toasts");
 const tipEl = byId("tip");
 const threadScroll = byId("thread-scroll");
 const scrollBottom = byId("scroll-bottom");
+const HISTORY_PAGE_SIZE = 40;
+let historyHasMore = false;
+let historyCursor = null;
+let historyLoadingMore = false;
+let historyTarget = "";
 
 const inputEl = byId("input");
 const sendEl = byId("send");
@@ -736,6 +741,7 @@ threadScroll.addEventListener(
   "scroll",
   () => {
     syncScrollButton();
+    if (!agentView) maybeLoadOlderHistory();
   },
   { passive: true },
 );
@@ -1385,6 +1391,10 @@ function resetChat() {
   toolLines.clear();
   follow = true;
   threadScroll.scrollTop = 0;
+  historyHasMore = false;
+  historyCursor = null;
+  historyLoadingMore = false;
+  historyTarget = "";
 }
 
 function showSession(path, { reloadCurrent = false } = {}) {
@@ -1755,7 +1765,7 @@ function appendReplyActions(turn, { text, entryId }) {
     if (ok) showCopied(copy);
   });
   actions.append(copy);
-  if (entryId && viewPath && turn.box.parentElement === chatEl) {
+  if (entryId && viewPath && isChatThread(turn.box.parentElement)) {
     const path = viewPath;
     const fork = messageIconButton("fork", "从此处分支", async () => {
       fork.disabled = true;
@@ -1798,6 +1808,11 @@ function editMessage(row, text, saveLabel, save) {
   field.focus();
 }
 
+function isChatThread(thread) {
+  return thread === chatEl ||
+    Boolean(thread && thread.classList && thread.classList.contains("history-chunk"));
+}
+
 function appendUser(text, images = [], thread = chatEl, sending = false, files = []) {
   const kind = injectionKind(text);
   if (kind && !sending) {
@@ -1825,7 +1840,7 @@ function appendUser(text, images = [], thread = chatEl, sending = false, files =
     if (text.includes("/")) loadCommands().then(render);
     box.append(body);
   }
-  if (thread === chatEl) {
+  if (isChatThread(thread)) {
     const actions = document.createElement("div");
     actions.className = "message-actions";
     const status = document.createElement("span");
@@ -2756,7 +2771,7 @@ function argumentsText(value) {
   }
 }
 
-function renderHistory(messages, thread = chatEl, running = false) {
+function renderHistory(messages, thread = chatEl, running = false, { indexBase = 0 } = {}) {
   const pending = thread === chatEl ? Array.from(thread.childNodes) : [];
   thread.classList.add("is-history");
   thread.replaceChildren();
@@ -2768,7 +2783,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
   let report = false;
 
   const beginTurn = () => {
-    turn = createTurn(false, turns.length, thread);
+    turn = createTurn(false, indexBase + turns.length, thread);
     if (Number.isFinite(userTime)) turn.firstAt = userTime;
     turns.push(turn);
     return turn;
@@ -2879,10 +2894,64 @@ function renderHistory(messages, thread = chatEl, running = false) {
   requestAnimationFrame(() => chatEl.classList.remove("is-history"));
 }
 
+function prependHistory(messages) {
+  const chunk = document.createElement("div");
+  chunk.className = "history-chunk";
+  const indexBase = chatEl.querySelectorAll(".turn").length;
+  renderHistory(messages, chunk, false, { indexBase });
+  const nodes = Array.from(chunk.childNodes);
+  const height = threadScroll.scrollHeight;
+  const top = threadScroll.scrollTop;
+  for (let index = nodes.length - 1; index >= 0; index -= 1) chatEl.prepend(nodes[index]);
+  threadScroll.scrollTop = top + (threadScroll.scrollHeight - height);
+  syncScrollButton();
+}
+
+function maybeLoadOlderHistory() {
+  if (agentView || historyLoadingMore || !historyHasMore || !historyCursor) return;
+  if (threadScroll.scrollTop > 160) return;
+  void loadOlderHistory();
+}
+
+async function loadOlderHistory() {
+  if (agentView || historyLoadingMore || !historyHasMore || !historyCursor) return;
+  const seq = historySeq;
+  const cursor = historyCursor;
+  const target = historyTarget;
+  historyLoadingMore = true;
+  let continueLoading = false;
+  try {
+    const params = new URLSearchParams();
+    if (target) params.set("path", target);
+    params.set("limit", String(HISTORY_PAGE_SIZE));
+    params.set("before", cursor);
+    const response = await fetch(apiUrl("/api/history?" + params.toString()));
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+    if (seq !== historySeq) return;
+    historyHasMore = Boolean(data.has_more);
+    historyCursor = typeof data.cursor === "string" ? data.cursor : null;
+    const rows = Array.isArray(data.messages) ? data.messages : [];
+    if (rows.length) {
+      prependHistory(rows);
+      continueLoading = historyHasMore &&
+        threadScroll.scrollHeight <= threadScroll.clientHeight + 40;
+    }
+  } catch (error) {
+    if (seq === historySeq && window.location.protocol !== "file:") {
+      showToast("读取更早历史失败: " + error.message, true);
+    }
+  } finally {
+    if (seq === historySeq) historyLoadingMore = false;
+  }
+  if (continueLoading) await loadOlderHistory();
+}
+
 async function loadHistory(path, seq) {
   const target = typeof path === "string" ? path : "";
   try {
-    const url = target ? "/api/history?path=" + encodeURIComponent(target) : "/api/history";
+    const base = target ? "/api/history?path=" + encodeURIComponent(target) : "/api/history";
+    const url = base + (base.includes("?") ? "&" : "?") + "limit=" + HISTORY_PAGE_SIZE;
     const response = await fetch(apiUrl(url));
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
@@ -2892,6 +2961,10 @@ async function loadHistory(path, seq) {
     currentPath = resolved;
     fileSession = data.file_session || null;
     toolLabels = data.tool_labels || {};
+    historyTarget = target;
+    historyHasMore = Boolean(data.has_more);
+    historyCursor = typeof data.cursor === "string" ? data.cursor : null;
+    historyLoadingMore = false;
     renderHistory(Array.isArray(data.messages) ? data.messages : [], chatEl, data.running);
     if (data.draft) appendDelta({ delta: data.draft.text, thinking: data.draft.thinking });
     const activity = data.model_activity;
@@ -2904,6 +2977,9 @@ async function loadHistory(path, seq) {
     }
     if (data.running && current && data.issue?.phase === "retrying") setRunIssue(current, data.issue);
     if (data.running || data.draft) setBusy(true);
+    if (historyHasMore && threadScroll.scrollHeight <= threadScroll.clientHeight + 40) {
+      maybeLoadOlderHistory();
+    }
     const cutoff = data.last_event_id;
     return typeof cutoff === "number" && cutoff >= 0 ? cutoff : 0;
   } catch (error) {
