@@ -119,7 +119,9 @@ _REVIEW_LABELS = {"accept": "接受", "revise": "要求修改", "reject": "拒�
 
 def session_label(row: Row) -> str:
     title = str(row.get("title") or "未命名")
-    url = row.get("pr_url")
+    prs = row.get("prs")
+    latest = prs[-1] if isinstance(prs, list) and prs else None
+    url = latest.get("url") if isinstance(latest, dict) else None
     if isinstance(url, str) and url:
         title = f"{title} [PR #{url.rsplit('/', 1)[-1]}]"
     verdict = row.get("review_verdict")

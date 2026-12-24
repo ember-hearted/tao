@@ -300,12 +300,12 @@ def _session_title(raw: JsonValue) -> str:
 _JOB_HEADER = re.compile(r"\[job_id=([0-9a-f]+) status=(running|completed)\]")
 
 
-def _created_pr(entries: Sequence[SessionEntry]) -> str | None:
-    """按调用 ID 匹配创建命令与成功结果, 排除聊天和查看 PR 的链接。"""
+def _created_prs(entries: Sequence[SessionEntry]) -> list[tuple[str, int]]:
+    """按调用 ID 匹配创建命令与成功结果, 返回每个已提交 PR 与其后的用户轮数。"""
     calls: set[str] = set()
     jobs: set[str] = set()
-    latest = None
-    for entry in entries:
+    found: dict[str, int] = {}
+    for index, entry in enumerate(entries):
         if not isinstance(entry, MessageEntry):
             continue
         message = entry.message
@@ -334,8 +334,20 @@ def _created_pr(entries: Sequence[SessionEntry]) -> str | None:
         else:
             continue
         if (url := pr_url_from_output(output)) is not None:
-            latest = url
-    return latest
+            found.pop(url, None)
+            found[url] = index
+    return [(url, _followup_turns(entries, index)) for url, index in found.items()]
+
+
+def _followup_turns(entries: Sequence[SessionEntry], index: int) -> int:
+    """PR 创建条目之后用户又发起的轮数; 设置提示不算对话。"""
+    return sum(
+        1
+        for entry in entries[index + 1 :]
+        if isinstance(entry, MessageEntry)
+        and isinstance(entry.message, UserMessage)
+        and not entry.message.settings_notice
+    )
 
 
 def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]:
@@ -357,8 +369,8 @@ def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]
     ):
         fields["title"] = title.text
     fields["empty"] = store.is_empty()
-    if url := _created_pr(entries):
-        fields["pr_url"] = url
+    if prs := _created_prs(entries):
+        fields["prs"] = [{"url": url, "followups": turns} for url, turns in prs]
     if (verdict := latest_review_verdict(entries)) is not None:
         fields["review_verdict"] = verdict
     return fields
@@ -1036,7 +1048,8 @@ class WebApp:
             entries = SessionStore(target, cwd=self.cwd, backend=self.session_backend).entries()
         except (OSError, SessionError, ValueError):
             return None
-        return _created_pr(entries)
+        prs = _created_prs(entries)
+        return prs[-1][0] if prs else None
 
     def _can_create_worktree(self) -> bool:
         return (
@@ -1301,7 +1314,7 @@ class WebApp:
                     {
                         "id": key,
                         "title": row["title"] or row["name"],
-                        **({"pr_url": row["pr_url"]} if "pr_url" in row else {}),
+                        **({"prs": row["prs"]} if "prs" in row else {}),
                         **(
                             {"review_verdict": row["review_verdict"]}
                             if "review_verdict" in row

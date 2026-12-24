@@ -367,7 +367,11 @@ def test_approval_picker_hides_auto_review_unless_enabled_or_current() -> None:
 def test_session_lists_mark_pr_without_changing_load_target() -> None:
     service = Service(replace(IDLE, session_id="other"))
     rows = [
-        {"id": "existing", "title": "已提交", "pr_url": "https://github.com/org/repo/pull/42"},
+        {
+            "id": "existing",
+            "title": "已提交",
+            "prs": [{"url": "https://github.com/org/repo/pull/42", "followups": 0}],
+        },
         {"id": "other", "title": "普通会话"},
     ]
     with patch.object(service, "sessions", return_value=rows):
@@ -389,7 +393,17 @@ def test_session_label_appends_review_verdict() -> None:
 
     url = "https://github.com/org/repo/pull/42"
     assert (
-        session_label({"id": "a", "title": "已提交", "pr_url": url, "review_verdict": "accept"})
+        session_label(
+            {
+                "id": "a",
+                "title": "已提交",
+                "prs": [
+                    {"url": "https://github.com/org/repo/pull/41", "followups": 2},
+                    {"url": url, "followups": 0},
+                ],
+                "review_verdict": "accept",
+            }
+        )
         == "已提交 [PR #42] [评审 接受]"
     )
     assert (

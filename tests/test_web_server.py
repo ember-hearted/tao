@@ -3944,23 +3944,35 @@ class SessionsTest(SessionTestCase):
         run("preview", "gh pr create --dry-run", url)
         run("text", "echo 'gh pr create'", url)
         run("invalid", "gh pr create", "https://github.com.evil/example/test-repo/pull/42")
-        self.assertFalse(any(row.get("pr_url") for row in rows()))
+        self.assertFalse(any(row.get("prs") for row in rows()))
 
         run("first", "gh pr create --fill", url)
-        self.assertEqual([row.get("pr_url") for row in rows() if not row["current"]], [url])
+        self.assertEqual(
+            [row.get("prs") for row in rows() if not row["current"]],
+            [[{"url": url, "followups": 0}]],
+        )
+        store.append_message(UserMessage(content="再改一版", timestamp=3))
+        store.append_message(UserMessage(content="设置已更新", timestamp=4, settings_notice=True))
+        self.assertEqual(
+            [row.get("prs") for row in rows() if not row["current"]],
+            [[{"url": url, "followups": 1}]],
+        )
         latest = "https://github.com/example/test-repo/pull/43"
         run("next", "cd .worktrees/feature && gh pr create --draft", "[job_id=ab status=running]")
         run("poll", "", f"[job_id=ab status=completed]\nwarning\n{latest}\n", job_id="ab")
         run("review", "gh pr view", url)
-        self.assertEqual([row.get("pr_url") for row in rows() if row["current"]], [None])
+        store.append_message(UserMessage(content="新增后续", timestamp=5))
+        expected = [{"url": url, "followups": 2}, {"url": latest, "followups": 1}]
+        self.assertEqual([row.get("prs") for row in rows() if not row["current"]], [expected])
+        self.assertEqual([row.get("prs") for row in rows() if row["current"]], [None])
         status, data = self.post_json(server, "/api/client", {"method": "sessions"})
         self.assertEqual(status, 200)
         clients = cast(list[dict[str, JsonValue]], data["sessions"])
-        marked = [row.get("pr_url") for row in clients if row["title"] == "旧会话"]
-        self.assertEqual(marked, [latest])
+        marked = [row.get("prs") for row in clients if row["title"] == "旧会话"]
+        self.assertEqual(marked, [expected])
         status, _ = self.post_json(server, "/api/sessions/archive", {"path": str(other)})
         self.assertEqual(status, 200)
-        self.assertEqual([row.get("pr_url") for row in rows(archived=True)], [latest])
+        self.assertEqual([row.get("prs") for row in rows(archived=True)], [expected])
 
     def test_sessions_list_skips_non_file_jsonl_entries(self) -> None:
         (self.sessions_dir / "directory.jsonl").mkdir()

@@ -13,6 +13,7 @@ const STORE_KEY = "tao.sidebar";
 const THEME_KEY = "tao.theme";
 const ACTIVITY_TAB_KEY = "tao.activity.tab";
 const ACTIVITY_PIN_KEY = "tao.activity.pinned";
+const PR_URL = /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/([1-9]\d*)$/;
 const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || "");
 
 const byId = (id) => document.getElementById(id);
@@ -1205,6 +1206,18 @@ async function openSessionDir(row) {
   }
 }
 
+function prItems(raw) {
+  if (!Array.isArray(raw)) return [];
+  const items = [];
+  for (const entry of raw) {
+    const match = entry && typeof entry.url === "string" ? PR_URL.exec(entry.url) : null;
+    if (!match) continue;
+    const followups = Number.isInteger(entry.followups) && entry.followups > 0 ? entry.followups : 0;
+    items.push({ url: entry.url, number: match[1], followups });
+  }
+  return items;
+}
+
 function sessionRow(row) {
   const date = rowDate(row);
   const item = document.createElement("div");
@@ -1265,16 +1278,25 @@ function sessionRow(row) {
   }
 
   item.append(open);
-  const pr = /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/([1-9]\d*)$/.exec(row.pr_url);
-  if (pr) {
+  const prs = prItems(row.prs);
+  if (prs.length > 0) {
+    const latest = prs[prs.length - 1];
     const link = document.createElement("a");
     link.className = "conv__pr";
-    link.href = pr[0];
+    link.href = latest.url;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     link.append(icon("pull-request"));
-    link.dataset.tip = `PR #${pr[1]}`;
-    link.setAttribute("aria-label", `打开已提交的 ${link.dataset.tip}`);
+    const lines = prs.map((item) => `PR #${item.number}`);
+    const count = prs.length > 1 ? `，共 ${prs.length} 个 PR` : "";
+    let label = `打开${prs.length > 1 ? "最近提交的" : "已提交的"} PR #${latest.number}${count}`;
+    if (latest.followups > 0) {
+      lines[lines.length - 1] += ` · 后续 ${latest.followups} 轮对话`;
+      label += `，此后有 ${latest.followups} 轮对话`;
+      link.dataset.followup = "true";
+    }
+    link.dataset.tip = lines.join("\n");
+    link.setAttribute("aria-label", label);
     item.append(link);
   }
   const verdict = typeof row.review_verdict === "string" ? row.review_verdict : "";
