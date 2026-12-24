@@ -5001,7 +5001,7 @@ class HistoryTest(SessionTestCase):
     def test_history_projects_mixed_messages_in_order(self) -> None:
         store = SessionStore(str(self.initial), cwd=str(self.root))
         store.append_message(SystemMessage(content="提示", timestamp=0))
-        store.append_message(UserMessage(content="问题", timestamp=1))
+        user = store.append_message(UserMessage(content="问题", timestamp=1))
         reply = store.append_message(
             AssistantMessage(
                 content=[
@@ -5034,7 +5034,9 @@ class HistoryTest(SessionTestCase):
             cast(dict[str, JsonValue], row) for row in cast(list[JsonValue], payload["messages"])
         ]
         self.assertEqual([row["role"] for row in rows], ["user", "assistant", "tool"])
-        self.assertEqual(rows[0], {"role": "user", "text": "问题", "timestamp": 1})
+        self.assertEqual(
+            rows[0], {"role": "user", "entry_id": user.id, "text": "问题", "timestamp": 1}
+        )
         self.assertEqual(
             rows[1],
             {
@@ -5262,6 +5264,11 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(rows[0]["text"], "问3")
         self.assertTrue(newest["has_more"])
         self.assertEqual(newest["cursor"], user_ids[2].id)
+        expected_nav = [
+            {"entry_id": user_ids[index].id, "text": f"问{index + 1}"} for index in range(3)
+        ]
+        self.assertEqual(newest["nav"], expected_nav)
+        self.assertEqual(rows[0]["entry_id"], user_ids[2].id)
         status, older = self.get_json(
             server, f"/api/history?limit=4&before={quote(cast(str, newest['cursor']))}"
         )
@@ -5271,6 +5278,8 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(older_rows[0]["text"], "问2")
         self.assertTrue(older["has_more"])
         self.assertEqual(older["cursor"], user_ids[1].id)
+        self.assertEqual(older["nav"], expected_nav)
+        self.assertEqual(older_rows[0]["entry_id"], user_ids[1].id)
         status, oldest = self.get_json(
             server, f"/api/history?limit=4&before={quote(cast(str, older['cursor']))}"
         )
@@ -5280,11 +5289,14 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(oldest_rows[0]["text"], "问1")
         self.assertFalse(oldest["has_more"])
         self.assertIsNone(oldest["cursor"])
+        self.assertEqual(oldest["nav"], expected_nav)
+        self.assertEqual(oldest_rows[0]["entry_id"], user_ids[0].id)
         # 不传分页参数仍返回完整历史, 旧调用方不需要改.
         status, full = self.get_json(server, "/api/history")
         self.assertEqual(status, 200)
         self.assertFalse(full["has_more"])
         self.assertIsNone(full["cursor"])
+        self.assertEqual(full["nav"], expected_nav)
         self.assertEqual(
             [*oldest_rows, *older_rows, *rows],
             cast(list[dict[str, JsonValue]], full["messages"]),

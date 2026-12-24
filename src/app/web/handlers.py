@@ -481,7 +481,7 @@ def _history_messages(
     for index, message in enumerate(messages):
         row = _history_message(message, attachments)
         if row is not None:
-            if entry_ids and isinstance(message, AssistantMessage):
+            if entry_ids and isinstance(message, (UserMessage, AssistantMessage)):
                 row["entry_id"] = entry_ids[index]
             if legacy_source and isinstance(message, UserMessage) and message.source_text is None:
                 text = row["text"]
@@ -489,6 +489,28 @@ def _history_messages(
                     row["text"] = legacy_source(text)
             rows.append(row)
     return rows
+
+
+def _history_nav(
+    messages: Sequence[Message],
+    entry_ids: Sequence[str | None],
+    legacy_source: Callable[[str], str] | None = None,
+) -> list[JsonValue]:
+    """完整会话的用户消息索引, 供前端在不加载全部页时也能展示全量导航."""
+    nav: list[JsonValue] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, UserMessage) or message.settings_notice:
+            continue
+        entry_id = entry_ids[index] if index < len(entry_ids) else None
+        if not isinstance(entry_id, str):
+            continue
+        text = message.source_text or (
+            message.content if isinstance(message.content, str) else _joined_text(message.content)
+        )
+        if legacy_source and message.source_text is None and "\n\n" in text:
+            text = legacy_source(text)
+        nav.append({"entry_id": entry_id, "text": text[:240]})
+    return nav
 
 
 def _model_image_input(provider: str, model: str) -> bool | None:
@@ -1881,11 +1903,13 @@ class WebApp:
                     "file_session": self._active.client_id,
                     "has_more": False,
                     "cursor": None,
+                    "nav": [],
                 }
             target = Path(self.session_path).resolve()
         else:
             target = self._session_path_from({"path": raw_path}, allow_archived=True)
         messages: list[JsonValue] = []
+        nav: list[JsonValue] = []
         current = target == self._session_file()
         has_more = False
         cursor: str | None = None
@@ -1904,6 +1928,7 @@ class WebApp:
                 )
             except SessionError as error:
                 raise WebRequestError(400, str(error)) from error
+            nav = _history_nav(view.messages, view.message_ids, self._legacy_skill_source)
             has_more = page.has_more
             cursor = page.cursor
             if current:
@@ -1920,6 +1945,7 @@ class WebApp:
             "last_event_id": self.events.latest_id,
             "has_more": has_more,
             "cursor": cursor,
+            "nav": nav,
         }
         history["tool_labels"] = dict(self.runtime.tool_labels)
         if current:

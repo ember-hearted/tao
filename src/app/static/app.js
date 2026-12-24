@@ -39,6 +39,8 @@ const HISTORY_PAGE_SIZE = 40;
 let historyHasMore = false;
 let historyCursor = null;
 let historyLoadingMore = false;
+let historyLoadPromise = null;
+let historyNav = null;
 let historyTarget = "";
 
 const inputEl = byId("input");
@@ -756,9 +758,11 @@ scrollBottom.addEventListener("click", () => {
 function setupMessageNav() {
   const nav = byId("message-nav");
   const list = nav.querySelector(".message-nav__list");
-  let messages = [];
+  let entries = [];
   let active = null;
   let jumpedTo = null;
+  let signature = "";
+  let jumpSeq = 0;
   const preview = byId("turn-preview");
   let previewed = null;
 
@@ -768,19 +772,26 @@ function setupMessageNav() {
     preview.hidden = true;
   }
 
+  function summaryOf(text) {
+    return String(text || "").slice(0, 120).replace(/\s+/g, " ");
+  }
+
   function showPreview(index) {
     const button = list.children[index];
-    if (!button) return;
+    const entry = entries[index];
+    if (!button || !entry) return;
     hidePreview();
     previewed = button;
     button.setAttribute("aria-describedby", preview.id);
     preview.firstElementChild.textContent = button.textContent;
     // 从当前气泡读取最后一段可见回答，流式更新不用重建刻度。
     let answer = "";
-    for (let row = messages[index].nextElementSibling; row && row !== messages[index + 1]; row = row.nextElementSibling) {
+    let row = entry.element?.nextElementSibling;
+    while (row && !row.classList.contains("msg--user")) {
       for (const block of row.querySelectorAll(":scope > .turn__body > .text")) {
         if (block.textContent.trim()) answer = block.textContent;
       }
+      row = row.nextElementSibling;
     }
     preview.lastElementChild.textContent = answer.trim().replace(/\s+/g, " ").slice(0, 280);
     preview.hidden = false;
@@ -822,31 +833,87 @@ function setupMessageNav() {
     followActive();
   }
 
-  function syncPosition() {
-    if (!messages.length || jumpedTo === threadScroll.scrollTop) return;
-    jumpedTo = null;
-    if (threadScroll.scrollHeight - threadScroll.clientHeight - threadScroll.scrollTop <= 1) {
-      select(messages.length - 1);
-      return;
+  function collectEntries() {
+    const thread = agentView ? agentChat : chatEl;
+    const domMessages = [...thread.querySelectorAll(":scope > .msg--user")];
+    if (!agentView && Array.isArray(historyNav)) {
+      const known = new Map();
+      const next = [];
+      for (const item of historyNav) {
+        if (!item || typeof item !== "object") continue;
+        const text = typeof item.text === "string" ? item.text : "";
+        if (isAgentNotice({ role: "user", text })) continue;
+        const entryId = typeof item.entry_id === "string" ? item.entry_id : "";
+        const entry = { entryId, summary: summaryOf(text), element: null };
+        next.push(entry);
+        if (entryId) known.set(entryId, entry);
+      }
+      for (const message of domMessages) {
+        const entryId = message.dataset.entryId || "";
+        const entry = entryId ? known.get(entryId) : null;
+        if (entry) {
+          entry.element = message;
+          continue;
+        }
+        const text = message.querySelector(".msg__body")?.textContent.trim() || "图片消息";
+        next.push({ entryId, summary: summaryOf(text), element: message });
+      }
+      return next;
     }
-    const line = threadScroll.scrollTop + threadScroll.clientHeight / 4;
-    let lo = 0;
-    let hi = messages.length;
-    while (lo < hi) {
-      const mid = Math.floor((lo + hi) / 2);
-      if (messages[mid].offsetTop <= line) lo = mid + 1;
-      else hi = mid;
-    }
-    select(Math.max(0, lo - 1));
+    return domMessages.map((message) => {
+      const text = message.querySelector(".msg__body")?.textContent.trim() || "图片消息";
+      return {
+        entryId: message.dataset.entryId || "",
+        summary: summaryOf(text),
+        element: message,
+      };
+    });
   }
 
-  function jump(index) {
+  function syncPosition() {
+    if (!entries.length || jumpedTo === threadScroll.scrollTop) return;
+    jumpedTo = null;
+    if (threadScroll.scrollHeight - threadScroll.clientHeight - threadScroll.scrollTop <= 1) {
+      select(entries.length - 1);
+      return;
+    }
+    const loaded = [];
+    for (let index = 0; index < entries.length; index += 1) {
+      if (entries[index].element?.isConnected) loaded.push(index);
+    }
+    if (!loaded.length) return;
+    const line = threadScroll.scrollTop + threadScroll.clientHeight / 4;
+    let lo = 0;
+    let hi = loaded.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (entries[loaded[mid]].element.offsetTop <= line) lo = mid + 1;
+      else hi = mid;
+    }
+    select(loaded[Math.max(0, lo - 1)]);
+  }
+
+  async function jump(index) {
     hidePreview();
-    const message = messages[index];
+    const seq = historySeq;
+    const token = ++jumpSeq;
+    let entry = entries[index];
+    if (!entry) return;
+    const targetId = entry.entryId;
+    while (targetId && !entry.element?.isConnected && !agentView && historyHasMore) {
+      const loaded = await loadOlderHistory();
+      if (seq !== historySeq || token !== jumpSeq) return;
+      rebuild();
+      entry = entries.find((item) => item.entryId === targetId);
+      if (!entry || !loaded) break;
+    }
+    if (seq !== historySeq || token !== jumpSeq) return;
+    const message = entry?.element;
+    if (!message || !message.isConnected) return;
     threadScroll.scrollTop = message.offsetTop - 20;
     // 末尾数条消息可能共用同一个滚动终点，保留用户点选的那条。
     jumpedTo = threadScroll.scrollTop;
-    select(index);
+    select(entries.indexOf(entry));
     syncScrollButton();
     if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
       message.animate([{ outline: "3px solid var(--accent-border)" }, { outline: "3px solid transparent" }], 800);
@@ -855,30 +922,35 @@ function setupMessageNav() {
 
   function rebuild() {
     hidePreview();
-    const thread = agentView ? agentChat : chatEl;
-    messages = [...thread.querySelectorAll(":scope > .msg--user")];
-    active = null;
-    jumpedTo = null;
-    nav.hidden = !messages.length;
-    list.replaceChildren(...messages.map((message, index) => {
-      const text = message.querySelector(".msg__body")?.textContent.trim() || "图片消息";
-      const summary = text.slice(0, 120).replace(/\s+/g, " ");
-      const button = document.createElement("button");
-      button.type = "button";
-      button.tabIndex = -1;
-      button.setAttribute("aria-label", `第 ${index + 1} 条：${summary}`);
-      const label = document.createElement("span");
-      label.hidden = true;
-      label.textContent = summary;
-      button.dataset.index = index;
-      button.addEventListener("pointermove", () => {
-        if (previewed !== button) showPreview(index);
-      });
-      button.addEventListener("focus", () => showPreview(index));
-      button.append(label);
-      button.addEventListener("click", () => jump(index));
-      return button;
-    }));
+    entries = collectEntries();
+    const nextSignature = entries
+      .map((entry) => (entry.entryId || "live") + "\u0000" + entry.summary)
+      .join("\u0001");
+    nav.hidden = !entries.length;
+    if (nextSignature !== signature) {
+      signature = nextSignature;
+      active = null;
+      jumpedTo = null;
+      list.replaceChildren(...entries.map((entry, index) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.tabIndex = -1;
+        button.setAttribute("aria-label", `第 ${index + 1} 条：${entry.summary}`);
+        const label = document.createElement("span");
+        label.hidden = true;
+        label.textContent = entry.summary;
+        button.dataset.index = index;
+        button.addEventListener("pointermove", () => {
+          if (previewed !== button) showPreview(index);
+        });
+        button.addEventListener("focus", () => showPreview(index));
+        button.append(label);
+        button.addEventListener("click", () => {
+          void jump(index);
+        });
+        return button;
+      }));
+    }
     syncPosition();
     syncFades();
   }
@@ -1063,7 +1135,7 @@ function matchesSession(row, query) {
   return haystack.includes(query);
 }
 
-function actionButton(name, label, handler) {
+function actionButton(name, label, handler, { iconOnly = false } = {}) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "conv__act";
@@ -1071,7 +1143,7 @@ function actionButton(name, label, handler) {
   button.setAttribute("aria-label", label);
   button.append(icon(name));
   if (!handler) return button;
-  if (viewingArchive) button.dataset.tip = label;
+  if (viewingArchive || iconOnly) button.dataset.tip = label;
   else button.append(label);
   button.addEventListener("click", () => {
     button.closest(".conv__menu")?.hidePopover();
@@ -1185,7 +1257,9 @@ function sessionRow(row) {
     );
     // 空会话是临时草稿: 不能归档, 切换会话时后端会自动关闭它.
     if (row.empty !== true && Number(row.bytes) > 0) {
-      menu.append(actionButton("archive", "归档会话", () => setArchived(row, true)));
+      acts.append(
+        actionButton("archive", "归档会话", () => setArchived(row, true), { iconOnly: true }),
+      );
     }
     acts.append(more, menu);
   }
@@ -1396,6 +1470,8 @@ function resetChat() {
   historyHasMore = false;
   historyCursor = null;
   historyLoadingMore = false;
+  historyLoadPromise = null;
+  historyNav = null;
   historyTarget = "";
 }
 
@@ -2821,11 +2897,12 @@ function renderHistory(messages, thread = chatEl, running = false, { indexBase =
       if (report) return;
       userTime = row.timestamp;
       turn = null; // 下一条助手消息开新一轮
-      appendUser(
+      const box = appendUser(
         typeof row.text === "string" ? row.text : "",
         Array.isArray(row.images) ? row.images : [],
         thread, false, Array.isArray(row.files) ? row.files : [],
       );
+      if (typeof row.entry_id === "string" && row.entry_id) box.dataset.entryId = row.entry_id;
       count += 1;
       return;
     }
@@ -2932,38 +3009,53 @@ function maybeLoadOlderHistory() {
   void loadOlderHistory();
 }
 
-async function loadOlderHistory() {
-  if (agentView || historyLoadingMore || !historyHasMore || !historyCursor) return;
+function loadOlderHistory() {
+  if (agentView || !historyHasMore || !historyCursor) return Promise.resolve(false);
+  if (historyLoadPromise) return historyLoadPromise;
   const seq = historySeq;
   const cursor = historyCursor;
   const target = historyTarget;
   historyLoadingMore = true;
-  let continueLoading = false;
-  try {
-    const params = new URLSearchParams();
-    if (target) params.set("path", target);
-    params.set("limit", String(HISTORY_PAGE_SIZE));
-    params.set("before", cursor);
-    const response = await fetch(apiUrl("/api/history?" + params.toString()));
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
-    if (seq !== historySeq) return;
-    historyHasMore = Boolean(data.has_more);
-    historyCursor = typeof data.cursor === "string" ? data.cursor : null;
-    const rows = Array.isArray(data.messages) ? data.messages : [];
-    if (rows.length) {
-      prependHistory(rows);
-      continueLoading = historyHasMore &&
-        threadScroll.scrollHeight <= threadScroll.clientHeight + 40;
+  const request = (async () => {
+    let loaded = false;
+    let continueLoading = false;
+    await Promise.resolve();
+    try {
+      const params = new URLSearchParams();
+      if (target) params.set("path", target);
+      params.set("limit", String(HISTORY_PAGE_SIZE));
+      params.set("before", cursor);
+      const response = await fetch(apiUrl("/api/history?" + params.toString()));
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+      if (seq !== historySeq) return false;
+      historyHasMore = Boolean(data.has_more);
+      historyCursor = typeof data.cursor === "string" ? data.cursor : null;
+      const rows = Array.isArray(data.messages) ? data.messages : [];
+      if (rows.length) {
+        prependHistory(rows);
+        loaded = true;
+        continueLoading = historyHasMore &&
+          threadScroll.scrollHeight <= threadScroll.clientHeight + 40;
+      }
+    } catch (error) {
+      if (seq === historySeq && window.location.protocol !== "file:") {
+        showToast("读取更早历史失败: " + error.message, true);
+      }
+    } finally {
+      if (seq === historySeq) {
+        historyLoadingMore = false;
+        historyLoadPromise = null;
+      }
     }
-  } catch (error) {
-    if (seq === historySeq && window.location.protocol !== "file:") {
-      showToast("读取更早历史失败: " + error.message, true);
+    if (continueLoading && seq === historySeq) {
+      const more = await loadOlderHistory();
+      return loaded || more;
     }
-  } finally {
-    if (seq === historySeq) historyLoadingMore = false;
-  }
-  if (continueLoading) await loadOlderHistory();
+    return loaded;
+  })();
+  historyLoadPromise = request;
+  return request;
 }
 
 async function loadHistory(path, seq) {
@@ -2984,6 +3076,8 @@ async function loadHistory(path, seq) {
     historyHasMore = Boolean(data.has_more);
     historyCursor = typeof data.cursor === "string" ? data.cursor : null;
     historyLoadingMore = false;
+    historyLoadPromise = null;
+    historyNav = Array.isArray(data.nav) ? data.nav : null;
     renderHistory(Array.isArray(data.messages) ? data.messages : [], chatEl, data.running);
     if (data.draft) appendDelta({ delta: data.draft.text, thinking: data.draft.thinking });
     const activity = data.model_activity;
@@ -4036,9 +4130,10 @@ async function openModelMenu() {
   updateModelChip(data);
   renderModelMenu();
   positionModelMenu();
-  const target = !modelMenuSearch.hidden
-    ? modelMenuSearch
-    : modelMenu.querySelector('.model-menu__item[aria-pressed="true"]');
+  const target =
+    modelMenu.querySelector('.model-menu__item[aria-pressed="true"]') ||
+    modelMenu.querySelector(".model-menu__item:not(:disabled)") ||
+    modelMenu.querySelector('.model-menu__think[aria-pressed="true"]');
   target?.focus({ preventScroll: true });
 }
 
@@ -4571,8 +4666,7 @@ async function openSettings(tab = "general") {
     if (settingsTab === "files") {
       byId("settings-tab-files").focus();
       await fileSettings.ready;
-    } else if (settingsTab === "models") providerEl.focus();
-    else byId("stats-view").focus();
+    }
   } catch (error) {
     showToast(error.message, true);
   }
