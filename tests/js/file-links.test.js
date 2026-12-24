@@ -38,6 +38,21 @@ function element(localName, ...children) {
   return el;
 }
 
+test("chat prose keeps Chinese instructions outside links and preserves Windows paths", () => {
+  const message = element("p", "请查看src/app/web/handlers.py#L12-L16，见README.md。",
+    "打开 E:\\My Project\\src\\app.js:4 和 报告.xlsx。", "另见设计.docx",
+    " https://example.org/file.txt", element("code", "查看记录.md"));
+  decorate(message);
+  const buttons = message.childNodes.filter(n => n.localName === "button");
+  assert.deepEqual(buttons.map(b => b.dataset.filePath), [
+    "src/app/web/handlers.py", "README.md", "E:\\My Project\\src\\app.js", "报告.xlsx", "设计.docx",
+  ]);
+  assert.equal(buttons[0].dataset.line, "12");
+  assert.equal(buttons[2].dataset.line, "4");
+  assert.equal(message.childNodes[0].data, "请查看");
+  assert.equal(message.childNodes.at(-1).childNodes[1].dataset.filePath, "查看记录.md");
+});
+
 test("decorates only file references, preserving punctuation and existing controls", () => {
   const code = element("code", "src/a.js:8:2");
   const skip = [element("pre", element("code", "a.js")), element("a", "a.js"),

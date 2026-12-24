@@ -624,6 +624,11 @@
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-spark" /></svg>
             <span>模型</span>
           </button>
+          <button class="settings__menu-item" id="settings-tab-files" type="button" role="tab"
+            aria-selected="false" aria-controls="settings-pane-files" tabindex="-1" data-settings-tab="files">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-folder" /></svg>
+            <span>文件</span>
+          </button>
         </div>
       </aside>
 
@@ -774,6 +779,39 @@
                   </div>
                   <div class="providers-list" id="providers-list"></div>
                 </div>
+              </section>
+            </div>
+          </section>
+          <section class="settings-pane" id="settings-pane-files" role="tabpanel" tabindex="0"
+            aria-labelledby="settings-tab-files" data-setting="file_viewer" hidden>
+            <div id="file-settings-status" role="status"></div>
+            <button type="button" class="btn btn--ghost" id="file-settings-retry" hidden>重新加载</button>
+            <div class="settings-groups" id="file-settings-fields" hidden>
+              <section class="settings-group" aria-labelledby="file-opening-title">
+                <div class="settings-group__head">
+                  <p class="settings__section-title" id="file-opening-title">打开方式</p>
+                  <span class="settings-group__index" aria-hidden="true">01</span>
+                </div>
+                <div class="settings-group__fields" id="file-opening"></div>
+              </section>
+              <section class="settings-group" aria-labelledby="file-extensions-title">
+                <div class="settings-group__head">
+                  <p class="settings__section-title" id="file-extensions-title">扩展名 · 优先于类别</p>
+                  <span class="settings-group__index" aria-hidden="true">02</span>
+                </div>
+                <form id="file-extension-form" class="field">
+                  <label for="file-extension">扩展名</label>
+                  <input id="file-extension" placeholder="例如 .pdf" autocomplete="off" spellcheck="false" required>
+                  <button type="submit" class="btn btn--ghost">添加规则</button>
+                </form>
+                <div class="settings-group__fields" id="file-extensions"></div>
+              </section>
+              <section class="settings-group" aria-labelledby="file-categories-title">
+                <div class="settings-group__head">
+                  <p class="settings__section-title" id="file-categories-title">文件类别</p>
+                  <span class="settings-group__index" aria-hidden="true">03</span>
+                </div>
+                <div class="settings-group__fields" id="file-categories"></div>
               </section>
             </div>
           </section>

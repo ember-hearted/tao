@@ -33,9 +33,9 @@ from ai.stream import StreamFn
 from workspace.tools.read import MAX_IMAGE_BYTES
 
 from ..agents import resolve_agent_skills, resolve_profile, write_extension_errors
+from ..files.reader import RawFile
 from ..host import AgentHost
 from ..repl import StreamFactory, _build_runtime, _session_path, live_stream_factory
-from .file_reader import RawFile
 from .handlers import HOST, FileUpload, ServeOptions, SessionSwitch, WebApp, WebRequestError
 from .interactions import WebInteraction
 from .sse import dispatch
@@ -409,6 +409,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if worktree_chat or path in (
             "/api/files/open",
             "/api/files/preview",
+            "/api/files/settings",
+            "/api/files/pick",
             "/api/sessions/open-dir",
             "/api/client",
             "/api/interactions/respond",
@@ -418,12 +420,14 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             host = self.headers.get("Host")
             if self.headers.get_content_type() != "application/json" or not self._same_origin():
                 raise WebRequestError(403, "只能通过同源 JSON 请求操作")
-            if path in ("/api/files/preview", "/api/files/open", "/api/sessions/open-dir"):
+            if path.startswith("/api/files/") or path == "/api/sessions/open-dir":
                 if not self._local_host(host):
                     label = "文件预览" if path == "/api/files/preview" else "系统打开"
                     raise WebRequestError(403, f"{label}只允许本机连接")
                 if path == "/api/files/preview":
                     return self.app.preview_file(payload)
+                if path in ("/api/files/settings", "/api/files/pick"):
+                    return self.app.file_preferences(payload, pick=path == "/api/files/pick")
                 if path == "/api/sessions/open-dir":
                     return self.app.open_session_dir(payload)
                 return self.app.open_file(payload)

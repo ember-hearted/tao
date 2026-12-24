@@ -3388,6 +3388,74 @@ svg {
   justify-self: end;
 }
 
+#file-settings-fields .settings-group,
+#file-settings-fields .field,
+.file-rule,
+.file-rule .picker,
+#file-extension {
+  min-width: 0;
+}
+
+#file-settings-status,
+.file-rule small {
+  grid-column: 1 / -1;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+#file-settings-status:not(:empty) {
+  margin-bottom: 10px;
+}
+
+#file-extension-form {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+#file-extensions label {
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+}
+
+.file-rule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding-block: 2px;
+}
+
+.file-rule small {
+  flex-basis: 100%;
+}
+
+.file-rule .picker {
+  flex: 1 1 0;
+  text-overflow: ellipsis;
+  font-family: inherit;
+}
+
+#file-settings-fields :is(input, button) {
+  min-height: 34px;
+  height: auto;
+  padding: 6px 10px;
+}
+
+@media (max-width: 640px) {
+  #file-extensions .field {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    margin-top: 8px;
+  }
+
+  #file-settings-fields :is(input, button) {
+    min-height: 44px;
+  }
+}
+
 .settings-group__toolbar {
   display: flex;
   justify-content: flex-start;

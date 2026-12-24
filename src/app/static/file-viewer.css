@@ -25,7 +25,11 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
+  flex-wrap: wrap;
+  width: max-content;
   max-width: min(92vw, 420px);
+  max-height: calc(100dvh - 12px);
+  overflow: auto;
   font-size: .8125rem;
   color: var(--text);
   background: var(--surface);
@@ -33,7 +37,26 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
   border-radius: 10px;
   box-shadow: 0 8px 24px rgb(0 0 0 / 14%);
 }
-.file-open-menu[hidden] { display: none; }
+.file-open-menu[hidden], .file-open-menu [hidden], .file-viewer button[hidden] { display: none; }
+.file-open-menu:has(.fv-options:not([hidden])) { width: min(92vw, 17rem); }
+.fv-options {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.file-open-menu .fv-options button {
+  border: 0;
+  background: transparent;
+  text-align: start;
+  min-height: 36px;
+}
+.file-open-menu .fv-options button:hover, .file-open-menu button[aria-expanded=true] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+:is(.file-open-menu, .file-viewer) button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .file-open-menu button {
   border: 1px solid var(--line-strong);
   background: var(--control-bg);
@@ -43,7 +66,7 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
   padding: 5px 10px;
   min-height: 32px;
   cursor: pointer;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .file-open-menu button:hover { background: var(--row-hover); }
 .file-open-menu button:disabled { cursor: wait; color: var(--muted); }
@@ -80,7 +103,15 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
   font-size: .8125rem;
 }
 .file-viewer header { padding-bottom: 0; }
-.file-viewer strong {
+.file-viewer header::before {
+  content: "";
+  width: 4px;
+  height: 1.3em;
+  border-radius: 2px;
+  background: var(--accent);
+}
+.file-viewer header strong {
+  min-width: 0;
   color: var(--ink);
   font-family: var(--font-mono);
   flex: 1;
@@ -100,6 +131,35 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
   cursor: pointer;
 }
 .file-viewer button:hover { background: var(--row-hover); }
+.file-viewer button:disabled { cursor: wait; color: var(--muted); }
+.file-viewer [data-external]:enabled { color: var(--accent-text); background: var(--accent-soft); border-color: transparent; }
+.file-viewer [data-external]:enabled:hover { border-color: currentColor; }
+.file-viewer [data-external]::after { content: ' ↗'; }
+.file-viewer .fv-actions:not(:has(button:not([hidden]))) { padding: 5px; }
+.fv-choices {
+  display: grid;
+  gap: 8px;
+  padding: 10px 16px;
+  color: var(--muted);
+  font-size: .875rem;
+}
+.file-viewer .fv-choices button {
+  min-height: 44px;
+  padding: 10px 14px;
+  text-align: start;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+}
+.file-viewer .fv-choices button:hover { border-color: var(--accent); }
+.fv-hex {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: .8125rem/1.8 var(--font-mono);
+  padding: 12px;
+  overflow: auto;
+}
 .file-viewer button[data-close] { font-size: 1.3rem; line-height: 1; border: 0; background: none; }
 .file-viewer footer { flex-wrap: wrap; color: var(--muted); }
 .file-viewer footer span { flex: 1 1 8em; overflow-wrap: anywhere; }
@@ -128,7 +188,9 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
 }
 .fv-source mark { color: var(--ink); background: var(--accent-tint); }
 .fv-source mark b { color: var(--accent-ink); background: var(--accent); }
-.fv-table-wrap { overflow: auto; }
+.fv-table-wrap { overflow: auto; max-height: 100%; }
+.fv-table thead { position: sticky; top: 0; }
+.fv-table tbody tr:hover { background: var(--accent-soft); }
 .fv-table {
   width: max-content;
   min-width: 100%;
@@ -160,6 +222,7 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
 .file-viewer .fv-image-button {
   display: block;
   max-width: calc(100% - 32px);
+  margin-inline: auto;
   padding: 0;
   border: 0;
   background: none;
