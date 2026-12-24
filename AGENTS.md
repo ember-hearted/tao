@@ -26,6 +26,7 @@
 - `read-only` 只留 `category == "read"`. 点名 `deny` 始终拒绝. `auto-review` 只用真实用户原文授权, AI 按低/中/高风险判定, 仅高危询问用户, 拒绝或异常直接拒绝, 无通道则拒绝. 模型和思考档位从下一请求生效，不改变已发出的请求和工具批
 - 工具只执行动作. `agent.rules` 按会话 `PathContext.root` 判断边界. `workspace-write` 工作区内完全放行, 工作区外读取允许, 非读取操作直接拒绝. 沙箱独立且默认关闭, `--sandbox` 或设置 `sandbox` 打开. 设置 `auto_review` 控制审批选择器是否显示 `auto-review`, 默认隐藏
 - 用户可改设置以 `src/app/settings.py` 的 `UI_SETTINGS` 为清单. Web 设置页与 TUI `/settings` 按 `surfaces` 同步接入, `tests/test_settings_parity.py` 检查两边都接上
+- PR 模式只在主分支可用, 开关存 `tao.pr`, 工具 `pr_list`、`pr_merge`、`pr_cleanup` 只在开启时出现; 列表用 Markdown 无序列表, 合并或整理后必须用 `ask_user` 询问是否归档开发对话和清理 Worktree
 - 扩展按内置、命令行、profile、`~/.tao/extensions`、`<cwd>/.tao/extensions` 收集, 同一解析路径只留第一次
 - `tao` 和 `tui` 在启动目录独立运行，按目录隔离会话，不监听端口。`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个前台会话。切换不会中止后台会话，每个运行中的会话独立维护审批和事件。
 - TUI 的 `Editor` 保留各会话的输入与历史，审批和提问单独输入。`Transcript` 按消息列表与布局缓存历史行。扩展命令和快捷动作沿用服务端注册表，TUI 将动作返回的消息放入草稿。
@@ -66,7 +67,7 @@
 - `scripts/check_comments.py` 扫描 `src/` 的 `.py`/`.js`/`.css`: 禁止装饰分隔注释, 非空行不少于 30 的文件纯注释密度不超过 20%
 - GitHub Actions (`.github/workflows/ci.yml`) 在 push 到 `main` 与 pull request 时自动跑 lint、format、pyright、docs、comments、pytest 和 `just web-test` 的等价命令
 
-当前门禁: 1747 passed, 13 skipped, 覆盖率 91.49% (21809 statements, 1856 miss). pyright 无错误. ruff 通过.
+当前门禁: 1753 passed, 15 skipped, 覆盖率 90.87% (22275 statements, 2033 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 

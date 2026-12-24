@@ -76,15 +76,14 @@ from ..changeset import (
     changeset_task_prompt,
     current_records,
     is_fresh_record,
-    is_pr_create_command,
     latest_review_verdict,
-    pr_url_from_output,
     requirement_from,
 )
 from ..files import opener
 from ..files.preferences import AppSelection, preferences
 from ..files.reader import PreviewError, RawFile, containing_directory, read_raw, resolve_file
 from ..files.service import FileSource, choices, locate
+from ..pr import created_prs, is_main_branch
 from ..repl import (
     _STAMP_FORMAT,
     _STAMP_NAME,
@@ -299,59 +298,6 @@ def _session_title(raw: JsonValue) -> str:
     return title
 
 
-_JOB_HEADER = re.compile(r"\[job_id=([0-9a-f]+) status=(running|completed)\]")
-
-
-def _created_prs(entries: Sequence[SessionEntry]) -> list[tuple[str, int]]:
-    """按调用 ID 匹配创建命令与成功结果, 返回每个已提交 PR 与其后的用户轮数。"""
-    calls: set[str] = set()
-    jobs: set[str] = set()
-    found: dict[str, int] = {}
-    for index, entry in enumerate(entries):
-        if not isinstance(entry, MessageEntry):
-            continue
-        message = entry.message
-        if isinstance(message, AssistantMessage):
-            for block in message.content:
-                if not isinstance(block, ToolCall) or block.name != "bash":
-                    continue
-                if is_pr_create_command(block.arguments.get("command")):
-                    calls.add(block.id)
-        if not isinstance(message, ToolResultMessage):
-            continue
-        if message.tool_name == "bash" and message.tool_call_id in calls:
-            calls.remove(message.tool_call_id)
-            if message.is_error:
-                continue
-            output = _joined_text(message.content)
-            if (job := _JOB_HEADER.match(output)) and job[2] == "running":
-                jobs.add(job[1])
-                continue
-        elif message.tool_name == "job_output" and jobs and not message.is_error:
-            output = _joined_text(message.content)
-            job = _JOB_HEADER.match(output)
-            if not job or job[1] not in jobs or job[2] != "completed":
-                continue
-            jobs.remove(job[1])
-        else:
-            continue
-        if (url := pr_url_from_output(output)) is not None:
-            found.pop(url, None)
-            found[url] = index
-    return [(url, _followup_turns(entries, index)) for url, index in found.items()]
-
-
-def _followup_turns(entries: Sequence[SessionEntry], index: int) -> int:
-    """PR 创建条目之后用户又发起的轮数; 设置提示不算对话。"""
-    return sum(
-        1
-        for entry in entries[index + 1 :]
-        if isinstance(entry, MessageEntry)
-        and isinstance(entry.message, UserMessage)
-        and not entry.message.settings_notice
-    )
-
-
 def _last_user_at(entries: Sequence[SessionEntry]) -> float | None:
     """最后一条用户消息的写入时刻; 设置通知与各类机器记录都不算用户活动."""
     latest: float | None = None
@@ -390,7 +336,7 @@ def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]
         fields["title"] = title.text
     fields["empty"] = store.is_empty()
     fields["last_user_at"] = _last_user_at(entries)
-    if prs := _created_prs(entries):
+    if prs := created_prs(entries):
         fields["prs"] = [{"url": url, "followups": turns} for url, turns in prs]
     if (verdict := latest_review_verdict(entries)) is not None:
         fields["review_verdict"] = verdict
@@ -974,6 +920,12 @@ class WebApp:
     def _session_cwd(self) -> str:
         return self.runtime.cwd if isinstance(self.runtime, GeneralAgent) else self.cwd
 
+    def _pr_available(self) -> bool:
+        runtime = self.runtime
+        if not isinstance(runtime, GeneralAgent) or not runtime.pr_available:
+            return False
+        return is_main_branch(Path(self._session_cwd))
+
     def review(self, base: str) -> dict[str, JsonValue]:
         if base not in {"worktree", "branch", "pr"}:
             raise WebRequestError(400, "无效的评审范围")
@@ -1092,7 +1044,7 @@ class WebApp:
             entries = SessionStore(target, cwd=self.cwd, backend=self.session_backend).entries()
         except (OSError, SessionError, ValueError):
             return None
-        prs = _created_prs(entries)
+        prs = created_prs(entries)
         return prs[-1][0] if prs else None
 
     def _can_create_worktree(self) -> bool:
@@ -2701,6 +2653,8 @@ class WebApp:
             "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
             "management_available": isinstance(self.runtime, GeneralAgent)
             and self.runtime.management_available,
+            "pr": isinstance(self.runtime, GeneralAgent) and self.runtime.pr,
+            "pr_available": self._pr_available(),
             "brief": isinstance(self.runtime, GeneralAgent) and self.runtime.brief,
             "brief_available": isinstance(self.runtime, GeneralAgent),
             "quick_actions": self._quick_actions_payload(),
@@ -2942,6 +2896,19 @@ class WebApp:
                 raise WebRequestError(400, "当前代理不支持超管模式")
             try:
                 self.runtime.set_management(enabled)
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+            return self.settings()
+        if "pr" in payload:
+            enabled = payload["pr"]
+            if not isinstance(enabled, bool) or len(payload) != 1:
+                raise WebRequestError(400, "pr 需要单独提交布尔值")
+            if not isinstance(self.runtime, GeneralAgent):
+                raise WebRequestError(400, "当前代理不支持 PR 模式")
+            if enabled and not await asyncio.to_thread(is_main_branch, Path(self._session_cwd)):
+                raise WebRequestError(400, "PR 模式需要在主分支上使用")
+            try:
+                self.runtime.set_pr(enabled)
             except ValueError as error:
                 raise WebRequestError(400, str(error)) from error
             return self.settings()

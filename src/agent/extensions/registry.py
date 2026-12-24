@@ -34,6 +34,7 @@ from agent.loop import (
     TurnDecision,
     TurnUpdate,
 )
+from agent.session import SessionBackend
 from ai.message import JsonValue, Message
 from ai.tool import AbortHandle, Tool, ToolResult
 
@@ -69,6 +70,14 @@ class ExtensionDraft:
     @property
     def cwd(self) -> str:
         return self._host.cwd if self._host is not None else "."
+
+    @property
+    def session_backend(self) -> SessionBackend | None:
+        return None if self._host is None else self._host.session_backend
+
+    @property
+    def session_path(self) -> str | None:
+        return None if self._host is None else self._host.session_path
 
     def session_entries(self) -> list[SessionEntry]:
         if self._host is None:

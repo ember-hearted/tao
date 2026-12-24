@@ -609,6 +609,8 @@ class StaticTest(ServerTest):
         self.assertIn(b'id="mode-more-wrap"', body)
         self.assertIn(b'id="mode-more-menu"', body)
         self.assertIn(b'id="management-mode"', body)
+        self.assertIn(b'id="pr-mode"', body)
+        self.assertIn(b'id="mode-rail-sep"', body)
         self.assertIn(b'id="brief-mode"', body)
         self.assertNotIn(b"mode-rail-track", body)
         self.assertNotIn(b"mode-rail__track", body)
@@ -622,6 +624,7 @@ class StaticTest(ServerTest):
         status, _, body = self.request(server, "GET", "/style.css")
         self.assertEqual(status, 200)
         self.assertIn(b".mode-more__menu", body)
+        self.assertIn(b".mode-rail__sep", body)
         self.assertNotIn(b".mode-rail__track", body)
         self.assertNotIn(b"mode-rail-sheen", body)
         self.assertNotIn(b"mode-rail-bg", body)
@@ -3902,7 +3905,7 @@ class SessionsTest(SessionTestCase):
             _, payload = self.get_json(server, "/api/sessions")
             rows = cast(list[dict[str, JsonValue]], payload["sessions"])
             return [
-                cast(str, row["name"])
+                row["name"]
                 for row in rows
                 if row["name"] in {"20261220-100000.jsonl", "20261221-100000.jsonl"}
             ]

@@ -22,7 +22,7 @@ from agent.loop import (
     ToLlmHook,
     TransformContextHook,
 )
-from agent.session import SessionStore
+from agent.session import SessionBackend, SessionStore
 from ai.message import JsonValue
 from ai.tool import Tool
 
@@ -194,6 +194,12 @@ class ExtensionHost(Protocol):
 
     cwd: str
 
+    @property
+    def session_backend(self) -> SessionBackend | None: ...
+
+    @property
+    def session_path(self) -> str | None: ...
+
     def session_entries(self) -> list[SessionEntry]: ...
 
     def append_record(self, kind: str, data: JsonValue) -> None: ...
@@ -212,6 +218,14 @@ class SessionHost:
     def set_spawner(self, spawner: SubagentSpawner | None) -> None:
         """接入子代理派生能力; 不设或 None 时 spawn_subagent 报不支持."""
         self._spawner = spawner
+
+    @property
+    def session_backend(self) -> SessionBackend | None:
+        return None if self._session is None else self._session.backend
+
+    @property
+    def session_path(self) -> str | None:
+        return None if self._session is None else str(self._session.path)
 
     def session_entries(self) -> list[SessionEntry]:
         if self._session is None:
@@ -238,6 +252,12 @@ class ExtensionAPI(Protocol):
 
     @property
     def cwd(self) -> str: ...
+
+    @property
+    def session_backend(self) -> SessionBackend | None: ...
+
+    @property
+    def session_path(self) -> str | None: ...
 
     def session_entries(self) -> list[SessionEntry]: ...
 

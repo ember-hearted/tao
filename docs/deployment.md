@@ -49,6 +49,8 @@ Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页�
 
 Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`，创建时把 `/.worktree/` 写入主仓库 `.git/info/exclude`，不改 `.gitignore`，工作区变更里也不会列出它。用设置页「Worktree 位置」、`/settings worktree home` 或设置文件顶层的 `worktree` 可以改到用户目录 `~/.tao-worktrees`，默认值是 `workspace`。已有 Worktree 会话按创建时的位置恢复，切换设置不影响它们。
 
+输入框上方的快捷槽把超管模式与 PR 模式放在一组，人话模式和扩展开关另成一组，中间有分隔。PR 模式只在主分支可用，打开后使用 `pr_list` 获取打开的 PR 并用 Markdown 无序列表显示分支、Worktree 与开发会话，`pr_merge` 合并 PR，`pr_cleanup` 在用户确认后归档对应开发会话并清理 Worktree。PR 模式用 `tao.pr` 会话条目保存开关状态。
+
 自动更新会话标题默认关闭，用设置页开关、`/settings auto_title on` 或设置文件里的 `auto_title` 打开，间隔轮数写在 `auto_title_rounds`（1 到 99，默认 3）。开启后每完成这么多轮对话，用当前模型把整段对话起成一个短标题作为 `session_info` 写回会话，会话列表显示更新后的标题。手动改过文件名的会话仍以文件名为准。
 
 输入框右下角的「添加附件」支持多选，也可粘贴或拖入文件。PNG、JPEG、GIF 和 WebP 作为图片块发送，每次最多 4 张，每张最多 5 MB。其他非空文件保存在服务端 `~/.tao/attachments`，消息中附上路径，每次最多 8 个，每个最多 10 MB。编码后整个请求不能超过 32 MB。

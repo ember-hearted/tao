@@ -465,13 +465,20 @@
                 data-tip="超管模式：主代理对齐需求、拆分任务，子代理执行并回报">
                 <span class="mode-switch__track" aria-hidden="true"></span>超管模式
               </button>
+              <button class="mode-switch" id="pr-mode" type="button" role="switch" aria-checked="false" disabled
+                data-tip="PR 模式需要在主分支上使用">
+                <span class="mode-switch__track" aria-hidden="true"></span>PR 模式
+              </button>
+              <span class="mode-rail__sep" id="mode-rail-sep" role="separator" aria-orientation="vertical" hidden></span>
               <button class="mode-switch" id="brief-mode" type="button" role="switch" aria-checked="false" disabled
                 data-tip="主代理完成任务后额外请求一次模型，用短句改写回答，先给结论，少用术语">
                 <span class="mode-switch__track" aria-hidden="true"></span>人话模式
               </button>
               <div class="mode-more-wrap" id="mode-more-wrap" hidden>
                 <button class="mode-more" id="mode-more" type="button" aria-expanded="false" aria-controls="mode-more-menu" data-tip="更多快捷模式">…</button>
-                <div class="mode-more__menu" id="mode-more-menu" hidden></div>
+                <div class="mode-more__menu" id="mode-more-menu" hidden>
+                  <span class="mode-more__sep" id="mode-more-sep" role="separator" aria-orientation="horizontal" hidden></span>
+                </div>
               </div>
               <button class="mode-switch" id="worktree-mode" type="button" role="switch" aria-checked="false" hidden
                 data-tip="首次发送时基于 HEAD 创建独立新分支，不带未提交的修改" aria-describedby="worktree-note">
