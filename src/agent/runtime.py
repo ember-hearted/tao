@@ -573,6 +573,13 @@ class Runtime:
         """开关自动标题并设定间隔轮数; 下一轮结束时生效."""
         self._auto_title_rounds = _positive_rounds(rounds)
 
+    def set_session_title(self, title: str | None) -> bool:
+        """把显式标题写进当前会话内容; 没有会话时返回 False 由调用方落盘."""
+        if self._session is None:
+            return False
+        self._session.set_session_info(title)
+        return True
+
     @property
     def session_id(self) -> str | None:
         """当前会话身份; 新会话在首条事件落盘生成 header id 后才有值."""

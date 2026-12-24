@@ -1219,7 +1219,7 @@ function startRename(item, row) {
   input.autocomplete = "off";
   input.spellcheck = false;
   input.maxLength = 60;
-  input.value = sessionName(row.path).replace(/\.jsonl$/, "");
+  input.value = sessionTitleText(row);
   input.setAttribute("aria-label", "会话名");
   open.replaceWith(input);
   input.focus();
@@ -1235,7 +1235,7 @@ function startRename(item, row) {
     if (settled) return;
     settled = true;
     const name = input.value.trim();
-    const before = sessionName(row.path).replace(/\.jsonl$/, "");
+    const before = sessionTitleText(row);
     if (!name || name === before) {
       renderSessions();
       return;
@@ -6551,7 +6551,7 @@ const fileViewer = createFileViewer({
   container: threadScroll,
   request: (ref, signal) => postJson("/api/files/preview", { ...ref, session_id: fileSession }, signal),
   open: (ref) => postJson("/api/files/open", { ...ref, session_id: fileSession }),
-  markdown, copyText, openImageLightbox,
+  markdown, copyText, openImageLightbox, notify: showToast,
 });
 
 initTheme();

@@ -1,6 +1,7 @@
 import types
 import unittest
 from pathlib import Path
+from subprocess import TimeoutExpired
 from unittest import mock
 
 from app.web import system_open
@@ -14,6 +15,7 @@ class SystemOpenTest(unittest.TestCase):
     def process(self) -> mock.Mock:
         process = mock.Mock()
         process.stdin, process.stdout, process.stderr = mock.Mock(), mock.Mock(), mock.Mock()
+        process.wait.return_value = 0
         return process
 
     def test_windows_uses_startfile(self) -> None:
@@ -69,6 +71,26 @@ class SystemOpenTest(unittest.TestCase):
     def test_missing_pipes_are_tolerated(self) -> None:
         process = mock.Mock()
         process.stdin = process.stdout = process.stderr = None
+        process.wait.return_value = 0
+        with (
+            mock.patch.object(system_open.sys, "platform", "linux"),
+            mock.patch.object(system_open, "spawn", return_value=process),
+        ):
+            open_with_system(self.path)
+
+    def test_launcher_failure_exit_code_raises_oserror(self) -> None:
+        process = self.process()
+        process.wait.return_value = 3
+        with (
+            mock.patch.object(system_open.sys, "platform", "linux"),
+            mock.patch.object(system_open, "spawn", return_value=process),
+            self.assertRaises(OSError),
+        ):
+            open_with_system(self.path)
+
+    def test_launcher_still_running_is_treated_as_opened(self) -> None:
+        process = self.process()
+        process.wait.side_effect = TimeoutExpired("xdg-open", 1.5)
         with (
             mock.patch.object(system_open.sys, "platform", "linux"),
             mock.patch.object(system_open, "spawn", return_value=process),

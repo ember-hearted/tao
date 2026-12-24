@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 from ai.process import spawn
+
+_LAUNCH_WAIT = 1.5
 
 
 def open_with_system(path: Path) -> None:
@@ -22,3 +25,9 @@ def open_with_system(path: Path) -> None:
     for pipe in (process.stdin, process.stdout, process.stderr):
         if pipe is not None:
             pipe.close()
+    try:
+        code = process.wait(timeout=_LAUNCH_WAIT)
+    except subprocess.TimeoutExpired:
+        return
+    if code:
+        raise OSError("系统应用打开失败")

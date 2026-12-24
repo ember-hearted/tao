@@ -46,7 +46,7 @@ from agent.session import (
 )
 from agent.skills import SkillCatalog
 from agent.team import TeamBoardError
-from agent.titles import title_from_entries
+from agent.titles import normalize_title, title_from_entries
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -107,7 +107,7 @@ from ..settings import (
 )
 from ..worktrees import branch_status, create_worktree, rollback_worktree
 from .attachments import Attachment, manifest, restore, store
-from .file_reader import PreviewError, read_preview, resolve_file
+from .file_reader import PreviewError, containing_directory, read_preview, resolve_file
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
@@ -272,72 +272,16 @@ class BackgroundServices(Protocol):
 
 
 _SESSION_SUFFIX = ".jsonl"
-# 会话名上限: 够长又不会把侧栏和 Windows 文件名撑坏.
-_SESSION_NAME_LIMIT = 60
-_BANNED_NAME_CHARS = frozenset('\\/:*?"<>|')
-_WINDOWS_RESERVED = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        "CONIN$",
-        "CONOUT$",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
 
 
-def _same_file(left: Path, right: Path) -> bool:
-    """两个路径是否指向同一个文件; 只有大小写不同的改名才走这里."""
-    try:
-        return left.samefile(right)
-    except OSError:
-        return False
-
-
-def _banned_char(ch: str) -> bool:
-    """文件名里不能出现的字符: 路径分隔符, C0/C1 控制符, 零宽与双向覆盖符."""
-    code = ord(ch)
-    return (
-        ch in _BANNED_NAME_CHARS
-        or code < 32
-        or 0x7F <= code <= 0x9F
-        or code in (0x200B, 0x200E, 0x200F, 0x2028, 0x2029, 0xFEFF)
-        or 0x202A <= code <= 0x202E
-        or 0x2066 <= code <= 0x2069
-    )
-
-
-def _session_file_name(raw: JsonValue) -> str:
-    """把前端给的名字校验成 sessions 目录里的 .jsonl 文件名.
-
-    名字只允许一层文件名, 不许带路径分隔符, 也不许是 Windows 保留名,
-    免得一次改名把文件挪出 sessions 目录.
-    """
+def _session_title(raw: JsonValue) -> str:
+    """会话标题只存在会话内容里, 不再拿去当文件名."""
     if not isinstance(raw, str):
         raise WebRequestError(400, "name 必须是字符串")
-    name = raw.strip()
-    if not name:
+    title = normalize_title(raw)
+    if not title:
         raise WebRequestError(400, "名字不能为空")
-    if name.lower().endswith(_SESSION_SUFFIX):
-        name = name[: -len(_SESSION_SUFFIX)]
-    if not name:
-        raise WebRequestError(400, "名字不能为空")
-    if len(name) > _SESSION_NAME_LIMIT:
-        raise WebRequestError(400, f"名字最多 {_SESSION_NAME_LIMIT} 个字符")
-    if name in (".", ".."):
-        raise WebRequestError(400, "这个名字不能用")
-    banned = sorted({ch for ch in name if _banned_char(ch)})
-    if banned:
-        raise WebRequestError(400, "名字不能包含 " + " ".join(repr(ch) for ch in banned))
-    if name.endswith((".", " ")):
-        raise WebRequestError(400, "名字不能以点或空格结尾")
-    reserved = name.split(".")[0].upper()
-    if reserved in _WINDOWS_RESERVED:
-        raise WebRequestError(400, f"这个名字是系统保留名: {name}")
-    return name + _SESSION_SUFFIX
+    return title
 
 
 _JOB_HEADER = re.compile(r"\[job_id=([0-9a-f]+) status=(running|completed)\]")
@@ -382,7 +326,7 @@ def _created_pr(entries: Sequence[SessionEntry]) -> str | None:
 
 
 def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]:
-    """同一次读取派生列表字段, 手动改名仍优先于内容标题。"""
+    """同一次读取派生列表字段: 内容里的显式标题优先, 旧文件名标题只作兜底。"""
     fields: dict[str, JsonValue] = {
         "id": session_id_from_path(path),
         "title": None if _STAMP_NAME.fullmatch(path.name) else path.stem,
@@ -395,7 +339,9 @@ def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]
         return fields
     if fields["id"] is None and store.header:
         fields["id"] = store.header.id
-    if fields["title"] is None and (title := title_from_entries(entries)):
+    if (title := title_from_entries(entries)) and (
+        title.source == "info" or fields["title"] is None
+    ):
         fields["title"] = title.text
     fields["empty"] = store.is_empty()
     if url := _created_pr(entries):
@@ -1091,16 +1037,41 @@ class WebApp:
         if self._switching or payload.get("session_id") != session.client_id:
             raise WebRequestError(409, "会话已变化, 请刷新后再打开文件")
         root, path, _ = self._file_source(payload)
-        try:
-            target, _ = await asyncio.to_thread(resolve_file, root, path)
-            await asyncio.to_thread(open_with_system, target)
-        except PreviewError as error:
-            raise WebRequestError(400, str(error)) from error
-        except OSError:
-            raise WebRequestError(400, "系统无法打开这个文件") from None
+        result: dict[str, JsonValue] = {"ok": True}
+        if payload.get("folder") is True:
+            try:
+                await self._open_folder(root, path)
+            except PreviewError as error:
+                raise WebRequestError(400, str(error)) from error
+            result["folder"] = True
+        else:
+            try:
+                target, _ = await asyncio.to_thread(resolve_file, root, path)
+            except PreviewError as error:
+                try:
+                    await self._open_folder(root, path)
+                except PreviewError:
+                    raise WebRequestError(400, str(error)) from error
+                result["folder"] = True
+            else:
+                try:
+                    await asyncio.to_thread(open_with_system, target)
+                except OSError:
+                    try:
+                        await self._open_folder(root, path)
+                    except PreviewError:
+                        raise WebRequestError(400, "系统无法打开这个文件") from None
+                    result["folder"] = True
         if session is not self._active:
             raise WebRequestError(409, "会话已切换")
-        return {"ok": True}
+        return result
+
+    async def _open_folder(self, root: Path, path: str) -> None:
+        folder = await asyncio.to_thread(containing_directory, root, path)
+        try:
+            await asyncio.to_thread(open_with_system, folder)
+        except OSError:
+            raise WebRequestError(400, "系统无法打开文件所在目录") from None
 
     def open_session_dir(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._open_session_dir(payload))
@@ -1518,53 +1489,27 @@ class WebApp:
         return self._submit(self._switch_session({}, new=True))
 
     def rename_session(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        """把会话文件改成 payload.name, 返回改完的会话列表.
-
-        名字只校验到文件名一层; 当前会话改完要按新路径重开 Runtime,
-        否则下一轮还会写回旧文件名.
-        """
+        """只写会话内容里的标题, 不改文件名或 SQL 路径主键."""
         return self._submit(self._rename_session(payload))
 
     async def _rename_session(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         source = self._session_path_from(payload)
         if not self.session_backend.exists(source):
             raise WebRequestError(400, "空会话还没有落盘, 先发一条消息或直接归档")
-        target = source.with_name(_session_file_name(payload.get("name")))
-        # 只有完全同名才是 no-op; Windows 上 resolve() 会折叠大小写,
-        # 用它判 no-op 会把"只改大小写"的改名静默吃掉.
-        if target.name == source.name:
-            return self.sessions()
-        current = None if self.session_path is None else Path(self.session_path).resolve()
-        is_current = current == source
-        # 当前会话还没落盘时它的路径不出现在 exists() 里; 撞名会静默接管那份历史.
-        if current is not None and target.resolve() == current and not _same_file(source, target):
-            raise WebRequestError(409, f"已经有同名会话: {target.name}")
-        if self.session_backend.exists(target) and not _same_file(source, target):
-            raise WebRequestError(409, f"已经有同名会话: {target.name}")
-        if self._busy_path(source):
-            raise WebRequestError(409, "运行中不能重命名会话; 等这一轮结束再试")
-        if is_current and self._session_builder is None:
-            raise WebRequestError(400, "没有可用的会话装配器, 不能重命名当前会话")
-        try:
-            self.session_backend.rename(source, target)
-        except OSError as error:
-            raise WebRequestError(400, f"重命名失败: {error}") from error
-        if not is_current:
-            return self.sessions()
-        try:
-            runtime = self._build_session(
-                str(target), failure="重命名后重开会话失败", approval=self.runtime.approval_mode
-            )
-        except WebRequestError as error:
+        title = _session_title(payload.get("name"))
+        session = self._active if source == self._session_file() else None
+        if session is None:
+            session = self._background.get(source)
+        if session is None or not session.runtime.set_session_title(title):
             try:
-                self.session_backend.rename(target, source)
-            except OSError as rollback:
-                raise WebRequestError(500, f"{error}; 回滚文件名失败: {rollback}") from error
-            raise
-        await self._activate(runtime)
-        self._publish(
-            WireEvent(type="session_changed", data={"path": str(target), "name": target.name})
-        )
+                store = SessionStore(source, cwd=self.cwd, backend=self.session_backend)
+                await asyncio.to_thread(
+                    store.set_session_info,
+                    title,
+                )
+            except (OSError, SessionError) as error:
+                raise WebRequestError(400, f"重命名失败: {error}") from error
+        self._publish(WireEvent(type="sessions_updated", data={}))
         return self.sessions()
 
     def archive_session(

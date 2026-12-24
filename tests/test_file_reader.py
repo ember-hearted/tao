@@ -4,7 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.web.file_reader import Preview, PreviewError, read_preview, resolve_file
+from app.web.file_reader import (
+    Preview,
+    PreviewError,
+    containing_directory,
+    read_preview,
+    resolve_directory,
+    resolve_file,
+)
 
 
 class FileReaderTest(unittest.TestCase):
@@ -87,6 +94,22 @@ class FileReaderTest(unittest.TestCase):
         for path in ("../outside", ".tao/private", "missing"):
             with self.assertRaises(PreviewError) as caught:
                 resolve_file(self.root, path)
+            self.assertNotIn(path, str(caught.exception))
+            self.assertNotIn(str(self.root), str(caught.exception))
+
+    def test_containing_directory_stays_inside_root(self) -> None:
+        folder = self.root / "src"
+        folder.mkdir()
+        file = folder / "app.py"
+        file.write_bytes(b"print('hi')\n")
+        self.assertEqual(containing_directory(self.root, "src/app.py"), folder.resolve())
+        self.assertEqual(containing_directory(self.root, "src/missing.py"), folder.resolve())
+        self.assertEqual(containing_directory(self.root, "src"), folder.resolve())
+        self.assertEqual(containing_directory(self.root, "missing.py"), self.root)
+        self.assertEqual(resolve_directory(self.root, "src"), (folder.resolve(), "src"))
+        for path in ("../outside", ".tao/private", ".git/config"):
+            with self.assertRaises(PreviewError) as caught:
+                containing_directory(self.root, path + "/x.py")
             self.assertNotIn(path, str(caught.exception))
             self.assertNotIn(str(self.root), str(caught.exception))
 
