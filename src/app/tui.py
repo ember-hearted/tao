@@ -219,7 +219,8 @@ class _Screen:
             result = client.action(s.session_id, item.value)
             send = result.get("send")
             if isinstance(send, list) and send:
-                self.editor.set_text("\n".join(str(part) for part in send))
+                texts = [str(part.get("text") or "") for part in send if isinstance(part, dict)]
+                self.editor.set_text("\n".join(text for text in texts if text))
             return str(result.get("output") or "已执行快捷动作")
         elif menu.command == "/queue":
             if not menu.target:

@@ -981,6 +981,24 @@ class RoutingTest(ServerTest):
         self.assertEqual(len(app.method_calls), 15)
         app.chat.assert_called_once_with("你好")
 
+    def test_send_without_display_is_refused_at_the_http_boundary(self) -> None:
+        app = mock.Mock(spec=WebApp)
+        app.run_changeset.return_value = {
+            "ok": True,
+            "send": ["The user approved the reviewed changeset"],
+        }
+        app.run_quick_action.return_value = {
+            "ok": True,
+            "send": [{"text": "提示", "display": "快捷动作"}],
+        }
+        server = self.start_app(cast(WebApp, app))
+        status, data = self.post_json(server, "/api/changeset/run", {})
+        self.assertEqual(status, 500)
+        self.assertIn("send", cast(str, data["error"]))
+        status, data = self.post_json(server, "/api/quick-actions", {"id": "x"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["send"], [{"text": "提示", "display": "快捷动作"}])
+
 
 class ChatTest(ServerTest):
     def test_ag_ui_and_tao_replay_the_same_turn(self) -> None:
@@ -4704,7 +4722,9 @@ class ChangesetApiTest(SessionTestCase):
         self.assertIs(data["ok"], True)
         sends = cast(list[JsonValue], data["send"])
         self.assertEqual(len(sends), 1)
-        first = cast(str, sends[0])
+        first_item = cast(dict[str, JsonValue], sends[0])
+        self.assertEqual(first_item["display"], "变更评审")
+        first = cast(str, first_item["text"])
         self.assertIn("base=worktree", first)
         self.assertIn("changeset_record", first)
         self.assertIn("review_record", first)
@@ -4723,7 +4743,9 @@ class ChangesetApiTest(SessionTestCase):
         self.assertEqual(status, 200, data)
         sends = cast(list[JsonValue], data["send"])
         self.assertEqual(len(sends), 1)
-        second = cast(str, sends[0])
+        second_item = cast(dict[str, JsonValue], sends[0])
+        self.assertEqual(second_item["display"], "变更评审")
+        second = cast(str, second_item["text"])
         self.assertIn("review_record", second)
         self.assertNotIn("changeset_record", second)
         self.assertNotIn("PR 已创建", second)
@@ -4733,7 +4755,9 @@ class ChangesetApiTest(SessionTestCase):
         self.assertEqual(status, 200, data)
         sends = cast(list[JsonValue], data["send"])
         self.assertEqual(len(sends), 1)
-        third = cast(str, sends[0])
+        third_item = cast(dict[str, JsonValue], sends[0])
+        self.assertEqual(third_item["display"], "变更评审")
+        third = cast(str, third_item["text"])
         self.assertIn("changeset_record", third)
         self.assertIn("review_record", third)
 
@@ -4780,7 +4804,9 @@ class ChangesetApiTest(SessionTestCase):
         self.assertEqual(status, 200, data)
         sends = cast(list[JsonValue], data["send"])
         self.assertEqual(len(sends), 1)
-        prompt = cast(str, sends[0])
+        item = cast(dict[str, JsonValue], sends[0])
+        self.assertEqual(item["display"], "通过评审并提 PR")
+        prompt = cast(str, item["text"])
         self.assertIn("approved the reviewed changeset", prompt)
         self.assertIn("base=worktree", prompt)
         self.assertIn("Title: 分页", prompt)
@@ -4792,6 +4818,83 @@ class ChangesetApiTest(SessionTestCase):
         )
         self.assertEqual(status, 400, data)
         self.assertEqual(data["error"], "变更说明已过期, 请先重新运行变更评审")
+
+    def test_button_send_display_shows_label_and_keeps_prompt_in_session(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        request = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        version = change_version(self.root, "worktree")
+        record_changeset(
+            store,
+            {
+                "version": version.to_dict(),
+                "requirement_source": request.id,
+                "title": "分页",
+            },
+        )
+        server = self.start_with_sessions()
+        status, data = self.post_json(
+            server, "/api/changeset/run", {"base": "worktree", "action": "pr"}
+        )
+        self.assertEqual(status, 200, data)
+        item = cast(dict[str, JsonValue], cast(list[JsonValue], data["send"])[0])
+        prompt = cast(str, item["text"])
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, answer = self.post_json(
+            server,
+            "/api/chat",
+            {"text": prompt, "display": item["display"], "interactive": True},
+        )
+        self.assertEqual(status, 200, answer)
+        events.wait("agent_end")
+        status, history = self.get_json(server, "/api/history")
+        self.assertEqual(status, 200, history)
+        rows = [
+            cast(dict[str, JsonValue], row)
+            for row in cast(list[JsonValue], history["messages"])
+            if isinstance(row, dict) and row.get("role") == "user"
+        ]
+        self.assertEqual([row["text"] for row in rows], ["给列表加分页", "通过评审并提 PR"])
+        entries = SessionStore(self.initial, cwd=str(self.root)).branch()
+        stored = [
+            entry.message
+            for entry in entries
+            if isinstance(entry, MessageEntry) and isinstance(entry.message, UserMessage)
+        ]
+        self.assertEqual(stored[-1].content, prompt)
+        self.assertEqual(stored[-1].source_text, "通过评审并提 PR")
+        self.assertIn("approved the reviewed changeset", self.initial.read_text("utf-8"))
+
+    def test_chat_and_steer_reject_invalid_display(self) -> None:
+        server = self.start_with_sessions()
+        for display in ("", "   ", "两行\n标签", "长" * 81, 7):
+            status, data = self.post_json(
+                server, "/api/chat", {"text": "问", "interactive": True, "display": display}
+            )
+            self.assertEqual(status, 400, (display, data))
+        status, data = self.post_json(server, "/api/steer", {"text": "插话", "display": "a\nb"})
+        self.assertEqual(status, 400, data)
+
+    def test_send_items_without_short_display_are_refused(self) -> None:
+        from app.web.handlers import send_item, validated_sends
+
+        self.assertEqual(
+            validated_sends({"ok": True, "send": [{"text": "提示", "display": "变更评审"}]}),
+            {"ok": True, "send": [{"text": "提示", "display": "变更评审"}]},
+        )
+        self.assertEqual(validated_sends({"ok": True, "send": []}), {"ok": True, "send": []})
+        with self.assertRaisesRegex(ValueError, "send"):
+            validated_sends({"ok": True, "send": ["The user approved the reviewed changeset"]})
+        with self.assertRaisesRegex(ValueError, "send"):
+            validated_sends({"ok": True, "send": [{"text": "提示"}]})
+        with self.assertRaisesRegex(ValueError, "send"):
+            validated_sends({"ok": True, "send": [{"text": "提示", "display": " 显示 "}]})
+        with self.assertRaisesRegex(ValueError, "display"):
+            send_item("提示", "多行\n标签")
+        with self.assertRaisesRegex(ValueError, "display"):
+            send_item("提示", "")
+        with self.assertRaisesRegex(ValueError, "display"):
+            send_item("提示", "长" * 81)
 
 
 class SessionActionsTest(SessionTestCase):

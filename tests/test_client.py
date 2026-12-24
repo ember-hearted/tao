@@ -234,7 +234,10 @@ def test_terminal_extension_commands_and_quick_actions(tmp_path: Path) -> None:
         assert client.start(snap.session_id, "/cmd echo text").output == "text"
         assert client.quick_actions(snap.session_id)[0]["label"] == "准备"
         result = client.action(snap.session_id, "prepare")
-        assert result == {"output": "ready", "send": ["review"]}
+        assert result == {
+            "output": "ready",
+            "send": [{"text": "review", "display": "准备"}],
+        }
         assert not client.snapshot().messages
         client.new()
         with pytest.raises(ClientError, match="会话已切换"):

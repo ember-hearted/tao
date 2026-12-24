@@ -433,7 +433,7 @@ def test_web_quick_actions_run_buttons_switch_model_and_report_errors(
         status, result = client.post("/api/quick-actions", {"id": "send"})
         assert status == 200
         assert result["output"] == "已排队"
-        assert result["send"] == ["你好"]
+        assert result["send"] == [{"text": "你好", "display": "发送"}]
 
         status, result = client.post("/api/quick-actions", {"id": "switch-model"})
         assert status == 200

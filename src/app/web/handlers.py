@@ -134,6 +134,58 @@ HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 # 投递到事件循环线程的协程最多等这么久; 超时按 504 回给前端.
 SUBMIT_TIMEOUT_SECONDS = 30.0
+# 按钮触发的会话消息界面只显示按钮文字; 完整提示进会话文件可溯源.
+MAX_DISPLAY_CHARS = 80
+# 评审台按钮文字与变更动作一一对应.
+_CHANGESET_ACTION_LABELS: dict[str, str] = {
+    "review": "变更评审",
+    "pr": "通过评审并提 PR",
+}
+
+
+def send_item(text: str, display: str) -> dict[str, JsonValue]:
+    """构造一条按钮触发的会话消息与它的界面标签."""
+    label = display.strip()
+    if (
+        not text.strip()
+        or not label
+        or "\n" in label
+        or "\r" in label
+        or len(label) > MAX_DISPLAY_CHARS
+    ):
+        raise ValueError("send 消息需要完整 text 与单行短标签 display")
+    return {"text": text, "display": label}
+
+
+def require_display(raw: JsonValue) -> str | None:
+    """校验会话接口的 display 标签; 给按钮触发的消息用."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise WebRequestError(400, "display 必须是字符串")
+    label = raw.strip()
+    if not label or "\n" in label or "\r" in label or len(label) > MAX_DISPLAY_CHARS:
+        raise WebRequestError(400, f"display 必须是单行且不超过 {MAX_DISPLAY_CHARS} 字的按钮文字")
+    return label
+
+
+def validated_sends(answer: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """拒绝没有界面标签的 send, 防止把给模型的提示原样渲染给用户."""
+    raw = answer.get("send")
+    if raw is None:
+        return answer
+    if not isinstance(raw, list):
+        raise ValueError("send 必须是数组")
+    for item in cast("list[JsonValue]", raw):
+        if not isinstance(item, dict) or set(item) != {"text", "display"}:
+            raise ValueError("send 的每一项必须是 {text, display} 对象")
+        text, display = item.get("text"), item.get("display")
+        if not isinstance(text, str) or not isinstance(display, str):
+            raise ValueError("send 的每一项必须有字符串 text 与 display")
+        if item != send_item(text, display):
+            raise ValueError("send 的每一项必须来自 send_item")
+    return answer
+
 
 type CommandKind = Literal["builtin", "extension", "skill"]
 
@@ -1025,7 +1077,7 @@ class WebApp:
         else:
             review_only = is_fresh_record(records["changeset"])
             prompt = changeset_task_prompt(base, review_only=review_only)
-        return {"ok": True, "send": [prompt]}
+        return {"ok": True, "send": [send_item(prompt, _CHANGESET_ACTION_LABELS[raw_action])]}
 
     def _session_entries(self) -> list[SessionEntry]:
         target = self._session_file()
@@ -2097,8 +2149,11 @@ class WebApp:
         files: Sequence[FileUpload | str] = (),
         worktree_session: str | None = None,
         edit_entry_id: str | None = None,
+        display: str | None = None,
     ) -> dict[str, JsonValue]:
-        request = self._chat(text, images, interactive, files, worktree_session, edit_entry_id)
+        request = self._chat(
+            text, images, interactive, files, worktree_session, edit_entry_id, display
+        )
         return self._submit(request, timeout=80 if worktree_session else None)
 
     async def _chat(
@@ -2109,6 +2164,7 @@ class WebApp:
         files: Sequence[FileUpload | str] = (),
         worktree_session: str | None = None,
         edit_entry_id: str | None = None,
+        display: str | None = None,
     ) -> dict[str, JsonValue]:
         """本地命令不提交模型。技能和规划与普通消息共用附件组装路径。"""
         if self._switching or (
@@ -2219,7 +2275,7 @@ class WebApp:
             raise WebRequestError(409, "只能在可写的新会话中创建 Worktree")
         if edit_entry_id is not None:
             self._check_edit_target(edit_entry_id)
-        item, stored = self._input_message(message, images=images, uploads=files)
+        item, stored = self._input_message(message, images=images, uploads=files, display=display)
         prompt = (
             item if edit_entry_id is not None or images or files or item.source_text else message
         )
@@ -2475,6 +2531,7 @@ class WebApp:
         *,
         images: Sequence[ImageContent] = (),
         uploads: Sequence[FileUpload | str] = (),
+        display: str | None = None,
     ) -> tuple[UserMessage, list[Attachment]]:
         if text.split(maxsplit=1)[:1] == ["/compact"]:
             raise WebRequestError(409, "请在本轮结束后压缩上下文")
@@ -2495,7 +2552,7 @@ class WebApp:
             content.extend(images)
         item = UserMessage(
             content=content,
-            source_text=text if expanded or files else None,
+            source_text=display if display is not None else (text if expanded or files else None),
             queue_id=queue_id,
             timestamp=time.time_ns() // 1_000_000,
         )
@@ -2516,15 +2573,15 @@ class WebApp:
                 rows.append(row)
         return rows
 
-    def steer(self, text: str) -> dict[str, JsonValue]:
-        return self._submit(self._steer(text.strip()))
+    def steer(self, text: str, display: str | None = None) -> dict[str, JsonValue]:
+        return self._submit(self._steer(text.strip(), display))
 
-    async def _steer(self, text: str) -> dict[str, JsonValue]:
+    async def _steer(self, text: str, display: str | None = None) -> dict[str, JsonValue]:
         if text.split(maxsplit=1)[:1] == ["/plan"]:
             raise WebRequestError(409, "请等当前轮次结束再规划")
         if not self.running:
             raise WebRequestError(409, "当前没有运行中的轮次")
-        item, _ = self._input_message(text, uuid4().hex)
+        item, _ = self._input_message(text, uuid4().hex, display=display)
         self.runtime.pending.follow_up.append(item)
         return {"ok": True, "id": item.queue_id, "queued_messages": self._queued_messages()}
 
@@ -3062,7 +3119,7 @@ class WebApp:
                 raise WebRequestError(400, "enabled 必须是布尔值")
         elif raw_enabled is not None:
             raise WebRequestError(400, "只有 switch 快捷动作接受 enabled")
-        sends: list[str] = []
+        sends: list[JsonValue] = []
         ctx: QuickActionContext | None = None
 
         async def run_command(name: str, args: str) -> str | None:
@@ -3093,7 +3150,7 @@ class WebApp:
             normalized = text.strip()
             if not normalized:
                 raise ValueError("send_message 文本不能为空")
-            sends.append(normalized)
+            sends.append(send_item(normalized, action.label))
 
         ctx = QuickActionContext(
             id=action.id,
@@ -3150,6 +3207,7 @@ __all__ = (
     "DEFAULT_PORT",
     "HELP_TEXT",
     "HOST",
+    "MAX_DISPLAY_CHARS",
     "CommandEntry",
     "FileUpload",
     "ServeOptions",
@@ -3157,4 +3215,7 @@ __all__ = (
     "SessionSwitch",
     "WebApp",
     "WebRequestError",
+    "require_display",
+    "send_item",
+    "validated_sends",
 )

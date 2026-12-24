@@ -283,7 +283,7 @@ def activate(api: ExtensionAPI) -> None:
 | 字段 | 说明 |
 | --- | --- |
 | `id: str` | 唯一 id. 以小写字母开头, 只能含小写字母、数字、`-` 和 `_`, 最长 64 个字符 |
-| `label: str` | 按钮文字, 非空 |
+| `label: str` | 按钮文字, 非空; 通过 `ctx.send_message` 发消息时还要求单行且不超过 80 字, 用作界面标签 |
 | `description: str` | 悬停提示, 默认空串. 为空时不显示提示 |
 | `icon: str \| None` | 可选短文本或符号, 显示在文字前 |
 | `kind: "button" \| "switch"` | `button` 点击触发一次; `switch` 是会话级开关. 默认 `button` |
@@ -303,13 +303,13 @@ def activate(api: ExtensionAPI) -> None:
 | `provider`、`model` | 调用开始时的供应商与模型; `set_model` 成功后会同步更新 |
 | `await ctx.run_command(name, args="")` | 调用一条已注册的扩展命令, 返回命令输出文本或 `None`. 未知命令抛异常 |
 | `await ctx.set_model(provider, model)` | 切换当前会话的供应商与模型. 走 Web 的流工厂验证, 失败保留原模型 |
-| `ctx.send_message(text)` | 网页按普通用户消息提交。TUI 将多条文本按换行拼入草稿，用户可编辑后按 Enter 发送。文本会去掉首尾空白，空文本抛异常 |
+| `ctx.send_message(text)` | 网页按普通用户消息提交，完整文本写给模型，界面只显示按钮文字 `label`，文本原样留在会话文件可溯源。TUI 将多条文本按换行拼入草稿，用户可编辑后按 Enter 发送。文本会去掉首尾空白，空文本抛异常 |
 
 `switch` 的状态按会话保存为自定义条目 `tao.quick.<id>`, 重开会话或切换回来时恢复; 提示仅作用于主代理。 `button` 没有保存的状态. 状态在 `handler` 成功返回后写入; `handler` 抛异常时状态不变. 运行中也能触发快捷动作。开关状态改变时，模型会在下一次请求中收到变更提醒。关闭开关且 `clear_prompt_on_disable` 为 `True` 时，提示词也会从提示段里移除。若异步处理器执行期间切换会话，原处理器不能再修改新会话的模型或开关。
 
 工具调用、插话和后续消息处理完后，主代理读取当前开启的收尾开关。人话模式排在最前，其他开关按注册顺序合并。只要有一项启用且答复正常完成，就额外请求模型一次。请求只包含改写要求和上一条答复正文，不提供工具。该步骤不触发点击处理器，也不会递归改写。常规开关提示仍作用于普通请求。收尾提示会写入会话请求头，请勿在提示中放入密钥。
 
-Web 接口是 `POST /api/quick-actions`, 请求体为 `{"id": "<id>"}`. 对 `switch` 可以加 `"enabled": true|false` 指定目标状态, 不加则翻转当前状态. 返回 `{"ok": true, "output": ..., "send": [...], "settings": ...}`, 其中 `settings.quick_actions` 列出当前动作的 id、label、description、icon、kind、at_loop_end、clear_prompt_on_disable 与 active. 处理器异常返回 400 和错误文本, 不会让服务退出.
+Web 接口是 `POST /api/quick-actions`, 请求体为 `{"id": "<id>"}`. 对 `switch` 可以加 `"enabled": true|false` 指定目标状态, 不加则翻转当前状态. 返回 `{"ok": true, "output": ..., "send": [{"text": ..., "display": ...}], "settings": ...}`, 其中 `text` 是给模型的完整文本, `display` 是界面显示的按钮文字, `settings.quick_actions` 列出当前动作的 id、label、description、icon、kind、at_loop_end、clear_prompt_on_disable 与 active. 处理器异常返回 400 和错误文本, 不会让服务退出.
 
 ```python
 from agent.extensions import ExtensionAPI, QuickAction, RegisteredCommand

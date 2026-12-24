@@ -268,7 +268,13 @@ class Interactive(Service):
 
     def action(self, session_id: str, ident: str, enabled: bool | None = None) -> Row:
         self.requests.append((session_id, ident))
-        return {"output": "已准备", "send": ["文本", "下一行"]}
+        return {
+            "output": "已准备",
+            "send": [
+                {"text": "文本", "display": "校验"},
+                {"text": "下一行", "display": "校验"},
+            ],
+        }
 
     def fork(self, session_id: str, entry_id: str) -> Snapshot:
         self.requests.append((session_id, entry_id))

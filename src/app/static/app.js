@@ -45,6 +45,8 @@ let historyNav = null;
 let historyTarget = "";
 // 刚发出的用户气泡; user_entry 事件回来时把会话条目 id 标在它上面.
 let liveEntryBox = null;
+// 评审台放进输入框的草稿; 原文未改时发给服务端一个按钮标签做显示.
+let draftDisplay = null;
 
 const inputEl = byId("input");
 const sendEl = byId("send");
@@ -602,9 +604,27 @@ function syncQuickActions(raw) {
 
 layoutModeRail();
 
-async function sendQuickText(text) {
-  const trimmed = String(text || "").trim();
-  if (trimmed) await submitMessage(trimmed);
+// 按钮触发的会话消息由服务端给出: text 给模型, display 是界面上显示的按钮文字.
+function parseSends(raw) {
+  if (!Array.isArray(raw)) return [];
+  const items = [];
+  for (const item of raw) {
+    const valid = item && typeof item === "object" && !Array.isArray(item);
+    const text = valid && typeof item.text === "string" ? item.text.trim() : "";
+    const display = valid && typeof item.display === "string" ? item.display.trim() : "";
+    if (!text || !display || /[\r\n]/.test(display)) return [];
+    items.push({ text, display });
+  }
+  return items;
+}
+
+async function runSends(raw) {
+  const sends = parseSends(raw);
+  if (Array.isArray(raw) && raw.length > 0 && sends.length === 0) {
+    showToast("按钮消息缺少显示文字，已忽略", true);
+    return;
+  }
+  for (const item of sends) await submitMessage(item.text, [], [], { display: item.display });
 }
 
 async function runQuickAction(id, enabled) {
@@ -625,10 +645,7 @@ async function runQuickAction(id, enabled) {
     if (typeof data.output === "string" && data.output) {
       appendCommandOutput(data.output);
     }
-    const sends = Array.isArray(data.send)
-      ? data.send.filter((text) => typeof text === "string" && text.trim())
-      : [];
-    for (const text of sends) await sendQuickText(text);
+    await runSends(data.send);
   } catch (error) {
     if (seq === historySeq) showToast(error.message, true);
   } finally {
@@ -3762,6 +3779,7 @@ async function sendCurrent({ promote = false } = {}) {
   if (creatingWorktree || agentView || modeSaving || prSaving || briefSaving || approvalSaving) return;
   if (readingAttachments) return showToast("附件读取中，请稍后发送", true);
   const text = inputEl.value.trim();
+  const display = draftDisplay && draftDisplay.value.trim() === text ? draftDisplay.display : "";
   const images = attachments
     .filter((item) => item.kind !== "file")
     .map(({ data, mime_type }) => ({ data, mime_type }));
@@ -3816,7 +3834,7 @@ async function sendCurrent({ promote = false } = {}) {
   autoGrow();
   clearAttachments();
   inputEl.focus();
-  const sent = await submitMessage(text, images, files, { promote });
+  const sent = await submitMessage(text, images, files, { promote, display });
   if (!sent && draft && draft.seq === historySeq && !inputEl.value && !attachments.length && !readingAttachments) {
     inputEl.value = draft.text;
     attachments = draft.attachments;
@@ -3879,7 +3897,7 @@ function delivery(box, state, text) {
   box.querySelector('[role="status"]').textContent = state === "sent" ? "" : text;
 }
 
-async function submitMessage(text, images = [], files = [], { promote = false, edit = null } = {}) {
+async function submitMessage(text, images = [], files = [], { promote = false, edit = null, display = "" } = {}) {
   if (creatingWorktree || agentView || (!text && !images.length && !files.length)) return false;
   if (edit && busy) {
     showToast("请等本轮结束后再重新编辑", true);
@@ -3899,13 +3917,15 @@ async function submitMessage(text, images = [], files = [], { promote = false, e
   const steer = !edit && wasBusy && !/^\/(?:cmd(?:\s|$)|(?:help|commands|quit)$)/.test(text);
   const session = !edit && !wasBusy && worktreeSwitch.ariaChecked === "true" ? worktreeSession : null;
   if (edit) trimChatFrom(edit, editId, text);
-  const box = appendUser(text, images, chatEl, true, files);
+  const label = typeof display === "string" ? display.trim() : "";
+  const box = appendUser(label || text, images, chatEl, true, files);
   if (editId) box.dataset.entryId = editId;
   else if (!steer) liveEntryBox = box;
   if (!wasBusy) setBusy(true);
   const version = queueVersion;
   try {
     const payload = steer ? { text } : { text, interactive: true };
+    if (label) payload.display = label;
     if (editId) payload.edit_entry_id = editId;
     if (images.length) payload.images = images;
     if (files.length) payload.files = files;
@@ -7092,8 +7112,11 @@ const reviews = createReviewBoard({
     closeActivity();
     return true;
   },
-  draft(text) {
-    inputEl.value = [inputEl.value, text].filter(Boolean).join("\n\n");
+  draft(text, display = "") {
+    const base = inputEl.value;
+    inputEl.value = [base, text].filter(Boolean).join("\n\n");
+    const label = typeof display === "string" ? display.trim() : "";
+    draftDisplay = !base.trim() && label ? { value: inputEl.value, display: label } : null;
     inputEl.dispatchEvent(new Event("input", { bubbles: true }));
     inputEl.focus();
     showToast("已加入会话草稿，请核对后发送");
@@ -7103,10 +7126,7 @@ const reviews = createReviewBoard({
     try {
       const data = await postJson("/api/changeset/run", { base, action });
       if (seq !== historySeq) return;
-      const sends = Array.isArray(data.send)
-        ? data.send.filter((text) => typeof text === "string" && text.trim())
-        : [];
-      for (const text of sends) await sendQuickText(text);
+      await runSends(data.send);
     } catch (error) {
       if (seq === historySeq) showToast(error.message, true);
     }

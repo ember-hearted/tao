@@ -36,7 +36,16 @@ from ..agents import resolve_agent_skills, resolve_profile, write_extension_erro
 from ..files.reader import RawFile
 from ..host import AgentHost
 from ..repl import StreamFactory, _build_runtime, _session_path, live_stream_factory
-from .handlers import HOST, FileUpload, ServeOptions, SessionSwitch, WebApp, WebRequestError
+from .handlers import (
+    HOST,
+    FileUpload,
+    ServeOptions,
+    SessionSwitch,
+    WebApp,
+    WebRequestError,
+    require_display,
+    validated_sends,
+)
 from .interactions import WebInteraction
 from .sse import dispatch
 from .workspaces import Workspaces
@@ -178,7 +187,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         result: dict[str, JsonValue]
         try:
             payload = self._read_json()
-            result = self._post_api(parsed.path, payload)
+            result = validated_sends(self._post_api(parsed.path, payload))
         except WebRequestError as error:
             status = error.status
             result = {"error": str(error)}
@@ -451,6 +460,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 return self.app.respond(payload)
         if path == "/api/chat":
             text, images, files = self._chat_request(payload)
+            display = require_display(payload.get("display"))
             interactive = payload.get("interactive", False)
             if not isinstance(interactive, bool):
                 raise WebRequestError(400, "interactive 必须为布尔值")
@@ -468,16 +478,24 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                     interactive=interactive,
                     files=files,
                     edit_entry_id=edit_entry_id,
+                    display=display,
                 )
             if worktree_chat:
                 session = payload.get("worktree_session")
                 if not isinstance(session, str) or not session:
                     raise WebRequestError(400, "请选择要创建 Worktree 的新会话")
                 return self.app.chat(
-                    text, images, interactive=interactive, files=files, worktree_session=session
+                    text,
+                    images,
+                    interactive=interactive,
+                    files=files,
+                    worktree_session=session,
+                    display=display,
                 )
-            if files:
-                return self.app.chat(text, images, interactive=interactive, files=files)
+            if files or display is not None:
+                return self.app.chat(
+                    text, images, interactive=interactive, files=files, display=display
+                )
             if interactive:
                 return self.app.chat(text, images, interactive=True)
             # 无图时保持旧调用形状, 路由测试的替身只认 WebApp 的公开面.
@@ -485,7 +503,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 return self.app.chat(text, images)
             return self.app.chat(text)
         if path == "/api/steer":
-            return self.app.steer(self._require_text(payload))
+            display = require_display(payload.get("display"))
+            if display is None:
+                return self.app.steer(self._require_text(payload))
+            return self.app.steer(self._require_text(payload), display)
         if path == "/api/queue":
             return self.app.update_queue(payload)
         if path == "/api/abort":
