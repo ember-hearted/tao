@@ -1118,6 +1118,32 @@ def current_records(
     }
 
 
+def is_fresh_record(record: JsonValue) -> bool:
+    """记录存在且没有被标成过期。"""
+    return isinstance(record, dict) and record.get("stale") is not True
+
+
+def changeset_task_prompt(base: str, *, review_only: bool, prefix: str = "") -> str:
+    """评审台「变更评审」发给会话的任务提示; 已有新鲜变更说明时只做独立评审。"""
+    if review_only:
+        return (
+            f"{prefix}请按范围 base={base} 独立评审当前改动。"
+            "不要相信已记录的开发变更说明的结论, 自己核对 git 改动、原始需求与会话证据。"
+            "先调用 changeset_evidence 取证据 id, 再用 review_record 记录结论与发现, "
+            f'base: "{base}", 证据只引用 changeset_evidence 返回的 id。'
+            "开发说明与事实矛盾时在 finding 里直接指出; 没验证的写清楚, 不要编造证据或数字。"
+            "本轮不要修改项目文件。完成后简要总结, 并提示可用 /cmd changeset 查看。"
+        )
+    return (
+        f"{prefix}请按范围 base={base} 完成变更说明与独立评审。"
+        "先调用 changeset_evidence 取会话证据 id, 再调用 changeset_record 记录变更说明, "
+        f'base: "{base}", 结果只引用 changeset_evidence 返回的证据 id。'
+        "随后做独立评审: 不要复用开发变更说明的结论, 自己核对 git diff、原始需求与证据, "
+        f'再调用 review_record 记录, base: "{base}", 证据只引用 changeset_evidence 返回的 id。'
+        "本轮不要修改项目文件。完成后简要总结, 并提示可用 /cmd changeset 查看或操作。"
+    )
+
+
 __all__ = (
     "CHANGESET_KIND",
     "REVIEW_KIND",
@@ -1125,10 +1151,12 @@ __all__ = (
     "ChangesetError",
     "Requirement",
     "change_version",
+    "changeset_task_prompt",
     "collect_evidence",
     "commit_subject",
     "current_records",
     "fork_point",
+    "is_fresh_record",
     "is_pr_create_command",
     "latest_changeset",
     "latest_review",

@@ -68,7 +68,9 @@ from ai.stream import RunIssue, StreamFn
 from ..changeset import (
     ChangeVersion,
     change_version,
+    changeset_task_prompt,
     current_records,
+    is_fresh_record,
     is_pr_create_command,
     latest_review_verdict,
     pr_url_from_output,
@@ -966,6 +968,34 @@ class WebApp:
             "review": records["review"],
             "error": error,
         }
+
+    def run_changeset(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        """按当前记录状态生成变更评审任务提示, 供评审台发给会话。"""
+        return self._submit(self._run_changeset(payload))
+
+    async def _run_changeset(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if set(payload) - {"base"}:
+            raise WebRequestError(400, "变更评审只接受 base")
+        raw_base = payload.get("base")
+        base = "worktree" if raw_base is None else raw_base
+        if not isinstance(base, str) or base not in {"worktree", "branch"}:
+            raise WebRequestError(400, "无效的评审范围")
+        session = self._active
+        cwd = Path(self._session_cwd).resolve()
+        entries = await asyncio.to_thread(self._session_entries)
+        requirement = requirement_from(entries)
+        if requirement is None:
+            raise WebRequestError(400, "当前会话没有可用的用户需求原文, 无法运行变更评审")
+        try:
+            version = await asyncio.to_thread(change_version, cwd, base)
+        except (OSError, ValueError) as error:
+            raise WebRequestError(400, str(error) or "无法读取变更版本") from error
+        if session is not self._active or cwd != Path(self._session_cwd).resolve():
+            raise WebRequestError(409, "会话已变化, 请刷新评审")
+        records = current_records(entries, version.key, requirement.source)
+        review_only = is_fresh_record(records["changeset"])
+        prompt = changeset_task_prompt(base, review_only=review_only)
+        return {"ok": True, "send": [prompt]}
 
     def _session_entries(self) -> list[SessionEntry]:
         target = self._session_file()

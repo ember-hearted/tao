@@ -313,6 +313,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.update_settings(payload)
         if path == "/api/quick-actions":
             return self.app.run_quick_action(payload)
+        if path == "/api/changeset/run":
+            return self.app.run_changeset(payload)
         if path == "/api/models":
             return self.app.update_models(payload)
         if path == "/api/tasks/action":

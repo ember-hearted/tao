@@ -209,11 +209,12 @@ def test_builtin_extension_loads_without_user_dirs(tmp_path: Path) -> None:
     assert {"changeset_evidence", "changeset_record"} <= set(tools)
     assert tools["changeset_evidence"].read_only is True
     assert tools["changeset_record"].category == "write"
-    assert registry.quick_actions()["changeset-generate"].label == "生成变更说明"
+    assert registry.quick_actions() == {}
     prompt = agent.prompt_text
     assert "changeset_evidence" in prompt
     assert "先写用户可见的结果" in prompt
     assert "## Verification" in prompt
+    assert "变更评审" in prompt
 
 
 def test_merge_extension_dirs_puts_builtin_then_cli_then_profile_then_global(

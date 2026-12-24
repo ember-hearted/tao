@@ -4166,6 +4166,63 @@ class ChangesetApiTest(SessionTestCase):
         self.assertTrue(cast(dict[str, JsonValue], moved["review"])["stale"])
         self.assertEqual(self.get_json(server, "/api/changeset?base=pr")[0], 400)
 
+    def test_changeset_run_dispatches_full_flow_then_review_only(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        request = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        server = self.start_with_sessions()
+
+        status, data = self.post_json(server, "/api/changeset/run", {})
+        self.assertEqual(status, 200, data)
+        self.assertIs(data["ok"], True)
+        sends = cast(list[JsonValue], data["send"])
+        self.assertEqual(len(sends), 1)
+        first = cast(str, sends[0])
+        self.assertIn("base=worktree", first)
+        self.assertIn("changeset_record", first)
+        self.assertIn("review_record", first)
+        self.assertNotIn("PR 已创建", first)
+
+        version = change_version(self.root, "worktree")
+        record_changeset(
+            store,
+            {
+                "version": version.to_dict(),
+                "requirement_source": request.id,
+                "title": "分页",
+            },
+        )
+        status, data = self.post_json(server, "/api/changeset/run", {"base": "worktree"})
+        self.assertEqual(status, 200, data)
+        sends = cast(list[JsonValue], data["send"])
+        self.assertEqual(len(sends), 1)
+        second = cast(str, sends[0])
+        self.assertIn("review_record", second)
+        self.assertNotIn("changeset_record", second)
+        self.assertNotIn("PR 已创建", second)
+
+        (self.root / "app.txt").write_text("base\nmore\n", encoding="utf-8")
+        status, data = self.post_json(server, "/api/changeset/run", {"base": "worktree"})
+        self.assertEqual(status, 200, data)
+        sends = cast(list[JsonValue], data["send"])
+        self.assertEqual(len(sends), 1)
+        third = cast(str, sends[0])
+        self.assertIn("changeset_record", third)
+        self.assertIn("review_record", third)
+
+    def test_changeset_run_validates_payload_and_requirement(self) -> None:
+        server = self.start_with_sessions()
+        status, data = self.post_json(server, "/api/changeset/run", {})
+        self.assertEqual(status, 400, data)
+        self.assertEqual(data["error"], "当前会话没有可用的用户需求原文, 无法运行变更评审")
+        status, data = self.post_json(server, "/api/changeset/run", {"base": "pr"})
+        self.assertEqual(status, 400, data)
+        self.assertEqual(data["error"], "无效的评审范围")
+        status, data = self.post_json(
+            server, "/api/changeset/run", {"base": "worktree", "extra": True}
+        )
+        self.assertEqual(status, 400, data)
+        self.assertEqual(data["error"], "变更评审只接受 base")
+
 
 class SessionActionsTest(SessionTestCase):
     """会话改名、归档与恢复。"""
