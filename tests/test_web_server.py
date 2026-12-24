@@ -22,7 +22,7 @@ import unittest
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import ClassVar, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 from unittest import mock
 from urllib.parse import quote
 
@@ -5588,6 +5588,68 @@ class WorkspacePickTest(ServerTest):
             raise AssertionError("选择文件夹不应直接创建工作区")
 
         server.workspaces.build = build
+
+    def test_pick_does_not_hold_the_workspace_creation_lock(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        folder = self.root / "picked"
+        folder.mkdir()
+        other = self.root / "other"
+        other.mkdir()
+        entered = threading.Event()
+        release = threading.Event()
+
+        class FakeApp:
+            def close(self) -> None:
+                return None
+
+        server.workspaces.build = cast(Any, lambda path, directory: FakeApp())
+
+        def choose() -> FolderPick:
+            entered.set()
+            release.wait(timeout=5.0)
+            return FolderPick(cancelled=False, path=str(folder))
+
+        picked: list[dict[str, JsonValue]] = []
+        failures: list[BaseException] = []
+
+        def run_pick() -> None:
+            try:
+                picked.append(server.workspaces.pick())
+            except BaseException as error:
+                failures.append(error)
+
+        opened: list[dict[str, JsonValue]] = []
+        open_failures: list[BaseException] = []
+        opener: threading.Thread | None = None
+        blocked = True
+        with mock.patch("app.web.workspaces.pick_folder", side_effect=choose):
+            picker = threading.Thread(target=run_pick, daemon=True)
+            picker.start()
+            try:
+                self.assertTrue(entered.wait(timeout=5.0))
+
+                def run_open() -> None:
+                    try:
+                        opened.append(server.workspaces.open(str(other)))
+                    except BaseException as error:
+                        open_failures.append(error)
+
+                opener = threading.Thread(target=run_open, daemon=True)
+                opener.start()
+                opener.join(timeout=2.0)
+                blocked = opener.is_alive()
+            finally:
+                release.set()
+                picker.join(timeout=5.0)
+                if opener is not None:
+                    opener.join(timeout=5.0)
+        self.assertFalse(blocked, "选择文件夹时不应占住工作区创建锁")
+        self.assertEqual(failures, [])
+        self.assertEqual(open_failures, [])
+        self.assertEqual(picked, [{"cancelled": False, "path": str(folder)}])
+        self.assertEqual(len(opened), 1)
+        self.assertIn("id", opened[0])
+        self.assertNotEqual(opened[0]["id"], "main")
 
     def test_pick_returns_selected_directory(self) -> None:
         server = self.start(self.runtime(FauxStream([])))

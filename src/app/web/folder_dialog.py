@@ -38,23 +38,12 @@ _WINDOWS_SCRIPT = textwrap.dedent(
     $owner = $null
     try {
       Add-Type -AssemblyName System.Windows.Forms
-      Add-Type -AssemblyName System.Drawing
       $interactive = [System.Windows.Forms.SystemInformation]::UserInteractive
       if (-not $interactive) {
         [Console]::Error.Write('当前会话没有交互式桌面, 无法打开文件夹选择框')
         exit 2
       }
-      $owner = New-Object System.Windows.Forms.Form
-      $owner.TopMost = $true
-      $owner.ShowInTaskbar = $false
-      $owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-      $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-      $owner.Location = New-Object System.Drawing.Point(-32000, -32000)
-      $owner.Size = New-Object System.Drawing.Size(1, 1)
-      $owner.Show()
-      $owner.Activate()
-      try {
-        Add-Type -TypeDefinition @'
+      $foregroundSource = @'
     using System;
     using System.Runtime.InteropServices;
     public static class TaoFolderForeground {
@@ -72,19 +61,85 @@ _WINDOWS_SCRIPT = textwrap.dedent(
       public static extern bool SetForegroundWindow(IntPtr hWnd);
     }
     '@
-        $foreground = [TaoFolderForeground]::GetForegroundWindow()
-        $current = [TaoFolderForeground]::GetCurrentThreadId()
-        $foreign = [TaoFolderForeground]::GetWindowThreadProcessId(
-          $foreground, [IntPtr]::Zero)
-        if ($foreign -ne 0 -and $foreign -ne $current) {
-          [void][TaoFolderForeground]::AttachThreadInput($current, $foreign, $true)
-          [void][TaoFolderForeground]::SetForegroundWindow($owner.Handle)
-          [void][TaoFolderForeground]::AttachThreadInput($current, $foreign, $false)
-        } else {
-          [void][TaoFolderForeground]::SetForegroundWindow($owner.Handle)
+      # Add-Type -TypeDefinition 每次启动 PowerShell 都要编译 C#. 置前辅助类型
+      # 只编译一次并缓存到用户目录, 之后直接加载, 避免每次选目录都等待编译.
+      # 改动上面的 C# 后要抬高版本号, 否则会继续加载旧缓存.
+      $foregroundReady = $false
+      try {
+        $cacheRoot = $env:LOCALAPPDATA
+        if (-not $cacheRoot) { $cacheRoot = $env:TEMP }
+        $cacheDir = Join-Path (Join-Path $cacheRoot 'tao') 'folder-picker'
+        $edition = $PSVersionTable.PSEdition
+        if (-not $edition) { $edition = 'Desktop' }
+        $version = 'foreground-v1-' + $edition + $PSVersionTable.PSVersion.Major
+        $cacheFile = Join-Path $cacheDir ($version + '.dll')
+        if (Test-Path -LiteralPath $cacheFile) {
+          try {
+            Add-Type -LiteralPath $cacheFile
+            $foregroundReady = $true
+          } catch {
+            Remove-Item -LiteralPath $cacheFile -Force -ErrorAction SilentlyContinue
+          }
+        }
+        if (-not $foregroundReady) {
+          if (-not (Test-Path -LiteralPath $cacheDir)) {
+            New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
+          }
+          $tempFile = Join-Path $cacheDir ($version + '-' + $PID + '.dll')
+          try {
+            Add-Type -TypeDefinition $foregroundSource -OutputAssembly $tempFile -OutputType Library
+            if (-not (Test-Path -LiteralPath $cacheFile)) {
+              Move-Item -LiteralPath $tempFile -Destination $cacheFile -Force
+            }
+          } finally {
+            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+          }
+          if (Test-Path -LiteralPath $cacheFile) {
+            Add-Type -LiteralPath $cacheFile
+            $foregroundReady = $true
+          }
         }
       } catch {
-        # 编译或置前失败时, TopMost 所有者仍把对话框留在浏览器前面.
+        # 缓存不可用时退回内存编译, 不影响对话框.
+      }
+      if (-not $foregroundReady -and ('TaoFolderForeground' -as [type])) {
+        $foregroundReady = $true
+      }
+      if (-not $foregroundReady) {
+        try {
+          Add-Type -TypeDefinition $foregroundSource
+          $foregroundReady = $true
+        } catch {
+          # 编译或置前失败时, TopMost 所有者仍把对话框留在浏览器前面.
+        }
+      }
+      $owner = New-Object System.Windows.Forms.Form
+      $owner.TopMost = $true
+      $owner.ShowInTaskbar = $false
+      $owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+      $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+      $owner.Left = -32000
+      $owner.Top = -32000
+      $owner.Width = 1
+      $owner.Height = 1
+      $owner.Show()
+      $owner.Activate()
+      if ($foregroundReady) {
+        try {
+          $foreground = [TaoFolderForeground]::GetForegroundWindow()
+          $current = [TaoFolderForeground]::GetCurrentThreadId()
+          $foreign = [TaoFolderForeground]::GetWindowThreadProcessId(
+            $foreground, [IntPtr]::Zero)
+          if ($foreign -ne 0 -and $foreign -ne $current) {
+            [void][TaoFolderForeground]::AttachThreadInput($current, $foreign, $true)
+            [void][TaoFolderForeground]::SetForegroundWindow($owner.Handle)
+            [void][TaoFolderForeground]::AttachThreadInput($current, $foreign, $false)
+          } else {
+            [void][TaoFolderForeground]::SetForegroundWindow($owner.Handle)
+          }
+        } catch {
+          # 置前失败时, TopMost 所有者仍把对话框留在浏览器前面.
+        }
       }
       $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
       $dialog.Description = '选择工作区文件夹'
