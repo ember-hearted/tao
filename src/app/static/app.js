@@ -845,7 +845,7 @@ function setupMessageNav() {
       for (const item of historyNav) {
         if (!item || typeof item !== "object") continue;
         const text = typeof item.text === "string" ? item.text : "";
-        if (isAgentNotice({ role: "user", text })) continue;
+        if (isAgentNotice({ role: "user", text }) || injectionKind(text)) continue;
         const entryId = typeof item.entry_id === "string" ? item.entry_id : "";
         const entry = { entryId, summary: summaryOf(text), element: null };
         next.push(entry);
@@ -2942,7 +2942,8 @@ function renderHistory(messages, thread = chatEl, running = false, { indexBase =
         Array.isArray(row.images) ? row.images : [],
         thread, false, Array.isArray(row.files) ? row.files : [],
       );
-      if (typeof row.entry_id === "string" && row.entry_id) box.dataset.entryId = row.entry_id;
+      // 注入说明折叠成一行, appendUser 不返回气泡, 不能给它标条目 id.
+      if (box && typeof row.entry_id === "string" && row.entry_id) box.dataset.entryId = row.entry_id;
       count += 1;
       return;
     }
