@@ -9,7 +9,14 @@ import pytest
 from agent.session import JsonlBackend, SessionBackend, SessionStore
 from agent.sql_sessions import PostgresBackend, SQLiteBackend
 from agent.titles import title_from_entries
-from ai.message import UserMessage
+from ai.message import (
+    AssistantMessage,
+    TextContent,
+    ToolCall,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
 
 
 @pytest.fixture(params=["jsonl", "sqlite", "postgres"])
@@ -94,3 +101,55 @@ def test_concurrent_append(backend: SessionBackend) -> None:
     assert [e.seq for e in SessionStore(path, cwd="repo", backend=backend).events()] == list(
         range(1, 13)
     )
+
+
+def test_history_paging_reads_backend_once_and_keeps_turns_whole(backend: SessionBackend) -> None:
+    path = backend.directory / "paged.jsonl"
+    session = SessionStore(path, backend=backend, cwd="repo")
+    for turn in range(1, 4):
+        session.append_message(UserMessage(content=f"问{turn}", timestamp=turn))
+        call = ToolCall(id=f"call-{turn}", name="read", arguments={"path": "a.txt"})
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text=f"答{turn}"), call],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="toolUse",
+                timestamp=turn,
+            )
+        )
+        session.append_message(
+            ToolResultMessage(
+                tool_call_id=call.id,
+                tool_name="read",
+                content=[TextContent(text="内容")],
+                is_error=False,
+                timestamp=turn,
+            )
+        )
+    calls: list[Path] = []
+    original = backend.lines
+
+    def counting_lines(target: Path) -> list[str]:
+        calls.append(target)
+        return original(target)
+
+    backend.lines = counting_lines  # type: ignore[method-assign]
+    reopened = SessionStore(path, backend=backend, cwd="repo")
+    full = reopened.history()
+    pages = []
+    page = reopened.history_page(limit=4)
+    while True:
+        pages.append(page)
+        if not page.has_more:
+            break
+        assert page.cursor is not None
+        page = reopened.history_page(limit=4, before=page.cursor)
+    assert len(calls) == 1
+    rows = [message for item in reversed(pages) for message in item.view.messages]
+    assert rows == full.messages
+    for item in pages:
+        visible = [type(message).__name__ for message in item.view.messages]
+        assert visible[-1] == "ToolResultMessage"
+        assert visible[0] == "UserMessage"

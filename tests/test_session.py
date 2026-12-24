@@ -517,6 +517,106 @@ class SessionStoreTest(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(session_id_from_path(name))
 
+    def test_history_pages_keep_whole_turns_and_tool_pairs(self) -> None:
+        store = self.store()
+        store.append_message(SystemMessage(content="系统提示", timestamp=0))
+        users = []
+        for turn in range(1, 4):
+            users.append(store.append_message(UserMessage(content=f"第{turn}问", timestamp=turn)))
+            call = ToolCall(id=f"call-{turn}", name="read", arguments={"path": "a.txt"})
+            store.append_message(
+                AssistantMessage(
+                    content=[TextContent(text=f"第{turn}答"), call],
+                    provider="faux",
+                    model="faux-1",
+                    usage=Usage(),
+                    stop_reason="toolUse",
+                    timestamp=turn,
+                )
+            )
+            store.append_message(
+                ToolResultMessage(
+                    tool_call_id=call.id,
+                    tool_name="read",
+                    content=[TextContent(text="内容")],
+                    is_error=False,
+                    timestamp=turn,
+                )
+            )
+        full = store.history()
+        first = store.history_page(limit=4)
+        # 最近一轮有 3 条可见消息; 再加一轮会超过 limit, 所以只切最近一轮.
+        visible = [m for m in first.view.messages if not isinstance(m, SystemMessage)]
+        self.assertEqual(
+            [type(m).__name__ for m in visible],
+            ["UserMessage", "AssistantMessage", "ToolResultMessage"],
+        )
+        first_id = next(ident for ident in first.view.message_ids if ident is not None)
+        self.assertEqual(first_id, users[2].id)
+        self.assertTrue(first.has_more)
+        self.assertEqual(first.cursor, users[2].id)
+        second = store.history_page(limit=4, before=first.cursor)
+        visible = [m for m in second.view.messages if not isinstance(m, SystemMessage)]
+        self.assertEqual(
+            [type(m).__name__ for m in visible],
+            ["UserMessage", "AssistantMessage", "ToolResultMessage"],
+        )
+        second_id = next(ident for ident in second.view.message_ids if ident is not None)
+        self.assertEqual(second_id, users[1].id)
+        self.assertTrue(second.has_more)
+        self.assertEqual(second.cursor, users[1].id)
+        third = store.history_page(limit=4, before=second.cursor)
+        visible = [m for m in third.view.messages if not isinstance(m, SystemMessage)]
+        self.assertEqual(
+            [type(m).__name__ for m in visible],
+            ["UserMessage", "AssistantMessage", "ToolResultMessage"],
+        )
+        third_id = next(ident for ident in third.view.message_ids if ident is not None)
+        self.assertEqual(third_id, users[0].id)
+        self.assertFalse(third.has_more)
+        self.assertIsNone(third.cursor)
+        pages = [*third.view.messages, *second.view.messages, *first.view.messages]
+        self.assertEqual(pages, full.messages)
+        ids = [*third.view.message_ids, *second.view.message_ids, *first.view.message_ids]
+        # 只有合成的系统头没有来源 id, 翻开后仍只有一个.
+        self.assertEqual(
+            [ident for ident in ids if ident is not None],
+            [ident for ident in full.message_ids if ident is not None],
+        )
+
+    def test_history_page_single_turn_larger_than_limit_stays_whole(self) -> None:
+        store = self.store()
+        user = store.append_message(UserMessage(content="问", timestamp=1))
+        for index in range(5):
+            store.append_message(
+                AssistantMessage(
+                    content=[TextContent(text=str(index))],
+                    provider="faux",
+                    model="faux-1",
+                    usage=Usage(),
+                    stop_reason="stop",
+                    timestamp=index + 2,
+                )
+            )
+        page = store.history_page(limit=2)
+        visible = [m for m in page.view.messages if not isinstance(m, SystemMessage)]
+        self.assertEqual(
+            [type(m).__name__ for m in visible],
+            ["UserMessage", *(["AssistantMessage"] * 5)],
+        )
+        page_ids = [ident for ident in page.view.message_ids if ident is not None]
+        self.assertEqual(page_ids[0], user.id)
+        self.assertFalse(page.has_more)
+        self.assertIsNone(page.cursor)
+
+    def test_history_page_rejects_bad_cursor_and_limit(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="问", timestamp=1))
+        with self.assertRaisesRegex(SessionError, "游标"):
+            store.history_page(limit=2, before="missing")
+        with self.assertRaisesRegex(SessionError, "limit"):
+            store.history_page(limit=0)
+
 
 class CorruptFileTest(unittest.TestCase):
     def setUp(self) -> None:

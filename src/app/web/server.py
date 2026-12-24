@@ -163,7 +163,24 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self.app.sessions())
             return
         if path == "/api/history":
-            self._send_json(200, self.app.history(_first(query, "path")))
+            raw_limit = _first(query, "limit")
+            limit = None
+            if raw_limit not in (None, ""):
+                try:
+                    limit = int(raw_limit)
+                except ValueError as error:
+                    raise WebRequestError(400, "limit 必须是正整数") from error
+                if limit < 1:
+                    raise WebRequestError(400, "limit 必须是正整数")
+            before = _first(query, "before")
+            before = before if before not in (None, "") else None
+            path = _first(query, "path")
+            result = (
+                self.app.history(path, limit=limit, before=before)
+                if limit is not None or before is not None
+                else self.app.history(path)
+            )
+            self._send_json(200, result)
             return
         if path == "/api/subagents/history":
             self._send_json(200, self.app.child_history(_first(query, "name")))
