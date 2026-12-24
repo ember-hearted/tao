@@ -21,6 +21,7 @@ import time
 import unittest
 import zipfile
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, ClassVar, Literal, cast
@@ -3888,6 +3889,48 @@ class SessionsTest(SessionTestCase):
         for row in rows:
             self.assertIsInstance(row["bytes"], int)
             self.assertIsInstance(row["updated_at"], str)
+
+    def test_sidebar_order_follows_user_messages_not_file_writes(self) -> None:
+        os.utime(self.initial, (1_600_000_000, 1_600_000_000))
+        with mock.patch("agent.session._now_iso", return_value="2026-12-20T10:00:00.000Z"):
+            older = self.write_session("20261220-100000.jsonl", "旧问题")
+        with mock.patch("agent.session._now_iso", return_value="2026-12-21T10:00:00.000Z"):
+            newer = self.write_session("20261221-100000.jsonl", "新问题")
+        server = self.start_with_sessions(path=newer)
+
+        def order() -> list[str]:
+            _, payload = self.get_json(server, "/api/sessions")
+            rows = cast(list[dict[str, JsonValue]], payload["sessions"])
+            return [
+                cast(str, row["name"])
+                for row in rows
+                if row["name"] in {"20261220-100000.jsonl", "20261221-100000.jsonl"}
+            ]
+
+        self.assertEqual(order(), ["20261221-100000.jsonl", "20261220-100000.jsonl"])
+        store = SessionStore(older, cwd=str(self.root))
+        # 变更说明与设置通知都会写文件, 但都不是用户开口, 不能把旧会话顶到最前.
+        store.append_custom("tao.changeset", {"title": "改一下"})
+        store.append_message(UserMessage(content="换模型", settings_notice=True, timestamp=0))
+        self.assertEqual(order(), ["20261221-100000.jsonl", "20261220-100000.jsonl"])
+        rows = cast(
+            list[dict[str, JsonValue]], self.get_json(server, "/api/sessions")[1]["sessions"]
+        )
+        older_row = next(row for row in rows if row["name"] == "20261220-100000.jsonl")
+        # 列表上显示的时间也是用户最后开口的时间, 不是文件刚被写过的时间.
+        self.assertEqual(
+            datetime.fromisoformat(str(older_row["updated_at"]))
+            .astimezone(UTC)
+            .isoformat(timespec="seconds"),
+            "2026-12-20T10:00:00+00:00",
+        )
+
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": str(older)})[0], 200)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "再问一句"})[0], 200)
+        events.wait("agent_end")
+        self.assertEqual(order(), ["20261220-100000.jsonl", "20261221-100000.jsonl"])
 
     def test_sessions_rows_carry_review_verdict_and_client_passes_it(self) -> None:
         other = self.write_session("旧会话.jsonl", "旧问题")

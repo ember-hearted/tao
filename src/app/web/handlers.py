@@ -352,6 +352,24 @@ def _followup_turns(entries: Sequence[SessionEntry], index: int) -> int:
     )
 
 
+def _last_user_at(entries: Sequence[SessionEntry]) -> float | None:
+    """最后一条用户消息的写入时刻; 设置通知与各类机器记录都不算用户活动."""
+    latest: float | None = None
+    for entry in entries:
+        if not isinstance(entry, MessageEntry):
+            continue
+        message = entry.message
+        if not isinstance(message, UserMessage) or message.settings_notice:
+            continue
+        try:
+            stamp = datetime.fromisoformat(entry.at).timestamp()
+        except ValueError:
+            continue
+        if latest is None or stamp > latest:
+            latest = stamp
+    return latest
+
+
 def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]:
     """同一次读取派生列表字段: 内容里的显式标题优先, 旧文件名标题只作兜底。"""
     fields: dict[str, JsonValue] = {
@@ -371,6 +389,7 @@ def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]
     ):
         fields["title"] = title.text
     fields["empty"] = store.is_empty()
+    fields["last_user_at"] = _last_user_at(entries)
     if prs := _created_prs(entries):
         fields["prs"] = [{"url": url, "followups": turns} for url, turns in prs]
     if (verdict := latest_review_verdict(entries)) is not None:
@@ -885,7 +904,11 @@ class WebApp:
         return dict(fields)
 
     def sessions(self, *, archived: bool = False) -> dict[str, JsonValue]:
-        """按归档状态列出会话, 最近的在前。"""
+        """按归档状态列出会话, 用户最后开口的在前。
+
+        排序只跟随用户消息, 不看文件修改时间: 后台会话的请求头、工具记录与
+        变更评审都会写文件, 按 mtime 排会让列表在浏览时来回跳。
+        """
         current_path = self._session_file()
         current = str(current_path) if current_path is not None else None
         files = _primary_sessions(self.session_backend, archived=archived)
@@ -910,20 +933,28 @@ class WebApp:
                     "current": True,
                 }
             )
-        for mtime, name, path, size in sorted(
-            files, key=lambda item: (item[0], item[1]), reverse=True
-        ):
-            stamp = datetime.fromtimestamp(mtime).astimezone().isoformat(timespec="seconds")
-            rows.append(
-                {
-                    "path": str(path),
-                    "name": name,
-                    **self._session_fields_at(path, mtime, size),
-                    "updated_at": stamp,
-                    "bytes": size,
-                    "current": current_path is not None and path == current_path,
-                }
+        ordered: list[tuple[tuple[float, str], dict[str, JsonValue]]] = []
+        for mtime, name, path, size in files:
+            fields = self._session_fields_at(path, mtime, size)
+            last_user = fields.pop("last_user_at", None)
+            at = float(last_user) if isinstance(last_user, (int, float)) else mtime
+            ordered.append(
+                (
+                    (at, name),
+                    {
+                        "path": str(path),
+                        "name": name,
+                        **fields,
+                        "updated_at": datetime.fromtimestamp(at)
+                        .astimezone()
+                        .isoformat(timespec="seconds"),
+                        "bytes": size,
+                        "current": current_path is not None and path == current_path,
+                    },
+                )
             )
+        ordered.sort(key=lambda item: item[0], reverse=True)
+        rows.extend(row for _key, row in ordered)
         for row in rows:
             if not isinstance(row, dict):
                 continue
