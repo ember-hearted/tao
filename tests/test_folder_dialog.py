@@ -58,6 +58,30 @@ def test_windows_selected_uses_foreground_dialog() -> None:
     assert "\n'@\n" in script
 
 
+def test_windows_reuses_compiled_foreground_helper() -> None:
+    seen: list[Sequence[str]] = []
+
+    def runner(argv: Sequence[str]) -> CommandResult:
+        seen.append(tuple(argv))
+        return CommandResult(0, "C:\\work\\tao\r\n", "")
+
+    pick_folder(system="win32", runner=runner, which=_powershell, tk_picker=_no_tk)
+    argv = list(seen[0])
+    import base64
+
+    script = base64.b64decode(argv[argv.index("-EncodedCommand") + 1]).decode("utf-16-le")
+    assert "Add-Type -LiteralPath $cacheFile" in script
+    assert "-OutputAssembly $tempFile" in script
+    assert "$env:LOCALAPPDATA" in script
+    assert "$PSVersionTable.PSEdition" in script
+    assert script.index("Add-Type -LiteralPath $cacheFile") < script.index(
+        "-OutputAssembly $tempFile"
+    )
+    assert script.count("Add-Type -TypeDefinition $foregroundSource\n") == 1
+    assert "Add-Type -AssemblyName System.Drawing" not in script
+    assert sum(len(part) for part in argv) < 30000
+
+
 def test_windows_cancel_does_not_open_another_dialog() -> None:
     def runner(argv: Sequence[str]) -> CommandResult:
         del argv
