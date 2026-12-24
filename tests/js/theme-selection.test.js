@@ -72,16 +72,21 @@ function contrast(first, second) {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
-function selectionContrast(theme, token) {
-  const stage = hex(/--stage-bg:\s*(#[0-9a-f]{6})/i.exec(theme)[1]);
-  const ink = hex(new RegExp(`${token}:\\s*(#[0-9a-f]{6})`, "i").exec(theme)[1]);
+function token(theme, name) {
+  const match = new RegExp(`${name}:\\s*(#[0-9a-f]{6})`, "i").exec(theme);
+  assert.ok(match, `${name} is defined as a hex color`);
+  return hex(match[1]);
+}
+
+function selectionContrast(theme, surface, foreground) {
+  const under = token(theme, surface);
+  const ink = token(theme, foreground);
   const match = /--selection-bg:\s*rgb\(([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\/\s*([\d.]+)%\)/.exec(theme);
   assert.ok(match, "selection background uses rgb with an alpha percentage");
   const alpha = Number(match[4]) / 100;
   const blended = [1, 2, 3].map((index) => {
     const foreground = Number(match[index]);
-    const under = stage[index - 1];
-    return Math.round(foreground * alpha + under * (1 - alpha));
+    return Math.round(foreground * alpha + under[index - 1] * (1 - alpha));
   });
   return contrast(blended, ink);
 }
@@ -100,11 +105,19 @@ test("text selection palette uses a soft background without forcing ink color", 
   assert.match(moz, /background:\s*var\(--selection-bg\)/);
   assert.doesNotMatch(moz, /\bcolor\s*:/);
   assert.doesNotMatch(css, /::selection\s*\{[^}]*background:\s*var\(--accent\)/s);
-  assert.match(dark, /--selection-bg:\s*rgb\(217 119 87 \/ 28%\)/);
+  assert.match(dark, /--selection-bg:\s*rgb\(217 119 87 \/ 22%\)/);
   assert.match(light, /--selection-bg:\s*rgb\(217 119 87 \/ 18%\)/);
-  for (const token of ["--text", "--muted", "--ink"]) {
-    assert.ok(selectionContrast(dark, token) >= 4.5, `dark ${token} contrast`);
-    assert.ok(selectionContrast(light, token) >= 4.5, `light ${token} contrast`);
+  for (const surface of ["--stage-bg", "--surface", "--surface-2", "--field-bg", "--code-bg", "--bubble-bg"]) {
+    for (const foreground of ["--text", "--muted", "--ink", "--accent-text"]) {
+      assert.ok(
+        selectionContrast(dark, surface, foreground) >= 4.5,
+        `dark ${foreground} on ${surface}`,
+      );
+      assert.ok(
+        selectionContrast(light, surface, foreground) >= 4.5,
+        `light ${foreground} on ${surface}`,
+      );
+    }
   }
 });
 
@@ -160,7 +173,7 @@ test("input, message and file link selection use the theme token", { timeout: 60
       assert.equal(theme.messageUserSelect, "auto");
       assert.equal(theme.linkUserSelect, "text");
     }
-    assert.match(result.dark.expected, /^rgba\(217, 119, 87, 0\.28\)$/);
+    assert.match(result.dark.expected, /^rgba\(217, 119, 87, 0\.22\)$/);
     assert.match(result.light.expected, /^rgba\(217, 119, 87, 0\.18\)$/);
   } finally {
     if (page) await page.dispose();
