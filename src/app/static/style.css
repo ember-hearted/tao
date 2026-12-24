@@ -2392,6 +2392,16 @@ svg {
   cursor: pointer;
 }
 
+.interaction__badge {
+  padding: 1px 6px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .interaction textarea,
 .interaction button {
   padding: 8px 14px;

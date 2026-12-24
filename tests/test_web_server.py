@@ -5326,7 +5326,13 @@ class RunWebTest(ServerTest):
     def test_web_question_cannot_approve_writes(self) -> None:
         target = self.root / "approval.txt"
         q = ToolCall(
-            id="q", name="ask_user", arguments={"question": "包含明细?", "options": ["yes", "no"]}
+            id="q",
+            name="ask_user",
+            arguments={
+                "question": "包含明细?",
+                "options": ["yes", "no"],
+                "recommended": "yes",
+            },
         )
         args: dict[str, JsonValue] = {"path": target.name, "content": "approved"}
         w = ToolCall(id="w", name="write", arguments=args)
@@ -5342,6 +5348,7 @@ class RunWebTest(ServerTest):
         url = "/api/interactions/respond"
         question = self.pending(server, "question")
         self.assertEqual(question["options"], ["yes", "no"])
+        self.assertEqual(question["recommended"], "yes")
 
         def reply(item: dict[str, JsonValue], action: str, **extra: str) -> int:
             return self.post(
@@ -5356,7 +5363,7 @@ class RunWebTest(ServerTest):
             )[0]
 
         self.assertEqual(reply(question, "allow_once"), 400)
-        self.assertEqual(reply(question, "answer", answer="invalid"), 400)
+        self.assertEqual(reply(question, "answer", answer="   "), 400)
         self.assertEqual(reply(question, "answer", answer="yes"), 200)
         approval = self.pending(server, "approval")
         self.assertEqual(approval["tool"], "write")
@@ -5375,6 +5382,42 @@ class RunWebTest(ServerTest):
         self.assertEqual(target.read_text(encoding="utf-8"), "approved")
         self.assertIsNone(self.get_json(server, "/api/overview")[1]["pending_interaction"])
         self.assertEqual(server.app.runtime.approval_mode, "ask")
+
+    def test_web_question_accepts_custom_answer_with_options(self) -> None:
+        call = ToolCall(
+            id="q",
+            name="ask_user",
+            arguments={
+                "question": "格式?",
+                "options": ["JSON", "CSV"],
+                "recommended": "JSON",
+            },
+        )
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")]
+        )
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        with mock.patch("app.web.server.WebServer", KeepOpenServer):
+            self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
+        server = self.start_app(KeepOpenServer.instances[-1].app)
+        events = EventStream(server, "/api/events?format=tao/v1")
+        self.addCleanup(events.close)
+        self.assertEqual(
+            self.post(server, "/api/chat", {"text": "提问", "interactive": True})[0], 200
+        )
+        question = self.pending(server, "question")
+        self.assertEqual(question["options"], ["JSON", "CSV"])
+        self.assertEqual(question["recommended"], "JSON")
+        response = {
+            "session_id": question["session_id"],
+            "request_id": question["request_id"],
+            "action": "answer",
+            "answer": "自己填的 YAML",
+        }
+        self.assertEqual(self.post(server, "/api/interactions/respond", response)[0], 200)
+        events.wait("agent_end")
+        result = next(m for m in stream.requests[1].messages if isinstance(m, ToolResultMessage))
+        self.assertEqual(result.details, {"status": "answered", "answer": "自己填的 YAML"})
 
     def test_web_interaction_ends_with_the_turn(self) -> None:
         call = ToolCall(id="q", name="ask_user", arguments={"question": "给谁看?"})

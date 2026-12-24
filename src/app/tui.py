@@ -73,9 +73,14 @@ def _reply(client: Client, session: str, pending: Row, text: str) -> None:
         client.respond(session, request_id, "skip")
     else:
         options = pending.get("options")
-        if isinstance(options, list) and options and text not in options:
-            if not text.isdecimal() or len(text) > 6 or not 1 <= int(text) <= len(options):
-                raise ClientError("请填写选项编号或选项原文")
+        if (
+            isinstance(options, list)
+            and options
+            and text not in options
+            and text.isdecimal()
+            and len(text) <= 6
+            and 1 <= int(text) <= len(options)
+        ):
             text = str(options[int(text) - 1])
         client.respond(session, request_id, "answer", text)
 
@@ -143,7 +148,7 @@ def _status(s: Snapshot) -> tuple[str, str]:
         if s.pending["kind"] == "approval":
             phase, hint = "待审批", "/allow 仅允许本次   /deny 拒绝   PgUp 查看参数"
         else:
-            phase, hint = "待回答", "输入回答或选项编号   /skip 跳过"
+            phase, hint = "待回答", "输入序号或自定义回答   /skip 跳过"
     elif s.running and s.issue and s.issue.get("phase") == "retrying":
         phase = str(s.issue.get("description") or s.issue.get("message") or "重试中")
     parents = {str(t["parent_id"]) for t in s.tasks if t.get("parent_id")}

@@ -21,21 +21,28 @@ from ai.tool import (
 class Question:
     text: str
     options: tuple[str, ...] = ()
+    recommended: str | None = None
 
     @classmethod
     def parse(cls, params: dict[str, JsonValue]) -> Question:
         text = params.get("question")
-        if not isinstance(text, str) or not text.strip() or params.keys() - {"question", "options"}:
-            raise ValueError("ask_user 只接受非空 question 和可选的 options")
+        allowed = {"question", "options", "recommended"}
+        if not isinstance(text, str) or not text.strip() or params.keys() - allowed:
+            raise ValueError("ask_user 只接受非空 question、可选的 options 和 recommended")
         if "options" not in params:
+            if "recommended" in params:
+                raise ValueError("recommended 只能配合 options 使用")
             return cls(text.strip())
         raw = params["options"]
-        if not isinstance(raw, list) or len(raw) < 2:
-            raise ValueError("options 至少需要两个选项")
+        if not isinstance(raw, list) or not 2 <= len(raw) <= 4:
+            raise ValueError("options 需要 2 到 4 个选项")
         options = tuple(item.strip() for item in raw if isinstance(item, str) and item.strip())
         if len(set(options)) != len(raw):
             raise ValueError("选项必须是非空且不重复的文本")
-        return cls(text.strip(), options)
+        recommended = params.get("recommended")
+        if not isinstance(recommended, str) or recommended.strip() not in options:
+            raise ValueError("options 需要用 recommended 标注其中一个选项")
+        return cls(text.strip(), options, recommended.strip())
 
 
 class Interaction(Protocol):
@@ -51,13 +58,18 @@ class AskUserTool:
     name = "ask_user"
     label = "询问用户"
     description = (
-        "Ask the user a question. Accepts free text without options, otherwise a single "
-        "choice. Do not request permissions or secrets."
+        "Ask the user a question. When options help, pass 2 to 4 suggested answers and mark "
+        "one with recommended; the user can always type a custom answer instead. Do not "
+        "request permissions or secrets."
     )
-    prompt_snippet: str | None = "Ask the user and wait for a text or single-choice answer"
+    prompt_snippet: str | None = (
+        "Ask the user and wait for an answer; options are suggestions with one recommended, "
+        "and the user can always type a custom answer"
+    )
     prompt_guidelines: str | None = (
         "Call ask_user separately only when a key condition is missing. "
-        "Do not ask again after the user skips."
+        "When options help, pass 2 to 4 likely answers and mark one with recommended; "
+        "the user may still reply with custom text. Do not ask again after the user skips."
     )
     category: ToolCategory = "read"
     read_only = True
@@ -67,12 +79,18 @@ class AskUserTool:
     output_schema: JsonValue = None
     parameters = JsonSchemaObject(
         properties={
-            "question": {"type": "string", "minLength": 1},
+            "question": {"type": "string", "minLength": 1, "description": "Question for the user"},
             "options": {
                 "type": "array",
                 "items": {"type": "string"},
                 "minItems": 2,
+                "maxItems": 4,
                 "uniqueItems": True,
+                "description": "2 to 4 suggested answers; the user can also type a custom answer",
+            },
+            "recommended": {
+                "type": "string",
+                "description": "The option you recommend; must match one of options",
             },
         },
         required=("question",),
