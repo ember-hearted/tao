@@ -2,8 +2,10 @@
 
 注册提示段 changeset_method、工具 changeset_evidence、changeset_record 与
 review_record, 以及命令 changes、commit、pr、mr、review 与统一入口 changeset.
-手动操作走评审台「变更评审」或 /cmd changeset. 扩展通过 api.session_entries()
-读当前会话条目, 通过 api.append_record() 写入 tao.changeset 与 tao.review 记录.
+手动操作走评审台「变更评审」或 /cmd changeset; 设置 changeset_auto 开启后,
+主回合结束且工作区有改动时自动派后台子代理生成变更说明与独立评审. 扩展通过
+api.session_entries() 读当前会话条目, 通过 api.append_record() 写入
+ tao.changeset 与 tao.review 记录.
 """
 
 from __future__ import annotations
@@ -20,8 +22,10 @@ from agent.extensions import (
     RegisteredCommand,
     RegisteredSection,
 )
-from ai.message import JsonValue
+from agent.loop import FinishTurnHook, TurnContext
+from ai.message import JsonValue, ToolCall
 from ai.tool import (
+    AbortHandle,
     ConstrainedSampling,
     JsonSchemaObject,
     ToolCategory,
@@ -36,14 +40,18 @@ from app.changeset import (
     ChangesetError,
     Requirement,
     change_version,
+    changeset_task_prompt,
     collect_evidence,
     current_records,
+    has_worktree_changes,
+    is_fresh_record,
     parse_changeset,
     parse_review,
     render_changeset,
     render_review,
     requirement_from,
 )
+from app.settings import changeset_auto_config
 
 _METHOD_TEXT = """Changeset writing rules:
 - State user-visible outcomes first, then the implementation mechanism.
@@ -577,11 +585,53 @@ def _changeset_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
     return handler
 
 
+def _auto_generate(api: ExtensionAPI) -> FinishTurnHook:
+    """改动完成后按开关派后台子代理生成变更说明与独立评审."""
+    tried: str | None = None
+
+    async def handler(context: TurnContext, signal: AbortHandle) -> None:
+        nonlocal tried
+        del signal
+        if not changeset_auto_config():
+            return None
+        message = context.message
+        if message.stop_reason != "stop" or any(
+            isinstance(block, ToolCall) for block in message.content
+        ):
+            return None
+        try:
+            cwd = Path(api.cwd)
+            if not await asyncio.to_thread(has_worktree_changes, cwd):
+                return None
+            entries = api.session_entries()
+            requirement = requirement_from(entries)
+            if requirement is None:
+                return None
+            version = await asyncio.to_thread(change_version, cwd, "worktree")
+            if version.key == tried:
+                return None
+            records = current_records(entries, version.key, requirement.source)
+            changeset_fresh = is_fresh_record(records.get("changeset"))
+            if changeset_fresh and is_fresh_record(records.get("review")):
+                return None
+            tried = version.key
+            prompt = changeset_task_prompt(
+                "worktree", review_only=changeset_fresh, prefix="Changes completed. "
+            )
+            await api.spawn_subagent(prompt)
+        except Exception:
+            return None
+        return None
+
+    return handler
+
+
 def activate(api: ExtensionAPI) -> None:
     api.register_section(RegisteredSection(name="changeset_method", order=1250, text=_METHOD_TEXT))
     api.register_tool(EvidenceTool(api))
     api.register_tool(RecordTool(api))
     api.register_tool(ReviewRecordTool(api))
+    api.on("finish_turn", _auto_generate(api))
     api.register_command(
         RegisteredCommand(
             name="changeset",
