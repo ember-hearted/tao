@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -27,6 +28,7 @@ BUILTIN_MODELS_FILE = Path(__file__).with_name("models.json")
 MODELS_FILE_ENV = "TAO_MODELS_FILE"
 DEFAULT_CONTEXT_WINDOW = 128_000
 DEFAULT_MAX_OUTPUT = 16_384
+_ERROR_DETAIL_LIMIT = 200
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PROVIDER_KEYS = frozenset({"baseUrl", "api", "apiKey", "models", "compat"})
@@ -67,7 +69,28 @@ _COMPAT_STRING_KEYS = {
 }
 
 
-def _failure(status: int | None) -> RunIssue:
+def _error_detail(body: str) -> str:
+    """从错误体取一句话给界面看: JSON 的 error.message 优先, 否则压平成一行。"""
+    text = body.strip()
+    if not text:
+        return ""
+    parsed: object = None
+    with contextlib.suppress(json.JSONDecodeError):
+        parsed = json.loads(text)
+    if isinstance(parsed, dict):
+        data = cast("dict[str, object]", parsed)
+        error = data.get("error")
+        message: object = error
+        if isinstance(error, dict):
+            message = cast("dict[str, object]", error).get("message")
+        if isinstance(message, str):
+            text = message
+        elif isinstance(data.get("message"), str):
+            text = cast(str, data.get("message"))
+    return " ".join(text.split())[:_ERROR_DETAIL_LIMIT]
+
+
+def _failure(status: int | None, detail: str = "") -> RunIssue:
     if status is None:
         code, message = "CONFIG", "模型配置有误"
     elif status in (401, 403):
@@ -80,6 +103,8 @@ def _failure(status: int | None) -> RunIssue:
         code, message = "SERVER", "模型服务暂时不可用"
     else:
         code, message = "REQUEST", "模型服务拒绝了请求"
+    if detail:
+        message = f"{message}: {detail}"
     return RunIssue(phase="failed", code=code, message=message, status=status)
 
 
@@ -96,7 +121,7 @@ class ProviderError(Exception):
         issue: RunIssue | None = None,
     ) -> None:
         super().__init__(message)
-        self.issue: RunIssue = issue if issue is not None else _failure(status)
+        self.issue: RunIssue = issue if issue is not None else _failure(status, _error_detail(body))
         self.status = status
         self.body = body
         self.retry_after = retry_after

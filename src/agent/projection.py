@@ -34,8 +34,8 @@ from ai.message import (
 )
 
 from .compaction import build_summary_message
-from .entry import Event, Replace, event_to_entry
-from .session import _SystemReplay
+from .entry import ContextEditEntry, Event, Replace, event_to_entry
+from .session import SessionError, _edited_message, _SystemReplay
 
 # surface 投影覆盖的事件类型。其余类型(含未知 type)一律跳过。
 _SURFACE_MESSAGE_TYPES: tuple[str, ...] = (
@@ -107,6 +107,8 @@ class SurfaceProjection:
             return SurfaceState(entries=state.entries, busy=False, vacant=_vacant(state, event))
         if event.type == "compaction/summary":
             return _compact_surface(state, event)
+        if event.type == "context/edit":
+            return _apply_context_edit(state, event)
         if event.type not in _SURFACE_MESSAGE_TYPES:
             # 已知但非表面的 log-only 事件(如 request/header)占一个 seq 但无条目.
             if event.seq is None:
@@ -428,6 +430,32 @@ def _validate_tool_pairs(state: SurfaceState, start_seq: int, end_seq: int) -> N
             raise ProjectionError(
                 f"替换区间 [{start_seq}, {end_seq}] 拆开了工具调用 {call_id!r} 与它的结果"
             )
+
+
+def _apply_context_edit(state: SurfaceState, event: Event) -> SurfaceState:
+    """context/edit 按目标条目替换正文或删掉, 与旧 context() 回放一致。"""
+    try:
+        entry = event_to_entry(event)
+    except ValueError as error:
+        raise ProjectionError(
+            f"事件 context/edit seq {event.seq} 无法解码, 判不出编辑目标: {error}"
+        ) from error
+    if not isinstance(entry, ContextEditEntry):
+        raise ProjectionError(f"事件 context/edit seq {event.seq} 不是上下文编辑条目")
+    vacant = _vacant(state, event)
+    target = _entry_for_id(state.entries, entry.target_id)
+    if target is None:
+        return SurfaceState(entries=state.entries, busy=state.busy, vacant=vacant)
+    try:
+        message = _edited_message(target.message, entry)
+    except SessionError as error:
+        raise ProjectionError(str(error)) from error
+    if message is None:
+        entries = [item for item in state.entries if item is not target]
+        holes = tuple(range(target.start_seq, target.end_seq + 1))
+        return SurfaceState(entries=entries, busy=state.busy, vacant=(*vacant, *holes))
+    entries = [replace(item, message=message) if item is target else item for item in state.entries]
+    return SurfaceState(entries=entries, busy=state.busy, vacant=vacant)
 
 
 def _compact_surface(state: SurfaceState, event: Event) -> SurfaceState:
