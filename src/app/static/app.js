@@ -42,6 +42,8 @@ let historyLoadingMore = false;
 let historyLoadPromise = null;
 let historyNav = null;
 let historyTarget = "";
+// 刚发出的用户气泡; user_entry 事件回来时把会话条目 id 标在它上面.
+let liveEntryBox = null;
 
 const inputEl = byId("input");
 const sendEl = byId("send");
@@ -1473,6 +1475,7 @@ function resetChat() {
   historyLoadPromise = null;
   historyNav = null;
   historyTarget = "";
+  liveEntryBox = null;
 }
 
 function showSession(path, { reloadCurrent = false } = {}) {
@@ -1887,6 +1890,21 @@ function editMessage(row, text, saveLabel, save) {
   field.focus();
 }
 
+// 重新编辑或重发从原消息处重新开始: 它和它后面的旧回复一起从界面上移除.
+function trimChatFrom(box, entryId, text) {
+  let node = box;
+  while (node) {
+    const next = node.nextElementSibling;
+    node.remove();
+    node = next;
+  }
+  if (!Array.isArray(historyNav)) return;
+  const index = historyNav.findIndex(item => item && item.entry_id === entryId);
+  if (index < 0) return;
+  historyNav = historyNav.slice(0, index + 1);
+  historyNav[index] = { ...historyNav[index], text: String(text || "").slice(0, 240) };
+}
+
 function isChatThread(thread) {
   return thread === chatEl ||
     Boolean(thread && thread.classList && thread.classList.contains("history-chunk"));
@@ -1928,9 +1946,9 @@ function appendUser(text, images = [], thread = chatEl, sending = false, files =
     actions.append(
       status,
       messageIconButton("edit", "重新编辑", () => {
-        editMessage(box, text, "发送", value => submitMessage(value, images, files));
+        editMessage(box, text, "发送", value => submitMessage(value, images, files, { edit: box }));
       }),
-      messageIconButton("resend", "重新发送", () => submitMessage(text, images, files)),
+      messageIconButton("resend", "重新发送", () => submitMessage(text, images, files, { edit: box })),
     );
     box.dataset.delivery = sending ? "sending" : "sent";
     box.append(actions);
@@ -3792,21 +3810,34 @@ function delivery(box, state, text) {
   box.querySelector('[role="status"]').textContent = state === "sent" ? "" : text;
 }
 
-async function submitMessage(text, images = [], files = [], { promote = false } = {}) {
+async function submitMessage(text, images = [], files = [], { promote = false, edit = null } = {}) {
   if (creatingWorktree || agentView || (!text && !images.length && !files.length)) return false;
+  if (edit && busy) {
+    showToast("请等本轮结束后再重新编辑", true);
+    return false;
+  }
   if (busy && (images.length || files.length || /^\/plan(?:\s|$)/.test(text))) {
     showToast("图片、附件和规划命令请等本轮结束后再发", true);
     return false;
   }
+  const editId = edit ? edit.dataset.entryId || "" : "";
+  if (edit && !editId) {
+    showToast("这条消息还没有写入会话, 请刷新后再编辑", true);
+    return false;
+  }
   const seq = historySeq;
   const wasBusy = busy;
-  const steer = wasBusy && !/^\/(?:cmd(?:\s|$)|(?:help|commands|quit)$)/.test(text);
-  const session = !wasBusy && worktreeSwitch.ariaChecked === "true" ? worktreeSession : null;
+  const steer = !edit && wasBusy && !/^\/(?:cmd(?:\s|$)|(?:help|commands|quit)$)/.test(text);
+  const session = !edit && !wasBusy && worktreeSwitch.ariaChecked === "true" ? worktreeSession : null;
+  if (edit) trimChatFrom(edit, editId, text);
   const box = appendUser(text, images, chatEl, true, files);
+  if (editId) box.dataset.entryId = editId;
+  else if (!steer) liveEntryBox = box;
   if (!wasBusy) setBusy(true);
   const version = queueVersion;
   try {
     const payload = steer ? { text } : { text, interactive: true };
+    if (editId) payload.edit_entry_id = editId;
     if (images.length) payload.images = images;
     if (files.length) payload.files = files;
     if (session) {
@@ -3861,6 +3892,11 @@ async function submitMessage(text, images = [], files = [], { promote = false } 
     const message = error.status && error.status !== 504
       ? "发送失败：" + error.message
       : "发送未确认，请检查服务连接和会话记录后再重发";
+    if (edit) {
+      showToast(message, true);
+      showSession(viewPath, { reloadCurrent: true });
+      return false;
+    }
     delivery(box, "failed", message);
     showToast(message, true);
     if (!wasBusy && !current) setBusy(false);
@@ -6559,6 +6595,11 @@ function bindEvents() {
     // 首条用户消息已经落盘; 拉一次会话列表, 让自动标题出现在侧栏.
     loadSessions();
   });
+  onEvent("user_entry", (data) => {
+    if (!liveEntryBox || typeof data.entry_id !== "string" || !data.entry_id) return;
+    liveEntryBox.dataset.entryId = data.entry_id;
+    liveEntryBox = null;
+  });
   onEvent("message_start", (data) => {
     if (data.role !== "assistant") return;
     const turn = ensureTurn();
@@ -6587,7 +6628,11 @@ function bindEvents() {
       renderQueue(queueItems.filter(item => item.id !== data.message.queue_id));
       finishTurn();
       const text = data.message.source_text || data.message.content;
-      delivery(appendUser(text, [], chatEl, true), "sent", "");
+      const box = appendUser(text, [], chatEl, true);
+      delivery(box, "sent", "");
+      if (typeof data.entry_id === "string" && data.entry_id) {
+        box.dataset.entryId = data.entry_id;
+      }
     }
     if (data.role === "assistant" && current) {
       current.generating.clear();
@@ -6620,6 +6665,7 @@ function bindEvents() {
     if (current && data.stop_reason === "error") current.failed = true;
   });
   onEvent("agent_end", () => {
+    liveEntryBox = null;
     finishTurn();
     setBusy(false);
     reviews.updated();
@@ -6628,6 +6674,7 @@ function bindEvents() {
   });
   onEvent("run_error", (data) => {
     if (data.cancelled) return;
+    liveEntryBox = null;
     if (data.issue && current) setRunIssue(current, data.issue);
     finishTurn(true);
     if (!data.issue) showToast(data.message || "运行失败", true);

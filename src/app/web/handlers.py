@@ -23,6 +23,7 @@ from typing import Any, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from agent.agents import AgentRegistryError
+from agent.compaction import user_turn
 from agent.entry import (
     CustomEntry,
     MessageEntry,
@@ -2087,8 +2088,9 @@ class WebApp:
         interactive: bool = False,
         files: Sequence[FileUpload | str] = (),
         worktree_session: str | None = None,
+        edit_entry_id: str | None = None,
     ) -> dict[str, JsonValue]:
-        request = self._chat(text, images, interactive, files, worktree_session)
+        request = self._chat(text, images, interactive, files, worktree_session, edit_entry_id)
         return self._submit(request, timeout=80 if worktree_session else None)
 
     async def _chat(
@@ -2098,6 +2100,7 @@ class WebApp:
         interactive: bool,
         files: Sequence[FileUpload | str] = (),
         worktree_session: str | None = None,
+        edit_entry_id: str | None = None,
     ) -> dict[str, JsonValue]:
         """本地命令不提交模型。技能和规划与普通消息共用附件组装路径。"""
         if self._switching or (
@@ -2107,8 +2110,15 @@ class WebApp:
         message = text.strip()
         command = message.split(maxsplit=1)[0] if message else ""
         attached = bool(images or files)
-        if attached and command in {"/help", "/commands", "/quit", "/settings", "/cmd", "/compact"}:
+        no_attachment = {"/help", "/commands", "/quit", "/settings", "/cmd", "/compact"}
+        if attached and command in no_attachment:
             raise WebRequestError(400, f"{command} 不接收附件, 请移除附件或另发消息")
+        slash_commands = {"/compact", "/plan", "/settings", "/help", "/commands", "/quit", "/cmd"}
+        if edit_entry_id is not None:
+            if worktree_session is not None:
+                raise WebRequestError(400, "重新编辑不支持创建 Worktree")
+            if command in slash_commands:
+                raise WebRequestError(400, "重新编辑不支持斜杠命令")
         if command == "/compact":
             if message != "/compact":
                 raise WebRequestError(400, "用法: /compact, 不带参数")
@@ -2186,7 +2196,7 @@ class WebApp:
             return {"ok": True, "output": self._builtin_output(message)}
         if message == "/cmd" or message.startswith("/cmd "):
             return {"ok": True, "output": await self._run_command(message)}
-        if not attached and message.rstrip("。! ") == "继续":
+        if edit_entry_id is None and not attached and message.rstrip("。! ") == "继续":
             result = await self._resume_task()
             if result:
                 return {"ok": True, "output": result}
@@ -2199,19 +2209,31 @@ class WebApp:
         self._check_turn(self._active)
         if worktree_session is not None and not self._can_create_worktree():
             raise WebRequestError(409, "只能在可写的新会话中创建 Worktree")
+        if edit_entry_id is not None:
+            self._check_edit_target(edit_entry_id)
         item, stored = self._input_message(message, images=images, uploads=files)
-        prompt = item if images or files or item.source_text else message
+        prompt = (
+            item if edit_entry_id is not None or images or files or item.source_text else message
+        )
         if worktree_session is not None:
             await self._prepare_worktree()
-        self._start_turn(prompt, interactive, self._active)
+        self._start_turn(prompt, interactive, self._active, edit_entry_id=edit_entry_id)
         if stored:
             self._active.attachments.update((ref.id, ref) for ref in stored)
-            return {
-                "ok": True,
-                "file_session": self._active.client_id,
-                "files": [ref.wire() for ref in stored],
-            }
-        return {"ok": True}
+        answer: dict[str, JsonValue] = {"ok": True}
+        if stored:
+            answer["file_session"] = self._active.client_id
+            answer["files"] = [ref.wire() for ref in stored]
+        return answer
+
+    def _check_edit_target(self, edit_entry_id: str) -> None:
+        """重新编辑只能针对当前上下文里的一条用户消息."""
+        view = self.runtime.context()
+        if edit_entry_id not in view.message_ids:
+            raise WebRequestError(400, "这条消息不在当前上下文中, 不能重新编辑")
+        message = view.messages[view.message_ids.index(edit_entry_id)]
+        if not isinstance(message, UserMessage) or not user_turn(message):
+            raise WebRequestError(400, "只能重新编辑用户消息")
 
     async def _prepare_worktree(self) -> None:
         path = self._session_file()
@@ -2323,22 +2345,44 @@ class WebApp:
             raise WebRequestError(409, "沙箱切换中, 请等待后台任务结束")
 
     def _start_turn(
-        self, prompt: str | UserMessage | None, interactive: bool, session: _Session
+        self,
+        prompt: str | UserMessage | None,
+        interactive: bool,
+        session: _Session,
+        *,
+        edit_entry_id: str | None = None,
     ) -> None:
         session.interaction.enabled = interactive
         session.latest = _Run(session.events.latest_id)
-        session.turn = asyncio.create_task(self._drive(session, prompt))
+        session.turn = asyncio.create_task(
+            self._drive(session, prompt, edit_entry_id=edit_entry_id)
+        )
 
     async def _drive(
-        self, session: _Session, prompt: str | list[TextContent | ImageContent] | UserMessage | None
+        self,
+        session: _Session,
+        prompt: str | list[TextContent | ImageContent] | UserMessage | None,
+        *,
+        edit_entry_id: str | None = None,
     ) -> None:
         run = session.latest
         assert run is not None
         runtime = session.runtime
         events = session.events
         failure: RunIssue | None = None
+        started = False
         try:
-            async for event in runtime.run(prompt):
+            stream = (
+                runtime.run(prompt)
+                if edit_entry_id is None
+                else runtime.run(prompt, edit_entry_id=edit_entry_id)
+            )
+            async for event in stream:
+                if not started:
+                    started = True
+                    entry = runtime.last_user_entry_id
+                    if entry is not None:
+                        events.publish(WireEvent(type="user_entry", data={"entry_id": entry}))
                 if isinstance(event, RunIssue) and event.phase == "failed":
                     failure = event
                 if isinstance(event, ToolExecutionEnd) and event.tool_name in {

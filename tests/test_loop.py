@@ -362,11 +362,12 @@ class FakeSession:
     def header(self) -> None:
         return None
 
-    def append_message(self, message: Message) -> None:
+    def append_message(self, message: Message) -> MessageEntry:
         seq = len(self._events) + 1
         entry = MessageEntry(id=f"f{seq}", parent_id=self.leaf, at="", message=message)
         self._events.append(entry.to_event(seq=seq))
         self._messages.append(message)
+        return entry
 
     def append_event(self, event: Event) -> Event:
         seq = len(self._events) + 1
