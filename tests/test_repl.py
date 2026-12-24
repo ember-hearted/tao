@@ -180,7 +180,7 @@ class ReplTest(unittest.TestCase):
         self.assertIn("暂无可压缩的历史", out)
         self.assertIn("已压缩历史上下文", out)
         self.assertEqual(len(stream.requests), 2)
-        self.assertIn("(之前的对话摘要)", str(stream.requests[-1].messages))
+        self.assertIn("(previous conversation summary)", str(stream.requests[-1].messages))
 
     def test_help_lists_commands_without_running(self) -> None:
         code, out, err, prompts = self.execute(self.options(), ["/help", "/quit"], FauxStream([]))

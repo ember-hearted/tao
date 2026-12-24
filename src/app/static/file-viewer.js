@@ -1,6 +1,6 @@
 "use strict";
 
-function createFileViewer({ container, request, markdown, copyText, openImageLightbox, open: openWithSystem }) {
+function createFileViewer({ container, request, markdown, copyText, openImageLightbox, open: openWithSystem, notify }) {
   let active = null;
   let menuTrigger = null;
   let menuScroll = { top: 0, left: 0 };
@@ -120,10 +120,11 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
     openApp.textContent = "正在打开…";
     placeMenu();
     try {
-      await openWithSystem(ref);
+      const result = await openWithSystem(ref);
       if (seq !== openSeq) return;
-      openApp.textContent = "已打开";
+      openApp.textContent = result && result.folder ? "已打开所在目录" : "已打开";
       placeMenu();
+      if (result && result.folder) notify?.("系统应用无法打开文件，已打开文件所在目录");
       successTimer = window.setTimeout(() => {
         successTimer = 0;
         hideMenu();
@@ -135,6 +136,7 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
       openStatus.classList.add("error");
       openStatus.textContent = (error && error.message) || "打开失败";
       placeMenu();
+      notify?.((error && error.message) || "打开失败", true);
     }
   };
 
@@ -163,6 +165,7 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
         <button type="button" data-mode hidden></button>
         <button type="button" data-copy>复制路径</button>
         <button type="button" data-content hidden>复制本页</button>
+        <button type="button" data-open>用系统应用打开</button>
       </div>
       <div class="fv-page" tabindex="0"></div>
       <footer><span role="status"></span><button type="button" data-prev hidden>上一页</button>
@@ -176,6 +179,7 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
     const next = find("[data-next]");
     const copy = find("[data-copy]");
     const content = find("[data-content]");
+    const system = find("[data-open]");
     const controller = new AbortController();
     active = { trigger, panel, controller };
     title.textContent = filePath || trigger.textContent;
@@ -235,6 +239,7 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
 
     async function load(cursor, direction = 0) {
       status.textContent = "正在读取文件…";
+      status.classList.remove("error");
       prev.disabled = next.disabled = true;
       try {
         const result = await request({ ...ref, ...cursor }, controller.signal);
@@ -260,13 +265,19 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
         draw();
       } catch (error) {
         if (controller.signal.aborted) return;
+        status.classList.add("error");
         status.textContent = error.message || "文件读取失败";
+        notify?.(status.textContent, true);
         if (!page) {
           const retry = document.createElement("button");
           retry.type = "button";
           retry.textContent = target > 1 && cursor.line !== 1 ? "从头查看" : "重试";
           retry.onclick = () => { retry.remove(); load({ line: 1, offset: 0 }); };
-          body.append(retry);
+          const fallback = document.createElement("button");
+          fallback.type = "button";
+          fallback.textContent = "用系统应用打开";
+          fallback.onclick = () => openSystem(ref);
+          body.append(retry, fallback);
         }
       } finally {
         prev.disabled = next.disabled = false;
@@ -274,6 +285,31 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
     }
 
     mode.onclick = () => { rendered = !rendered; draw(); };
+    async function openSystem(targetRef = ref) {
+      if (system.disabled) return;
+      system.disabled = true;
+      status.classList.remove("error");
+      status.textContent = "正在用系统应用打开…";
+      try {
+        const result = await openWithSystem(targetRef);
+        if (controller.signal.aborted) return;
+        if (result && result.folder) {
+          status.textContent = "系统应用无法打开文件，已打开所在目录";
+          notify?.("已打开文件所在目录");
+        } else {
+          status.textContent = "已用系统应用打开";
+          notify?.("已用系统应用打开");
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        status.classList.add("error");
+        status.textContent = (error && error.message) || "打开失败";
+        notify?.(status.textContent, true);
+      } finally {
+        system.disabled = false;
+      }
+    }
+    system.onclick = () => openSystem();
     prev.onclick = () => history.length ? load(history.at(-1), -1) : load({ line: 1, offset: 0 });
     next.onclick = () => load({ offset: page.next_offset, line: nextLine }, 1);
     copy.onclick = async () => {

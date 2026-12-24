@@ -17,6 +17,7 @@ from agent.general import ConfirmTool, GeneralAgent, StreamFor
 from agent.im import ImService
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile, ProfileError, load_profile
+from agent.prompt import OUTPUT_LANGUAGE_DEFAULT
 from agent.schedule import ScheduleService
 from agent.session import SessionStore
 from agent.skills import SkillCatalog
@@ -142,6 +143,7 @@ def build_general_agent(
     im: ImService | None = None,
     sandbox: bool = False,
     auto_title_rounds: int | None = None,
+    output_language: str = OUTPUT_LANGUAGE_DEFAULT,
 ) -> GeneralAgent:
     from agent.permissions import Permissions
     from workspace.sandbox import sandbox_from_flag
@@ -167,6 +169,7 @@ def build_general_agent(
         schedule=schedule,
         im=im,
         auto_title_rounds=auto_title_rounds,
+        output_language=output_language,
     )
 
 

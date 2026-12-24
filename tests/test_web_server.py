@@ -22,7 +22,7 @@ import unittest
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import ClassVar, Literal, cast
+from typing import Any, ClassVar, Literal, cast
 from unittest import mock
 from urllib.parse import quote
 
@@ -32,7 +32,7 @@ from agent.permissions import Permissions
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
-from agent.session import JsonlBackend, SessionStore, session_id_from_path
+from agent.session import JsonlBackend, MessageEntry, SessionStore, session_id_from_path
 from agent.team import TeamBoard
 from ai.event import AgentEvent, AgentStart, RunIssue
 from ai.message import (
@@ -3271,8 +3271,6 @@ class FileOpenTest(SessionTestCase):
                 ({"session_id": "stale"}, 409),
                 ({"path": "../outside"}, 400),
                 ({"path": ".tao/settings.json"}, 400),
-                ({"path": "sub"}, 400),
-                ({"path": "missing"}, 400),
                 ({"path": 1}, 400),
                 ({"attachment": "a" * 32}, 400),
                 ({"path": "notes.txt", "attachment": "a" * 32}, 400),
@@ -3306,6 +3304,74 @@ class FileOpenTest(SessionTestCase):
         self.assertEqual(status, 400, body)
         self.assertNotIn(str(file), str(body["error"]))
         self.assertNotIn(file.name, str(body["error"]))
+
+    def test_open_falls_back_to_the_containing_folder(self) -> None:
+        server = self.start_with_sessions()
+        history = self.get_json(server, "/api/history")[1]
+        folder = self.root / "src"
+        folder.mkdir()
+        file = folder / "app.py"
+        file.write_bytes(b"print('hi')\n")
+        payload = {"session_id": history["file_session"], "path": "src/app.py"}
+        with mock.patch(
+            "app.web.handlers.open_with_system", side_effect=[OSError("没有关联应用"), None]
+        ) as opener:
+            status, body = self.post_json(server, "/api/files/open", payload)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"ok": True, "folder": True})
+        self.assertEqual(
+            [call.args[0] for call in opener.call_args_list],
+            [file.resolve(), folder.resolve()],
+        )
+
+    def test_open_missing_file_opens_its_folder(self) -> None:
+        server = self.start_with_sessions()
+        history = self.get_json(server, "/api/history")[1]
+        folder = self.root / "src"
+        folder.mkdir()
+        payload = {"session_id": history["file_session"], "path": "src/missing.py"}
+        with mock.patch("app.web.handlers.open_with_system") as opener:
+            status, body = self.post_json(server, "/api/files/open", payload)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"ok": True, "folder": True})
+        opener.assert_called_once_with(folder.resolve())
+
+    def test_open_folder_flag_opens_the_file_parent(self) -> None:
+        server = self.start_with_sessions()
+        history = self.get_json(server, "/api/history")[1]
+        folder = self.root / "src"
+        folder.mkdir()
+        file = folder / "app.py"
+        file.write_bytes(b"print('hi')\n")
+        payload = {"session_id": history["file_session"], "path": "src/app.py", "folder": True}
+        with mock.patch("app.web.handlers.open_with_system") as opener:
+            status, body = self.post_json(server, "/api/files/open", payload)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, {"ok": True, "folder": True})
+        opener.assert_called_once_with(folder.resolve())
+
+    def test_open_reports_when_folder_fallback_also_fails(self) -> None:
+        server = self.start_with_sessions()
+        history = self.get_json(server, "/api/history")[1]
+        (self.root / "src").mkdir()
+        (self.root / "src" / "app.py").write_bytes(b"hi")
+        payload = {"session_id": history["file_session"], "path": "src/app.py"}
+        with mock.patch(
+            "app.web.handlers.open_with_system",
+            side_effect=[OSError("文件打不开"), OSError("目录打不开")],
+        ):
+            status, body = self.post_json(server, "/api/files/open", payload)
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["error"], "系统无法打开文件所在目录")
+
+    def test_open_does_not_open_a_folder_for_unsafe_paths(self) -> None:
+        server = self.start_with_sessions()
+        history = self.get_json(server, "/api/history")[1]
+        with mock.patch("app.web.handlers.open_with_system") as opener:
+            for path in ("../outside/x.py", ".tao/settings.json", ".git/config"):
+                payload = {"session_id": history["file_session"], "path": path}
+                self.assertEqual(self.post_json(server, "/api/files/open", payload)[0], 400)
+        opener.assert_not_called()
 
     def test_open_and_preview_resolve_relative_to_session_root(self) -> None:
         server = self.start_with_sessions()
@@ -4234,102 +4300,104 @@ class SessionActionsTest(SessionTestCase):
         rows = cast(list[JsonValue], payload["sessions"])
         return [cast(str, cast(dict[str, JsonValue], row)["name"]) for row in rows]
 
-    def test_rename_moves_the_file_and_returns_the_list(self) -> None:
+    def test_rename_writes_title_without_moving_the_file(self) -> None:
         other = self.write_session("20261211-110000.jsonl")
         server = self.start_with_sessions()
         status, payload = self.post_json(
             server, "/api/sessions/rename", {"path": str(other), "name": "联调记录"}
         )
         self.assertEqual(status, 200)
-        renamed = self.sessions_dir / "联调记录.jsonl"
-        self.assertTrue(renamed.is_file())
-        self.assertFalse(other.exists())
-        self.assertIn("联调记录.jsonl", self.session_names(server))
+        self.assertTrue(other.is_file())
+        self.assertFalse((self.sessions_dir / "联调记录.jsonl").exists())
+        self.assertIn(other.name, self.session_names(server))
         rows = [
             cast(dict[str, JsonValue], row)
             for row in cast(list[JsonValue], payload["sessions"])
             if isinstance(row, dict)
         ]
-        self.assertIn(str(renamed.resolve()), [cast(str, row["path"]) for row in rows])
+        renamed = [row for row in rows if row["path"] == str(other.resolve())]
+        self.assertEqual(renamed[0]["name"], other.name)
+        self.assertEqual(renamed[0]["title"], "联调记录")
 
-    def test_rename_keeps_a_single_jsonl_suffix(self) -> None:
+    def test_rename_accepts_titles_that_were_not_valid_file_names(self) -> None:
         other = self.write_session("20261211-110000.jsonl")
         server = self.start_with_sessions()
-        status, _ = self.post_json(
-            server, "/api/sessions/rename", {"path": str(other), "name": "记录.jsonl"}
-        )
-        self.assertEqual(status, 200)
-        self.assertTrue((self.sessions_dir / "记录.jsonl").is_file())
-        self.assertFalse((self.sessions_dir / "记录.jsonl.jsonl").exists())
-
-    def test_rename_rejects_unusable_names(self) -> None:
-        other = self.write_session("20261211-110000.jsonl")
-        server = self.start_with_sessions()
-        for name in (
-            "",
-            "  ",
-            "..",
-            "a/b",
-            "a\\b",
-            "a:b",
-            "a*b",
-            "CON",
-            "CONIN$",
-            "x" * 61,
-            "\x7f",
-            "\u202eabc",
-            "\u200b",
+        for name, title in (
+            ("计划/排查: v2", "计划/排查: v2"),
+            ("CON", "CON"),
+            ("a*b?", "a*b?"),
+            (".env", ".env"),
+            ("名称.", "名称."),
+            ("名" * 61, "名" * 60),
         ):
-            status, _ = self.post_json(
+            status, payload = self.post_json(
                 server, "/api/sessions/rename", {"path": str(other), "name": name}
             )
-            self.assertEqual(status, 400, name)
+            self.assertEqual(status, 200, name)
+            rows = {
+                cast(str, cast(dict[str, JsonValue], row)["name"]): cast(dict[str, JsonValue], row)
+                for row in cast(list[JsonValue], payload["sessions"])
+            }
+            self.assertEqual(rows[other.name]["title"], title)
+            self.assertTrue(other.is_file())
         self.assertTrue(other.exists())
 
-    def test_rename_without_a_string_name_is_a_400(self) -> None:
+    def test_rename_rejects_empty_or_non_string_names(self) -> None:
         other = self.write_session("20261211-110000.jsonl")
+        before = other.read_bytes()
         server = self.start_with_sessions()
-        for payload in ({}, {"path": str(other)}, {"path": str(other), "name": 3}):
+        for payload in (
+            {},
+            {"path": str(other)},
+            {"path": str(other), "name": 3},
+            {"path": str(other), "name": ""},
+            {"path": str(other), "name": " \n "},
+            {"path": str(other), "name": "\u200b"},
+        ):
             status, _ = self.post_json(server, "/api/sessions/rename", payload)
             self.assertEqual(status, 400, payload)
+        self.assertEqual(other.read_bytes(), before)
 
-    def test_rename_rejects_an_existing_target(self) -> None:
+    def test_rename_allows_duplicate_titles(self) -> None:
         other = self.write_session("20261211-110000.jsonl")
-        self.write_session("占位.jsonl")
+        another = self.write_session("20261211-120000.jsonl")
         server = self.start_with_sessions()
-        status, payload = self.post_json(
-            server, "/api/sessions/rename", {"path": str(other), "name": "占位"}
-        )
-        self.assertEqual(status, 409)
-        self.assertIn("同名", cast(str, payload["error"]))
-        self.assertTrue(other.exists())
+        for path in (other, another):
+            status, _ = self.post_json(
+                server, "/api/sessions/rename", {"path": str(path), "name": "同名"}
+            )
+            self.assertEqual(status, 200)
+        status, payload = self.get_json(server, "/api/sessions")
+        self.assertEqual(status, 200)
+        rows = {
+            cast(str, cast(dict[str, JsonValue], row)["name"]): cast(dict[str, JsonValue], row)
+            for row in cast(list[JsonValue], payload["sessions"])
+        }
+        self.assertEqual(rows[other.name]["title"], "同名")
+        self.assertEqual(rows[another.name]["title"], "同名")
+        self.assertTrue(other.is_file() and another.is_file())
 
-    def test_rename_current_reopens_on_the_new_path(self) -> None:
+    def test_rename_current_keeps_the_same_path_and_writes_to_it(self) -> None:
         server = self.start_with_sessions()
         status, payload = self.post_json(
             server, "/api/sessions/rename", {"path": str(self.initial), "name": "今天"}
         )
         self.assertEqual(status, 200)
-        renamed = self.sessions_dir / "今天.jsonl"
-        self.assertEqual(payload["current"], str(renamed.resolve()))
-        self.assertFalse(self.initial.exists())
+        self.assertEqual(payload["current"], str(self.initial.resolve()))
+        self.assertTrue(self.initial.exists())
+        self.assertFalse((self.sessions_dir / "今天.jsonl").exists())
+        rows = {
+            cast(str, cast(dict[str, JsonValue], row)["name"]): cast(dict[str, JsonValue], row)
+            for row in cast(list[JsonValue], payload["sessions"])
+        }
+        self.assertEqual(rows[self.initial.name]["title"], "今天")
 
         status, _ = self.post_json(server, "/api/chat", {"text": "你好"})
         self.assertEqual(status, 200)
         deadline = time.time() + 3.0
-        while time.time() < deadline and renamed.stat().st_size == 0:
+        while time.time() < deadline and self.initial.stat().st_size == 0:
             time.sleep(0.02)
-        self.assertGreater(renamed.stat().st_size, 0)
-
-    def test_rename_accepts_a_sixty_character_name(self) -> None:
-        other = self.write_session("20261211-110000.jsonl")
-        server = self.start_with_sessions()
-        name = "名" * 60
-        status, _ = self.post_json(
-            server, "/api/sessions/rename", {"path": str(other), "name": name}
-        )
-        self.assertEqual(status, 200)
-        self.assertTrue((self.sessions_dir / f"{name}.jsonl").is_file())
+        self.assertGreater(self.initial.stat().st_size, 0)
 
     def test_rename_an_unwritten_current_session_says_so(self) -> None:
         server = self.start_with_sessions(new=True)
@@ -4339,59 +4407,6 @@ class SessionActionsTest(SessionTestCase):
         )
         self.assertEqual(status, 400)
         self.assertIn("落盘", cast(str, payload["error"]))
-
-    def test_rename_to_the_same_name_is_a_noop(self) -> None:
-        other = self.write_session("20261211-110000.jsonl")
-        server = self.start_with_sessions()
-        status, _ = self.post_json(
-            server, "/api/sessions/rename", {"path": str(other), "name": other.stem}
-        )
-        self.assertEqual(status, 200)
-        self.assertTrue(other.exists())
-        self.assertNotIn("20261211-110000-1.jsonl", self.session_names(server))
-
-    def test_rename_can_change_case_of_a_session_file(self) -> None:
-        other = self.write_session("OtherName.jsonl")
-        server = self.start_with_sessions()
-        status, _ = self.post_json(
-            server, "/api/sessions/rename", {"path": str(other), "name": "othername"}
-        )
-        self.assertEqual(status, 200)
-        names = [path.name for path in self.sessions_dir.iterdir() if path.is_file()]
-        self.assertIn("othername.jsonl", names)
-
-    def test_rename_can_change_case_of_the_current_session(self) -> None:
-        case_file = self.sessions_dir / "CaseName.jsonl"
-        self.initial.rename(case_file)
-        server = self.start_with_sessions(path=case_file)
-        status, payload = self.post_json(
-            server, "/api/sessions/rename", {"path": str(case_file), "name": "casename"}
-        )
-        self.assertEqual(status, 200)
-        current = Path(cast(str, payload["current"]))
-        self.assertEqual(current.name.lower(), "casename.jsonl")
-        rows = [
-            cast(dict[str, JsonValue], row) for row in cast(list[JsonValue], payload["sessions"])
-        ]
-        self.assertEqual(len([row for row in rows if row["current"]]), 1)
-        self.assertFalse(self.initial.exists())
-
-    def test_rename_cannot_take_the_unwritten_current_session_name(self) -> None:
-        server = self.start_with_sessions(new=True)
-        _, listed = self.get_json(server, "/api/sessions")
-        current = Path(cast(str, listed["current"]))
-        other = self.write_session("20261211-110000.jsonl")
-        status, payload = self.post_json(
-            server, "/api/sessions/rename", {"path": str(other), "name": current.stem}
-        )
-        self.assertEqual(status, 409)
-        self.assertEqual(
-            payload["error"],
-            f"已经有同名会话: {current.name}",
-        )
-        self.assertTrue(other.exists())
-        _, history = self.get_json(server, "/api/history")
-        self.assertEqual(history["messages"], [])
 
     def fill_initial(self) -> None:
         SessionStore(self.initial, cwd=str(self.root)).append_message(
@@ -4517,6 +4532,19 @@ class SessionActionsTest(SessionTestCase):
         self.assertTrue(other.exists())
         self.assertEqual(self.session_names(server), [other.name])
 
+    def test_sessions_reuses_cached_metadata_without_rereading_files(self) -> None:
+        self.write_session(self.initial.name, "旧问题")
+        self.write_session("20261211-110000.jsonl", "另一份")
+        server = self.start_with_sessions()
+        status, _ = self.get_json(server, "/api/sessions")
+        self.assertEqual(status, 200)
+        with mock.patch.object(
+            JsonlBackend, "lines", side_effect=AssertionError("未变化时不应重读会话文件")
+        ):
+            status, listed = self.get_json(server, "/api/sessions")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(cast(list[JsonValue], listed["sessions"])), 2)
+
     def test_archive_rejects_paths_outside_the_sessions_dir(self) -> None:
         outside = self.root / "notes.jsonl"
         outside.write_text("", encoding="utf-8")
@@ -4525,7 +4553,7 @@ class SessionActionsTest(SessionTestCase):
         self.assertEqual(status, 400)
         self.assertTrue(outside.exists())
 
-    def test_running_current_session_rejects_rename_and_archive(self) -> None:
+    def test_running_current_session_accepts_rename_but_rejects_archive(self) -> None:
         runtime = self.runtime(self.slow_stream(), tools={"slow": SlowTool(0.4)})
         app = WebApp(
             runtime,
@@ -4544,9 +4572,16 @@ class SessionActionsTest(SessionTestCase):
         archive_status, _ = self.post_json(
             server, "/api/sessions/archive", {"path": str(self.initial)}
         )
-        self.assertEqual(rename_status, 409)
+        self.assertEqual(rename_status, 200)
         self.assertEqual(archive_status, 409)
         self.assertTrue(self.initial.exists())
+        status, listed = self.get_json(server, "/api/sessions")
+        self.assertEqual(status, 200)
+        rows = {
+            cast(str, cast(dict[str, JsonValue], row)["name"]): cast(dict[str, JsonValue], row)
+            for row in cast(list[JsonValue], listed["sessions"])
+        }
+        self.assertEqual(rows[self.initial.name]["title"], "新名")
         self.post_json(server, "/api/abort", {})
 
 
@@ -4804,7 +4839,8 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(response["output"], "已压缩历史上下文")
         self.assertEqual(self.stream.requests, [])
         self.assertIn(
-            "(之前的对话摘要)", str(SessionStore(self.initial, cwd=str(self.root)).messages())
+            "(previous conversation summary)",
+            str(SessionStore(self.initial, cwd=str(self.root)).messages()),
         )
         self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], before)
 
@@ -4896,6 +4932,94 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(status, 200)
         self.assertIsNone(payload["path"])
         self.assertEqual(payload["messages"], [])
+
+    def test_history_pages_by_turns_with_limit_and_before(self) -> None:
+        store = SessionStore(str(self.initial), cwd=str(self.root))
+        user_ids: list[MessageEntry] = []
+        for turn in range(1, 4):
+            user_ids.append(store.append_message(UserMessage(content=f"问{turn}", timestamp=turn)))
+            call = ToolCall(id=f"call-{turn}", name="read", arguments={"path": "a.txt"})
+            store.append_message(
+                AssistantMessage(
+                    content=[TextContent(text=f"答{turn}"), call],
+                    provider="faux",
+                    model="faux-1",
+                    usage=Usage(),
+                    stop_reason="toolUse",
+                    timestamp=turn,
+                )
+            )
+            store.append_message(
+                ToolResultMessage(
+                    tool_call_id=call.id,
+                    tool_name="read",
+                    content=[TextContent(text="内容")],
+                    is_error=False,
+                    timestamp=turn,
+                )
+            )
+        server = self.start_with_sessions()
+        status, newest = self.get_json(server, "/api/history?limit=4")
+        self.assertEqual(status, 200, newest)
+        rows = cast(list[dict[str, JsonValue]], newest["messages"])
+        self.assertEqual([row["role"] for row in rows], ["user", "assistant", "tool"])
+        self.assertEqual(rows[0]["text"], "问3")
+        self.assertTrue(newest["has_more"])
+        self.assertEqual(newest["cursor"], user_ids[2].id)
+        status, older = self.get_json(
+            server, f"/api/history?limit=4&before={quote(cast(str, newest['cursor']))}"
+        )
+        self.assertEqual(status, 200, older)
+        older_rows = cast(list[dict[str, JsonValue]], older["messages"])
+        self.assertEqual([row["role"] for row in older_rows], ["user", "assistant", "tool"])
+        self.assertEqual(older_rows[0]["text"], "问2")
+        self.assertTrue(older["has_more"])
+        self.assertEqual(older["cursor"], user_ids[1].id)
+        status, oldest = self.get_json(
+            server, f"/api/history?limit=4&before={quote(cast(str, older['cursor']))}"
+        )
+        self.assertEqual(status, 200, oldest)
+        oldest_rows = cast(list[dict[str, JsonValue]], oldest["messages"])
+        self.assertEqual([row["role"] for row in oldest_rows], ["user", "assistant", "tool"])
+        self.assertEqual(oldest_rows[0]["text"], "问1")
+        self.assertFalse(oldest["has_more"])
+        self.assertIsNone(oldest["cursor"])
+        # 不传分页参数仍返回完整历史, 旧调用方不需要改.
+        status, full = self.get_json(server, "/api/history")
+        self.assertEqual(status, 200)
+        self.assertFalse(full["has_more"])
+        self.assertIsNone(full["cursor"])
+        self.assertEqual(
+            [*oldest_rows, *older_rows, *rows],
+            cast(list[dict[str, JsonValue]], full["messages"]),
+        )
+
+    def test_history_rejects_bad_page_parameters(self) -> None:
+        self.write_session(self.initial.name, "问")
+        server = self.start_with_sessions()
+        for url in [
+            "/api/history?limit=0",
+            "/api/history?limit=abc",
+            "/api/history?limit=-2",
+            "/api/history?before=missing-entry",
+            "/api/history?limit=1&before=missing-entry",
+        ]:
+            status, payload = self.get_json(server, url)
+            self.assertEqual(status, 400, url)
+            self.assertIn("error", payload)
+
+    def test_history_pages_do_not_re_read_the_loaded_session(self) -> None:
+        self.write_session(self.initial.name, "已经加载")
+        server = self.start_with_sessions()
+        with mock.patch.object(
+            JsonlBackend, "lines", side_effect=AssertionError("history 不应重读会话文件")
+        ):
+            status, payload = self.get_json(server, "/api/history?limit=1")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            [row["text"] for row in cast(list[dict[str, JsonValue]], payload["messages"])],
+            ["已经加载"],
+        )
 
 
 class FakeWebServer:
@@ -5366,7 +5490,7 @@ class RunWebTest(ServerTest):
             call = ToolCall(id=mode, name="write", arguments={"path": str(target), "content": mode})
             steps.append(FauxStep(tool_calls=(call,), stop_reason="toolUse"))
             if mode == "auto-review":
-                steps.append(FauxStep(text="APPROVE"))
+                steps.append(FauxStep(text='{"risk":"low","decision":"allow"}'))
             steps.append(FauxStep(text="done"))
         stream = FauxStream(steps)
         options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
@@ -5566,6 +5690,72 @@ class WorkspacePickTest(ServerTest):
             raise AssertionError("选择文件夹不应直接创建工作区")
 
         server.workspaces.build = build
+
+    def test_pick_does_not_hold_the_workspace_creation_lock(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        folder = self.root / "picked"
+        folder.mkdir()
+        other = self.root / "other"
+        other.mkdir()
+        entered = threading.Event()
+        release = threading.Event()
+
+        class FakeApp:
+            def close(self) -> None:
+                return None
+
+        def build_app(path: Path, directory: Path) -> FakeApp:
+            del path, directory
+            return FakeApp()
+
+        server.workspaces.build = cast(Any, build_app)
+
+        def choose() -> FolderPick:
+            entered.set()
+            release.wait(timeout=5.0)
+            return FolderPick(cancelled=False, path=str(folder))
+
+        picked: list[dict[str, JsonValue]] = []
+        failures: list[BaseException] = []
+
+        def run_pick() -> None:
+            try:
+                picked.append(server.workspaces.pick())
+            except BaseException as error:
+                failures.append(error)
+
+        opened: list[dict[str, JsonValue]] = []
+        open_failures: list[BaseException] = []
+        opener: threading.Thread | None = None
+        blocked = True
+        with mock.patch("app.web.workspaces.pick_folder", side_effect=choose):
+            picker = threading.Thread(target=run_pick, daemon=True)
+            picker.start()
+            try:
+                self.assertTrue(entered.wait(timeout=5.0))
+
+                def run_open() -> None:
+                    try:
+                        opened.append(server.workspaces.open(str(other)))
+                    except BaseException as error:
+                        open_failures.append(error)
+
+                opener = threading.Thread(target=run_open, daemon=True)
+                opener.start()
+                opener.join(timeout=2.0)
+                blocked = opener.is_alive()
+            finally:
+                release.set()
+                picker.join(timeout=5.0)
+                if opener is not None:
+                    opener.join(timeout=5.0)
+        self.assertFalse(blocked, "选择文件夹时不应占住工作区创建锁")
+        self.assertEqual(failures, [])
+        self.assertEqual(open_failures, [])
+        self.assertEqual(picked, [{"cancelled": False, "path": str(folder)}])
+        self.assertEqual(len(opened), 1)
+        self.assertIn("id", opened[0])
+        self.assertNotEqual(opened[0]["id"], "main")
 
     def test_pick_returns_selected_directory(self) -> None:
         server = self.start(self.runtime(FauxStream([])))

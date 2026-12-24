@@ -192,8 +192,8 @@ def activate(api: ExtensionAPI) -> None:
 扩展工具注册后不会自动获得审批. 权限检查按下面的顺序执行:
 
 1. `read-only` 隐藏并禁用 `write` 与 `exec` 类别的工具，包括扩展工具。
-2. profile 的 `approvals` 按名 `deny` 永远拒绝。`workspace-write` 对不能确定范围的写入和执行请求人工确认，按名 `allow` 不能跳过边界检查。
-3. `bypass` 跳过确认。`auto-review` 即使对按名 `allow` 的工具也会调用模型审查。其他模式的兼容语义见[权限审批](internals/ask-user.md#权限审批)。
+2. profile 的 `approvals` 按名 `deny` 永远拒绝。`workspace-write` 工作区内直接放行，工作区外的非读取操作直接拒绝，按名 `allow` 不能跳过边界检查。
+3. `bypass` 跳过确认。`auto-review` 即使对按名 `allow` 的工具也会调用模型审查，低中风险允许直接执行，只有高危询问用户。其他模式的兼容语义见[权限审批](internals/ask-user.md#权限审批)。
 
 需要确认时, 有确认通道的外壳会询问, 例如 `run` 的 REPL 显示 `[confirm]` 和 `[y/N]`. 内置网页会显示工具名和参数，允许或拒绝本次调用。`print`、未启用交互的 Web 请求和后台任务没有确认通道，会直接拒绝。 默认 profile 的 `approvals` 只列了内置工具, 没有扩展工具名.
 

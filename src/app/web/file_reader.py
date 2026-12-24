@@ -90,10 +90,44 @@ def resolve_file(root: Path, path: str) -> tuple[Path, str]:
         if not stat.S_ISREG(target.stat().st_mode):
             raise PreviewError("只能打开普通文件")
         return target, relative
+    except FileNotFoundError:
+        raise PreviewError("文件不存在") from None
+    except PermissionError:
+        raise PreviewError("无法访问文件") from None
     except PreviewError:
         raise
     except (OSError, ValueError, RuntimeError):
         raise PreviewError("文件不存在或无法访问") from None
+
+
+def resolve_directory(root: Path, path: str) -> tuple[Path, str]:
+    """按同一套边界解析会话根内的目录, 供打开文件所在目录使用."""
+    try:
+        target, relative = _target(root, path)
+        if not target.is_dir():
+            raise PreviewError("只能打开目录")
+        return target, relative
+    except FileNotFoundError:
+        raise PreviewError("目录不存在") from None
+    except PermissionError:
+        raise PreviewError("无法访问目录") from None
+    except PreviewError:
+        raise
+    except (OSError, ValueError, RuntimeError):
+        raise PreviewError("目录不存在或无法访问") from None
+
+
+def containing_directory(root: Path, path: str) -> Path:
+    """文件打不开时退回的目录: 路径本身是目录就用它, 否则用它的父目录."""
+    try:
+        return resolve_directory(root, path)[0]
+    except PreviewError as error:
+        raw = path.replace("\\", "/")
+        parent = Path(raw).parent
+        try:
+            return resolve_directory(root, parent.as_posix() or ".")[0]
+        except PreviewError:
+            raise error from None
 
 
 def _line_start(stream: BinaryIO, line: int, size: int) -> int:

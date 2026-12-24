@@ -33,11 +33,16 @@ class WriteTool:
     timeout_seconds = 30.0
     label = "write"
     description = (
-        "写文件. 文件不存在就创建, 存在就整体覆盖, 父目录自动创建. "
-        "只用于新文件或整篇重写, 局部修改请用 edit. 探索脚本设 temporary=true, 自动写到 ./temp/ 下."
+        "Write a file. Creates the file if missing, otherwise overwrites the whole file, and "
+        "creates parent directories automatically. "
+        "Use only for new files or full rewrites; use edit for partial changes. "
+        "Set temporary=true for exploration scripts to write automatically under ./temp/."
     )
-    prompt_snippet: str | None = "创建或整篇覆盖文件"
-    prompt_guidelines: str | None = "write 只用于新文件或整篇重写.\n父目录会自动创建."
+    prompt_snippet: str | None = "Create or fully overwrite a file"
+    prompt_guidelines: str | None = (
+        "Use write only for new files or full rewrites.\n"
+        "Parent directories are created automatically."
+    )
     constrained_sampling: ConstrainedSampling | None = None
     read_only = False
     execution_mode: Literal["sequential", "parallel"] = "sequential"
@@ -52,9 +57,12 @@ class WriteTool:
     }
     parameters = JsonSchemaObject(
         properties={
-            "path": {"type": "string", "description": "要写的文件路径, 相对或绝对"},
-            "content": {"type": "string", "description": "写入文件的完整内容"},
-            "temporary": {"type": "boolean", "description": "探索文件设为 true, path 相对 ./temp/"},
+            "path": {"type": "string", "description": "File path to write, relative or absolute"},
+            "content": {"type": "string", "description": "Full content to write to the file"},
+            "temporary": {
+                "type": "boolean",
+                "description": "Set true for exploration files; path is relative to ./temp/",
+            },
         },
         required=("path", "content"),
         additional_properties=False,

@@ -6,9 +6,17 @@ from pathlib import Path
 
 import pytest
 
-from agent.session import JsonlBackend, SessionBackend, SessionStore
+from agent.session import HistoryPage, JsonlBackend, SessionBackend, SessionStore
 from agent.sql_sessions import PostgresBackend, SQLiteBackend
-from ai.message import UserMessage
+from agent.titles import title_from_entries
+from ai.message import (
+    AssistantMessage,
+    TextContent,
+    ToolCall,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
 
 
 @pytest.fixture(params=["jsonl", "sqlite", "postgres"])
@@ -30,29 +38,28 @@ def test_session_backend(backend: SessionBackend) -> None:
     fork = session.fork(first.id)
     assert len(SessionStore(fork.path, backend=backend, cwd="repo").messages()) == 1
     assert len(backend.files()) == 2
-    renamed = path.with_name("b.jsonl")
-    backend.rename(path, renamed)
-    reopened = SessionStore(renamed, backend=backend, cwd="repo")
+    session.set_session_info("改过的标题")
+    reopened = SessionStore(path, backend=backend, cwd="repo")
     assert reopened.header == session.header
     assert reopened.messages() == session.messages()
     assert reopened.recover().events == session.events()
-    assert not backend.exists(path)
-    records = backend.lines(renamed)
+    title = title_from_entries(reopened.entries())
+    assert title is not None and title.text == "改过的标题" and title.source == "info"
+    assert not backend.exists(path.with_name("b.jsonl"))
+    records = backend.lines(path)
     for _ in range(2):
-        backend.set_archived(renamed, True)
-        assert backend.exists(renamed) and backend.is_archived(renamed)
+        backend.set_archived(path, True)
+        assert backend.exists(path) and backend.is_archived(path)
         assert [row[2] for row in backend.files()] == [fork.path]
-        assert [row[2] for row in backend.files(archived=True)] == [renamed]
+        assert [row[2] for row in backend.files(archived=True)] == [path]
         assert len(backend.files(archived=None)) == 2
-        with pytest.raises(OSError):
-            backend.rename(renamed, path)
-        assert backend.lines(renamed) == records
+        assert backend.lines(path) == records
     for _ in range(2):
-        backend.set_archived(renamed, False)
-        assert not backend.is_archived(renamed)
+        backend.set_archived(path, False)
+        assert not backend.is_archived(path)
         assert len(backend.files()) == 2
         assert not backend.files(archived=True)
-        assert backend.lines(renamed) == records
+        assert backend.lines(path) == records
 
 
 def test_session_is_empty_ignores_metadata(backend: SessionBackend) -> None:
@@ -62,6 +69,8 @@ def test_session_is_empty_ignores_metadata(backend: SessionBackend) -> None:
     session.append_model_change("faux", "faux-1")
     assert SessionStore(path, backend=backend, cwd="repo").is_empty()
     session.append_custom("tao.management", True)
+    assert SessionStore(path, backend=backend, cwd="repo").is_empty()
+    session.set_session_info("只有标题")
     assert SessionStore(path, backend=backend, cwd="repo").is_empty()
     session.append_message(UserMessage(content="你好", timestamp=1))
     assert not SessionStore(path, backend=backend, cwd="repo").is_empty()
@@ -92,3 +101,55 @@ def test_concurrent_append(backend: SessionBackend) -> None:
     assert [e.seq for e in SessionStore(path, cwd="repo", backend=backend).events()] == list(
         range(1, 13)
     )
+
+
+def test_history_paging_reads_backend_once_and_keeps_turns_whole(backend: SessionBackend) -> None:
+    path = backend.directory / "paged.jsonl"
+    session = SessionStore(path, backend=backend, cwd="repo")
+    for turn in range(1, 4):
+        session.append_message(UserMessage(content=f"问{turn}", timestamp=turn))
+        call = ToolCall(id=f"call-{turn}", name="read", arguments={"path": "a.txt"})
+        session.append_message(
+            AssistantMessage(
+                content=[TextContent(text=f"答{turn}"), call],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="toolUse",
+                timestamp=turn,
+            )
+        )
+        session.append_message(
+            ToolResultMessage(
+                tool_call_id=call.id,
+                tool_name="read",
+                content=[TextContent(text="内容")],
+                is_error=False,
+                timestamp=turn,
+            )
+        )
+    calls: list[Path] = []
+    original = backend.lines
+
+    def counting_lines(target: Path) -> list[str]:
+        calls.append(target)
+        return original(target)
+
+    backend.lines = counting_lines  # type: ignore[method-assign]
+    reopened = SessionStore(path, backend=backend, cwd="repo")
+    full = reopened.history()
+    pages: list[HistoryPage] = []
+    page = reopened.history_page(limit=4)
+    while True:
+        pages.append(page)
+        if not page.has_more:
+            break
+        assert page.cursor is not None
+        page = reopened.history_page(limit=4, before=page.cursor)
+    assert len(calls) == 1
+    rows = [message for item in reversed(pages) for message in item.view.messages]
+    assert rows == full.messages
+    for item in pages:
+        visible = [type(message).__name__ for message in item.view.messages]
+        assert visible[-1] == "ToolResultMessage"
+        assert visible[0] == "UserMessage"

@@ -69,15 +69,18 @@ class _ImTool:
 
 class ImHistoryTool(_ImTool):
     name: str = "im_history"
-    description: str = "读一个 IM 聊天的一页历史消息, 可按 seq 向前 (before) 或向后 (after) 翻页."
-    prompt_snippet: str | None = "im_history: 读 IM 历史消息"
+    description: str = "Read one page of an IM chat's history, paging by seq with before or after."
+    prompt_snippet: str | None = "im_history: read IM history"
     prompt_guidelines: str | None = None
     read_only: bool = True
     category: ToolCategory = "read"
     execution_mode: Literal["sequential", "parallel"] = "parallel"
     parameters: JsonSchemaObject = JsonSchemaObject(
         properties={
-            "chat": {"type": "string", "description": "聊天 id; 省略用默认聊天"},
+            "chat": {
+                "type": "string",
+                "description": "Chat id; omit to use the default chat",
+            },
             "before": {"type": "integer"},
             "after": {"type": "integer"},
             "limit": {"type": "integer"},
@@ -123,8 +126,10 @@ class ImHistoryTool(_ImTool):
 
 class ImReadTool(_ImTool):
     name: str = "im_read"
-    description: str = "按消息 id 读一条 IM 消息的发送者, 时间, 文本与回复关系."
-    prompt_snippet: str | None = "im_read: 读一条 IM 消息"
+    description: str = (
+        "Read one IM message by id, including sender, time, text, and reply relationship."
+    )
+    prompt_snippet: str | None = "im_read: read an IM message"
     prompt_guidelines: str | None = None
     read_only: bool = True
     category: ToolCategory = "read"
@@ -157,19 +162,25 @@ class ImReadTool(_ImTool):
 
 class ImSendTool(_ImTool):
     name: str = "im_send"
-    description: str = "显式向一个 IM 聊天发布一条 markdown 文本; 助手输出默认私有, 不会自动发出."
-    prompt_snippet: str | None = "im_send: 向 IM 聊天发消息"
+    description: str = (
+        "Explicitly post markdown text to an IM chat; assistant output is private by "
+        "default and is not sent automatically."
+    )
+    prompt_snippet: str | None = "im_send: send a message to an IM chat"
     prompt_guidelines: str | None = (
-        "要回复 IM 里收到的消息时用 im_send 或 im_reply 显式发送; "
-        "收到 IM 消息时提示里会带 chat id, 发送时请传同一个 chat."
+        "To reply to a message received in IM, send explicitly with im_send or im_reply; "
+        "incoming IM messages include a chat id, so pass the same chat when sending."
     )
     read_only: bool = False
     category: ToolCategory = "exec"
     execution_mode: Literal["sequential", "parallel"] = "sequential"
     parameters: JsonSchemaObject = JsonSchemaObject(
         properties={
-            "chat": {"type": "string", "description": "聊天 id; 省略用默认聊天"},
-            "text": {"type": "string", "description": "要发送的 markdown 文本"},
+            "chat": {
+                "type": "string",
+                "description": "Chat id; omit to use the default chat",
+            },
+            "text": {"type": "string", "description": "Markdown text to send"},
         },
         required=("text",),
     )
@@ -197,8 +208,10 @@ class ImSendTool(_ImTool):
 
 class ImReplyTool(_ImTool):
     name: str = "im_reply"
-    description: str = "显式回复 IM 里的一条消息; 引用原消息 id 并发布 markdown 文本."
-    prompt_snippet: str | None = "im_reply: 回复一条 IM 消息"
+    description: str = (
+        "Explicitly reply to an IM message; quote the original message id and post markdown text."
+    )
+    prompt_snippet: str | None = "im_reply: reply to an IM message"
     prompt_guidelines: str | None = None
     read_only: bool = False
     category: ToolCategory = "exec"

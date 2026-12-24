@@ -143,16 +143,6 @@ class _Database:
             for index, line in enumerate(lines, 1):
                 execute("INSERT INTO tao_events VALUES (?,?,?)", (key, index, line))
 
-    def rename(self, source: Path, target: Path) -> None:
-        with self._transaction() as execute:
-            if not execute(
-                """UPDATE tao_sessions SET path=? WHERE path=? AND NOT EXISTS (
-                    SELECT 1 FROM tao_session_archive a
-                    WHERE a.path=tao_sessions.path AND a.archived)""",
-                (str(target.resolve()), str(source.resolve())),
-            ).rowcount:
-                raise OSError(f"会话不存在或已归档: {source.name}")
-
     def is_archived(self, path: Path) -> bool:
         with self._transaction() as execute:
             row = execute(

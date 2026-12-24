@@ -110,8 +110,8 @@ def test_dispatch_returns_immediately_and_results_wake_idle_manager(tmp_path: Pa
         }
         assert any(
             isinstance(m, SystemMessage)
-            and "超管模式" in str(m.content)
-            and "再向用户回复一次" in str(m.content)
+            and "Management mode" in str(m.content)
+            and "replying to the user once" in str(m.content)
             for m in first.messages
         )
         # 派单后主代理立即结束本轮, 不在工具调用里等待子代理执行.
@@ -275,7 +275,7 @@ def test_plan_round_is_restricted_then_dispatch_reuses_leaf(tmp_path: Path) -> N
         async for _ in agent.run("按计划执行"):
             pass
         await agent.wait_for_idle()
-        assert users(child.requests[0].messages) == ["表单\n验收标准: 回车提交"]
+        assert users(child.requests[0].messages) == ["表单\nAcceptance criteria: 回车提交"]
         assert not agent.team_board.queued
         await agent.close()
         resumed = lead(tmp_path, FauxStream([]), child)
@@ -405,7 +405,7 @@ def test_same_task_compacts_long_tool_history_on_retry(tmp_path: Path) -> None:
         retry = manager.dispatch("other", task_id=first.task_id)
         assert retry.name == first.name
         await agent.wait_for_idle()
-        assert "(之前的对话摘要)" in str(calls[-1].messages)
+        assert "(previous conversation summary)" in str(calls[-1].messages)
         assert "x" * 1000 not in str(calls[-1].messages)
         assert users(calls[-1].messages)[-1] == "inspect"
         await agent.close()

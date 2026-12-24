@@ -114,10 +114,10 @@ class ToolOrderTest(unittest.TestCase):
         request = stream.requests[0]
         expected = ["read", "find", "grep", "ls"]
         self.assertEqual([tool.name for tool in request.tools[:4]], expected)
-        self.assertTrue(all("优先" in tool.description for tool in request.tools[:4]))
+        self.assertTrue(all("Prefer" in tool.description for tool in request.tools[:4]))
         section = tools_section(request.messages)
         assert_section_order(self, section, [*expected, "bash"])
-        self.assertIn("并行", section)
+        self.assertIn("in parallel", section)
         self.assertIn("./temp/", section)
         self.assertNotIn("执行 bash 命令 (ls、grep、find 等)", section)
 
@@ -157,9 +157,9 @@ class ToolOrderTest(unittest.TestCase):
 
         messages = stream.requests[0].messages
         # 摘要进 tools 段, 多行指引进 rules 段; 两者都只来自可见工具.
-        self.assertIn("- read: 读文件内容", tools_section(messages))
+        self.assertIn("- read: Read file contents", tools_section(messages))
         rules = rules_section(messages)
-        self.assertIn("看文件用 read, 不要用 cat 或 sed.", rules)
+        self.assertIn("Use read to inspect files instead of cat or sed.", rules)
         self.assertNotIn("一次只跑一条命令", rules)
         self.assertNotIn("write 只用于新文件", rules)
 

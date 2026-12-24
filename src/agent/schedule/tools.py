@@ -22,8 +22,9 @@ from .service import ScheduleService
 _TIMING_SCHEMA: dict[str, JsonValue] = {
     "type": "object",
     "description": (
-        "时间规则. kind=after 用 after_seconds; kind=at 用带偏移的 ISO 8601 时刻 at; "
-        "kind=every 用 every_seconds (至少 60); kind=cron 用五字段 expression (宿主本机时区)."
+        "Time rule. kind=after uses after_seconds; kind=at uses an ISO 8601 time with an "
+        "offset in at; kind=every uses every_seconds (at least 60); kind=cron uses a "
+        "five-field expression (host local time)."
     ),
     "properties": {
         "kind": {"type": "string", "enum": ["after", "at", "every", "cron"]},
@@ -38,9 +39,10 @@ _TIMING_SCHEMA: dict[str, JsonValue] = {
 _TARGET_SCHEMA: dict[str, JsonValue] = {
     "type": "object",
     "description": (
-        "投递目标, 缺省 new_once. kind=session 复用已有会话 (给 session_path, 或给 session_id; "
-        "工具在当前会话里会自动绑定会话 id); "
-        "kind=new_once 首次投递时新建一个会话并复用; kind=new 每次投递都新建会话."
+        "Delivery target, defaults to new_once. kind=session reuses an existing session "
+        "(give session_path or session_id; the tool binds the current session id "
+        "automatically inside a session); kind=new_once creates a session on first "
+        "delivery and reuses it; kind=new creates a new session for every delivery."
     ),
     "properties": {
         "kind": {"type": "string", "enum": ["session", "new_once", "new"]},
@@ -117,21 +119,29 @@ class _ScheduleTool:
 
 class ScheduleCreateTool(_ScheduleTool):
     name: str = "schedule_create"
-    description: str = "创建一个定时任务; 到期后把 prompt 作为用户消息投递到目标会话."
-    prompt_snippet: str | None = "schedule_create: 创建定时任务"
+    description: str = (
+        "Create a scheduled task; when due, deliver prompt as a user message to the target session."
+    )
+    prompt_snippet: str | None = "schedule_create: create a scheduled task"
     prompt_guidelines: str | None = (
-        "需要以后某个时间或按重复计划执行任务时用 schedule_create; "
-        "timing.kind 取 after/at/every/cron; 给当前会话设提醒时 target 传 "
-        "{kind: session}, 不用查会话路径, 工具会自动绑定当前会话 id; "
-        "target.kind 缺省 new_once."
+        "Use schedule_create for work that should run later or on a repeating schedule; "
+        "timing.kind is after/at/every/cron; to set a reminder for the current session, "
+        "pass target {kind: session}; no need to look up the session path, the tool binds "
+        "the current session id automatically; target.kind defaults to new_once."
     )
     read_only: bool = False
     category: ToolCategory = "write"
     execution_mode: Literal["sequential", "parallel"] = "sequential"
     parameters: JsonSchemaObject = JsonSchemaObject(
         properties={
-            "title": {"type": "string", "description": "任务名, 至多 120 字符"},
-            "prompt": {"type": "string", "description": "每次发生时点投递给目标会话的指令"},
+            "title": {
+                "type": "string",
+                "description": "Task name, at most 120 characters",
+            },
+            "prompt": {
+                "type": "string",
+                "description": "Instruction delivered to the target session at each occurrence",
+            },
             "timing": _TIMING_SCHEMA,
             "target": _TARGET_SCHEMA,
         },
@@ -166,8 +176,11 @@ class ScheduleCreateTool(_ScheduleTool):
 
 class ScheduleListTool(_ScheduleTool):
     name: str = "schedule_list"
-    description: str = "列出宿主上的定时任务; active 可选 true/false 过滤活动或非活动任务."
-    prompt_snippet: str | None = "schedule_list: 列出定时任务"
+    description: str = (
+        "List scheduled tasks on the host; optional active true/false filters active or "
+        "inactive tasks."
+    )
+    prompt_snippet: str | None = "schedule_list: list scheduled tasks"
     prompt_guidelines: str | None = None
     read_only: bool = True
     category: ToolCategory = "read"
@@ -198,8 +211,8 @@ class ScheduleListTool(_ScheduleTool):
 
 class ScheduleViewTool(_ScheduleTool):
     name: str = "schedule_view"
-    description: str = "查看一个定时任务的时间规则, 目标与最近投递回执."
-    prompt_snippet: str | None = "schedule_view: 查看定时任务"
+    description: str = "View a scheduled task's time rule, target, and latest delivery receipt."
+    prompt_snippet: str | None = "schedule_view: view a scheduled task"
     prompt_guidelines: str | None = None
     read_only: bool = True
     category: ToolCategory = "read"
@@ -229,8 +242,8 @@ class ScheduleViewTool(_ScheduleTool):
 
 class ScheduleEditTool(_ScheduleTool):
     name: str = "schedule_edit"
-    description: str = "修改一个定时任务 (update), 或暂停 (pause), 恢复 (resume), 删除 (delete)."
-    prompt_snippet: str | None = "schedule_edit: 修改或管理定时任务"
+    description: str = "Modify a scheduled task (update), or pause, resume, or delete it."
+    prompt_snippet: str | None = "schedule_edit: modify or manage scheduled tasks"
     prompt_guidelines: str | None = None
     read_only: bool = False
     category: ToolCategory = "write"

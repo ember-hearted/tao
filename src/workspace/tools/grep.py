@@ -134,12 +134,13 @@ class GrepTool:
     timeout_hint = "搜索未完成, 结果不完整。请用 path 缩小目录范围或用 glob 限定文件类型后重试。"
     label = "grep"
     description = (
-        "搜索文件内容优先用 grep, 替代 shell grep 或 rg。"
-        "按模式搜索文件内容, 命中行按 file:line: 文本 返回. 尊重 .gitignore. "
-        f"最多 {DEFAULT_LIMIT} 条命中或 {DEFAULT_MAX_BYTES // 1024}KB, 先到者截断; "
-        f"超长行截到 {GREP_MAX_LINE_LENGTH} 字符."
+        "Prefer grep over shell grep or rg when searching file contents. "
+        "Search file contents by pattern and return matching lines as file:line: text. "
+        "Respects .gitignore. "
+        f"Returns at most {DEFAULT_LIMIT} matches or {DEFAULT_MAX_BYTES // 1024}KB, "
+        f"whichever comes first; long lines are truncated to {GREP_MAX_LINE_LENGTH} characters."
     )
-    prompt_snippet: str | None = "搜索文件内容 (遵守 .gitignore)"
+    prompt_snippet: str | None = "Search file contents (respects .gitignore)"
     prompt_guidelines: str | None = None
     constrained_sampling: ConstrainedSampling | None = None
     read_only = True
@@ -158,27 +159,35 @@ class GrepTool:
     }
     parameters = JsonSchemaObject(
         properties={
-            "pattern": {"type": "string", "description": "搜索模式, 正则或普通字符串"},
-            "path": {"type": "string", "description": "要搜索的目录或文件, 缺省当前目录"},
+            "pattern": {
+                "type": "string",
+                "description": "Search pattern, a regex or plain string",
+            },
+            "path": {
+                "type": "string",
+                "description": "Directory or file to search, defaults to the current directory",
+            },
             "glob": {
                 "type": "string",
-                "description": "按 glob 只搜匹配的文件, 相对 path; 不含 / 时按名字任意深度匹配",
+                "description": "Restrict the search to files matching this glob, relative to "
+                "path; without / it matches names at any depth",
             },
             "ignoreCase": {
                 "type": "boolean",
-                "description": "忽略大小写, 缺省 false",
+                "description": "Ignore case, defaults to false",
             },
             "literal": {
                 "type": "boolean",
-                "description": "把模式当普通字符串而不是正则, 缺省 false",
+                "description": "Treat the pattern as a plain string instead of a regex, "
+                "defaults to false",
             },
             "context": {
                 "type": "number",
-                "description": "每条命中前后各显示几行, 缺省 0",
+                "description": "Number of context lines before and after each match, defaults to 0",
             },
             "limit": {
                 "type": "number",
-                "description": f"最多返回多少条命中, 缺省 {DEFAULT_LIMIT}",
+                "description": f"Maximum number of matches, defaults to {DEFAULT_LIMIT}",
             },
         },
         required=("pattern",),

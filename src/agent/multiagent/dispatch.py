@@ -33,7 +33,10 @@ class Receipt(Protocol):
 class DispatchTool:
     name = "dispatch_task"
     label = "分派任务"
-    description = "已有计划只按 task_id 派单。重试同一任务沿用会话, 跨任务独立。最多同时执行 4 项。"
+    description = (
+        "For an existing plan, dispatch only by task_id. Retrying the same task reuses "
+        "its session; different tasks are independent. At most 4 run at once."
+    )
     prompt_snippet: str | None = description
     prompt_guidelines: str | None = None
     constrained_sampling: ConstrainedSampling | None = None
@@ -45,16 +48,18 @@ class DispatchTool:
         properties={
             "name": {
                 "type": "string",
-                "description": "稳定的职责短名, 例如 audit, 不用随机后缀",
+                "description": "Stable short role name, for example audit, not a random suffix",
                 "pattern": "^[a-z][a-z0-9-]*$",
             },
             "task": {
                 "type": "string",
-                "description": "临时任务目标、上下文和验收标准, 与 task_id 二选一",
+                "description": "Temporary task goal, context, and acceptance criteria; "
+                "mutually exclusive with task_id",
             },
             "task_id": {
                 "type": "string",
-                "description": "计划中可执行的叶节点 id, 沿用其描述和验收标准",
+                "description": "Executable leaf node id from the plan; reuses its description "
+                "and acceptance criteria",
             },
         },
         required=("name",),
@@ -81,7 +86,7 @@ class DispatchTool:
         if bool(text) == bool(task_id):
             return make_result("task 和 task_id 只能提供一项", is_error=True)
         receipt = self._dispatch(_required_text(params, "name"), text or "", task_id)
-        state = f"排队第 {receipt.position} 项" if receipt.position else "已派发"
+        state = f"queued at position {receipt.position}" if receipt.position else "dispatched"
         return make_result(
             f"{receipt.task_id} → {receipt.name} ({state})",
             structured_content={

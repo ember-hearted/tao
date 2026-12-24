@@ -24,6 +24,7 @@ test("running session shows four modes, preserves legacy values and accepts mode
     });
     const result = await evaluate(page.cdp, `(async () => {
       const settings = { approval: 'ask', default_approval: 'allow', approval_locked: false,
+        auto_review: true,
         formats: ['ag-ui'], format: 'ag-ui', provider: 'local', model: 'a', thinking: 'low' };
       const changes = [];
       postJson = async (url, payload) => {
@@ -44,24 +45,31 @@ test("running session shows four modes, preserves legacy values and accepts mode
       const eyebrow = settingsPanel.querySelector('.settings__eyebrow');
       const eyebrowInSide = Boolean(eyebrow && eyebrow.closest('.settings__side'));
       const mainEyebrows = settingsPanel.querySelectorAll('.settings__main .settings__eyebrow').length;
+      const autoReviewChecked = settingsPanel.querySelector('[data-setting="auto_review"]').checked;
       settingsPanel.close();
       await openModelMenu();
       modelMenuModels.querySelector('[aria-pressed=false]').click();
       await Promise.resolve();
       modelMenuThinking.querySelector('[data-thinking=high]').click();
       await Promise.resolve();
-      syncApproval({ approval: 'full-access', approval_locked: true });
-      return { session, defaults, labels, current, tips, notes, paragraphs, eyebrowInSide, mainEyebrows, changes, locked: approvalPicker.disabled,
+      syncApproval({ approval: 'ask', approval_locked: false, auto_review: false });
+      const hidden = values('approval');
+      syncApproval({ approval: 'auto-review', approval_locked: false, auto_review: false });
+      const currentHidden = values('approval');
+      syncApproval({ approval: 'full-access', approval_locked: true, auto_review: true });
+      return { session, defaults, labels, current, tips, notes, paragraphs, eyebrowInSide, mainEyebrows,
+        autoReviewChecked, hidden, currentHidden, changes, locked: approvalPicker.disabled,
         selected: approvalPicker.value, modes: values('approval') };
     })()`);
     const modes = ["read-only", "workspace-write", "bypass", "auto-review"];
     assert.deepEqual(result.session, [...modes, "ask"]);
     assert.deepEqual(result.defaults, [...modes, "allow"]);
     assert.deepEqual(result.current, ["ask", "allow"]);
-    assert.ok(result.labels.includes("自动审查"));
+    assert.ok(result.labels.includes("自动审批"));
+    assert.ok(result.labels.includes("工作区放行"));
     assert.ok(result.labels.includes("完全放开"));
-    assert.doesNotMatch(result.labels.join(" "), /兼容|实验|完全访问/);
-    assert.ok(result.tips.some(tip => /误放行.*不能替代沙箱/.test(tip)));
+    assert.doesNotMatch(result.labels.join(" "), /兼容|实验|完全访问|自动审查|工作区写入/);
+    assert.ok(result.tips.some(tip => /高危/.test(tip) && /额度/.test(tip)));
     assert.equal(result.notes, 0);
     assert.ok(result.paragraphs.every(cls =>
       cls === "settings__eyebrow" || cls === "settings__section-title" || cls === "settings__error"));
@@ -74,6 +82,9 @@ test("running session shows four modes, preserves legacy values and accepts mode
     assert.equal(result.locked, true);
     assert.equal(result.selected, "bypass");
     assert.deepEqual(result.modes, modes);
+    assert.equal(result.autoReviewChecked, true);
+    assert.deepEqual(result.hidden, ["read-only", "workspace-write", "bypass", "ask"]);
+    assert.deepEqual(result.currentHidden, [...modes]);
   } finally {
     if (page) await page.dispose();
     server.closeAllConnections();

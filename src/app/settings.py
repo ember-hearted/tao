@@ -14,6 +14,7 @@ from agent.jobs import seconds
 from agent.mcp import McpServer
 from agent.permissions import PRIMARY_MODES, ApprovalMode, normalize_approval
 from agent.profile import AgentProfile
+from agent.prompt import OUTPUT_LANGUAGE_DEFAULT, OUTPUT_LANGUAGES
 from agent.session import JsonlBackend, SessionBackend
 from agent.sql_sessions import PostgresBackend, SQLiteBackend
 from ai.redis_relay import RedisRelay
@@ -21,7 +22,7 @@ from ai.sse import EventRelay
 from workspace.tools.bash import BashTool
 
 APPROVAL_USAGE = "<" + "|".join(PRIMARY_MODES) + ">"
-APPROVAL_WARNING = "bypass 跳过审批; auto-review 自动审查为实验功能, 可能误放行危险操作。"
+APPROVAL_WARNING = "bypass 跳过审批; auto-review 由 AI 审批, 高危操作仍询问用户, 但可能误放行。"
 
 SettingKind = Literal["select", "toggle", "number"]
 SettingSurface = Literal["web", "tui"]
@@ -31,6 +32,7 @@ AUTO_TITLE_ROUNDS_MAX = 99
 WORKTREE_MODES = ("workspace", "home")
 DEFAULT_WORKTREE_MODE = "workspace"
 WORKTREE_USAGE = "<" + "|".join(WORKTREE_MODES) + ">"
+OUTPUT_LANGUAGE_USAGE = "<" + "|".join(OUTPUT_LANGUAGES) + ">"
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +49,7 @@ class SettingSpec:
 # Web 设置弹窗与 TUI /settings 共用这一份清单. 新增设置先加到这里, 再接到各界面.
 UI_SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("approval", "默认审批模式", "select", ("web", "tui"), "ask"),
+    SettingSpec("auto_review", "显示自动审批档位", "toggle", ("web", "tui"), False),
     SettingSpec("sandbox", "执行沙箱", "toggle", ("web", "tui"), False),
     SettingSpec("auto_title", "自动更新会话标题", "toggle", ("web", "tui"), False),
     SettingSpec(
@@ -57,6 +60,13 @@ UI_SETTINGS: tuple[SettingSpec, ...] = (
         DEFAULT_AUTO_TITLE_ROUNDS,
     ),
     SettingSpec("worktree", "Worktree 位置", "select", ("web", "tui"), DEFAULT_WORKTREE_MODE),
+    SettingSpec(
+        "output_language",
+        "输出语言",
+        "select",
+        ("web", "tui"),
+        OUTPUT_LANGUAGE_DEFAULT,
+    ),
     SettingSpec("changeset_auto", "PR 后自动评审", "toggle", ("web", "tui"), False),
     SettingSpec("format", "默认 SSE 格式", "select", ("web",), "ag-ui"),
     SettingSpec("thinking", "思考档位", "select", ("web", "tui"), None),
@@ -143,6 +153,30 @@ def changeset_auto_config() -> bool:
     return config.get("changeset_auto") is True
 
 
+def auto_review_flag(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("auto_review 应为 true 或 false")
+    return value
+
+
+def auto_review_choice(value: str) -> bool:
+    token = value.strip().lower()
+    if token in {"on", "true", "1", "开"}:
+        return True
+    if token in {"off", "false", "0", "关"}:
+        return False
+    raise ValueError("用法: /settings auto_review <on|off>")
+
+
+def auto_review_config() -> bool:
+    """读用户设置里的自动审批档位开关; 文件不可读或格式坏时按隐藏处理."""
+    try:
+        config = load_settings()
+    except (OSError, ValueError):
+        return False
+    return config.get("auto_review") is True
+
+
 def parse_auto_title_rounds(value: object) -> int:
     """自动标题轮数: 1 到 99 的整数, 也收字符串形式的命令参数."""
     message = f"auto_title_rounds 应为 1 到 {AUTO_TITLE_ROUNDS_MAX} 的整数"
@@ -205,6 +239,46 @@ def worktree_config() -> str:
         return DEFAULT_WORKTREE_MODE
 
 
+def output_language_mode(value: object) -> str:
+    if not isinstance(value, str) or value.strip() not in OUTPUT_LANGUAGES:
+        raise ValueError(f"output_language 应为 {' 或 '.join(OUTPUT_LANGUAGES)}")
+    return value.strip()
+
+
+def output_language_choice(value: str) -> str:
+    token = value.strip().lower()
+    aliases = {
+        "auto": "auto",
+        "follow": "auto",
+        "follow-user": "auto",
+        "跟随": "auto",
+        "跟随用户": "auto",
+        "zh": "zh",
+        "cn": "zh",
+        "chinese": "zh",
+        "中文": "zh",
+        "en": "en",
+        "english": "en",
+        "英文": "en",
+    }
+    language = aliases.get(token)
+    if language is None:
+        raise ValueError(f"用法: /settings output_language {OUTPUT_LANGUAGE_USAGE}")
+    return language
+
+
+def output_language_config() -> str:
+    """读用户设置里的输出语言; 文件不可读或值无效时回落到跟随用户."""
+    try:
+        config = load_settings()
+    except (OSError, ValueError):
+        return OUTPUT_LANGUAGE_DEFAULT
+    try:
+        return output_language_mode(config.get("output_language", OUTPUT_LANGUAGE_DEFAULT))
+    except ValueError:
+        return OUTPUT_LANGUAGE_DEFAULT
+
+
 def save_defaults(
     *,
     wire: str | None = None,
@@ -213,7 +287,9 @@ def save_defaults(
     auto_title: bool | None = None,
     auto_title_rounds: int | None = None,
     worktree: str | None = None,
+    output_language: str | None = None,
     changeset_auto: bool | None = None,
+    auto_review: bool | None = None,
 ) -> None:
     data = load_settings()
     if wire is not None:
@@ -228,8 +304,12 @@ def save_defaults(
         data["auto_title_rounds"] = parse_auto_title_rounds(auto_title_rounds)
     if worktree is not None:
         data["worktree"] = worktree_mode(worktree)
+    if output_language is not None:
+        data["output_language"] = output_language_mode(output_language)
     if changeset_auto is not None:
         data["changeset_auto"] = changeset_auto_flag(changeset_auto)
+    if auto_review is not None:
+        data["auto_review"] = auto_review_flag(auto_review)
     path = settings_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)

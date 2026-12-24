@@ -351,7 +351,7 @@ class LsToolTest(TreeTest):
         self.assertTrue(tool.read_only)
         self.assertEqual(tool.category, "read")
         self.assertEqual(tool.execution_mode, "parallel")
-        self.assertEqual(tool.prompt_snippet, "列目录内容")
+        self.assertEqual(tool.prompt_snippet, "List directory contents")
         self.assertIsNone(tool.prompt_guidelines)
         self.assertIsNotNone(tool.output_schema)
         self.assertEqual(tool.parameters.required, ())
@@ -550,7 +550,7 @@ class FindToolTest(TreeTest):
         self.assertTrue(tool.read_only)
         self.assertEqual(tool.category, "read")
         self.assertEqual(tool.execution_mode, "parallel")
-        self.assertEqual(tool.prompt_snippet, "按 glob 模式找文件 (遵守 .gitignore)")
+        self.assertEqual(tool.prompt_snippet, "Find files by glob pattern (respects .gitignore)")
         self.assertIsNone(tool.prompt_guidelines)
         self.assertIsNotNone(tool.output_schema)
         self.assertEqual(tool.parameters.required, ("pattern",))
@@ -845,7 +845,7 @@ class GrepToolTest(TreeTest):
         self.assertEqual(tool.execution_mode, "parallel")
         self.assertEqual(
             tool.prompt_snippet,
-            "搜索文件内容 (遵守 .gitignore)",
+            "Search file contents (respects .gitignore)",
         )
         self.assertIsNone(tool.prompt_guidelines)
         self.assertIsNotNone(tool.output_schema)

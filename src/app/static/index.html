@@ -483,6 +483,7 @@
             <div class="composer__box">
               <label class="visually-hidden" for="input">消息</label>
               <div id="skill-mirror" aria-hidden="true"></div>
+              <div class="composer__attachments" id="attachments" hidden aria-live="polite"></div>
               <textarea
                 id="input"
                 rows="1"
@@ -493,7 +494,6 @@
                 spellcheck="false"
                 placeholder="输入消息"
               ></textarea>
-              <div class="composer__attachments" id="attachments" hidden aria-live="polite"></div>
             </div>
             <div class="composer__foot">
               <button type="button" id="approval" class="picker approval-picker" role="combobox" aria-label="当前会话审批模式" aria-expanded="false" disabled>
@@ -659,6 +659,10 @@
                     <label for="sse-format">默认 SSE 格式</label>
                     <button id="sse-format" data-setting="format" role="combobox" type="button" class="picker" aria-expanded="false"></button>
                   </div>
+                  <div class="field">
+                    <label for="output-language">输出语言</label>
+                    <button id="output-language" data-setting="output_language" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  </div>
                 </div>
               </section>
               <section class="settings-group" aria-labelledby="settings-group-session">
@@ -689,6 +693,13 @@
                   <div class="field">
                     <label for="default-approval">默认审批模式</label>
                     <button id="default-approval" data-setting="approval" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  </div>
+                  <div class="field field--toggle">
+                    <label for="auto-review">显示自动审批档位</label>
+                    <label class="switch">
+                      <input id="auto-review" data-setting="auto_review" type="checkbox" spellcheck="false" />
+                      <span class="switch__track" aria-hidden="true"></span>
+                    </label>
                   </div>
                   <div class="field field--toggle">
                     <label for="sandbox">执行沙箱</label>

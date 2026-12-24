@@ -391,7 +391,7 @@ class CompletionNoticeTest(SubagentTestCase):
         notices = user_texts(lead.runtime.messages)
 
         self.assertTrue(any("name=lead/quiet status=completed" in notice for notice in notices))
-        self.assertTrue(any("(无输出)" in notice for notice in notices))
+        self.assertTrue(any("(no output)" in notice for notice in notices))
         loud = next(notice for notice in notices if "name=lead/loud" in notice)
         self.assertIn("x" * 500 + "...", loud)
         self.assertNotIn("x" * 501, loud)

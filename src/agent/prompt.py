@@ -1,8 +1,9 @@
 """系统提示. 按段拼装, 每条请求即时渲染.
 
 分段的好处是运行中能只换一段. 规则变了不用重开会话, 下一条请求就是新规则.
-段按名字登记, 每个段有稀疏的 order; 渲染先比 order 再比名字. 默认八段:
-preamble, tools, rules, docs, addendum, project_context, skills, cwd.
+段按名字登记, 每个段有稀疏的 order; 渲染先比 order 再比名字. 默认九段:
+preamble, tools, rules, docs, addendum, project_context, skills, cwd,
+output_language.
 project_context 段只剩名字与 order, 正文由 Runtime 以 user 角色 system-reminder
 注入, 不再进系统提示. 空段不出现, 但段名与顺序不因空段而变.
 
@@ -35,17 +36,21 @@ class ToolLike(Protocol):
 
 
 DEFAULT_PREAMBLE = (
-    "你是一个运行在 tao 运行时之上的通用 agent. "
-    "用工具读文件、执行命令、搜索内容, 先看清现状再动手, 做完说清改了什么."
+    "You are a general-purpose agent running on the tao runtime. "
+    "Use tools to read files, run commands, and search content. "
+    "Inspect the current state before acting, and explain what you changed when done."
 )
 DEFAULT_DOCS = (
     "<docs>\n"
-    "tao 文档 (只在用户问这个 agent 本身时才读, 例如扩展、技能、MCP、会话格式):\n"
-    "- 主文档: docs/README.md\n"
-    "- 手册: docs/providers.md、docs/deployment.md、docs/extensions.md\n"
-    "- 内部细节: docs/internals/\n"
-    "- 这些相对路径都相对仓库根, 不是当前工作目录\n"
-    "- 改 tao 之前先完整读相关文档, 并顺着交叉引用继续读\n"
+    "tao documentation (read only when the user asks about this agent itself, "
+    "such as extensions, skills, MCP, or the session format):\n"
+    "- Main documentation: docs/README.md\n"
+    "- Guides: docs/providers.md, docs/deployment.md, docs/extensions.md\n"
+    "- Internals: docs/internals/\n"
+    "- These relative paths are relative to the repository root, not the current "
+    "working directory\n"
+    "- Read the relevant documentation in full before changing tao, and keep "
+    "following cross-references\n"
     "</docs>"
 )
 # 本包所在的仓库根. 只有工作区落在它里面时, 上面的 docs 段才有意义.
@@ -65,13 +70,26 @@ def _repo_docs_section(cwd: str) -> str:
 
 
 # 每条提示都带的规则, 排在工具指引与调用方追加项之后.
-_FIXED_RULES = ("回答保持简洁", "处理文件时说清路径")
+_FIXED_RULES = ("Keep answers concise", "State paths clearly when handling files")
 # 有 bash 或 PowerShell 但没有专门的文件工具时, 让它兼做文件操作.
-_BASH_FILE_RULE = "用 bash 做 ls、rg、find 这类文件操作"
+_BASH_FILE_RULE = "Use bash for file operations such as ls, rg, and find"
 FILE_TOOL_ORDER = ("read", "find", "grep", "ls")
 
 # 技能清单前的引导句: 清单只有摘要, 正文要用 skill 工具按名字取.
-_SKILLS_HINT = "任务与某个技能的描述相符时, 用 skill 工具按名字加载它."
+_SKILLS_HINT = (
+    "When a task matches a skill's description, load that skill by name with the skill tool."
+)
+
+OUTPUT_LANGUAGES = ("auto", "zh", "en")
+OUTPUT_LANGUAGE_DEFAULT = "auto"
+_OUTPUT_LANGUAGE_TEXT = {
+    "auto": (
+        "Reply in the same language as the user's latest message. "
+        "If that language is unclear, reply in English."
+    ),
+    "zh": "Reply in Chinese.",
+    "en": "Reply in English.",
+}
 
 PROJECT_CONTEXT_FILE = "AGENTS.md"
 PROJECT_CONTEXT_LIMIT = 32_000
@@ -91,6 +109,7 @@ DEFAULT_SECTION_ORDERS: dict[str, int] = {
     "project_context": 1400,
     "skills": 1500,
     "cwd": 1600,
+    "output_language": 1700,
 }
 
 SECTION_ORDER = tuple(sorted(DEFAULT_SECTION_ORDERS, key=lambda name: DEFAULT_SECTION_ORDERS[name]))
@@ -178,16 +197,20 @@ def tools_section(tools: Sequence[ToolLike]) -> str:
         return ""
     lines = [f"- {tool.name}: {_tool_snippet(tool)}" for tool in tools]
     names = {tool.name for tool in tools}
-    file_tools = "、".join(name for name in FILE_TOOL_ORDER if name in names)
+    file_tools = ", ".join(name for name in FILE_TOOL_ORDER if name in names)
     if file_tools:
         lines.append(
-            f"文件操作优先用 {file_tools}。独立的只读查询在同一步发出多个工具调用并行执行。"
-            "有依赖时等上一步返回再调用。"
+            f"Prefer {file_tools} for file operations. Independent read-only queries can be "
+            "sent as multiple tool calls in the same step so they run in parallel. "
+            "When there are dependencies, wait for the previous step before calling again."
         )
     lines.append(
-        "探索脚本、探测输出等临时文件只放在工作区 ./temp/ 下, 按需创建目录, 不写到项目根目录。"
+        "Put temporary files such as exploration scripts and probe output under ./temp/ in "
+        "the workspace; create the directory when needed and do not write them to the project root."
     )
-    return "\n".join(("<tools>", *lines, "", "还可能有别的工具随会话出现.", "</tools>"))
+    return "\n".join(
+        ("<tools>", *lines, "", "Other tools may also appear as the session continues.", "</tools>")
+    )
 
 
 def rules_section(tools: Sequence[ToolLike], *, extra: Sequence[str] = ()) -> str:
@@ -283,6 +306,13 @@ def cwd_section(cwd: str) -> str:
     return f"<cwd>{normalized}</cwd>"
 
 
+def output_language_section(language: str) -> str:
+    """输出语言指令段. 直接追加在系统提示末尾, 改设置后下一条请求即可生效."""
+    if language not in OUTPUT_LANGUAGES:
+        raise ValueError(f"output_language 应为 {' 或 '.join(OUTPUT_LANGUAGES)}")
+    return f"<output_language>\n{_OUTPUT_LANGUAGE_TEXT[language]}\n</output_language>"
+
+
 def _project_context_files(
     cwd: str,
     filename: str,
@@ -322,7 +352,7 @@ def load_project_context(
         parts.append(f'<project_instructions path="{path}">\n{text}\n</project_instructions>')
     body = "\n\n".join(parts)
     if len(body) > limit:
-        body = f"{body[:limit]}\n\n(项目上下文已截断, 超过 {limit} 字符)"
+        body = f"{body[:limit]}\n\n(Project context truncated: exceeds {limit} characters)"
     return f"<project_context>\n{body}\n</project_context>"
 
 
@@ -358,7 +388,8 @@ def project_context_reminder(text: str, hash_value: str) -> str:
 def project_context_removal() -> str:
     """项目上下文文件消失后的通知. 与正常注入同格式, 指纹固定为 none."""
     return project_context_reminder(
-        "<project_context>项目上下文文件已删除, 先前的项目规则不再适用.</project_context>",
+        "<project_context>Project context files were deleted; earlier project instructions no "
+        "longer apply.</project_context>",
         PROJECT_CONTEXT_NONE_HASH,
     )
 
@@ -378,8 +409,9 @@ def build_default_sections(
     system: str = "",
     skills: SkillCatalog | None = None,
     force_skills: Sequence[str] = (),
+    output_language: str = OUTPUT_LANGUAGE_DEFAULT,
 ) -> dict[str, str]:
-    """默认的一段集合. 八个段名按固定顺序返回, 空段交由渲染时过滤.
+    """默认的一段集合. 九个段名按固定顺序返回, 空段交由渲染时过滤.
 
     project_context 只保留段名与 order, 正文由 Runtime 注入 user 消息;
     force_skills 是本会话强制加载的技能名, 其正文拼进 skills 段.
@@ -393,6 +425,7 @@ def build_default_sections(
         "project_context": "",
         "skills": _skills_text(skills, force_skills),
         "cwd": cwd_section(cwd),
+        "output_language": output_language_section(output_language),
     }
     return {name: sections[name] for name in SECTION_ORDER}
 
@@ -483,6 +516,8 @@ __all__ = (
     "DEFAULT_SECTION_ORDERS",
     "FILE_TOOL_ORDER",
     "GLOBAL_CONTEXT_DIR",
+    "OUTPUT_LANGUAGES",
+    "OUTPUT_LANGUAGE_DEFAULT",
     "PROJECT_CONTEXT_FILE",
     "PROJECT_CONTEXT_KIND",
     "PROJECT_CONTEXT_LIMIT",
@@ -497,6 +532,7 @@ __all__ = (
     "default_section_registry",
     "forced_skills_section",
     "load_project_context",
+    "output_language_section",
     "project_context_bundle",
     "project_context_hash",
     "project_context_reminder",

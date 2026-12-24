@@ -55,32 +55,34 @@ from app.changeset import (
 )
 from app.settings import changeset_auto_config
 
-_METHOD_TEXT = """变更说明写法:
-- 先写用户可见的结果, 再写实现机制。
-- 每条结论都绑定会话证据: 先用 changeset_evidence 取证据 id,
-  再用 changeset_record 记录, 结果的 evidence 只引用这些 id。
-- 没验证过的写 unknown, 不编造数字。
-- 写清代价、复用的现有能力和范围外的改动。
-- 说明症状、原因和修法, 不写逐步流水账。
-- 短句, 去空话, 不用感叹号。
-- 提交信息用 type(scope): subject。
-- PR/MR 正文标题按顺序: ## Why、## What changed、## Scope、
-  ## Tradeoffs、## Blast Radius、## Verification, 没有内容的段删掉。
-- 提交信息与 PR/MR 正文由同一份已记录变更说明生成; 记录过期须重新生成后再发布。
-- 评审独立于开发说明: 自己核对 git 改动、需求与证据, 不复用开发说明的结论;
-  发现与变更说明矛盾时在 finding 里指出, 证据只引用 changeset_evidence 返回的 id;
-  结论与发现用 review_record 记录。
-- 手动操作用评审台「变更评审」或 /cmd changeset; 设置 changeset_auto 打开后,
-  创建 PR 会自动生成变更说明并做独立评审。"""
+_METHOD_TEXT = """Changeset writing rules:
+- State user-visible outcomes first, then the implementation mechanism.
+- Bind every claim to session evidence: first call changeset_evidence to get evidence ids, then \
+record with changeset_record; evidence in results may cite only those ids.
+- Write unknown for anything not verified; do not invent numbers.
+- State costs, existing capabilities reused, and out-of-scope changes.
+- Explain symptom, cause, and fix; do not write a step-by-step log.
+- Use short sentences, cut filler, and avoid exclamation marks.
+- Commit messages use type(scope): subject.
+- PR/MR body headings in order: ## Why, ## What changed, ## Scope, ## Tradeoffs, ## Blast Radius, \
+## Verification; drop empty sections.
+- The commit message and PR/MR body are generated from the same recorded changeset; if the record \
+is stale, regenerate it before publishing.
+- Review is independent of development notes: verify git changes, requirements, and evidence \
+yourself and do not reuse the development notes' conclusions; when a finding contradicts the \
+changeset, state it directly in the finding, and cite only ids returned by changeset_evidence; \
+record the verdict and findings with review_record.
+- Manual actions use the review board's "Changeset review" or /cmd changeset; when changeset_auto \
+is enabled, creating a PR automatically generates the changeset and runs an independent review."""
 
 _MISSING_CHANGESET = "还没有记录变更说明。评审台「变更评审」可生成变更说明, 或让助手先取证据记录。"
 
 _RECORD_PROPERTIES: dict[str, JsonValue] = {
-    "title": {"type": "string", "description": "一句话标题"},
+    "title": {"type": "string", "description": "One-line title"},
     "base": {
         "type": "string",
         "enum": ["worktree", "branch"],
-        "description": "变更范围, 默认 worktree",
+        "description": "Change scope, defaults to worktree",
     },
     "outcomes": {
         "type": "array",
@@ -179,14 +181,14 @@ _REVIEW_PROPERTIES: dict[str, JsonValue] = {
     "base": {
         "type": "string",
         "enum": ["worktree", "branch"],
-        "description": "变更范围, 默认 worktree",
+        "description": "Change scope, defaults to worktree",
     },
     "verdict": {
         "type": "string",
         "enum": ["accept", "revise", "reject"],
-        "description": "评审结论",
+        "description": "Review verdict",
     },
-    "reason": {"type": "string", "description": "结论理由"},
+    "reason": {"type": "string", "description": "Reason for the verdict"},
     "findings": {
         "type": "array",
         "items": {
@@ -218,7 +220,8 @@ class EvidenceTool:
     name = "changeset_evidence"
     label = "取变更证据"
     description = (
-        "汇总当前会话里的测试命令与文件写入证据, 返回每条证据的 id、类型、标签、结果与详情."
+        "Collect test command and file write evidence from this session, returning each "
+        "evidence item's id, type, label, result, and details."
     )
     parameters = JsonSchemaObject(properties={})
     constrained_sampling: ConstrainedSampling | None = None
@@ -226,9 +229,12 @@ class EvidenceTool:
     category: ToolCategory = "read"
     execution_mode: Literal["sequential", "parallel"] = "parallel"
     output_schema: JsonValue = None
-    prompt_snippet: str | None = "changeset_evidence: 取会话证据 id, 供 changeset_record 引用"
+    prompt_snippet: str | None = (
+        "changeset_evidence: get session evidence ids for changeset_record to cite"
+    )
     prompt_guidelines: str | None = (
-        "写变更说明前先调用 changeset_evidence 取证据 id, 只引用返回的 id"
+        "Call changeset_evidence for evidence ids before writing a changeset; "
+        "cite only the returned ids."
     )
 
     def __init__(self, api: ExtensionAPI) -> None:
@@ -257,7 +263,8 @@ class RecordTool:
     name = "changeset_record"
     label = "记录变更说明"
     description = (
-        "按当前版本与需求来源校验并保存一份结构化变更说明, 只引用 changeset_evidence 给出的证据 id."
+        "Validate and save a structured changeset for the current version and requirement "
+        "source, citing only evidence ids given by changeset_evidence."
     )
     parameters = JsonSchemaObject(properties=_RECORD_PROPERTIES, required=("title",))
     constrained_sampling: ConstrainedSampling | None = None
@@ -265,9 +272,10 @@ class RecordTool:
     category: ToolCategory = "write"
     execution_mode: Literal["sequential", "parallel"] = "sequential"
     output_schema: JsonValue = None
-    prompt_snippet: str | None = "changeset_record: 校验并保存本次变更说明"
+    prompt_snippet: str | None = "changeset_record: validate and save this changeset"
     prompt_guidelines: str | None = (
-        "变更说明先取 changeset_evidence, 再用 changeset_record 记录, 结果只引用返回的证据 id"
+        "Call changeset_evidence first, then record with changeset_record; "
+        "cite only returned evidence ids."
     )
 
     def __init__(self, api: ExtensionAPI) -> None:
@@ -331,8 +339,8 @@ class RecordTool:
         version_key = cast(str, version_block.get("key")) if isinstance(version_block, dict) else ""
         title = parsed.get("title")
         return make_result(
-            f"已记录变更说明「{title if isinstance(title, str) else ''}」, "
-            f"版本 {version_key}。查看请用 /cmd changes。",
+            f'Recorded changeset "{title if isinstance(title, str) else ""}", '
+            f"version {version_key}. View with /cmd changes.",
             structured_content=cast("JsonValue", parsed),
         )
 
@@ -341,7 +349,9 @@ class ReviewRecordTool:
     name = "review_record"
     label = "记录独立评审"
     description = (
-        "按当前版本与需求来源校验并保存独立评审结论与发现, 证据只引用 changeset_evidence 返回的 id."
+        "Validate and save independent review conclusions and findings for the current "
+        "version and requirement source, citing only evidence ids returned by "
+        "changeset_evidence."
     )
     parameters = JsonSchemaObject(properties=_REVIEW_PROPERTIES, required=("verdict",))
     constrained_sampling: ConstrainedSampling | None = None
@@ -349,9 +359,12 @@ class ReviewRecordTool:
     category: ToolCategory = "write"
     execution_mode: Literal["sequential", "parallel"] = "sequential"
     output_schema: JsonValue = None
-    prompt_snippet: str | None = "review_record: 校验并保存独立评审的结论与发现"
+    prompt_snippet: str | None = (
+        "review_record: validate and save the independent review's verdict and findings"
+    )
     prompt_guidelines: str | None = (
-        "独立评审先取证据再记录, 发现与变更说明矛盾时直接写出, 证据只引用返回的 id"
+        "In independent review, get evidence first, then record; when a finding contradicts "
+        "the changeset, state it directly; cite only returned ids."
     )
 
     def __init__(self, api: ExtensionAPI) -> None:
@@ -418,8 +431,8 @@ class ReviewRecordTool:
         version_key = cast(str, version_block.get("key")) if isinstance(version_block, dict) else ""
         verdict = parsed.get("verdict")
         return make_result(
-            f"已记录评审: {verdict if isinstance(verdict, str) else ''}, 版本 {version_key}。"
-            "查看请用 /cmd review。",
+            f"Recorded review: {verdict if isinstance(verdict, str) else ''}, "
+            f"version {version_key}. View with /cmd review.",
             structured_content=cast("JsonValue", parsed),
         )
 
@@ -438,7 +451,7 @@ async def _spawn_auto_flow(api: ExtensionAPI, base: str) -> None:
     review_fresh = is_fresh_record(records.get("review"))
     if changeset_fresh and review_fresh:
         return
-    prompt = changeset_task_prompt(base, review_only=changeset_fresh, prefix="PR 已创建。")
+    prompt = changeset_task_prompt(base, review_only=changeset_fresh, prefix="PR created. ")
     await api.spawn_subagent(prompt)
 
 

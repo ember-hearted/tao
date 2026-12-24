@@ -69,11 +69,21 @@ class SectionRegistryTest(unittest.TestCase):
     def test_default_orders_are_sparse_and_match_section_order(self) -> None:
         self.assertEqual(
             SECTION_ORDER,
-            ("preamble", "tools", "rules", "docs", "addendum", "project_context", "skills", "cwd"),
+            (
+                "preamble",
+                "tools",
+                "rules",
+                "docs",
+                "addendum",
+                "project_context",
+                "skills",
+                "cwd",
+                "output_language",
+            ),
         )
         self.assertEqual(DEFAULT_SECTION_ORDERS["preamble"], -1000)
         values = [DEFAULT_SECTION_ORDERS[name] for name in SECTION_ORDER]
-        self.assertEqual(values, [-1000, 1000, 1100, 1200, 1300, 1400, 1500, 1600])
+        self.assertEqual(values, [-1000, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700])
         self.assertEqual(
             [section.name for section in default_section_registry().ordered()],
             list(SECTION_ORDER),
@@ -200,7 +210,7 @@ class ExtensionSectionTest(unittest.TestCase):
             )
             prompt = agent.prompt_text
             self.assertIn("扩展正文", prompt)
-            fixed_rule = "- 回答保持简洁"
+            fixed_rule = "- Keep answers concise"
             self.assertIn(fixed_rule, prompt)
             self.assertLess(prompt.index("基础身份"), prompt.index("扩展正文"))
             self.assertLess(prompt.index("扩展正文"), prompt.index(fixed_rule))

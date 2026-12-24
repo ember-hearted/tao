@@ -30,7 +30,7 @@ test("settings panes group controls under left aligned titles without scrollbars
         approval: "ask", default_approval: "allow", approval_locked: false,
         formats: ["ag-ui"], format: "ag-ui", provider: "local", model: "a", thinking: "low",
         sandbox: false, default_sandbox: false, auto_title: true, auto_title_rounds: 3,
-        worktree: "workspace", changeset_auto: false, default_changeset_auto: false,
+        worktree: "workspace", output_language: "auto", changeset_auto: false, default_changeset_auto: false,
       };
       postJson = async () => settings;
       getJson = async () => ({ providers: [{ id: "local", models: [{ id: "a" }] }] });
@@ -98,12 +98,12 @@ test("settings panes group controls under left aligned titles without scrollbars
       };
     })()`);
     assert.deepEqual(result.general, [
-      { index: "01", title: "显示与格式", controls: ["stats-view", "sse-format"] },
+      { index: "01", title: "显示与格式", controls: ["stats-view", "sse-format", "output-language"] },
       { index: "02", title: "会话命名", controls: ["auto-title", "auto-title-rounds"] },
       {
         index: "03",
         title: "审批与隔离",
-        controls: ["default-approval", "sandbox", "worktree-location"],
+        controls: ["default-approval", "auto-review", "sandbox", "worktree-location"],
       },
       {
         index: "04",
@@ -118,12 +118,12 @@ test("settings panes group controls under left aligned titles without scrollbars
     assert.deepEqual(result.models[0].controls, ["provider", "model", "thinking"]);
     assert.equal(result.toolsGroup, "模型配置");
     assert.equal(result.desktop.aligned, true);
-    assert.deepEqual(result.desktop.rows, Array(8).fill({ sameRow: true, rightAligned: true }));
+    assert.deepEqual(result.desktop.rows, Array(10).fill({ sameRow: true, rightAligned: true }));
     assert.ok(result.desktop.overflowX <= 1);
     assert.ok(result.desktop.overflowY <= 1, `桌面设置页出现纵向滚动: ${result.desktop.overflowY}`);
     assert.equal(result.desktop.hiddenScrollbar, true);
     assert.equal(mobile.aligned, true);
-    assert.deepEqual(mobile.rows, [true, true]);
+    assert.deepEqual(mobile.rows, [true, true, true]);
     assert.ok(mobile.overflowX <= 1, `窄屏设置页出现横向滚动: ${mobile.overflowX}`);
     assert.equal(mobile.hiddenScrollbar, true);
   } finally {

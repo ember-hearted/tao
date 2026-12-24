@@ -89,7 +89,9 @@ class _Job:
             result = self.task.result()
         header = f"[job_id={self.id} status={status}]"
         if status == "running":
-            header += " 已在后台运行. 用 job_output 查询, 不要重复启动."
+            header += (
+                " Running in the background. Use job_output to read it; do not start it again."
+            )
         payload = result.structured_content
         if isinstance(payload, dict):
             data = {**payload, **data}
@@ -118,7 +120,10 @@ class JobManager:
                 job.notify = False
                 messages.append(
                     UserMessage(
-                        content=f"[后台任务 {job.id} {job.status}] 用 job_output 读取结果。",
+                        content=(
+                            f"[Background task {job.id} {job.status}] "
+                            "Use job_output to read the result."
+                        ),
                         timestamp=int(time.time() * 1000),
                     )
                 )
@@ -256,9 +261,12 @@ class JobTool:
         self.manager = manager
         self.label = self.name = name
         self.description = {
-            "job_list": "列出本会话的后台任务和状态。",
-            "job_output": "读任务输出。默认立即返回, wait=true 最多等 30 秒, 不终止任务。",
-            "job_kill": "终止指定后台任务并回收进程。",
+            "job_list": "List this session's background jobs and their status.",
+            "job_output": (
+                "Read a job's output. Returns immediately by default; wait=true waits up to "
+                "30 seconds without stopping the job."
+            ),
+            "job_kill": "Stop a background job and reclaim its process.",
         }[name]
         self.prompt_snippet: str | None = self.description
         self.read_only = name != "job_kill"
@@ -270,7 +278,10 @@ class JobTool:
             properties.update(
                 {
                     "wait": {"type": "boolean"},
-                    "timeout": {"type": "number", "description": "等待秒数, 最多 30 秒"},
+                    "timeout": {
+                        "type": "number",
+                        "description": "Seconds to wait, at most 30",
+                    },
                 }
             )
         self.parameters = JsonSchemaObject(

@@ -92,14 +92,17 @@ class BashTool:
     manages_timeout = True
     label = "bash"
     description = (
-        "用于构建、测试等命令。读文件、查找、搜索、列目录优先用已提供的专用工具。"
-        "在当前工作目录执行一条 bash 命令. 返回 stdout 与 stderr 的合并结果. "
-        "输出截断到最后 2000 行或 50KB, 先到者截断, 完整输出会存到临时文件. "
-        "timeout 指定执行期限(秒). 长命令可能返回 job_id, 用 job_output 查询, 不要重跑."
+        "Run commands such as builds and tests. Prefer the dedicated tools for reading files, "
+        "finding, searching, and listing directories. "
+        "Run one bash command in the current working directory and return the merged stdout and "
+        "stderr. Output is truncated to the last 2000 lines or 50KB, whichever comes first, and "
+        "the full output is saved to a temporary file. timeout sets the time limit in seconds. "
+        "Long-running commands may return a job_id; read it with job_output instead of rerunning."
     )
-    prompt_snippet: str | None = "执行构建、测试等专用工具无法完成的命令"
+    prompt_snippet: str | None = "Run commands that dedicated build and test tools do not cover"
     prompt_guidelines: str | None = (
-        "一次只跑一条命令, 输出是 stdout 与 stderr 的合并.\n临时目录 $TAO_TEMP_DIR, 按需创建。"
+        "Run one command at a time; output merges stdout and stderr.\n"
+        "The temporary directory is $TAO_TEMP_DIR; create it when needed."
     )
     constrained_sampling: ConstrainedSampling | None = None
     read_only = False
@@ -117,23 +120,33 @@ class BashTool:
             "duration_ms": {"type": "number"},
             "full_output_path": {
                 "type": ["string", "null"],
-                "description": "截断时才出现的完整输出文件路径; 可缺省",
+                "description": (
+                    "Path to the full output file, only present when truncated; may be omitted"
+                ),
             },
             "partial": {
                 "type": "boolean",
-                "description": "仅进度回调的中间结果; 终稿结果不含",
+                "description": (
+                    "Intermediate result only for progress callbacks; "
+                    "the final result does not include it"
+                ),
             },
         },
         "required": [],
     }
     parameters = JsonSchemaObject(
         properties={
-            "command": {"type": "string", "description": "要执行的 shell 命令"},
+            "command": {"type": "string", "description": "The shell command to run"},
             "run_in_background": {
                 "type": "boolean",
-                "description": "立即返回任务编号, 需要宿主启用后台任务",
+                "description": (
+                    "Return a job id immediately; requires the host to enable background jobs"
+                ),
             },
-            "timeout": {"type": "number", "description": "执行期限(秒), 受宿主上限约束"},
+            "timeout": {
+                "type": "number",
+                "description": "Time limit in seconds, bounded by the host limit",
+            },
         },
         required=("command",),
         additional_properties=False,

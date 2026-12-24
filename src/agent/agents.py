@@ -349,6 +349,7 @@ class AgentRegistry:
             skills=scope.skills,
             permissions=scope.permissions,
             sandbox=sandbox,
+            output_language=parent_handle.runtime.output_language,
         )
         handle = AgentHandle(
             descriptor=descriptor, runtime=runtime, session=child_session, scope=scope
@@ -935,6 +936,7 @@ class SubagentManager:
             skills=scope.skills,
             permissions=scope.permissions,
             sandbox=self._sandbox,
+            output_language=self._require_parent().runtime.output_language,
         )
         return AgentHandle(descriptor=descriptor, runtime=runtime, session=session, scope=scope)
 
@@ -1193,11 +1195,11 @@ def _settle_status(runtime: Runtime) -> SubagentStatus:
 def _summary(runtime: Runtime, status: SubagentStatus, error_text: str | None) -> str:
     """通知里的输出摘要: 失败的给错误文本, 完成的给最后一条助手文本."""
     if status == "aborted":
-        text = runtime.error_message or "已中止"
+        text = runtime.error_message or "Aborted"
     elif status == "failed":
-        text = runtime.error_message or error_text or "子代理失败"
+        text = runtime.error_message or error_text or "Subagent failed"
     else:
-        text = _last_assistant_text(runtime.messages) or "(无输出)"
+        text = _last_assistant_text(runtime.messages) or "(no output)"
     return _limit_summary(text)
 
 

@@ -54,10 +54,11 @@ class WaitAgentTool:
     name = "wait_agent"
     label = "wait_agent"
     description = (
-        "等指定或全部子代理收尾. 收尾的行返回 completed/failed/aborted 状态与输出摘要; "
-        "超过 timeout 仍在跑的行返回 pending, 不会挂住当前轮次."
+        "Wait for the named or all subagents to settle. Settled rows return "
+        "completed/failed/aborted status and an output summary; rows still running past "
+        "timeout return pending without blocking the current turn."
     )
-    prompt_snippet: str | None = "等子代理收尾并读结果"
+    prompt_snippet: str | None = "Wait for subagents to settle and read results"
     prompt_guidelines: str | None = (
         "Wait for subagents to settle before reading their results. Omit targets to "
         "wait for every child; give a timeout to poll instead of blocking."
@@ -84,11 +85,13 @@ class WaitAgentTool:
             "targets": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "子代理全名列表, 可缺省; 缺省等全部子代理",
+                "description": ("List of full subagent names, optional; defaults to all subagents"),
             },
             "timeout": {
                 "type": "number",
-                "description": "最多等多少秒, 可缺省; 超时的行返回 pending",
+                "description": (
+                    "Maximum seconds to wait, optional; rows that time out return pending"
+                ),
             },
         },
         required=(),

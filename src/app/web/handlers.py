@@ -38,15 +38,17 @@ from agent.projection import RequestHeader
 from agent.runtime import Runtime
 from agent.schedule import ScheduleTarget
 from agent.session import (
+    HistoryPage,
     JsonlBackend,
     SessionBackend,
     SessionError,
     SessionStore,
+    page_history,
     session_id_from_path,
 )
 from agent.skills import SkillCatalog
 from agent.team import TeamBoardError
-from agent.titles import title_from_entries
+from agent.titles import normalize_title, title_from_entries
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -89,14 +91,21 @@ from ..repl import (
     _session_is_empty,
 )
 from ..settings import (
+    OUTPUT_LANGUAGE_USAGE,
     WORKTREE_USAGE,
     approval_mode,
+    auto_review_choice,
+    auto_review_config,
+    auto_review_flag,
     auto_title_choice,
     auto_title_config,
     auto_title_flag,
     changeset_auto_choice,
     changeset_auto_config,
     changeset_auto_flag,
+    output_language_choice,
+    output_language_config,
+    output_language_mode,
     parse_auto_title_rounds,
     sandbox_choice,
     sandbox_flag,
@@ -107,7 +116,7 @@ from ..settings import (
 )
 from ..worktrees import branch_status, create_worktree, rollback_worktree
 from .attachments import Attachment, manifest, restore, store
-from .file_reader import PreviewError, read_preview, resolve_file
+from .file_reader import PreviewError, containing_directory, read_preview, resolve_file
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
@@ -129,7 +138,7 @@ HELP_TEXT = (
     "  /compact            立即压缩历史上下文\n"
     "  /help               显示这段帮助\n"
     "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox/\n"
-    "                      auto_title/worktree/changeset_auto\n"
+    "                      auto_title/worktree/output_language/changeset_auto/auto_review\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /<技能名> [要求]    可在消息中途插入技能, 保留完整原文\n"
@@ -272,72 +281,16 @@ class BackgroundServices(Protocol):
 
 
 _SESSION_SUFFIX = ".jsonl"
-# 会话名上限: 够长又不会把侧栏和 Windows 文件名撑坏.
-_SESSION_NAME_LIMIT = 60
-_BANNED_NAME_CHARS = frozenset('\\/:*?"<>|')
-_WINDOWS_RESERVED = frozenset(
-    {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        "CONIN$",
-        "CONOUT$",
-        *(f"COM{i}" for i in range(1, 10)),
-        *(f"LPT{i}" for i in range(1, 10)),
-    }
-)
 
 
-def _same_file(left: Path, right: Path) -> bool:
-    """两个路径是否指向同一个文件; 只有大小写不同的改名才走这里."""
-    try:
-        return left.samefile(right)
-    except OSError:
-        return False
-
-
-def _banned_char(ch: str) -> bool:
-    """文件名里不能出现的字符: 路径分隔符, C0/C1 控制符, 零宽与双向覆盖符."""
-    code = ord(ch)
-    return (
-        ch in _BANNED_NAME_CHARS
-        or code < 32
-        or 0x7F <= code <= 0x9F
-        or code in (0x200B, 0x200E, 0x200F, 0x2028, 0x2029, 0xFEFF)
-        or 0x202A <= code <= 0x202E
-        or 0x2066 <= code <= 0x2069
-    )
-
-
-def _session_file_name(raw: JsonValue) -> str:
-    """把前端给的名字校验成 sessions 目录里的 .jsonl 文件名.
-
-    名字只允许一层文件名, 不许带路径分隔符, 也不许是 Windows 保留名,
-    免得一次改名把文件挪出 sessions 目录.
-    """
+def _session_title(raw: JsonValue) -> str:
+    """会话标题只存在会话内容里, 不再拿去当文件名."""
     if not isinstance(raw, str):
         raise WebRequestError(400, "name 必须是字符串")
-    name = raw.strip()
-    if not name:
+    title = normalize_title(raw)
+    if not title:
         raise WebRequestError(400, "名字不能为空")
-    if name.lower().endswith(_SESSION_SUFFIX):
-        name = name[: -len(_SESSION_SUFFIX)]
-    if not name:
-        raise WebRequestError(400, "名字不能为空")
-    if len(name) > _SESSION_NAME_LIMIT:
-        raise WebRequestError(400, f"名字最多 {_SESSION_NAME_LIMIT} 个字符")
-    if name in (".", ".."):
-        raise WebRequestError(400, "这个名字不能用")
-    banned = sorted({ch for ch in name if _banned_char(ch)})
-    if banned:
-        raise WebRequestError(400, "名字不能包含 " + " ".join(repr(ch) for ch in banned))
-    if name.endswith((".", " ")):
-        raise WebRequestError(400, "名字不能以点或空格结尾")
-    reserved = name.split(".")[0].upper()
-    if reserved in _WINDOWS_RESERVED:
-        raise WebRequestError(400, f"这个名字是系统保留名: {name}")
-    return name + _SESSION_SUFFIX
+    return title
 
 
 _JOB_HEADER = re.compile(r"\[job_id=([0-9a-f]+) status=(running|completed)\]")
@@ -382,7 +335,7 @@ def _created_pr(entries: Sequence[SessionEntry]) -> str | None:
 
 
 def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]:
-    """同一次读取派生列表字段, 手动改名仍优先于内容标题。"""
+    """同一次读取派生列表字段: 内容里的显式标题优先, 旧文件名标题只作兜底。"""
     fields: dict[str, JsonValue] = {
         "id": session_id_from_path(path),
         "title": None if _STAMP_NAME.fullmatch(path.name) else path.stem,
@@ -395,7 +348,9 @@ def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]
         return fields
     if fields["id"] is None and store.header:
         fields["id"] = store.header.id
-    if fields["title"] is None and (title := title_from_entries(entries)):
+    if (title := title_from_entries(entries)) and (
+        title.source == "info" or fields["title"] is None
+    ):
         fields["title"] = title.text
     fields["empty"] = store.is_empty()
     if url := _created_pr(entries):
@@ -729,15 +684,19 @@ class WebApp:
         self._auto_title = enabled
         self._default_auto_title = enabled
         self._auto_title_rounds = rounds
+        self._output_language = output_language_config()
+        self._default_output_language = self._output_language
         self._worktree = worktree_config()
         self._changeset_auto = changeset_auto_config()
         self._default_changeset_auto = self._changeset_auto
+        self._auto_review = auto_review_config()
         runtime.set_auto_title_rounds(rounds if enabled else None)
         self._services = services
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._switching = False
         self._closed = False
+        self._session_cache: dict[Path, tuple[float, int, dict[str, JsonValue]]] = {}
         self._start_loop()
         if services is not None and self._loop is not None:
             asyncio.run_coroutine_threadsafe(services.start(), self._loop).result(timeout=5.0)
@@ -848,6 +807,15 @@ class WebApp:
     def _sessions_dir(self) -> Path:
         return self.session_backend.directory
 
+    def _session_fields_at(self, path: Path, mtime: float, size: int) -> dict[str, JsonValue]:
+        """按 (路径, 修改时间, 字节数) 缓存会话概览字段, 切换会话时不重复读整份记录."""
+        cached = self._session_cache.get(path)
+        if cached is not None and cached[0] == mtime and cached[1] == size:
+            return dict(cached[2])
+        fields = _session_fields(path, self.session_backend)
+        self._session_cache[path] = (mtime, size, fields)
+        return dict(fields)
+
     def sessions(self, *, archived: bool = False) -> dict[str, JsonValue]:
         """按归档状态列出会话, 最近的在前。"""
         current_path = self._session_file()
@@ -882,7 +850,7 @@ class WebApp:
                 {
                     "path": str(path),
                     "name": name,
-                    **_session_fields(path, self.session_backend),
+                    **self._session_fields_at(path, mtime, size),
                     "updated_at": stamp,
                     "bytes": size,
                     "current": current_path is not None and path == current_path,
@@ -1091,16 +1059,41 @@ class WebApp:
         if self._switching or payload.get("session_id") != session.client_id:
             raise WebRequestError(409, "会话已变化, 请刷新后再打开文件")
         root, path, _ = self._file_source(payload)
-        try:
-            target, _ = await asyncio.to_thread(resolve_file, root, path)
-            await asyncio.to_thread(open_with_system, target)
-        except PreviewError as error:
-            raise WebRequestError(400, str(error)) from error
-        except OSError:
-            raise WebRequestError(400, "系统无法打开这个文件") from None
+        result: dict[str, JsonValue] = {"ok": True}
+        if payload.get("folder") is True:
+            try:
+                await self._open_folder(root, path)
+            except PreviewError as error:
+                raise WebRequestError(400, str(error)) from error
+            result["folder"] = True
+        else:
+            try:
+                target, _ = await asyncio.to_thread(resolve_file, root, path)
+            except PreviewError as error:
+                try:
+                    await self._open_folder(root, path)
+                except PreviewError:
+                    raise WebRequestError(400, str(error)) from error
+                result["folder"] = True
+            else:
+                try:
+                    await asyncio.to_thread(open_with_system, target)
+                except OSError:
+                    try:
+                        await self._open_folder(root, path)
+                    except PreviewError:
+                        raise WebRequestError(400, "系统无法打开这个文件") from None
+                    result["folder"] = True
         if session is not self._active:
             raise WebRequestError(409, "会话已切换")
-        return {"ok": True}
+        return result
+
+    async def _open_folder(self, root: Path, path: str) -> None:
+        folder = await asyncio.to_thread(containing_directory, root, path)
+        try:
+            await asyncio.to_thread(open_with_system, folder)
+        except OSError:
+            raise WebRequestError(400, "系统无法打开文件所在目录") from None
 
     def open_session_dir(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._open_session_dir(payload))
@@ -1145,6 +1138,7 @@ class WebApp:
             "provider": self.provider,
             "thinking": self.runtime.thinking_level or "",
             "approval": self.runtime.approval_mode,
+            "auto_review": self._auto_review,
             "sandbox": self._sandbox,
             "commands": commands,
             "stats": stats,
@@ -1518,53 +1512,27 @@ class WebApp:
         return self._submit(self._switch_session({}, new=True))
 
     def rename_session(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        """把会话文件改成 payload.name, 返回改完的会话列表.
-
-        名字只校验到文件名一层; 当前会话改完要按新路径重开 Runtime,
-        否则下一轮还会写回旧文件名.
-        """
+        """只写会话内容里的标题, 不改文件名或 SQL 路径主键."""
         return self._submit(self._rename_session(payload))
 
     async def _rename_session(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         source = self._session_path_from(payload)
         if not self.session_backend.exists(source):
             raise WebRequestError(400, "空会话还没有落盘, 先发一条消息或直接归档")
-        target = source.with_name(_session_file_name(payload.get("name")))
-        # 只有完全同名才是 no-op; Windows 上 resolve() 会折叠大小写,
-        # 用它判 no-op 会把"只改大小写"的改名静默吃掉.
-        if target.name == source.name:
-            return self.sessions()
-        current = None if self.session_path is None else Path(self.session_path).resolve()
-        is_current = current == source
-        # 当前会话还没落盘时它的路径不出现在 exists() 里; 撞名会静默接管那份历史.
-        if current is not None and target.resolve() == current and not _same_file(source, target):
-            raise WebRequestError(409, f"已经有同名会话: {target.name}")
-        if self.session_backend.exists(target) and not _same_file(source, target):
-            raise WebRequestError(409, f"已经有同名会话: {target.name}")
-        if self._busy_path(source):
-            raise WebRequestError(409, "运行中不能重命名会话; 等这一轮结束再试")
-        if is_current and self._session_builder is None:
-            raise WebRequestError(400, "没有可用的会话装配器, 不能重命名当前会话")
-        try:
-            self.session_backend.rename(source, target)
-        except OSError as error:
-            raise WebRequestError(400, f"重命名失败: {error}") from error
-        if not is_current:
-            return self.sessions()
-        try:
-            runtime = self._build_session(
-                str(target), failure="重命名后重开会话失败", approval=self.runtime.approval_mode
-            )
-        except WebRequestError as error:
+        title = _session_title(payload.get("name"))
+        session = self._active if source == self._session_file() else None
+        if session is None:
+            session = self._background.get(source)
+        if session is None or not session.runtime.set_session_title(title):
             try:
-                self.session_backend.rename(target, source)
-            except OSError as rollback:
-                raise WebRequestError(500, f"{error}; 回滚文件名失败: {rollback}") from error
-            raise
-        await self._activate(runtime)
-        self._publish(
-            WireEvent(type="session_changed", data={"path": str(target), "name": target.name})
-        )
+                store = SessionStore(source, cwd=self.cwd, backend=self.session_backend)
+                await asyncio.to_thread(
+                    store.set_session_info,
+                    title,
+                )
+            except (OSError, SessionError) as error:
+                raise WebRequestError(400, f"重命名失败: {error}") from error
+        self._publish(WireEvent(type="sessions_updated", data={}))
         return self.sessions()
 
     def archive_session(
@@ -1622,13 +1590,14 @@ class WebApp:
         """关闭未归档空会话; 空会话是临时草稿, 切换会话时自动丢弃."""
         keep_path = None if keep is None else keep.resolve()
         backend = self.session_backend
-        for _mtime, _name, path, _size in _primary_sessions(backend):
+        for mtime, _name, path, size in _primary_sessions(backend):
             resolved = path.resolve()
             if resolved == keep_path or self._busy_path(resolved):
                 continue
-            if _session_is_empty(resolved, backend, self.cwd):
+            if self._session_fields_at(resolved, mtime, size).get("empty"):
                 with contextlib.suppress(OSError):
                     backend.discard(resolved)
+                self._session_cache.pop(resolved, None)
 
     async def _activate(self, target: _Session) -> None:
         previous = self._active
@@ -1782,11 +1751,23 @@ class WebApp:
             raise WebRequestError(404, f"没有这个会话文件: {resolved.name}")
         return resolved
 
-    def history(self, raw_path: str | None = None) -> dict[str, JsonValue]:
-        """回放当前或指定会话文件的消息. 当前会话尚未落盘时返回空历史."""
-        return self._submit(self._history(raw_path))
+    def history(
+        self,
+        raw_path: str | None = None,
+        *,
+        limit: int | None = None,
+        before: str | None = None,
+    ) -> dict[str, JsonValue]:
+        """回放当前或指定会话文件的消息. 当前会话尚未落盘时返回空历史.
 
-    async def _history(self, raw_path: str | None) -> dict[str, JsonValue]:
+        limit 只取最近若干条消息并补齐到完整轮次; before 是上一页的 cursor.
+        两个都不传时保持旧行为, 返回完整历史.
+        """
+        return self._submit(self._history(raw_path, limit=limit, before=before))
+
+    async def _history(
+        self, raw_path: str | None, *, limit: int | None = None, before: str | None = None
+    ) -> dict[str, JsonValue]:
         if raw_path is None:
             if self.session_path is None:
                 return {
@@ -1794,24 +1775,45 @@ class WebApp:
                     "messages": [],
                     "last_event_id": self.events.latest_id,
                     "file_session": self._active.client_id,
+                    "has_more": False,
+                    "cursor": None,
                 }
             target = Path(self.session_path).resolve()
         else:
             target = self._session_path_from({"path": raw_path}, allow_archived=True)
         messages: list[JsonValue] = []
         current = target == self._session_file()
+        has_more = False
+        cursor: str | None = None
         if self.session_backend.exists(target):
-            view = SessionStore(target, cwd=self.cwd, backend=self.session_backend).history()
+            if current:
+                # Runtime 已经持有本次会话的 SessionStore; 分页直接从内存切,
+                # 不再为每次 /api/history 重读整个 JSONL 或重查数据库.
+                view = self.runtime.history()
+            else:
+                view = SessionStore(target, cwd=self.cwd, backend=self.session_backend).history()
+            try:
+                page = (
+                    page_history(view, limit=limit, before=before)
+                    if limit is not None or before is not None
+                    else HistoryPage(view=view)
+                )
+            except SessionError as error:
+                raise WebRequestError(400, str(error)) from error
+            has_more = page.has_more
+            cursor = page.cursor
             messages = _history_messages(
-                view.messages,
+                page.view.messages,
                 self._legacy_skill_source,
-                entry_ids=view.message_ids,
+                entry_ids=page.view.message_ids,
                 attachments=self._active.attachments if current else None,
             )
         history: dict[str, JsonValue] = {
             "path": str(target),
             "messages": messages,
             "last_event_id": self.events.latest_id,
+            "has_more": has_more,
+            "cursor": cursor,
         }
         history["tool_labels"] = dict(self.runtime.tool_labels)
         if current:
@@ -1879,11 +1881,13 @@ class WebApp:
             sandbox += f" (待生效: {'开' if self._active.pending_sandbox else '关'})"
         auto_title = "开" if self._auto_title else "关"
         changeset_auto = "开" if self._changeset_auto else "关"
+        auto_review = "开" if self._auto_review else "关"
         return (
             f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}\n"
             f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
             f"auto_title_rounds: {self._auto_title_rounds}\nworktree: {self._worktree}\n"
-            f"changeset_auto: {changeset_auto}"
+            f"changeset_auto: {changeset_auto}\nauto_review: {auto_review}\n"
+            f"output_language: {self._output_language}"
         )
 
     def _builtin_output(self, text: str) -> str:
@@ -2016,20 +2020,34 @@ class WebApp:
                         except ValueError as error:
                             raise WebRequestError(400, str(error)) from error
                         await self._update_settings({"worktree": mode})
+                    case [_, "output_language", choice]:
+                        try:
+                            language = output_language_choice(choice)
+                        except ValueError as error:
+                            raise WebRequestError(400, str(error)) from error
+                        await self._update_settings({"output_language": language})
                     case [_, "changeset_auto", choice]:
                         try:
                             enabled = changeset_auto_choice(choice)
                         except ValueError as error:
                             raise WebRequestError(400, str(error)) from error
                         await self._update_settings({"changeset_auto": enabled})
+                    case [_, "auto_review", choice]:
+                        try:
+                            enabled = auto_review_choice(choice)
+                        except ValueError as error:
+                            raise WebRequestError(400, str(error)) from error
+                        await self._update_settings({"auto_review": enabled})
                     case _:
                         raise WebRequestError(
                             400,
                             "用法: /settings thinking <档位>、/settings model <供应商>/<模型>、"
                             "/settings approval <模式>、/settings sandbox <on|off>、"
                             "/settings auto_title <on|off>、/settings auto_title_rounds <1-99>、"
-                            f"/settings worktree {WORKTREE_USAGE} 或 "
-                            "/settings changeset_auto <on|off>",
+                            f"/settings worktree {WORKTREE_USAGE}、"
+                            f"/settings output_language {OUTPUT_LANGUAGE_USAGE} 或 "
+                            "/settings changeset_auto <on|off>、"
+                            "/settings auto_review <on|off>",
                         )
             return {"ok": True, "output": self._settings_output()}
         if message in ("/help", "/commands", "/quit"):
@@ -2432,8 +2450,11 @@ class WebApp:
             "default_auto_title": self._default_auto_title,
             "auto_title_rounds": self._auto_title_rounds,
             "worktree": self._worktree,
+            "output_language": self._output_language,
+            "default_output_language": self._default_output_language,
             "changeset_auto": self._changeset_auto,
             "default_changeset_auto": self._default_changeset_auto,
+            "auto_review": self._auto_review,
             "tool_labels": dict(self.runtime.tool_labels),
             "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
             "management_available": isinstance(self.runtime, GeneralAgent)
@@ -2632,6 +2653,20 @@ class WebApp:
                 raise WebRequestError(400, str(error)) from error
         else:
             changeset_auto = self._changeset_auto
+        if "auto_review" in payload:
+            try:
+                auto_review = auto_review_flag(payload["auto_review"])
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+        else:
+            auto_review = self._auto_review
+        if "output_language" in payload:
+            try:
+                output_language = output_language_mode(payload["output_language"])
+            except ValueError as error:
+                raise WebRequestError(400, str(error)) from error
+        else:
+            output_language = self._output_language
         if "approval" in payload or "default_approval" in payload:
             if self._approval_locked:
                 raise WebRequestError(403, "审批模式已由启动配置锁定")
@@ -2705,9 +2740,19 @@ class WebApp:
         change_approval = default != self._default_approval
         change_auto = (auto_title, auto_title_rounds) != (self._auto_title, self._auto_title_rounds)
         change_worktree = worktree != self._worktree
+        change_output_language = output_language != self._output_language
         change_changeset = changeset_auto != self._changeset_auto
+        change_auto_review = auto_review != self._auto_review
         stream = self._model_stream(*target) if target is not None else None
-        if change_format or change_approval or change_auto or change_worktree or change_changeset:
+        if (
+            change_format
+            or change_approval
+            or change_auto
+            or change_worktree
+            or change_output_language
+            or change_changeset
+            or change_auto_review
+        ):
             try:
                 save_defaults(
                     wire=wire if change_format else None,
@@ -2715,7 +2760,9 @@ class WebApp:
                     auto_title=auto_title if change_auto else None,
                     auto_title_rounds=auto_title_rounds if change_auto else None,
                     worktree=worktree if change_worktree else None,
+                    output_language=output_language if change_output_language else None,
                     changeset_auto=changeset_auto if change_changeset else None,
+                    auto_review=auto_review if change_auto_review else None,
                 )
             except (OSError, ValueError) as error:
                 raise WebRequestError(400, str(error)) from error
@@ -2726,9 +2773,13 @@ class WebApp:
                 self._set_auto_title(auto_title, auto_title_rounds)
             if change_worktree:
                 self._worktree = worktree
+            if change_output_language:
+                self._set_output_language(output_language)
             if change_changeset:
                 self._changeset_auto = changeset_auto
                 self._default_changeset_auto = changeset_auto
+            if change_auto_review:
+                self._auto_review = auto_review
         if "sandbox" in payload:
             await self._set_sandbox(sandbox_flag(payload["sandbox"]))
         if target is not None and stream is not None:
@@ -2742,7 +2793,9 @@ class WebApp:
             or level is not None
             or change_auto
             or change_worktree
+            or change_output_language
             or change_changeset
+            or change_auto_review
         ):
             self._publish(WireEvent(type="settings_changed", data={}))
         return self.settings()
@@ -2755,6 +2808,13 @@ class WebApp:
         effective = rounds if enabled else None
         for session in (self._active, *self._background.values()):
             session.runtime.set_auto_title_rounds(effective)
+
+    def _set_output_language(self, language: str) -> None:
+        """把新的输出语言同步给当前与后台会话, 下一条请求生效."""
+        self._output_language = language
+        self._default_output_language = language
+        for session in (self._active, *self._background.values()):
+            session.runtime.set_output_language(language)
 
     def run_quick_action(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         """执行一个扩展注册的快捷动作, 返回前端效果与更新后的设置."""

@@ -212,9 +212,9 @@ def test_builtin_extension_loads_without_user_dirs(tmp_path: Path) -> None:
     assert registry.quick_actions() == {}
     prompt = agent.prompt_text
     assert "changeset_evidence" in prompt
-    assert "先写用户可见的结果" in prompt
+    assert "State user-visible outcomes first" in prompt
     assert "## Verification" in prompt
-    assert "变更评审" in prompt
+    assert "Changeset review" in prompt
 
 
 def test_merge_extension_dirs_puts_builtin_then_cli_then_profile_then_global(
@@ -965,7 +965,7 @@ def test_changeset_auto_spawns_background_reviewer_after_pr_create(tmp_path: Pat
     assert isinstance(task_message, UserMessage)
     task = task_message.content
     assert isinstance(task, str)
-    assert "PR 已创建" in task and "base=branch" in task
+    assert "PR created." in task and "base=branch" in task
     assert "changeset_evidence" in task and "changeset_record" in task
     assert "review_record" in task
 

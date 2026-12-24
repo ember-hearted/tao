@@ -13,6 +13,7 @@ const STORE_KEY = "tao.sidebar";
 const THEME_KEY = "tao.theme";
 const ACTIVITY_TAB_KEY = "tao.activity.tab";
 const ACTIVITY_PIN_KEY = "tao.activity.pinned";
+const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent || "");
 
 const byId = (id) => document.getElementById(id);
 const markdown = window.LearnMarkdown;
@@ -34,6 +35,11 @@ const toastsEl = byId("toasts");
 const tipEl = byId("tip");
 const threadScroll = byId("thread-scroll");
 const scrollBottom = byId("scroll-bottom");
+const HISTORY_PAGE_SIZE = 40;
+let historyHasMore = false;
+let historyCursor = null;
+let historyLoadingMore = false;
+let historyTarget = "";
 
 const inputEl = byId("input");
 const sendEl = byId("send");
@@ -704,7 +710,7 @@ function setBusy(value) {
   sendEl.setAttribute("aria-label", value ? "停止本轮" : "发送消息");
   sendEl.dataset.tip = value ? "停止本轮" : "发送消息";
   composerHint.innerHTML = value
-    ? "运行中 · Enter 排队 · 点停止中止本轮"
+    ? `运行中 · Enter 排队 · ${isMac ? "⌘" : "Ctrl"}+Enter 插队 · 点停止中止本轮`
     : "Enter 发送 · Shift+Enter 换行 · <kbd>/</kbd> 命令";
   if (value) {
     setConnection("busy");
@@ -736,6 +742,7 @@ threadScroll.addEventListener(
   "scroll",
   () => {
     syncScrollButton();
+    if (!agentView) maybeLoadOlderHistory();
   },
   { passive: true },
 );
@@ -1219,7 +1226,7 @@ function startRename(item, row) {
   input.autocomplete = "off";
   input.spellcheck = false;
   input.maxLength = 60;
-  input.value = sessionName(row.path).replace(/\.jsonl$/, "");
+  input.value = sessionTitleText(row);
   input.setAttribute("aria-label", "会话名");
   open.replaceWith(input);
   input.focus();
@@ -1235,7 +1242,7 @@ function startRename(item, row) {
     if (settled) return;
     settled = true;
     const name = input.value.trim();
-    const before = sessionName(row.path).replace(/\.jsonl$/, "");
+    const before = sessionTitleText(row);
     if (!name || name === before) {
       renderSessions();
       return;
@@ -1385,6 +1392,10 @@ function resetChat() {
   toolLines.clear();
   follow = true;
   threadScroll.scrollTop = 0;
+  historyHasMore = false;
+  historyCursor = null;
+  historyLoadingMore = false;
+  historyTarget = "";
 }
 
 function showSession(path, { reloadCurrent = false } = {}) {
@@ -1694,6 +1705,7 @@ function renderSkillText(node, text, draft = false) {
 
 function syncSkillMirror() {
   renderSkillText(skillMirror, inputEl.value, true);
+  skillMirror.style.top = inputEl.offsetTop + "px";
   skillMirror.style.height = inputEl.clientHeight + "px";
   skillMirror.scrollTop = inputEl.scrollTop;
 }
@@ -1755,7 +1767,7 @@ function appendReplyActions(turn, { text, entryId }) {
     if (ok) showCopied(copy);
   });
   actions.append(copy);
-  if (entryId && viewPath && turn.box.parentElement === chatEl) {
+  if (entryId && viewPath && isChatThread(turn.box.parentElement)) {
     const path = viewPath;
     const fork = messageIconButton("fork", "从此处分支", async () => {
       fork.disabled = true;
@@ -1798,6 +1810,11 @@ function editMessage(row, text, saveLabel, save) {
   field.focus();
 }
 
+function isChatThread(thread) {
+  return thread === chatEl ||
+    Boolean(thread && thread.classList && thread.classList.contains("history-chunk"));
+}
+
 function appendUser(text, images = [], thread = chatEl, sending = false, files = []) {
   const kind = injectionKind(text);
   if (kind && !sending) {
@@ -1825,7 +1842,7 @@ function appendUser(text, images = [], thread = chatEl, sending = false, files =
     if (text.includes("/")) loadCommands().then(render);
     box.append(body);
   }
-  if (thread === chatEl) {
+  if (isChatThread(thread)) {
     const actions = document.createElement("div");
     actions.className = "message-actions";
     const status = document.createElement("span");
@@ -2098,14 +2115,16 @@ function syncStepWindow(turn) {
 function archiveStep(turn) {
   turn.nextStep = false;
   turn.reply = null;
-  if (!turn.body.childElementCount) return;
   finishStream(turn);
+  pruneEmptyText(turn);
+  if (!turn.body.childElementCount) return;
   const step = turn.steps.childElementCount + 1;
   const group = document.createElement("div");
   group.className = "process-group";
   const label = document.createElement("span");
   label.className = "process-group__step";
   label.textContent = "Step " + step;
+  for (const node of turn.body.children) node.classList.remove("text--answer");
   group.append(label, ...turn.body.children);
   turn.steps.append(group);
   turn.text = null;
@@ -2117,9 +2136,11 @@ function archiveStep(turn) {
 
 function foldFinalStep(turn) {
   finishStream(turn);
+  pruneEmptyText(turn);
   const children = [...turn.body.children];
   const answer = [...children].reverse().find((node) => node.classList.contains("text")) || null;
   const processNodes = children.filter((node) => node !== answer);
+  if (answer) answer.classList.add("text--answer");
   if (answer && turn.reply) appendReplyActions(turn, turn.reply);
   if (!processNodes.length) {
     turn.reasoningSegment = null;
@@ -2468,6 +2489,16 @@ function finishStream(turn) {
     setupFolds(turn.text);
   }
   turn.stream = null;
+  pruneEmptyText(turn);
+}
+
+function pruneEmptyText(turn) {
+  for (const node of [...turn.body.children]) {
+    if (!node.classList.contains("text")) continue;
+    if (node.textContent.trim() || node.querySelector("img, pre, hr, table")) continue;
+    node.remove();
+    if (turn.text === node) turn.text = null;
+  }
 }
 
 function appendDelta(data) {
@@ -2756,7 +2787,7 @@ function argumentsText(value) {
   }
 }
 
-function renderHistory(messages, thread = chatEl, running = false) {
+function renderHistory(messages, thread = chatEl, running = false, { indexBase = 0 } = {}) {
   const pending = thread === chatEl ? Array.from(thread.childNodes) : [];
   thread.classList.add("is-history");
   thread.replaceChildren();
@@ -2768,7 +2799,7 @@ function renderHistory(messages, thread = chatEl, running = false) {
   let report = false;
 
   const beginTurn = () => {
-    turn = createTurn(false, turns.length, thread);
+    turn = createTurn(false, indexBase + turns.length, thread);
     if (Number.isFinite(userTime)) turn.firstAt = userTime;
     turns.push(turn);
     return turn;
@@ -2879,10 +2910,64 @@ function renderHistory(messages, thread = chatEl, running = false) {
   requestAnimationFrame(() => chatEl.classList.remove("is-history"));
 }
 
+function prependHistory(messages) {
+  const chunk = document.createElement("div");
+  chunk.className = "history-chunk";
+  const indexBase = chatEl.querySelectorAll(".turn").length;
+  renderHistory(messages, chunk, false, { indexBase });
+  const nodes = Array.from(chunk.childNodes);
+  const height = threadScroll.scrollHeight;
+  const top = threadScroll.scrollTop;
+  for (let index = nodes.length - 1; index >= 0; index -= 1) chatEl.prepend(nodes[index]);
+  threadScroll.scrollTop = top + (threadScroll.scrollHeight - height);
+  syncScrollButton();
+}
+
+function maybeLoadOlderHistory() {
+  if (agentView || historyLoadingMore || !historyHasMore || !historyCursor) return;
+  if (threadScroll.scrollTop > 160) return;
+  void loadOlderHistory();
+}
+
+async function loadOlderHistory() {
+  if (agentView || historyLoadingMore || !historyHasMore || !historyCursor) return;
+  const seq = historySeq;
+  const cursor = historyCursor;
+  const target = historyTarget;
+  historyLoadingMore = true;
+  let continueLoading = false;
+  try {
+    const params = new URLSearchParams();
+    if (target) params.set("path", target);
+    params.set("limit", String(HISTORY_PAGE_SIZE));
+    params.set("before", cursor);
+    const response = await fetch(apiUrl("/api/history?" + params.toString()));
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+    if (seq !== historySeq) return;
+    historyHasMore = Boolean(data.has_more);
+    historyCursor = typeof data.cursor === "string" ? data.cursor : null;
+    const rows = Array.isArray(data.messages) ? data.messages : [];
+    if (rows.length) {
+      prependHistory(rows);
+      continueLoading = historyHasMore &&
+        threadScroll.scrollHeight <= threadScroll.clientHeight + 40;
+    }
+  } catch (error) {
+    if (seq === historySeq && window.location.protocol !== "file:") {
+      showToast("读取更早历史失败: " + error.message, true);
+    }
+  } finally {
+    if (seq === historySeq) historyLoadingMore = false;
+  }
+  if (continueLoading) await loadOlderHistory();
+}
+
 async function loadHistory(path, seq) {
   const target = typeof path === "string" ? path : "";
   try {
-    const url = target ? "/api/history?path=" + encodeURIComponent(target) : "/api/history";
+    const base = target ? "/api/history?path=" + encodeURIComponent(target) : "/api/history";
+    const url = base + (base.includes("?") ? "&" : "?") + "limit=" + HISTORY_PAGE_SIZE;
     const response = await fetch(apiUrl(url));
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
@@ -2892,6 +2977,10 @@ async function loadHistory(path, seq) {
     currentPath = resolved;
     fileSession = data.file_session || null;
     toolLabels = data.tool_labels || {};
+    historyTarget = target;
+    historyHasMore = Boolean(data.has_more);
+    historyCursor = typeof data.cursor === "string" ? data.cursor : null;
+    historyLoadingMore = false;
     renderHistory(Array.isArray(data.messages) ? data.messages : [], chatEl, data.running);
     if (data.draft) appendDelta({ delta: data.draft.text, thinking: data.draft.thinking });
     const activity = data.model_activity;
@@ -2904,6 +2993,9 @@ async function loadHistory(path, seq) {
     }
     if (data.running && current && data.issue?.phase === "retrying") setRunIssue(current, data.issue);
     if (data.running || data.draft) setBusy(true);
+    if (historyHasMore && threadScroll.scrollHeight <= threadScroll.clientHeight + 40) {
+      maybeLoadOlderHistory();
+    }
     const cutoff = data.last_event_id;
     return typeof cutoff === "number" && cutoff >= 0 ? cutoff : 0;
   } catch (error) {
@@ -3310,6 +3402,7 @@ function renderAttachments() {
     wrap.append(remove);
     attachmentsEl.append(wrap);
   });
+  syncSkillMirror();
 }
 
 function clearAttachments() {
@@ -3481,7 +3574,7 @@ function applyEntry(entry) {
   inputEl.focus();
 }
 
-async function sendCurrent() {
+async function sendCurrent({ promote = false } = {}) {
   if (creatingWorktree || agentView || modeSaving || briefSaving || approvalSaving) return;
   if (readingAttachments) return showToast("附件读取中，请稍后发送", true);
   const text = inputEl.value.trim();
@@ -3539,7 +3632,7 @@ async function sendCurrent() {
   autoGrow();
   clearAttachments();
   inputEl.focus();
-  const sent = await submitMessage(text, images, files);
+  const sent = await submitMessage(text, images, files, { promote });
   if (!sent && draft && draft.seq === historySeq && !inputEl.value && !attachments.length && !readingAttachments) {
     inputEl.value = draft.text;
     attachments = draft.attachments;
@@ -3602,7 +3695,7 @@ function delivery(box, state, text) {
   box.querySelector('[role="status"]').textContent = state === "sent" ? "" : text;
 }
 
-async function submitMessage(text, images = [], files = []) {
+async function submitMessage(text, images = [], files = [], { promote = false } = {}) {
   if (creatingWorktree || agentView || (!text && !images.length && !files.length)) return false;
   if (busy && (images.length || files.length || /^\/plan(?:\s|$)/.test(text))) {
     showToast("图片、附件和规划命令请等本轮结束后再发", true);
@@ -3639,7 +3732,20 @@ async function submitMessage(text, images = [], files = []) {
     }
     if (steer) {
       box.remove();
-      if (data.queued_messages && version === queueVersion) renderQueue(data.queued_messages);
+      if (promote && data.id) {
+        try {
+          const promoted = await postJson("/api/queue", { id: data.id, action: "promote" }, AbortSignal.timeout(15000));
+          if (seq !== historySeq) return true;
+          const queued = promoted?.queued_messages || data.queued_messages;
+          if (queued && version === queueVersion) renderQueue(queued);
+        } catch (error) {
+          if (seq !== historySeq) return true;
+          if (data.queued_messages && version === queueVersion) renderQueue(data.queued_messages);
+          showToast("插队未完成：" + error.message, true);
+        }
+      } else if (data.queued_messages && version === queueVersion) {
+        renderQueue(data.queued_messages);
+      }
       scheduleActivityRefresh(0);
     } else {
       delivery(box, "sent", "");
@@ -4111,9 +4217,9 @@ const fillApproval = createPicker(approvalPicker);
 const fillDefaultApproval = createPicker(defaultApproval);
 const approvalOptions = [
   { value: "read-only", label: "只读", title: "不允许写文件和执行命令" },
-  { value: "workspace-write", label: "工作区写入", title: "允许在工作区内写入，敏感操作需确认" },
+  { value: "workspace-write", label: "工作区放行", title: "工作区内完全放行，工作区外非读取操作直接拒绝" },
   { value: "bypass", label: "完全放开", title: "跳过审批，不询问也不拦截敏感命令" },
-  { value: "auto-review", label: "自动审查", title: "自动审查可能误放行危险操作，不能替代沙箱" },
+  { value: "auto-review", label: "自动审批", title: "AI 审批，仅高危操作询问用户，可能误放行且额外消耗模型额度" },
 ];
 const compatibleApprovals = [
   { value: "ask", label: "按需审批", title: "写文件和执行命令前询问，确认后执行" },
@@ -4125,8 +4231,13 @@ function approvalMode(value) {
   return legacyApprovals[value] || value;
 }
 
-function approvalChoices(value) {
-  return approvalOptions.concat(compatibleApprovals.filter(item => item.value === approvalMode(value)));
+let autoReviewEnabled = false;
+
+function approvalChoices(value, enabled = autoReviewEnabled) {
+  const mode = approvalMode(value);
+  const primary = approvalOptions.filter(item =>
+    item.value !== "auto-review" || enabled || mode === "auto-review");
+  return primary.concat(compatibleApprovals.filter(item => item.value === mode));
 }
 let approvalLocked = true;
 let approvalSaving = false;
@@ -4134,6 +4245,7 @@ let currentApproval = "ask";
 
 function syncApproval(data) {
   toolLabels = data.tool_labels || {};
+  autoReviewEnabled = data.auto_review === true;
   currentApproval = approvalMode(data.pending_approval || data.approval);
   approvalLocked = data.approval_locked;
   const choices = approvalChoices(currentApproval);
@@ -4172,6 +4284,7 @@ const fillThinking = createPicker(thinkingEl);
 const fillStatsView = createPicker(byId("stats-view"));
 const fillFormats = createPicker(byId("sse-format"));
 const fillWorktree = createPicker(byId("worktree-location"));
+const fillOutputLanguage = createPicker(byId("output-language"));
 
 function modelOptionLabel(model) {
   const name = typeof model.name === "string" ? model.name.trim() : "";
@@ -4221,6 +4334,13 @@ async function openSettings(tab = "general") {
     const model = typeof data.model === "string" ? data.model : "";
     renderSettingsSelections(provider, model);
     fillFormats(data.formats.map((value) => ({ value, label: value })), data.format);
+    const outputLanguage = byId("output-language");
+    fillOutputLanguage([
+      { value: "auto", label: "跟随用户" },
+      { value: "zh", label: "中文" },
+      { value: "en", label: "English" },
+    ], data.output_language || "auto");
+    outputLanguage.dataset.initial = data.output_language || "auto";
     const worktreeLocation = byId("worktree-location");
     fillWorktree([
       { value: "workspace", label: "工作区 .worktree", title: "放在仓库根目录的 .worktree" },
@@ -4231,7 +4351,11 @@ async function openSettings(tab = "general") {
       { value: "compact", label: "简洁" },
       { value: "detailed", label: "详细" },
     ], detailedStats ? "detailed" : "compact");
-    fillDefaultApproval(approvalChoices(data.default_approval), approvalMode(data.default_approval));
+    autoReviewEnabled = data.auto_review === true;
+    fillDefaultApproval(
+      approvalChoices(data.default_approval, autoReviewEnabled),
+      approvalMode(data.default_approval),
+    );
     defaultApproval.disabled = data.approval_locked;
     defaultApproval.dataset.initial = data.default_approval;
     const sandboxToggle = byId("sandbox");
@@ -4246,6 +4370,9 @@ async function openSettings(tab = "general") {
     const changesetAutoToggle = settingsPanel.querySelector('[data-setting="changeset_auto"]');
     changesetAutoToggle.checked = data.changeset_auto === true;
     changesetAutoToggle.dataset.initial = changesetAutoToggle.checked ? "1" : "0";
+    const autoReviewToggle = settingsPanel.querySelector('[data-setting="auto_review"]');
+    autoReviewToggle.checked = data.auto_review === true;
+    autoReviewToggle.dataset.initial = autoReviewToggle.checked ? "1" : "0";
     fillThinking(
       ["", "off", "low", "medium", "high"].map((value) => ({ value, label: value || "未指定" })),
       data.thinking || "",
@@ -4448,6 +4575,10 @@ async function saveSettings() {
   if (worktreeLocation.value !== worktreeLocation.dataset.initial) {
     payload.worktree = worktreeLocation.value;
   }
+  const outputLanguage = byId("output-language");
+  if (outputLanguage.value !== outputLanguage.dataset.initial) {
+    payload.output_language = outputLanguage.value;
+  }
   const sandbox = byId("sandbox");
   if (sandbox.checked !== (sandbox.dataset.initial === "1")) payload.sandbox = sandbox.checked;
   const autoTitle = settingsPanel.querySelector('[data-setting="auto_title"]');
@@ -4471,6 +4602,10 @@ async function saveSettings() {
   if (changesetAuto.checked !== (changesetAuto.dataset.initial === "1")) {
     payload.changeset_auto = changesetAuto.checked;
   }
+  const autoReview = settingsPanel.querySelector('[data-setting="auto_review"]');
+  if (autoReview.checked !== (autoReview.dataset.initial === "1")) {
+    payload.auto_review = autoReview.checked;
+  }
   try {
     if (modelsPayload !== null) {
       await postJson("/api/models", modelsPayload);
@@ -4479,6 +4614,7 @@ async function saveSettings() {
     }
     const data = await postJson("/api/settings", payload);
     updateModelChip(data);
+    syncApproval(data);
     detailedStats = byId("stats-view").value === "detailed";
     try {
       localStorage.setItem("tao.statsView", byId("stats-view").value);
@@ -6150,6 +6286,7 @@ function bindEvents() {
         .join("");
       if (text && data.message.stop_reason !== "toolUse") {
         current.reply = { text, entryId: data.entry_id };
+        if (current.text) current.text.classList.add("text--answer");
       }
       if (data.message?.stop_reason === "aborted") current.stopped = true;
       if (data.message?.stop_reason === "error") current.failed = true;
@@ -6223,6 +6360,11 @@ inputEl.addEventListener("keydown", (event) => {
   if (menuVisible && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
     event.preventDefault();
     moveMenu(event.key === "ArrowDown" ? 1 : -1);
+    return;
+  }
+  if (event.key === "Enter" && !event.shiftKey && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    sendCurrent({ promote: true });
     return;
   }
   if (menuVisible && (event.key === "Enter" || event.key === "Tab") && !event.shiftKey) {
@@ -6551,7 +6693,7 @@ const fileViewer = createFileViewer({
   container: threadScroll,
   request: (ref, signal) => postJson("/api/files/preview", { ...ref, session_id: fileSession }, signal),
   open: (ref) => postJson("/api/files/open", { ...ref, session_id: fileSession }),
-  markdown, copyText, openImageLightbox,
+  markdown, copyText, openImageLightbox, notify: showToast,
 });
 
 initTheme();

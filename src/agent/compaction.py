@@ -137,7 +137,14 @@ def _is_summary(message: Message) -> bool:
         isinstance(message, UserMessage)
         and message.timestamp == 0
         and isinstance(message.content, str)
-        and message.content.startswith(("(之前的对话摘要)\n", "(分支摘要)\n"))
+        and message.content.startswith(
+            (
+                "(previous conversation summary)\n",
+                "(branch summary)\n",
+                "(之前的对话摘要)\n",
+                "(分支摘要)\n",
+            )
+        )
     )
 
 
@@ -145,7 +152,7 @@ def user_turn(message: Message) -> bool:
     if not isinstance(message, UserMessage) or message.settings_notice or _is_summary(message):
         return False
     return not isinstance(message.content, str) or not message.content.startswith(
-        ("<system-reminder", "source=subagent ", "[后台任务 ")
+        ("<system-reminder", "source=subagent ", "[Background task ", "[后台任务 ")
     )
 
 
@@ -201,20 +208,20 @@ def default_summarizer(messages: list[Message]) -> str:
             if _is_summary(message):
                 lines.append(str(message.content).partition("\n")[2])
             else:
-                lines.append(f"用户: {_first_line(message.source_text or message.content)}")
+                lines.append(f"User: {_first_line(message.source_text or message.content)}")
         elif isinstance(message, AssistantMessage):
             first = _first_line(message.content)
             calls = ", ".join(
                 block.name for block in message.content if isinstance(block, ToolCall)
             )
-            suffix = f" 调用 {calls}" if calls else ""
-            lines.append(f"助手: {first}{suffix}")
+            suffix = f" calls {calls}" if calls else ""
+            lines.append(f"Assistant: {first}{suffix}")
         elif isinstance(message, ToolResultMessage):
             first = _first_line(message.content)
-            state = "失败" if message.is_error else "成功"
-            lines.append(f"工具 {message.tool_name} {state}: {first}")
+            state = "failed" if message.is_error else "succeeded"
+            lines.append(f"Tool {message.tool_name} {state}: {first}")
         else:
-            lines.append(f"系统: {_first_line(message.content)}")
+            lines.append(f"System: {_first_line(message.content)}")
     return bounded_summary("\n".join(lines))
 
 
@@ -234,7 +241,10 @@ class Summarizer:
     provider: str
     model: str
     signal: AbortHandle
-    timeout_message: str = "请把上面的对话压缩成简明摘要, 保留结论、改动与未决问题."
+    timeout_message: str = (
+        "Summarize the conversation above into a concise summary, preserving conclusions, "
+        "changes, and open questions."
+    )
 
     def __call__(self, messages: list[Message]) -> SummaryOutcome:
         transcript = default_summarizer(messages)
@@ -260,7 +270,10 @@ def llm_summarizer(
     provider: str,
     model: str,
     signal: AbortHandle,
-    timeout_message: str = "请把上面的对话压缩成简明摘要, 保留结论、改动与未决问题.",
+    timeout_message: str = (
+        "Summarize the conversation above into a concise summary, preserving conclusions, "
+        "changes, and open questions."
+    ),
 ) -> Callable[[list[Message]], str | SummaryOutcome]:
     """用同一个模型做摘要. 失败时退回本地摘要, 不让压缩阻塞主流程."""
     return Summarizer(
@@ -273,7 +286,7 @@ def llm_summarizer(
 
 
 def build_summary_message(summary: str, *, timestamp: int = 0) -> UserMessage:
-    return UserMessage(content=f"(之前的对话摘要)\n{summary}", timestamp=timestamp)
+    return UserMessage(content=f"(previous conversation summary)\n{summary}", timestamp=timestamp)
 
 
 __all__ = (

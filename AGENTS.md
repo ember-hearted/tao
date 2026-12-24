@@ -23,8 +23,8 @@
 - 外部文件提供 `build_profile()` 或 `profile = AgentProfile(...)`. 目录入口按 `agent.py`、`profile.py` 查找
 - 内置 `default` 在 `src/app/profiles/default.py`. 也可放 `cwd/.agents/agents/<名字>.py` 与 `~/.agents/agents/<名字>.py`
 - `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 主选项为 `read-only`、`workspace-write`、`bypass`、`auto-review`. 兼容 `ask`（默认）、`allow`; 旧值 `full-access`、`danger-full-access` 并入 `bypass`
-- `read-only` 只留 `category == "read"`. 点名 `deny` 始终拒绝. `auto-review` 只用真实用户原文授权，拒绝或异常回退人工，无通道则拒绝. 模型和思考档位从下一请求生效，不改变已发出的请求和工具批
-- 工具只执行动作. `agent.rules` 按会话 `PathContext.root` 判断边界. `workspace-write` 下越界读写、敏感或范围不明的命令需确认. 沙箱独立且默认关闭, `--sandbox` 或设置 `sandbox` 打开
+- `read-only` 只留 `category == "read"`. 点名 `deny` 始终拒绝. `auto-review` 只用真实用户原文授权, AI 按低/中/高风险判定, 仅高危询问用户, 拒绝或异常直接拒绝, 无通道则拒绝. 模型和思考档位从下一请求生效，不改变已发出的请求和工具批
+- 工具只执行动作. `agent.rules` 按会话 `PathContext.root` 判断边界. `workspace-write` 工作区内完全放行, 工作区外读取允许, 非读取操作直接拒绝. 沙箱独立且默认关闭, `--sandbox` 或设置 `sandbox` 打开. 设置 `auto_review` 控制审批选择器是否显示 `auto-review`, 默认隐藏
 - 用户可改设置以 `src/app/settings.py` 的 `UI_SETTINGS` 为清单. Web 设置页与 TUI `/settings` 按 `surfaces` 同步接入, `tests/test_settings_parity.py` 检查两边都接上
 - 扩展按内置、命令行、profile、`~/.tao/extensions`、`<cwd>/.tao/extensions` 收集, 同一解析路径只留第一次
 - `tao` 和 `tui` 在启动目录独立运行，按目录隔离会话，不监听端口。`attach` 和 `acp` 接入已有本机服务，`web` 是 `serve` 的别名。每个工作区共享一个前台会话。切换不会中止后台会话，每个运行中的会话独立维护审批和事件。
@@ -65,7 +65,7 @@
 - `scripts/check_comments.py` 扫描 `src/` 的 `.py`/`.js`/`.css`: 禁止装饰分隔注释, 非空行不少于 30 的文件纯注释密度不超过 20%
 - GitHub Actions (`.github/workflows/ci.yml`) 在 push 到 `main` 与 pull request 时自动跑 lint、format、pyright、docs、comments、pytest 和 `just web-test` 的等价命令
 
-当前门禁: 1451 passed, 7 skipped, 覆盖率 92.57% (17639 statements, 1311 miss). pyright 无错误. ruff 通过.
+当前门禁: 1647 passed, 9 skipped, 覆盖率 91.51% (20426 statements, 1735 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 

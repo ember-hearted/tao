@@ -24,8 +24,9 @@ TITLE_MAX_CHARS = 60
 _INJECTION_PREFIX = "<system-reminder"
 _WHITESPACE = re.compile(r"\s+")
 _TITLE_PROMPT = (
-    "根据下面的对话, 用一句话概括当前会话主题作为标题。"
-    "只输出标题本身, 不超过 20 个字, 不要引号、书名号、前缀说明或句号。"
+    "Summarize the conversation below as a single-line title for this session. "
+    "Output only the title itself, at most 20 characters, with no quotes, brackets, "
+    "prefix labels, or trailing period."
 )
 _TITLE_TRANSCRIPT_CHARS = 4000
 _TITLE_PREFIX = re.compile("^(?:#+\\s*)?(?:标题|title)[:\uff1a]\\s*", re.IGNORECASE)
@@ -83,14 +84,14 @@ def title_transcript(messages: Sequence[Message], limit: int = _TITLE_TRANSCRIPT
             text = _human_text(message)
             snippet = _snippet(text) if text is not None else ""
             if snippet:
-                lines.append(f"用户: {snippet}")
+                lines.append(f"User: {snippet}")
         elif isinstance(message, AssistantMessage):
             text = "".join(
                 block.text for block in message.content if isinstance(block, TextContent)
             )
             snippet = _snippet(text)
             if snippet:
-                lines.append(f"助手: {snippet}")
+                lines.append(f"Assistant: {snippet}")
     joined = "\n".join(lines)
     if len(joined) <= limit:
         return joined
