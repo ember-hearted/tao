@@ -6692,6 +6692,12 @@ const reviews = createReviewBoard({
 const fileViewer = createFileViewer({
   container: threadScroll,
   request: (ref, signal) => postJson("/api/files/preview", { ...ref, session_id: fileSession }, signal),
+  rawUrl: (ref) => {
+    const params = new URLSearchParams({ session_id: fileSession });
+    if (ref.attachment) params.set("attachment", ref.attachment);
+    else params.set("path", ref.path);
+    return apiUrl(`/api/files/raw?${params}`);
+  },
   open: (ref) => postJson("/api/files/open", { ...ref, session_id: fileSession }),
   markdown, copyText, openImageLightbox, notify: showToast,
 });

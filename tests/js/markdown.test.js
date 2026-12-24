@@ -323,6 +323,12 @@ test("table renders header and rows", () => {
   );
 });
 
+test("table cells keep escaped pipes", () => {
+  const html = render("| a\\|b | c |\n| --- | --- |\n| a\\| | b |");
+  assert.match(html, /<th>a\|b<\/th><th>c<\/th>/);
+  assert.match(html, /<td>a\|<\/td><td>b<\/td>/);
+});
+
 test("raw html and scripts are escaped", () => {
   assert.equal(
     render("<script>alert(1)</script>"),

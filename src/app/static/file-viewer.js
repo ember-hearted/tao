@@ -1,6 +1,113 @@
 "use strict";
 
-function createFileViewer({ container, request, markdown, copyText, openImageLightbox, open: openWithSystem, notify }) {
+const PAGED_KINDS = new Set(["text", "csv", "tsv", "json"]);
+const MARKDOWN_PATH = /\.(md|markdown)$/i;
+const TABLE_ROWS = 200;
+const TABLE_COLUMNS = 50;
+const JSON_DEPTH = 6;
+const JSON_NODES = 400;
+
+function parseDelimited(text, delimiter) {
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let quoted = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (quoted) {
+      if (char !== '"') {
+        cell += char;
+      } else if (text[index + 1] === '"') {
+        cell += '"';
+        index += 1;
+      } else {
+        quoted = false;
+      }
+      continue;
+    }
+    if (char === '"' && cell === "") {
+      quoted = true;
+    } else if (char === delimiter) {
+      row.push(cell);
+      cell = "";
+    } else if (char === "\n" || char === "\r") {
+      if (char === "\r" && text[index + 1] === "\n") index += 1;
+      row.push(cell);
+      cell = "";
+      rows.push(row);
+      row = [];
+    } else {
+      cell += char;
+    }
+  }
+  if (quoted) throw new Error("未闭合的引号");
+  if (cell !== "" || row.length) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows;
+}
+
+function jsonTree(value) {
+  let nodes = 0;
+  let truncated = false;
+  const label = key => (key === null ? "" : `${key}: `);
+
+  function build(item, key, depth) {
+    if (nodes >= JSON_NODES) {
+      truncated = true;
+      return null;
+    }
+    nodes += 1;
+    const container = Array.isArray(item) ? "数组" : "对象";
+    if (item === null || typeof item !== "object") {
+      const row = document.createElement("div");
+      row.className = "fv-json__leaf";
+      const name = document.createElement("span");
+      name.className = "fv-json__key";
+      name.textContent = label(key);
+      const cell = document.createElement("span");
+      cell.className = "fv-json__value";
+      cell.textContent = JSON.stringify(item);
+      row.append(name, cell);
+      return row;
+    }
+    const entries = Array.isArray(item)
+      ? item.map((child, index) => [String(index), child])
+      : Object.entries(item);
+    if (depth >= JSON_DEPTH) {
+      const row = document.createElement("div");
+      row.className = "fv-json__leaf";
+      row.textContent = `${label(key)}${container}（${entries.length} 项，超过显示深度）`;
+      return row;
+    }
+    const details = document.createElement("details");
+    details.className = "fv-json__node";
+    details.open = depth === 0;
+    const summary = document.createElement("summary");
+    summary.textContent = `${label(key)}${container} · ${entries.length} 项`;
+    details.append(summary);
+    const children = document.createElement("div");
+    children.className = "fv-json__children";
+    for (const [entryKey, entryValue] of entries) {
+      const node = build(entryValue, entryKey, depth + 1);
+      if (!node) break;
+      children.append(node);
+    }
+    details.append(children);
+    return details;
+  }
+
+  const root = build(value, null, 0);
+  return { root, truncated };
+}
+
+function textSelection() {
+  const selection = window.getSelection();
+  return !!selection && !selection.isCollapsed && selection.toString().length > 0;
+}
+
+function createFileViewer({ container, request, rawUrl, markdown, copyText, openImageLightbox, open: openLocation, notify }) {
   let active = null;
   let menuTrigger = null;
   let menuScroll = { top: 0, left: 0 };
@@ -16,7 +123,7 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
   menu.setAttribute("aria-label", "文件操作");
   const openApp = document.createElement("button");
   openApp.type = "button";
-  openApp.textContent = "用系统应用打开";
+  openApp.textContent = "打开所在位置";
   const openStatus = document.createElement("span");
   openStatus.className = "file-open-status";
   openStatus.setAttribute("role", "status");
@@ -30,7 +137,7 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
 
   function resetMenuButton() {
     openApp.disabled = false;
-    openApp.textContent = "用系统应用打开";
+    openApp.textContent = "打开所在位置";
     openStatus.textContent = "";
     openStatus.classList.remove("error");
   }
@@ -88,6 +195,7 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
   }
 
   function showMenu(trigger) {
+    if (textSelection()) return;
     if (trigger === menuTrigger && !menu.hidden) {
       cancelHide();
       return;
@@ -120,11 +228,10 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
     openApp.textContent = "正在打开…";
     placeMenu();
     try {
-      const result = await openWithSystem(ref);
+      await openLocation({ ...ref, folder: true });
       if (seq !== openSeq) return;
-      openApp.textContent = result && result.folder ? "已打开所在目录" : "已打开";
+      openApp.textContent = "已打开所在位置";
       placeMenu();
-      if (result && result.folder) notify?.("系统应用无法打开文件，已打开文件所在目录");
       successTimer = window.setTimeout(() => {
         successTimer = 0;
         hideMenu();
@@ -162,10 +269,10 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
     panel.innerHTML = `
       <header><strong dir="auto"></strong><button type="button" aria-label="关闭预览" data-close>×</button></header>
       <div class="fv-actions">
-        <button type="button" data-mode hidden></button>
         <button type="button" data-copy>复制路径</button>
+        <button type="button" data-mode hidden></button>
         <button type="button" data-content hidden>复制本页</button>
-        <button type="button" data-open>用系统应用打开</button>
+        <button type="button" data-open>打开所在位置</button>
       </div>
       <div class="fv-page" tabindex="0"></div>
       <footer><span role="status"></span><button type="button" data-prev hidden>上一页</button>
@@ -179,7 +286,7 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
     const next = find("[data-next]");
     const copy = find("[data-copy]");
     const content = find("[data-content]");
-    const system = find("[data-open]");
+    const locateButton = find("[data-open]");
     const controller = new AbortController();
     active = { trigger, panel, controller };
     title.textContent = filePath || trigger.textContent;
@@ -192,31 +299,22 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
     let page;
     let position = { line: target, offset: 0 };
     let rendered = false;
+    let sourceFallback = false;
     let nextLine;
-    const description = () => page.size
-      ? `第 ${page.line} 行起 · ${page.next_offset ?? page.size} / ${page.size} 字节`
-      : "空文件";
 
-    function draw() {
-      body.replaceChildren();
-      body.scrollTo(0, 0);
-      mode.textContent = rendered ? "查看源码" : "阅读视图";
-      if (rendered) {
-        const article = document.createElement("article");
-        article.className = "msg--agent";
-        const text = document.createElement("div");
-        text.className = "text";
-        text.innerHTML = markdown.render(page.data);
-        article.append(text);
-        body.append(article);
-        return;
-      }
+    const description = () => {
+      if (!PAGED_KINDS.has(page.kind)) return `${page.mime || "application/octet-stream"} · ${page.size ?? 0} 字节`;
+      if (!page.size) return "空文件";
+      return `第 ${page.line} 行起 · ${page.next_offset ?? page.size} / ${page.size} 字节`;
+    };
+
+    function drawSource() {
       const source = document.createElement("pre");
       const gutter = document.createElement("pre");
       gutter.setAttribute("aria-hidden", "true");
-      const rows = page.data.split("\n");
+      const rows = String(page.data ?? "").split("\n");
       nextLine = page.line + rows.length - 1;
-      gutter.textContent = rows.map((_, i) => page.line + i).join("\n");
+      gutter.textContent = rows.map((_, index) => page.line + index).join("\n");
       if (page.line === target && (target > 1 || column > 1) && !position.offset) {
         const mark = document.createElement("mark");
         const first = rows[0].replace(/\r$/, "");
@@ -227,7 +325,7 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
           focus.textContent = chars[at] || "";
           mark.append(chars.slice(0, at).join(""), focus, chars.slice(at + 1).join(""));
         } else mark.textContent = first || " ";
-        source.append(mark, page.data.slice(rows[0].length));
+        source.append(mark, String(page.data ?? "").slice(rows[0].length));
       } else source.textContent = page.data;
       const code = document.createElement("div");
       code.className = "fv-source";
@@ -237,6 +335,152 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
       if (focus) focus.scrollIntoView({ block: "nearest", inline: "center" });
     }
 
+    function drawMarkdown() {
+      const article = document.createElement("article");
+      article.className = "msg--agent";
+      const text = document.createElement("div");
+      text.className = "text";
+      text.innerHTML = markdown.render(page.data);
+      article.append(text);
+      body.append(article);
+    }
+
+    function drawTable() {
+      const rows = parseDelimited(String(page.data ?? ""), page.kind === "tsv" ? "\t" : ",");
+      if (!rows.length) throw new Error("空表格");
+      const shown = rows.slice(0, TABLE_ROWS).map(row => row.slice(0, TABLE_COLUMNS));
+      const table = document.createElement("table");
+      table.className = "fv-table";
+      const rowFor = (cells, tag) => {
+        const tr = document.createElement("tr");
+        for (const value of cells) {
+          const cell = document.createElement(tag);
+          cell.textContent = value;
+          tr.append(cell);
+        }
+        return tr;
+      };
+      if (shown.length >= 2) {
+        const head = document.createElement("thead");
+        head.append(rowFor(shown[0], "th"));
+        table.append(head);
+      }
+      const rowsBody = document.createElement("tbody");
+      for (const row of shown.length >= 2 ? shown.slice(1) : shown) rowsBody.append(rowFor(row, "td"));
+      table.append(rowsBody);
+      const wrap = document.createElement("div");
+      wrap.className = "fv-table-wrap";
+      wrap.append(table);
+      if (rows.length > TABLE_ROWS || rows.slice(0, TABLE_ROWS).some(row => row.length > TABLE_COLUMNS)) {
+        const note = document.createElement("p");
+        note.className = "fv-note";
+        note.textContent = "仅显示前 200 行、前 50 列";
+        wrap.append(note);
+      }
+      body.append(wrap);
+    }
+
+    function drawJson(parsed) {
+      const { root, truncated } = jsonTree(parsed);
+      const wrap = document.createElement("div");
+      wrap.className = "fv-json";
+      if (root) wrap.append(root);
+      if (truncated) {
+        const note = document.createElement("p");
+        note.className = "fv-note";
+        note.textContent = "仅显示前 400 个节点";
+        wrap.append(note);
+      }
+      body.append(wrap);
+    }
+
+    function drawImage() {
+      const url = rawUrl(ref);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "fv-image-button";
+      button.setAttribute("aria-label", `放大图片：${page.path}`);
+      const image = document.createElement("img");
+      image.className = "fv-image";
+      image.src = url;
+      image.alt = page.path;
+      image.decoding = "async";
+      button.append(image);
+      button.onclick = () => openImageLightbox(url);
+      body.append(button);
+    }
+
+    function drawFrame() {
+      const frame = document.createElement("iframe");
+      frame.className = "fv-frame";
+      frame.setAttribute("aria-label", page.path);
+      frame.src = rawUrl(ref);
+      body.append(frame);
+    }
+
+    function drawMedia() {
+      const media = document.createElement(page.kind);
+      media.className = "fv-media";
+      media.controls = true;
+      media.preload = "metadata";
+      media.src = rawUrl(ref);
+      body.append(media);
+    }
+
+    function drawBinary() {
+      const info = document.createElement("div");
+      info.className = "fv-info";
+      const message = document.createElement("p");
+      message.textContent = "这个文件没有可读的文本预览。";
+      const meta = document.createElement("p");
+      meta.textContent = `${page.mime || "application/octet-stream"} · ${page.size ?? 0} 字节`;
+      info.append(message, meta);
+      body.append(info);
+    }
+
+    function draw() {
+      body.replaceChildren();
+      body.scrollTo(0, 0);
+      mode.textContent = rendered ? "查看源码" : "阅读视图";
+      if (page.kind === "csv" || page.kind === "tsv") {
+        if (!sourceFallback) {
+          try {
+            drawTable();
+            return;
+          } catch {
+            sourceFallback = true;
+          }
+        }
+        drawSource();
+        return;
+      }
+      if (page.kind === "json") {
+        if (!sourceFallback) {
+          try {
+            drawJson(JSON.parse(page.data));
+            return;
+          } catch {
+            sourceFallback = true;
+          }
+        }
+        drawSource();
+        return;
+      }
+      if (page.kind === "image") {
+        drawImage();
+      } else if (page.kind === "pdf") {
+        drawFrame();
+      } else if (page.kind === "audio" || page.kind === "video") {
+        drawMedia();
+      } else if (page.kind === "binary") {
+        drawBinary();
+      } else if (rendered) {
+        drawMarkdown();
+      } else {
+        drawSource();
+      }
+    }
+
     async function load(cursor, direction = 0) {
       status.textContent = "正在读取文件…";
       status.classList.remove("error");
@@ -244,72 +488,73 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
       try {
         const result = await request({ ...ref, ...cursor }, controller.signal);
         if (controller.signal.aborted) return;
-        if (result.kind === "image") {
-          close(true);
-          openImageLightbox(`data:${result.mime};base64,${result.data}`);
-          return;
-        }
         if (direction > 0) history.push(position);
         if (direction < 0) history.pop();
         if (!direction) history.length = 0;
         page = result;
         position = cursor;
         title.textContent = page.path;
-        mode.hidden = page.offset !== 0 || page.next_offset !== null || !/\.(md|markdown)$/i.test(page.path);
-        rendered = !mode.hidden;
-        prev.hidden = !history.length && !page.offset;
+        sourceFallback = false;
+        const markdownMode = page.kind === "document" ||
+          (page.kind === "text" && page.offset === 0 && page.next_offset === null && MARKDOWN_PATH.test(page.path));
+        mode.hidden = !markdownMode;
+        rendered = markdownMode;
+        const paged = PAGED_KINDS.has(page.kind);
+        prev.hidden = !paged || (!history.length && !page.offset);
         prev.textContent = history.length ? "上一页" : "从头查看";
-        next.hidden = page.next_offset === null;
-        content.hidden = false;
+        next.hidden = !paged || page.next_offset === null;
+        content.hidden = !paged;
         status.textContent = description();
         draw();
       } catch (error) {
         if (controller.signal.aborted) return;
         status.classList.add("error");
-        status.textContent = error.message || "文件读取失败";
+        status.textContent = (error && error.message) || "文件读取失败";
         notify?.(status.textContent, true);
         if (!page) {
+          mode.hidden = true;
+          content.hidden = true;
+          prev.hidden = true;
+          next.hidden = true;
           const retry = document.createElement("button");
           retry.type = "button";
           retry.textContent = target > 1 && cursor.line !== 1 ? "从头查看" : "重试";
-          retry.onclick = () => { retry.remove(); load({ line: 1, offset: 0 }); };
-          const fallback = document.createElement("button");
-          fallback.type = "button";
-          fallback.textContent = "用系统应用打开";
-          fallback.onclick = () => openSystem(ref);
-          body.append(retry, fallback);
+          retry.onclick = () => {
+            retry.remove();
+            load({ line: 1, offset: 0 });
+          };
+          body.replaceChildren(retry);
         }
       } finally {
         prev.disabled = next.disabled = false;
       }
     }
 
-    mode.onclick = () => { rendered = !rendered; draw(); };
-    async function openSystem(targetRef = ref) {
-      if (system.disabled) return;
-      system.disabled = true;
+    mode.onclick = () => {
+      rendered = !rendered;
+      draw();
+    };
+
+    async function locate() {
+      if (locateButton.disabled) return;
+      locateButton.disabled = true;
       status.classList.remove("error");
-      status.textContent = "正在用系统应用打开…";
+      status.textContent = "正在打开所在位置…";
       try {
-        const result = await openWithSystem(targetRef);
+        await openLocation({ ...ref, folder: true });
         if (controller.signal.aborted) return;
-        if (result && result.folder) {
-          status.textContent = "系统应用无法打开文件，已打开所在目录";
-          notify?.("已打开文件所在目录");
-        } else {
-          status.textContent = "已用系统应用打开";
-          notify?.("已用系统应用打开");
-        }
+        status.textContent = "已打开所在位置";
       } catch (error) {
         if (controller.signal.aborted) return;
         status.classList.add("error");
         status.textContent = (error && error.message) || "打开失败";
         notify?.(status.textContent, true);
       } finally {
-        system.disabled = false;
+        locateButton.disabled = false;
       }
     }
-    system.onclick = () => openSystem();
+
+    locateButton.onclick = () => locate();
     prev.onclick = () => history.length ? load(history.at(-1), -1) : load({ line: 1, offset: 0 });
     next.onclick = () => load({ offset: page.next_offset, line: nextLine }, 1);
     copy.onclick = async () => {
@@ -322,8 +567,9 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
   }
 
   container.addEventListener("click", event => {
-    const trigger = event.target.closest("button[data-file-path],button[data-attachment]");
-    if (trigger && !trigger.disabled) open(trigger);
+    const trigger = triggerFor(event.target);
+    if (!trigger || textSelection()) return;
+    open(trigger);
   });
   container.addEventListener("pointerover", event => {
     const trigger = triggerFor(event.target);
@@ -371,6 +617,9 @@ function createFileViewer({ container, request, markdown, copyText, openImageLig
     hideMenu();
   }, { capture: true, passive: true });
   window.addEventListener("scroll", hideMenu, { passive: true });
+  document.addEventListener("selectionchange", () => {
+    if (textSelection() && !menu.hidden) hideMenu();
+  });
   document.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
     if (!menu.hidden) {

@@ -19,12 +19,13 @@ import textwrap
 import threading
 import time
 import unittest
+import zipfile
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, ClassVar, Literal, cast
 from unittest import mock
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 from agent.agents import AgentDescriptor, descriptor_event
 from agent.general import GeneralAgent
@@ -3219,6 +3220,171 @@ class FilePreviewTest(SessionTestCase):
             self.assertEqual(
                 self.request(server, "POST", url, json.dumps(payload).encode(), headers)[0], 403
             )
+
+    def test_preview_metadata_for_binary_pdf_and_image(self) -> None:
+        server = self.start_with_sessions()
+        history = self.get_json(server, "/api/history")[1]
+        session_id = history["file_session"]
+        cases = (
+            ("blob.bin", b"\x00\x01\x02", "binary", "application/octet-stream"),
+            ("doc.pdf", b"%PDF-1.4\n%%EOF", "pdf", "application/pdf"),
+            ("pic.png", b"\x89PNG\r\n\x1a\nbody", "image", "image/png"),
+        )
+        for name, data, kind, mime in cases:
+            (self.root / name).write_bytes(data)
+            status, page = self.post_json(
+                server,
+                "/api/files/preview",
+                {"session_id": session_id, "path": name},
+            )
+            self.assertEqual(status, 200, (name, page))
+            self.assertEqual(
+                (
+                    page["kind"],
+                    page["mime"],
+                    page["data"],
+                    page["offset"],
+                    page["next_offset"],
+                    page["line"],
+                    page["size"],
+                ),
+                (kind, mime, "", 0, None, 1, len(data)),
+                name,
+            )
+
+
+class FileRawTest(SessionTestCase):
+    def raw_url(self, session_id: object, **params: object) -> str:
+        return "/api/files/raw?" + urlencode({"session_id": session_id, **params})
+
+    def test_raw_serves_allowed_media_and_binary(self) -> None:
+        server = self.start_with_sessions()
+        session_id = self.get_json(server, "/api/history")[1]["file_session"]
+        cases = (
+            ("pic.png", b"\x89PNG\r\n\x1a\nbody", "image/png"),
+            ("doc.pdf", b"%PDF-1.4\n%%EOF", "application/pdf"),
+            ("song.mp3", b"ID3\x04\x00", "audio/mpeg"),
+            ("clip.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4"),
+            ("blob.bin", b"\x00\x01\x02", "application/octet-stream"),
+        )
+        for name, data, mime in cases:
+            (self.root / name).write_bytes(data)
+            status, headers, body = self.request(server, "GET", self.raw_url(session_id, path=name))
+            self.assertEqual(status, 200, (name, body))
+            self.assertEqual(body, data, name)
+            self.assertEqual(headers["Content-Type"], mime, name)
+            self.assertEqual(headers["Content-Length"], str(len(data)), name)
+            self.assertEqual(headers["Accept-Ranges"], "bytes", name)
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff", name)
+            self.assertEqual(headers["Content-Disposition"], "inline", name)
+            self.assertIn("ETag", headers, name)
+            self.assertIn("Last-Modified", headers, name)
+
+    def test_raw_svg_sets_sandbox_csp(self) -> None:
+        server = self.start_with_sessions()
+        session_id = self.get_json(server, "/api/history")[1]["file_session"]
+        data = b"<svg xmlns='http://www.w3.org/2000/svg'></svg>"
+        (self.root / "pic.svg").write_bytes(data)
+        status, headers, body = self.request(
+            server, "GET", self.raw_url(session_id, path="pic.svg")
+        )
+        self.assertEqual((status, body, headers["Content-Type"]), (200, data, "image/svg+xml"))
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertIn("sandbox", headers["Content-Security-Policy"])
+
+    def test_raw_range_and_etag(self) -> None:
+        server = self.start_with_sessions()
+        session_id = self.get_json(server, "/api/history")[1]["file_session"]
+        data = b"\x89PNG\r\n\x1a\n0123456789"
+        (self.root / "pic.png").write_bytes(data)
+        url = self.raw_url(session_id, path="pic.png")
+        status, headers, body = self.request(server, "GET", url)
+        self.assertEqual((status, body), (200, data))
+        etag = headers["ETag"]
+        status, headers, body = self.request(server, "GET", url, headers={"If-None-Match": etag})
+        self.assertEqual((status, body), (304, b""))
+        self.assertEqual(headers["ETag"], etag)
+        for value, expected, content_range in (
+            ("bytes=0-3", data[:4], f"bytes 0-3/{len(data)}"),
+            ("bytes=4-", data[4:], f"bytes 4-{len(data) - 1}/{len(data)}"),
+            ("bytes=-4", data[-4:], f"bytes {len(data) - 4}-{len(data) - 1}/{len(data)}"),
+        ):
+            status, headers, body = self.request(server, "GET", url, headers={"Range": value})
+            self.assertEqual((status, body), (206, expected), value)
+            self.assertEqual(headers["Content-Range"], content_range, value)
+            self.assertEqual(headers["Content-Length"], str(len(expected)), value)
+        for value in ("bytes=999-1000", "bytes=0-1,3-4", "bytes=nope"):
+            status, headers, body = self.request(server, "GET", url, headers={"Range": value})
+            self.assertEqual((status, body), (416, b""), value)
+            self.assertEqual(headers["Content-Range"], f"bytes */{len(data)}", value)
+
+    def test_raw_guards_session_origin_and_host(self) -> None:
+        server = self.start_with_sessions()
+        session_id = self.get_json(server, "/api/history")[1]["file_session"]
+        (self.root / "blob.bin").write_bytes(b"\x00\x01")
+        url = self.raw_url(session_id, path="blob.bin")
+        self.assertEqual(self.request(server, "GET", url)[0], 200)
+        for stale in (
+            self.raw_url("stale", path="blob.bin"),
+            self.raw_url("", path="blob.bin"),
+            "/api/files/raw?" + urlencode({"path": "blob.bin"}),
+        ):
+            self.assertEqual(self.request(server, "GET", stale)[0], 409, stale)
+        for headers in (
+            {"Origin": "https://other.invalid"},
+            {"Host": "other.invalid"},
+            {"Sec-Fetch-Site": "cross-site"},
+        ):
+            self.assertEqual(self.request(server, "GET", url, headers=headers)[0], 403, headers)
+
+    def test_raw_rejects_bad_paths_text_and_documents_without_leaking(self) -> None:
+        server = self.start_with_sessions()
+        session_id = self.get_json(server, "/api/history")[1]["file_session"]
+        for path in ("../outside", ".tao/settings.json", ".git/config", "missing-secret.txt"):
+            status, _, body = self.request(server, "GET", self.raw_url(session_id, path=path))
+            self.assertEqual(status, 400, path)
+            text = body.decode("utf-8")
+            self.assertNotIn(path, text)
+            self.assertNotIn(str(self.root), text)
+        (self.root / "notes.txt").write_bytes(b"hello")
+        status, _, body = self.request(server, "GET", self.raw_url(session_id, path="notes.txt"))
+        self.assertEqual(status, 400)
+        self.assertNotIn("notes.txt", body.decode("utf-8"))
+        archive = self.root / "list.zip"
+        with zipfile.ZipFile(archive, "w") as archive_file:
+            archive_file.writestr("a.txt", "abc")
+        status, _, body = self.request(server, "GET", self.raw_url(session_id, path="list.zip"))
+        self.assertEqual(status, 400)
+        self.assertNotIn("list.zip", body.decode("utf-8"))
+        both = self.raw_url(session_id, path="notes.txt", attachment="a" * 32)
+        self.assertEqual(self.request(server, "GET", both)[0], 400)
+        missing = self.raw_url(session_id, attachment="a" * 32)
+        self.assertEqual(self.request(server, "GET", missing)[0], 404)
+        duplicate = "/api/files/raw?" + urlencode(
+            [("session_id", session_id), ("path", "notes.txt"), ("path", "notes.txt")]
+        )
+        self.assertEqual(self.request(server, "GET", duplicate)[0], 400)
+
+    def test_raw_attachment(self) -> None:
+        folder = self.root / ".tao" / "attachments"
+        self.enterContext(mock.patch("app.web.handlers.attachments_dir", return_value=folder))
+        server = self.start_with_sessions(stream=FauxStream([FauxStep(text="收到")]))
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        data = b"\x89PNG\r\n\x1a\nattachment"
+        upload = {
+            "name": "图 1.png",
+            "mime_type": "image/png",
+            "data": base64.b64encode(data).decode(),
+        }
+        status, reply = self.post_json(server, "/api/chat", {"text": "", "files": [upload]})
+        self.assertEqual(status, 200, reply)
+        events.wait("agent_end")
+        refs = cast(list[dict[str, str]], reply["files"])
+        history = self.get_json(server, "/api/history")[1]
+        url = self.raw_url(history["file_session"], attachment=refs[0]["id"])
+        status, headers, body = self.request(server, "GET", url)
+        self.assertEqual((status, body, headers["Content-Type"]), (200, data, "image/png"))
 
 
 class FileOpenTest(SessionTestCase):

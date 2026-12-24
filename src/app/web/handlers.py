@@ -116,7 +116,14 @@ from ..settings import (
 )
 from ..worktrees import branch_status, create_worktree, rollback_worktree
 from .attachments import Attachment, manifest, restore, store
-from .file_reader import PreviewError, containing_directory, read_preview, resolve_file
+from .file_reader import (
+    PreviewError,
+    RawFile,
+    containing_directory,
+    read_preview,
+    read_raw,
+    resolve_file,
+)
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
@@ -1050,6 +1057,22 @@ class WebApp:
             "next_offset": page.next_offset,
             "size": page.size,
         }
+
+    def raw_file(self, payload: dict[str, JsonValue]) -> RawFile:
+        return self._submit(self._raw_file(payload))
+
+    async def _raw_file(self, payload: dict[str, JsonValue]) -> RawFile:
+        session = self._active
+        if self._switching or payload.get("session_id") != session.client_id:
+            raise WebRequestError(409, "会话已变化, 请刷新后再打开文件")
+        root, path, _ = self._file_source(payload)
+        try:
+            raw = await asyncio.to_thread(read_raw, root, path)
+        except PreviewError as error:
+            raise WebRequestError(400, str(error)) from error
+        if session is not self._active:
+            raise WebRequestError(409, "会话已切换")
+        return raw
 
     def open_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._open_file(payload))

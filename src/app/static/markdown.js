@@ -57,7 +57,7 @@
       return token("<code>" + escapeHtml(trimmed) + "</code>");
     });
 
-    body = body.replace(/\\([\\`*_[\]()~>#+.!-])/g, (match, ch) => token(escapeHtml(ch)));
+    body = body.replace(/\\([\\`*_[\]()~>#+.!|-])/g, (match, ch) => token(escapeHtml(ch)));
 
     // 链接文字可能含外层占位符, 递归共用 stash 但不剥标记.
     if (body.includes("](")) {
@@ -105,8 +105,28 @@
   }
 
   function splitRow(line) {
-    const trimmed = line.trim().replace(/^\|/, "").replace(/\|$/, "");
-    return trimmed.split("|").map((cell) => cell.trim());
+    const trimmed = line.trim();
+    const cells = [];
+    let cell = "";
+    let escaped = false;
+    for (const char of trimmed) {
+      if (escaped) {
+        cell += char;
+        escaped = false;
+      } else if (char === "\\") {
+        cell += char;
+        escaped = true;
+      } else if (char === "|") {
+        cells.push(cell.trim());
+        cell = "";
+      } else {
+        cell += char;
+      }
+    }
+    cells.push(cell.trim());
+    if (trimmed.startsWith("|")) cells.shift();
+    if (trimmed.endsWith("|") && cells.length && cells.at(-1) === "") cells.pop();
+    return cells;
   }
 
   function alignments(separator) {
