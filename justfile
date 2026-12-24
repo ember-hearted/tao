@@ -125,6 +125,8 @@ push *args:
 
 # 跳过本地 just check 兜底, 直接推送; 全量检查由 GitHub Actions 在 PR 和 main 上跑.
 push-ci *args:
+    #!/usr/bin/env sh
+    set -eu
     export GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh} -o ServerAliveInterval=30 -o ServerAliveCountMax=20"
     git push {{args}}
 
