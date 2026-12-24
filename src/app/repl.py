@@ -68,8 +68,6 @@ from .settings import (
     auto_review_config,
     auto_title_choice,
     auto_title_config,
-    changeset_auto_choice,
-    changeset_auto_config,
     output_language_choice,
     output_language_config,
     parse_auto_title_rounds,
@@ -147,7 +145,6 @@ _HELP = (
     "                      Worktree 存放位置, 默认工作区 .worktree\n"
     "  /settings output_language <auto|zh|en>\n"
     "                      模型回复语言, 改后下一条请求生效\n"
-    "  /settings changeset_auto <on|off>\n"
     "                      开关 PR 后自动变更评审, 默认关闭\n"
     "  /commands           列出扩展命令\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
@@ -203,7 +200,6 @@ class _Settings:
     auto_title: bool = False
     auto_title_rounds: int = DEFAULT_AUTO_TITLE_ROUNDS
     worktree: str = DEFAULT_WORKTREE_MODE
-    changeset_auto: bool = False
     auto_review: bool = False
     output_language: str = OUTPUT_LANGUAGE_DEFAULT
 
@@ -414,13 +410,12 @@ def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
     if settings.pending_sandbox is not None:
         sandbox += f" (待生效: {'开' if settings.pending_sandbox else '关'})"
     auto_title = "开" if settings.auto_title else "关"
-    changeset_auto = "开" if settings.changeset_auto else "关"
     auto_review = "开" if settings.auto_review else "关"
     out.write(
         f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n"
         f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
         f"auto_title_rounds: {settings.auto_title_rounds}\nworktree: {settings.worktree}\n"
-        f"changeset_auto: {changeset_auto}\nauto_review: {auto_review}\n"
+        f"auto_review: {auto_review}\n"
         f"output_language: {settings.output_language}\n"
     )
     out.flush()
@@ -650,23 +645,6 @@ async def _handle_settings(
         out.write(f"worktree: {mode}\n")
         out.flush()
         return runtime
-    if name == "changeset_auto":
-        try:
-            enabled = changeset_auto_choice(argument)
-        except ValueError as error:
-            err.write(f"{error}\n")
-            err.flush()
-            return runtime
-        try:
-            save_defaults(changeset_auto=enabled)
-        except (OSError, ValueError) as error:
-            err.write(f"{error}\n")
-            err.flush()
-            return runtime
-        settings.changeset_auto = enabled
-        out.write(f"changeset_auto: {'开' if enabled else '关'}\n")
-        out.flush()
-        return runtime
     if name == "auto_review":
         try:
             enabled = auto_review_choice(argument)
@@ -706,7 +684,7 @@ async def _handle_settings(
         "用法: /settings [thinking <off|low|medium|high> | model <provider>/<model> | "
         f"approval {APPROVAL_USAGE} | sandbox <on|off> | auto_title <on|off> | "
         f"auto_title_rounds <1-99> | worktree {WORKTREE_USAGE} | "
-        f"auto_review <on|off> | output_language <auto|zh|en> | changeset_auto <on|off>]\n"
+        f"auto_review <on|off> | output_language <auto|zh|en>]\n"
     )
     err.flush()
     return runtime
@@ -1059,7 +1037,6 @@ async def run_repl(
         auto_title=enabled,
         auto_title_rounds=rounds,
         worktree=worktree_config(),
-        changeset_auto=changeset_auto_config(),
         auto_review=auto_review_config(),
         output_language=output_language_config(),
     )

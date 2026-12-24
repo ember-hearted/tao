@@ -44,7 +44,7 @@ const PAGE = `<!doctype html>
       session: () => ({ path: "s.jsonl", seq: 1, busy: false }),
       prepare: () => true,
       draft: () => {},
-      run: base => { window.runs.push(base); },
+      run: (base, action) => { window.runs.push(action ? base + ":" + action : base); },
     });
   </script>
 </body>
@@ -113,6 +113,36 @@ test("two tabs keep changeset review on the workbench and hide run on PR descrip
     assert.equal(result.workbenchPressed, "true");
     assert.equal(result.prPressed, "false");
     assert.equal(result.label, "变更评审");
+  }));
+
+test("approve starts the PR task and refuses a stale changeset", () =>
+  withBoard(async evaluate => {
+    const payloads = {
+      '/api/changeset?base=worktree': {
+        path: 's.jsonl',
+        changeset: { title: '分页', outcomes: [], impact: [], evidence: [] },
+      },
+      '/api/review?base=worktree': { path: 's.jsonl', files: [] },
+      '/api/review?base=pr': { path: 's.jsonl', error: '当前会话还没有成功提交的 PR。' },
+    };
+    await evaluate(`window.payloads = ${JSON.stringify(payloads)}; document.getElementById('review-tab').click()`);
+    const text = () => evaluate(`document.getElementById('review-content').innerText`);
+    const click = label => evaluate(`Array.from(document.querySelectorAll('#review-content button'))
+      .find(el => el.innerText.includes(${JSON.stringify(label)}) && el.getClientRects().length).click()`);
+    assert.match(await text(), /通过后会开始提交、推送并创建 PR/);
+    await click('通过评审并提 PR');
+    assert.deepEqual(await evaluate('window.runs'), ['worktree:pr']);
+    assert.equal(await evaluate(`document.getElementById('review-tab').getAttribute('aria-pressed')`), 'false');
+    await evaluate('window.board.reset()');
+    await evaluate(`(async () => {
+      window.payloads['/api/changeset?base=worktree'].changeset.stale = true;
+      document.getElementById('review-tab').click();
+      await new Promise(resolve => setTimeout(resolve, 30));
+    })()`);
+    assert.match(await text(), /变更说明已过期/);
+    const disabled = await evaluate(`document.querySelector('#review-content button[disabled]')?.innerText || ''`);
+    assert.match(disabled, /通过评审并提 PR/);
+    assert.deepEqual(await evaluate('window.runs'), ['worktree:pr']);
   }));
 
 test("workbench keeps changeset evidence and project tree when there is no PR", () =>

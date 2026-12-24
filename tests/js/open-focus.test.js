@@ -58,7 +58,7 @@ test("opening settings or the model menu does not focus a field or the search bo
         approval: "ask", default_approval: "allow", approval_locked: false,
         formats: ["ag-ui"], format: "ag-ui", provider: "local", model: "a", thinking: "low",
         sandbox: false, default_sandbox: false, auto_title: true, auto_title_rounds: 3,
-        worktree: "workspace", output_language: "auto", changeset_auto: false, default_changeset_auto: false,
+        worktree: "workspace", output_language: "auto",
       };
       postJson = async () => settings;
       getJson = async () => ({

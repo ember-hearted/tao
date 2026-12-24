@@ -4583,7 +4583,49 @@ class ChangesetApiTest(SessionTestCase):
             server, "/api/changeset/run", {"base": "worktree", "extra": True}
         )
         self.assertEqual(status, 400, data)
-        self.assertEqual(data["error"], "变更评审只接受 base")
+        self.assertEqual(data["error"], "变更评审只接受 base 与 action")
+        status, data = self.post_json(
+            server, "/api/changeset/run", {"base": "worktree", "action": "bogus"}
+        )
+        self.assertEqual(status, 400, data)
+        self.assertEqual(data["error"], "无效的变更动作")
+
+    def test_changeset_run_pr_action_requires_fresh_changeset_and_sends_approved_body(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        request = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        server = self.start_with_sessions()
+        status, data = self.post_json(
+            server, "/api/changeset/run", {"base": "worktree", "action": "pr"}
+        )
+        self.assertEqual(status, 400, data)
+        self.assertEqual(data["error"], "还没有变更说明, 请先运行变更评审")
+        version = change_version(self.root, "worktree")
+        record_changeset(
+            store,
+            {
+                "version": version.to_dict(),
+                "requirement_source": request.id,
+                "title": "分页",
+            },
+        )
+        status, data = self.post_json(
+            server, "/api/changeset/run", {"base": "worktree", "action": "pr"}
+        )
+        self.assertEqual(status, 200, data)
+        sends = cast(list[JsonValue], data["send"])
+        self.assertEqual(len(sends), 1)
+        prompt = cast(str, sends[0])
+        self.assertIn("approved the reviewed changeset", prompt)
+        self.assertIn("base=worktree", prompt)
+        self.assertIn("Title: 分页", prompt)
+        self.assertIn("给列表加分页", prompt)
+        self.assertNotIn("changeset_record", prompt)
+        (self.root / "app.txt").write_text("base\nmore\n", encoding="utf-8")
+        status, data = self.post_json(
+            server, "/api/changeset/run", {"base": "worktree", "action": "pr"}
+        )
+        self.assertEqual(status, 400, data)
+        self.assertEqual(data["error"], "变更说明已过期, 请先重新运行变更评审")
 
 
 class SessionActionsTest(SessionTestCase):

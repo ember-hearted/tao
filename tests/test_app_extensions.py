@@ -8,35 +8,29 @@ tmp_path / ".tao" / "extensions" 写文件就是写用户级扩展; 不创建这
 from __future__ import annotations
 
 import asyncio
-import inspect
 import io
 import os
 import shutil
 import subprocess
 import textwrap
-from collections.abc import Sequence
-from dataclasses import replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 from unittest import mock
 
 import pytest
 
 import app.agents as app_agents
-from agent.entry import CustomEntry, MessageEntry, SessionEntry
-from agent.general import GeneralAgent
+from agent.entry import CustomEntry
 from agent.profile import AgentProfile
 from agent.session import SessionStore
-from ai.message import JsonValue, TextContent, ToolCall, ToolResultMessage, UserMessage
+from ai.message import JsonValue, TextContent, ToolCall, ToolResultMessage
 from ai.providers.faux import FauxStep, FauxStream
-from ai.tool import JsonSchemaObject, ToolCategory, ToolContext, ToolResult, ToolUpdate
 from app.agents import build_general_agent, builtin_extensions_dir, merge_extension_dirs
 from app.changeset import (
     CHANGESET_KIND,
     REVIEW_KIND,
     change_version,
     commit_subject,
-    record_changeset,
     render_commit,
     render_pr_body,
     requirement_from,
@@ -44,7 +38,6 @@ from app.changeset import (
 from app.print_mode import PrintOptions, run_print
 from app.profiles.default import build_profile
 from app.repl import ReplOptions, run_repl
-from app.settings import changeset_auto_config, save_defaults
 from app.web import ServeOptions, WebApp
 from app.web.server import run_web
 
@@ -791,356 +784,6 @@ def test_cli_and_profile_extension_dirs_still_load(tmp_path: Path) -> None:
     assert code == 0
     assert {"cli_tool", "profile_tool"} <= tool_names(stream)
     assert err.getvalue() == ""
-
-
-class _FakeBash:
-    """测试用 bash 工具: 记录命令并返回固定输出."""
-
-    name = "bash"
-    label = "bash"
-    description = "测试用 bash 工具."
-    parameters = JsonSchemaObject(properties={"command": {"type": "string"}})
-    constrained_sampling = None
-    read_only = False
-    category: ToolCategory = "exec"
-    execution_mode: Literal["sequential", "parallel"] = "sequential"
-    output_schema = None
-    prompt_snippet = None
-    prompt_guidelines = None
-
-    def __init__(self, output: str) -> None:
-        self.output = output
-        self.commands: list[str] = []
-
-    def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
-        return args if isinstance(args, dict) else {}
-
-    async def execute(
-        self,
-        tool_call_id: str,
-        params: dict[str, JsonValue],
-        context: ToolContext,
-        on_update: ToolUpdate | None = None,
-    ) -> ToolResult:
-        del tool_call_id, context, on_update
-        command = params.get("command")
-        if isinstance(command, str):
-            self.commands.append(command)
-        return ToolResult(content=[TextContent(text=self.output)])
-
-
-_PR_URL = "https://github.com/example/repo/pull/12"
-
-
-def _make_feature_repo(root: Path) -> Path:
-    repo = _make_repo(root)
-    _git(repo, "checkout", "-b", "feature")
-    (repo / "b.txt").write_text("two\n", encoding="utf-8")
-    _git(repo, "add", ".")
-    _git(
-        repo,
-        "-c",
-        "user.name=test",
-        "-c",
-        "user.email=test@example.org",
-        "commit",
-        "-m",
-        "feature",
-    )
-    return repo
-
-
-def _pr_create_call(call_id: str = "call-pr") -> ToolCall:
-    return ToolCall(id=call_id, name="bash", arguments={"command": "gh pr create --fill"})
-
-
-def _auto_agent(
-    repo: Path,
-    session_path: Path,
-    main_stream: FauxStream,
-    child_streams: Sequence[FauxStream],
-    *,
-    session: SessionStore | None = None,
-) -> GeneralAgent:
-    profile = replace(build_profile(), tools=(_FakeBash(_PR_URL),))
-    store = session if session is not None else SessionStore(session_path, cwd=str(repo))
-    streams = iter(child_streams)
-
-    def stream_factory(provider: str, model: str) -> FauxStream:
-        del provider, model
-        return next(streams)
-
-    return build_general_agent(
-        profile=profile,
-        stream=main_stream,
-        provider="faux",
-        model="faux-1",
-        cwd=str(repo),
-        approval="bypass",
-        extensions=[str(builtin_extensions_dir())],
-        session=store,
-        stream_factory=stream_factory,
-    )
-
-
-async def _drain_run(agent: GeneralAgent, prompt: str) -> None:
-    async for _event in agent.run(prompt):
-        pass
-    await agent.wait_for_idle()
-
-
-def _records_of(entries: Sequence[SessionEntry], kind: str) -> list[dict[str, JsonValue]]:
-    return [
-        cast("dict[str, JsonValue]", entry.data)
-        for entry in entries
-        if isinstance(entry, CustomEntry) and entry.custom_kind == kind
-    ]
-
-
-def _subagent_notices(entries: Sequence[SessionEntry]) -> list[str]:
-    return [
-        entry.message.content
-        for entry in entries
-        if isinstance(entry, MessageEntry)
-        and isinstance(entry.message, UserMessage)
-        and isinstance(entry.message.content, str)
-        and entry.message.content.startswith("source=subagent")
-    ]
-
-
-@needs_git
-def test_changeset_auto_spawns_background_reviewer_after_pr_create(tmp_path: Path) -> None:
-    repo = _make_feature_repo(tmp_path / "repo")
-    session_path = tmp_path / "session.jsonl"
-    save_defaults(changeset_auto=True)
-    assert changeset_auto_config() is True
-    main_stream = FauxStream(
-        [
-            FauxStep(tool_calls=(_pr_create_call(),), stop_reason="toolUse"),
-            FauxStep(text="PR 已创建."),
-        ]
-    )
-    child_stream = FauxStream(
-        [
-            FauxStep(
-                tool_calls=(
-                    ToolCall(
-                        id="call-record",
-                        name="changeset_record",
-                        arguments={"base": "branch", "title": "加说明文件"},
-                    ),
-                ),
-                stop_reason="toolUse",
-            ),
-            FauxStep(
-                tool_calls=(
-                    ToolCall(
-                        id="call-review",
-                        name="review_record",
-                        arguments={"base": "branch", "verdict": "accept", "reason": "符合需求"},
-                    ),
-                ),
-                stop_reason="toolUse",
-            ),
-            FauxStep(text="已完成生成与评审."),
-        ]
-    )
-    second_stream = FauxStream([FauxStep(text="再来一次.")])
-    agent = _auto_agent(repo, session_path, main_stream, [child_stream, second_stream])
-
-    async def scenario() -> str:
-        async for _event in agent.run("给项目加一个说明文件"):
-            pass
-        await agent.wait_for_idle()
-        again = await agent.subagent_manager.spawn_background("再跑一次")
-        await agent.wait_for_idle()
-        return again
-
-    again = asyncio.run(scenario())
-
-    assert again == "lead/reviewer-2"
-    assert len(main_stream.requests) == 2
-    assert isinstance(main_stream.requests[1].messages[-1], ToolResultMessage)
-    task_message = child_stream.requests[0].messages[-1]
-    assert isinstance(task_message, UserMessage)
-    task = task_message.content
-    assert isinstance(task, str)
-    assert "PR created." in task and "base=branch" in task
-    assert "changeset_evidence" in task and "changeset_record" in task
-    assert "review_record" in task
-
-    entries = SessionStore(session_path, cwd=str(repo)).branch()
-    requirement = requirement_from(entries)
-    assert requirement is not None
-    assert _subagent_notices(entries) == []
-    changesets = _records_of(entries, CHANGESET_KIND)
-    reviews = _records_of(entries, REVIEW_KIND)
-    assert len(changesets) == 1 and len(reviews) == 1
-    expected_key = change_version(repo, "branch").key
-    for record in (changesets[0], reviews[0]):
-        version = cast("dict[str, JsonValue]", record["version"])
-        assert version["key"] == expected_key
-        assert record["requirement_source"] == requirement.source
-
-    rows = {row.name: row for row in agent.subagent_manager.list_agents()}
-    assert rows["lead/reviewer"].status == "completed"
-    assert rows["lead/reviewer"].active is False
-    assert rows["lead/reviewer-2"].status == "completed"
-    assert rows["lead/reviewer-2"].active is False
-    assert agent.subagent_manager.running == ()
-
-
-@needs_git
-def test_changeset_auto_off_does_not_spawn_or_record(tmp_path: Path) -> None:
-    repo = _make_feature_repo(tmp_path / "repo")
-    session_path = tmp_path / "session.jsonl"
-    assert changeset_auto_config() is False
-    main_stream = FauxStream(
-        [
-            FauxStep(tool_calls=(_pr_create_call(),), stop_reason="toolUse"),
-            FauxStep(text="PR 已创建."),
-        ]
-    )
-    child_stream = FauxStream([FauxStep(text="不该跑.")])
-    agent = _auto_agent(repo, session_path, main_stream, [child_stream])
-
-    asyncio.run(_drain_run(agent, "给项目加一个说明文件"))
-
-    assert len(main_stream.requests) == 2
-    assert isinstance(main_stream.requests[1].messages[-1], ToolResultMessage)
-    assert child_stream.requests == []
-    assert agent.subagent_manager.running == ()
-    assert [row for row in agent.subagent_manager.list_agents() if row.parent == "lead"] == []
-    entries = SessionStore(session_path, cwd=str(repo)).branch()
-    assert _records_of(entries, CHANGESET_KIND) == []
-    assert _records_of(entries, REVIEW_KIND) == []
-
-
-@needs_git
-def test_changeset_auto_with_fresh_changeset_spawns_review_only(tmp_path: Path) -> None:
-    repo = _make_feature_repo(tmp_path / "repo")
-    session_path = tmp_path / "session.jsonl"
-    save_defaults(changeset_auto=True)
-    store = SessionStore(session_path, cwd=str(repo))
-    store.append_message(UserMessage(content="给项目加一个说明文件", timestamp=1))
-    requirement = requirement_from(store.branch())
-    assert requirement is not None
-    version = change_version(repo, "branch")
-    record_changeset(
-        store,
-        {
-            "version": version.to_dict(),
-            "requirement_source": requirement.source,
-            "title": "加说明文件",
-        },
-    )
-    main_stream = FauxStream(
-        [
-            FauxStep(tool_calls=(_pr_create_call(),), stop_reason="toolUse"),
-            FauxStep(text="PR 已创建."),
-        ]
-    )
-    child_stream = FauxStream(
-        [
-            FauxStep(
-                tool_calls=(
-                    ToolCall(
-                        id="call-review",
-                        name="review_record",
-                        arguments={"base": "branch", "verdict": "accept", "reason": "符合需求"},
-                    ),
-                ),
-                stop_reason="toolUse",
-            ),
-            FauxStep(text="独立评审完成."),
-        ]
-    )
-    agent = _auto_agent(repo, session_path, main_stream, [child_stream], session=store)
-
-    asyncio.run(_drain_run(agent, "继续"))
-
-    assert len(main_stream.requests) == 2
-    task_message = child_stream.requests[0].messages[-1]
-    assert isinstance(task_message, UserMessage)
-    task = task_message.content
-    assert isinstance(task, str)
-    assert "review_record" in task and "base=branch" in task
-    assert "changeset_record" not in task
-
-    entries = SessionStore(session_path, cwd=str(repo)).branch()
-    assert len(_records_of(entries, CHANGESET_KIND)) == 1
-    reviews = _records_of(entries, REVIEW_KIND)
-    assert len(reviews) == 1
-    review_version = cast("dict[str, JsonValue]", reviews[0]["version"])
-    assert review_version["key"] == version.key
-    assert _subagent_notices(entries) == []
-
-
-@needs_git
-def test_changeset_auto_pr_command_spawns_review_subagent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo = _make_feature_repo(tmp_path / "repo")
-    session_path = tmp_path / "session.jsonl"
-    save_defaults(changeset_auto=True)
-    store = SessionStore(session_path, cwd=str(repo))
-    store.append_message(UserMessage(content="给项目加一个说明文件", timestamp=1))
-    requirement = requirement_from(store.branch())
-    assert requirement is not None
-    version = change_version(repo, "branch")
-    record_changeset(
-        store,
-        {
-            "version": version.to_dict(),
-            "requirement_source": requirement.source,
-            "title": "加说明文件",
-        },
-    )
-    child_stream = FauxStream(
-        [
-            FauxStep(
-                tool_calls=(
-                    ToolCall(
-                        id="call-review",
-                        name="review_record",
-                        arguments={"base": "branch", "verdict": "accept", "reason": "符合需求"},
-                    ),
-                ),
-                stop_reason="toolUse",
-            ),
-            FauxStep(text="独立评审完成."),
-        ]
-    )
-    agent = _auto_agent(repo, session_path, FauxStream([]), [child_stream], session=store)
-
-    def fake_pr(cwd: Path, title: str, body: str) -> str:
-        del cwd, title, body
-        return "已创建 PR https://github.com/example/repo/pull/13"
-
-    monkeypatch.setattr("app.changeset.publish_pr", fake_pr)
-    assert agent.extensions is not None
-    handler = agent.extensions.commands()["pr"].handler
-
-    async def scenario() -> str:
-        outcome = handler("branch")
-        result = await outcome if inspect.isawaitable(outcome) else outcome
-        await agent.wait_for_idle()
-        return result or ""
-
-    shown = asyncio.run(scenario())
-
-    assert "已创建 PR https://github.com/example/repo/pull/13" in shown
-    task_message = child_stream.requests[0].messages[-1]
-    assert isinstance(task_message, UserMessage)
-    task = task_message.content
-    assert isinstance(task, str)
-    assert "review_record" in task and "changeset_record" not in task
-    entries = SessionStore(session_path, cwd=str(repo)).branch()
-    reviews = _records_of(entries, REVIEW_KIND)
-    assert len(reviews) == 1
-    review_version = cast("dict[str, JsonValue]", reviews[0]["version"])
-    assert review_version["key"] == version.key
-    assert _subagent_notices(entries) == []
 
 
 @needs_git
