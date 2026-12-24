@@ -7,12 +7,11 @@
 当答案会改变下一步操作，且上下文里找不到答案时，模型单独调用一次 `ask_user`。
 
 ```json
-{"question":"报告要包含明细吗？","options":["仅汇总","包含明细"]}
+{"question":"报告要包含明细吗？","options":["仅汇总","包含明细","先给草稿","先不写"],"recommended":"包含明细"}
 ```
 
 - `question` 必填，去除首尾空白后不能为空。省略 `options` 时接受自由文本，例如 `{"question":"报告写给谁看？"}`。
-- 提供 `options` 时只接受单选。至少提供两个非空且不重复的字符串。返回选项原文，不返回显示序号。
-- 工具拒绝额外字段，包括 `kind`、`tool`、`arguments` 和 `approved`。不要询问密码、密钥，也不要用它代替审批。
+- 提供 `options` 时为 2 到 4 个非空且不重复的字符串，用 `recommended` 标注其中一个推荐选项。用户仍可选择选项原文或自行输入自定义回答；返回文本本身，不返回显示序号。Web 卡片在选项末尾固定提供「其他（自定义输入）」并给推荐项标「推荐」，终端在推荐项后显示「[推荐]」并直接输入文本作为自定义回答。
 
 模型在原调用的 `toolResult.content` 里读到「用户回答: 包含明细」。`details` 记录 `{"status":"answered","answer":"包含明细"}`。跳过是正常结果，`details` 为 `{"status":"skipped"}`。回答不会另发为用户消息。问题与回答随会话保存，回放历史不会重新发起请求。
 
@@ -39,7 +38,7 @@ Bash 另有执行限制。直接访问受保护配置、进程环境或密钥变
 
 ## 终端
 
-`tao run` 共用一条输入队列。出现 `[提问]` 时输入文本、选项序号或 `/skip`。无效选择保留原问题。出现 `[confirm]` 时核对工具名、参数和工作目录，输入 `y` 或 `yes` 允许本次，回车拒绝。待答时输入不会作为插话发给模型。Ctrl+C 中止本轮，`/quit` 退出。
+`tao run` 共用一条输入队列。出现 `[提问]` 时输入文本、选项序号或 `/skip`；带选项时也可直接输入自定义回答，空行保留原问题。出现 `[confirm]` 时核对工具名、参数和工作目录，输入 `y` 或 `yes` 允许本次，回车拒绝。待答时输入不会作为插话发给模型。Ctrl+C 中止本轮，`/quit` 退出。全屏 TUI 同样显示推荐标记，接受选项编号或任意自定义回答。
 
 ## Web 协议
 
@@ -49,7 +48,7 @@ Bash 另有执行限制。直接访问受保护配置、进程环境或密钥变
 
 | `kind` | `pending_interaction` 中的展示字段 | 可提交的回应 |
 | --- | --- | --- |
-| `question` | `question`、`options`，空数组表示文本回答 | `{"action":"answer","answer":"包含明细"}` 或 `{"action":"skip"}` |
+| `question` | `question`、`options`、`recommended`，`options` 是 2 到 4 个推荐选项，可为空数组 | `{"action":"answer","answer":"包含明细"}` 或 `{"action":"skip"}` |
 | `approval` | `tool`、`arguments`，工作目录见 `workspace.path` | `{"action":"allow_once"}` 或 `{"action":"deny"}` |
 
 用同源 JSON 向 `POST /api/interactions/respond` 发送回应。每次都带上当前 `session_id` 和待答请求的 `request_id`。例如：
@@ -58,7 +57,7 @@ Bash 另有执行限制。直接访问受保护配置、进程环境或密钥变
 {"session_id":"当前会话 ID","request_id":"卡片的请求 ID","action":"deny"}
 ```
 
-[WebApp](../../src/app/web/handlers.py) 在事件循环内检查并消费请求。首个有效回答返回 `{"ok":true}`。重复、已过期或会话不匹配返回 409。回应类型错误、额外字段或无效选项返回 400，原请求继续等待。`/api/steer` 和审批模式选择器都不能回答卡片。请求 ID 不是身份凭据，不要把未鉴权的服务暴露到公网。
+[WebApp](../../src/app/web/handlers.py) 在事件循环内检查并消费请求。首个有效回答返回 `{"ok":true}`。重复、已过期或会话不匹配返回 409。回应类型错误、额外字段或空回答返回 400，原请求继续等待；带 `options` 的提问也接受不在列表里的自定义文本。`/api/steer` 和审批模式选择器都不能回答卡片。请求 ID 不是身份凭据，不要把未鉴权的服务暴露到公网。
 
 ## 运行时与生命周期
 
@@ -68,4 +67,4 @@ Bash 另有执行限制。直接访问受保护配置、进程环境或密钥变
 
 ## 验证
 
-`tests/test_web_server.py` 覆盖真实 HTTP 服务、单次审批、拒绝、重复回应、跨会话提交、中止和非交互客户端。`tests/test_repl_features.py` 覆盖文本、单选、跳过、空行拒绝和混合调用批。`tests/test_loop.py` 验证审批后不能替换参数。
+`tests/test_web_server.py` 覆盖真实 HTTP 服务、单次审批、拒绝、重复回应、跨会话提交、中止和非交互客户端。`tests/test_repl_features.py` 覆盖文本、单选、自定义回答、跳过、空行拒绝和混合调用批。`tests/test_ask_user.py` 覆盖选项数量、推荐标记和参数校验。`tests/js/ask-user.test.js` 覆盖 Web 卡片的推荐标记和自定义输入选项。`tests/test_loop.py` 验证审批后不能替换参数。

@@ -39,6 +39,8 @@ const HISTORY_PAGE_SIZE = 40;
 let historyHasMore = false;
 let historyCursor = null;
 let historyLoadingMore = false;
+let historyLoadPromise = null;
+let historyNav = null;
 let historyTarget = "";
 
 const inputEl = byId("input");
@@ -79,6 +81,7 @@ const settingsTabs = Array.from(document.querySelectorAll("[data-settings-tab]")
 const settingsPanes = {
   general: byId("settings-pane-general"),
   models: byId("settings-pane-models"),
+  files: byId("settings-pane-files"),
 };
 const modelsButton = byId("models-settings-button");
 const modelsAddProvider = byId("models-add-provider");
@@ -755,9 +758,11 @@ scrollBottom.addEventListener("click", () => {
 function setupMessageNav() {
   const nav = byId("message-nav");
   const list = nav.querySelector(".message-nav__list");
-  let messages = [];
+  let entries = [];
   let active = null;
   let jumpedTo = null;
+  let signature = "";
+  let jumpSeq = 0;
   const preview = byId("turn-preview");
   let previewed = null;
 
@@ -767,19 +772,26 @@ function setupMessageNav() {
     preview.hidden = true;
   }
 
+  function summaryOf(text) {
+    return String(text || "").slice(0, 120).replace(/\s+/g, " ");
+  }
+
   function showPreview(index) {
     const button = list.children[index];
-    if (!button) return;
+    const entry = entries[index];
+    if (!button || !entry) return;
     hidePreview();
     previewed = button;
     button.setAttribute("aria-describedby", preview.id);
     preview.firstElementChild.textContent = button.textContent;
     // 从当前气泡读取最后一段可见回答，流式更新不用重建刻度。
     let answer = "";
-    for (let row = messages[index].nextElementSibling; row && row !== messages[index + 1]; row = row.nextElementSibling) {
+    let row = entry.element?.nextElementSibling;
+    while (row && !row.classList.contains("msg--user")) {
       for (const block of row.querySelectorAll(":scope > .turn__body > .text")) {
         if (block.textContent.trim()) answer = block.textContent;
       }
+      row = row.nextElementSibling;
     }
     preview.lastElementChild.textContent = answer.trim().replace(/\s+/g, " ").slice(0, 280);
     preview.hidden = false;
@@ -821,31 +833,87 @@ function setupMessageNav() {
     followActive();
   }
 
-  function syncPosition() {
-    if (!messages.length || jumpedTo === threadScroll.scrollTop) return;
-    jumpedTo = null;
-    if (threadScroll.scrollHeight - threadScroll.clientHeight - threadScroll.scrollTop <= 1) {
-      select(messages.length - 1);
-      return;
+  function collectEntries() {
+    const thread = agentView ? agentChat : chatEl;
+    const domMessages = [...thread.querySelectorAll(":scope > .msg--user")];
+    if (!agentView && Array.isArray(historyNav)) {
+      const known = new Map();
+      const next = [];
+      for (const item of historyNav) {
+        if (!item || typeof item !== "object") continue;
+        const text = typeof item.text === "string" ? item.text : "";
+        if (isAgentNotice({ role: "user", text })) continue;
+        const entryId = typeof item.entry_id === "string" ? item.entry_id : "";
+        const entry = { entryId, summary: summaryOf(text), element: null };
+        next.push(entry);
+        if (entryId) known.set(entryId, entry);
+      }
+      for (const message of domMessages) {
+        const entryId = message.dataset.entryId || "";
+        const entry = entryId ? known.get(entryId) : null;
+        if (entry) {
+          entry.element = message;
+          continue;
+        }
+        const text = message.querySelector(".msg__body")?.textContent.trim() || "图片消息";
+        next.push({ entryId, summary: summaryOf(text), element: message });
+      }
+      return next;
     }
-    const line = threadScroll.scrollTop + threadScroll.clientHeight / 4;
-    let lo = 0;
-    let hi = messages.length;
-    while (lo < hi) {
-      const mid = Math.floor((lo + hi) / 2);
-      if (messages[mid].offsetTop <= line) lo = mid + 1;
-      else hi = mid;
-    }
-    select(Math.max(0, lo - 1));
+    return domMessages.map((message) => {
+      const text = message.querySelector(".msg__body")?.textContent.trim() || "图片消息";
+      return {
+        entryId: message.dataset.entryId || "",
+        summary: summaryOf(text),
+        element: message,
+      };
+    });
   }
 
-  function jump(index) {
+  function syncPosition() {
+    if (!entries.length || jumpedTo === threadScroll.scrollTop) return;
+    jumpedTo = null;
+    if (threadScroll.scrollHeight - threadScroll.clientHeight - threadScroll.scrollTop <= 1) {
+      select(entries.length - 1);
+      return;
+    }
+    const loaded = [];
+    for (let index = 0; index < entries.length; index += 1) {
+      if (entries[index].element?.isConnected) loaded.push(index);
+    }
+    if (!loaded.length) return;
+    const line = threadScroll.scrollTop + threadScroll.clientHeight / 4;
+    let lo = 0;
+    let hi = loaded.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (entries[loaded[mid]].element.offsetTop <= line) lo = mid + 1;
+      else hi = mid;
+    }
+    select(loaded[Math.max(0, lo - 1)]);
+  }
+
+  async function jump(index) {
     hidePreview();
-    const message = messages[index];
+    const seq = historySeq;
+    const token = ++jumpSeq;
+    let entry = entries[index];
+    if (!entry) return;
+    const targetId = entry.entryId;
+    while (targetId && !entry.element?.isConnected && !agentView && historyHasMore) {
+      const loaded = await loadOlderHistory();
+      if (seq !== historySeq || token !== jumpSeq) return;
+      rebuild();
+      entry = entries.find((item) => item.entryId === targetId);
+      if (!entry || !loaded) break;
+    }
+    if (seq !== historySeq || token !== jumpSeq) return;
+    const message = entry?.element;
+    if (!message || !message.isConnected) return;
     threadScroll.scrollTop = message.offsetTop - 20;
     // 末尾数条消息可能共用同一个滚动终点，保留用户点选的那条。
     jumpedTo = threadScroll.scrollTop;
-    select(index);
+    select(entries.indexOf(entry));
     syncScrollButton();
     if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
       message.animate([{ outline: "3px solid var(--accent-border)" }, { outline: "3px solid transparent" }], 800);
@@ -854,30 +922,35 @@ function setupMessageNav() {
 
   function rebuild() {
     hidePreview();
-    const thread = agentView ? agentChat : chatEl;
-    messages = [...thread.querySelectorAll(":scope > .msg--user")];
-    active = null;
-    jumpedTo = null;
-    nav.hidden = !messages.length;
-    list.replaceChildren(...messages.map((message, index) => {
-      const text = message.querySelector(".msg__body")?.textContent.trim() || "图片消息";
-      const summary = text.slice(0, 120).replace(/\s+/g, " ");
-      const button = document.createElement("button");
-      button.type = "button";
-      button.tabIndex = -1;
-      button.setAttribute("aria-label", `第 ${index + 1} 条：${summary}`);
-      const label = document.createElement("span");
-      label.hidden = true;
-      label.textContent = summary;
-      button.dataset.index = index;
-      button.addEventListener("pointermove", () => {
-        if (previewed !== button) showPreview(index);
-      });
-      button.addEventListener("focus", () => showPreview(index));
-      button.append(label);
-      button.addEventListener("click", () => jump(index));
-      return button;
-    }));
+    entries = collectEntries();
+    const nextSignature = entries
+      .map((entry) => (entry.entryId || "live") + "\u0000" + entry.summary)
+      .join("\u0001");
+    nav.hidden = !entries.length;
+    if (nextSignature !== signature) {
+      signature = nextSignature;
+      active = null;
+      jumpedTo = null;
+      list.replaceChildren(...entries.map((entry, index) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.tabIndex = -1;
+        button.setAttribute("aria-label", `第 ${index + 1} 条：${entry.summary}`);
+        const label = document.createElement("span");
+        label.hidden = true;
+        label.textContent = entry.summary;
+        button.dataset.index = index;
+        button.addEventListener("pointermove", () => {
+          if (previewed !== button) showPreview(index);
+        });
+        button.addEventListener("focus", () => showPreview(index));
+        button.append(label);
+        button.addEventListener("click", () => {
+          void jump(index);
+        });
+        return button;
+      }));
+    }
     syncPosition();
     syncFades();
   }
@@ -1062,7 +1135,7 @@ function matchesSession(row, query) {
   return haystack.includes(query);
 }
 
-function actionButton(name, label, handler) {
+function actionButton(name, label, handler, { iconOnly = false } = {}) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "conv__act";
@@ -1070,7 +1143,7 @@ function actionButton(name, label, handler) {
   button.setAttribute("aria-label", label);
   button.append(icon(name));
   if (!handler) return button;
-  if (viewingArchive) button.dataset.tip = label;
+  if (viewingArchive || iconOnly) button.dataset.tip = label;
   else button.append(label);
   button.addEventListener("click", () => {
     button.closest(".conv__menu")?.hidePopover();
@@ -1184,7 +1257,9 @@ function sessionRow(row) {
     );
     // 空会话是临时草稿: 不能归档, 切换会话时后端会自动关闭它.
     if (row.empty !== true && Number(row.bytes) > 0) {
-      menu.append(actionButton("archive", "归档会话", () => setArchived(row, true)));
+      acts.append(
+        actionButton("archive", "归档会话", () => setArchived(row, true), { iconOnly: true }),
+      );
     }
     acts.append(more, menu);
   }
@@ -1395,6 +1470,8 @@ function resetChat() {
   historyHasMore = false;
   historyCursor = null;
   historyLoadingMore = false;
+  historyLoadPromise = null;
+  historyNav = null;
   historyTarget = "";
 }
 
@@ -2641,7 +2718,9 @@ function buildTool(data) {
     link.type = "button";
     link.className = "file-link";
     link.textContent = "预览文件";
-    link.dataset.filePath = args.path;
+    const temporary = toolName === "write" && args.temporary === true;
+    const relative = args.path.replace(/^(?:\.[/\\])+/, "");
+    link.dataset.filePath = temporary && !/^temp[/\\]/.test(relative) ? `temp/${relative}` : args.path;
     if (toolName === "read" && args.offset > 0) link.dataset.line = String(args.offset);
     inLabel.append(" · ", link);
   }
@@ -2818,11 +2897,12 @@ function renderHistory(messages, thread = chatEl, running = false, { indexBase =
       if (report) return;
       userTime = row.timestamp;
       turn = null; // 下一条助手消息开新一轮
-      appendUser(
+      const box = appendUser(
         typeof row.text === "string" ? row.text : "",
         Array.isArray(row.images) ? row.images : [],
         thread, false, Array.isArray(row.files) ? row.files : [],
       );
+      if (typeof row.entry_id === "string" && row.entry_id) box.dataset.entryId = row.entry_id;
       count += 1;
       return;
     }
@@ -2929,38 +3009,53 @@ function maybeLoadOlderHistory() {
   void loadOlderHistory();
 }
 
-async function loadOlderHistory() {
-  if (agentView || historyLoadingMore || !historyHasMore || !historyCursor) return;
+function loadOlderHistory() {
+  if (agentView || !historyHasMore || !historyCursor) return Promise.resolve(false);
+  if (historyLoadPromise) return historyLoadPromise;
   const seq = historySeq;
   const cursor = historyCursor;
   const target = historyTarget;
   historyLoadingMore = true;
-  let continueLoading = false;
-  try {
-    const params = new URLSearchParams();
-    if (target) params.set("path", target);
-    params.set("limit", String(HISTORY_PAGE_SIZE));
-    params.set("before", cursor);
-    const response = await fetch(apiUrl("/api/history?" + params.toString()));
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
-    if (seq !== historySeq) return;
-    historyHasMore = Boolean(data.has_more);
-    historyCursor = typeof data.cursor === "string" ? data.cursor : null;
-    const rows = Array.isArray(data.messages) ? data.messages : [];
-    if (rows.length) {
-      prependHistory(rows);
-      continueLoading = historyHasMore &&
-        threadScroll.scrollHeight <= threadScroll.clientHeight + 40;
+  const request = (async () => {
+    let loaded = false;
+    let continueLoading = false;
+    await Promise.resolve();
+    try {
+      const params = new URLSearchParams();
+      if (target) params.set("path", target);
+      params.set("limit", String(HISTORY_PAGE_SIZE));
+      params.set("before", cursor);
+      const response = await fetch(apiUrl("/api/history?" + params.toString()));
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+      if (seq !== historySeq) return false;
+      historyHasMore = Boolean(data.has_more);
+      historyCursor = typeof data.cursor === "string" ? data.cursor : null;
+      const rows = Array.isArray(data.messages) ? data.messages : [];
+      if (rows.length) {
+        prependHistory(rows);
+        loaded = true;
+        continueLoading = historyHasMore &&
+          threadScroll.scrollHeight <= threadScroll.clientHeight + 40;
+      }
+    } catch (error) {
+      if (seq === historySeq && window.location.protocol !== "file:") {
+        showToast("读取更早历史失败: " + error.message, true);
+      }
+    } finally {
+      if (seq === historySeq) {
+        historyLoadingMore = false;
+        historyLoadPromise = null;
+      }
     }
-  } catch (error) {
-    if (seq === historySeq && window.location.protocol !== "file:") {
-      showToast("读取更早历史失败: " + error.message, true);
+    if (continueLoading && seq === historySeq) {
+      const more = await loadOlderHistory();
+      return loaded || more;
     }
-  } finally {
-    if (seq === historySeq) historyLoadingMore = false;
-  }
-  if (continueLoading) await loadOlderHistory();
+    return loaded;
+  })();
+  historyLoadPromise = request;
+  return request;
 }
 
 async function loadHistory(path, seq) {
@@ -2981,6 +3076,8 @@ async function loadHistory(path, seq) {
     historyHasMore = Boolean(data.has_more);
     historyCursor = typeof data.cursor === "string" ? data.cursor : null;
     historyLoadingMore = false;
+    historyLoadPromise = null;
+    historyNav = Array.isArray(data.nav) ? data.nav : null;
     renderHistory(Array.isArray(data.messages) ? data.messages : [], chatEl, data.running);
     if (data.draft) appendDelta({ delta: data.draft.text, thinking: data.draft.thinking });
     const activity = data.model_activity;
@@ -4033,9 +4130,10 @@ async function openModelMenu() {
   updateModelChip(data);
   renderModelMenu();
   positionModelMenu();
-  const target = !modelMenuSearch.hidden
-    ? modelMenuSearch
-    : modelMenu.querySelector('.model-menu__item[aria-pressed="true"]');
+  const target =
+    modelMenu.querySelector('.model-menu__item[aria-pressed="true"]') ||
+    modelMenu.querySelector(".model-menu__item:not(:disabled)") ||
+    modelMenu.querySelector('.model-menu__think[aria-pressed="true"]');
   target?.focus({ preventScroll: true });
 }
 
@@ -4101,7 +4199,7 @@ function normalizeProviders(catalog) {
 }
 
 // 焦点留在按钮上。方向键只移动高亮，确认后才触发联动。
-function createPicker(button) {
+function createPicker(button, signal) {
   const panel = button.closest("dialog");
   const caption = document.createElement("span");
   button.append(caption, icon("chevron"));
@@ -4183,9 +4281,9 @@ function createPicker(button) {
     if (row) commit(row);
   });
   button.addEventListener("blur", close);
-  panel?.addEventListener("close", close);
-  panel?.addEventListener("scroll", close, true);
-  window.addEventListener("resize", close);
+  panel?.addEventListener("close", close, { signal });
+  panel?.addEventListener("scroll", close, { capture: true, signal });
+  window.addEventListener("resize", close, { signal });
 
   return (options, value) => {
     close();
@@ -4304,8 +4402,167 @@ function renderSettingsSelections(providerValue, modelValue) {
   fillModels(modelOptions, modelValue);
 }
 
+const fileCategories = {
+  code: "代码", image: "图片", document: "文档", audio: "音频",
+  video: "视频", archive: "压缩包", text: "文本",
+};
+let fileSettings = null;
+
+function openFileSettings() {
+  if (!settingsPanel.open) return openSettings("files");
+  selectSettingsTab("files");
+  byId("settings-tab-files").focus();
+  return fileSettings.ready;
+}
+
+async function loadFileSettings(state) {
+  const status = byId("file-settings-status");
+  const fields = byId("file-settings-fields");
+  const retry = byId("file-settings-retry");
+  fields.hidden = retry.hidden = true;
+  status.textContent = "正在加载文件设置…";
+  try {
+    const config = await postJson("/api/files/settings", {}, AbortSignal.timeout(15000));
+    if (state !== fileSettings) return;
+    state.config = config;
+    state.initial = JSON.stringify(config);
+    renderFileSettings(state);
+    fields.hidden = false;
+    status.textContent = "";
+  } catch (error) {
+    if (state !== fileSettings) return;
+    state.config = null;
+    status.textContent = "文件设置加载失败：" + error.message;
+    retry.hidden = false;
+    retry.onclick = () => { state.ready = loadFileSettings(state); };
+  }
+}
+
+function renderFileSettings(state) {
+  const config = state.config;
+  const extensions = byId("file-extensions");
+  const input = byId("file-extension");
+  const status = byId("file-settings-status");
+  const fields = byId("file-settings-fields");
+  const opening = byId("file-opening");
+  const categories = byId("file-categories");
+  state.pickers?.abort();
+  state.pickers = new AbortController();
+  opening.replaceChildren();
+  extensions.replaceChildren();
+  categories.replaceChildren();
+
+  function addRow(parent, key, label) {
+    const values = parent === opening ? config : config.rules;
+    const row = document.createElement("div");
+    row.className = "field";
+    const title = document.createElement("label");
+    title.textContent = label;
+    const controls = document.createElement("div");
+    controls.className = "file-rule";
+    const select = document.createElement("button");
+    select.type = "button";
+    select.className = "picker";
+    select.setAttribute("role", "combobox");
+    title.htmlFor = select.id = "file-rule-" + key;
+    const path = document.createElement("small");
+    path.id = select.id + "-path";
+    select.setAttribute("aria-describedby", path.id);
+    controls.append(select);
+    row.append(title, controls);
+    parent.append(row);
+    const fill = createPicker(select, state.pickers.signal);
+    function update() {
+      const value = values[key] ?? "";
+      const choices = [];
+      if (parent === categories) choices.push({ label: "跟随默认", value: "" });
+      choices.push(key === "fallback" ? { label: "手动打开", value: "ask" } : { label: "内置预览", value: "preview" });
+      choices.push({ label: "系统默认应用", value: "system" });
+      const custom = !choices.some(option => option.value === value);
+      path.textContent = custom ? value : "";
+      path.hidden = !custom;
+      if (custom) choices.push({ label: value.split(/[\\/]/).pop(), value });
+      choices.push({ label: custom ? "更换应用…" : "选择应用…", value: "pick" });
+      fill(choices, value);
+    }
+    select.onchange = async () => {
+      let value = select.value;
+      status.textContent = "";
+      if (value === "pick") {
+        update();
+        fields.inert = settingsSave.disabled = true;
+        status.textContent = "正在选择应用…";
+        try {
+          const result = await postJson("/api/files/pick", {});
+          if (state !== fileSettings) return;
+          status.textContent = "";
+          if (!result.path) return;
+          value = result.path;
+        } catch (error) {
+          if (state === fileSettings) status.textContent = "选择应用失败：" + error.message;
+          return;
+        } finally {
+          if (state === fileSettings) {
+            fields.inert = settingsSave.disabled = false;
+            select.focus();
+          }
+        }
+      }
+      if (value) values[key] = value;
+      else delete values[key];
+      update();
+    };
+    update();
+    if (parent === extensions) {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "btn btn--ghost";
+      remove.textContent = "移除";
+      remove.setAttribute("aria-label", "移除 " + key + " 规则");
+      remove.onclick = () => {
+        delete values[key];
+        row.remove();
+        input.focus();
+      };
+      controls.append(remove);
+    }
+    controls.append(path);
+    return select;
+  }
+
+  addRow(opening, "default", "默认打开方式");
+  addRow(opening, "fallback", "无法预览时");
+  for (const key of Object.keys(config.rules)) {
+    if (key.startsWith(".")) addRow(extensions, key, key);
+  }
+  for (const [key, label] of Object.entries(fileCategories)) addRow(categories, key, label);
+  input.value = "";
+  input.setCustomValidity("");
+  input.oninput = () => input.setCustomValidity("");
+  byId("file-extension-form").onsubmit = (event) => {
+    event.preventDefault();
+    const key = "." + input.value.trim().toLowerCase().replace(/^\./, "");
+    if (!/^\.[\p{L}\p{N}_+-]+(?:\.[\p{L}\p{N}_+-]+)*$/u.test(key)) {
+      input.setCustomValidity("请输入扩展名，例如 .pdf");
+      input.reportValidity();
+      return;
+    }
+    input.value = "";
+    if (Object.hasOwn(config.rules, key)) {
+      byId("file-rule-" + key).focus();
+      return;
+    }
+    config.rules[key] = config.default;
+    addRow(extensions, key, key).focus();
+  };
+}
+
 function selectSettingsTab(name) {
-  settingsTab = name === "models" ? "models" : "general";
+  settingsTab = Object.hasOwn(settingsPanes, name) ? name : "general";
+  if (settingsTab === "files" && !fileSettings) {
+    fileSettings = {};
+    fileSettings.ready = loadFileSettings(fileSettings);
+  }
   for (const tab of settingsTabs) {
     const active = tab.dataset.settingsTab === settingsTab;
     tab.setAttribute("aria-selected", String(active));
@@ -4314,7 +4571,7 @@ function selectSettingsTab(name) {
   for (const [key, pane] of Object.entries(settingsPanes)) {
     pane.hidden = key !== settingsTab;
   }
-  settingsTitle.textContent = settingsTab === "models" ? "模型" : "常规";
+  settingsTitle.textContent = { general: "常规", models: "模型", files: "文件打开方式" }[settingsTab];
   settingsBody.scrollTop = 0;
 }
 
@@ -4399,10 +4656,17 @@ async function openSettings(tab = "general") {
 
     updateModelChip(data);
     syncApproval(data);
+    fileSettings?.pickers?.abort();
+    fileSettings = null;
+    settingsPanes.files.inert = false;
+    byId("file-settings-fields").inert = settingsSave.disabled = false;
+    settingsSave.textContent = "保存";
     selectSettingsTab(tab);
     if (!settingsPanel.open) settingsPanel.showModal();
-    if (settingsTab === "models") providerEl.focus();
-    else byId("stats-view").focus();
+    if (settingsTab === "files") {
+      byId("settings-tab-files").focus();
+      await fileSettings.ready;
+    }
   } catch (error) {
     showToast(error.message, true);
   }
@@ -4551,6 +4815,7 @@ function focusProviderIssue(providerKey, focus) {
 }
 
 async function saveSettings() {
+  if (settingsSave.disabled) return;
   settingsError.textContent = "";
   let modelsPayload = null;
   if (modelsDirty) {
@@ -4606,7 +4871,23 @@ async function saveSettings() {
   if (autoReview.checked !== (autoReview.dataset.initial === "1")) {
     payload.auto_review = autoReview.checked;
   }
+  const viewer = settingsPanel.querySelector('[data-setting="file_viewer"]');
+  const draft = fileSettings;
+  viewer.inert = true;
   try {
+    if (draft?.config && JSON.stringify(draft.config) !== draft.initial) {
+      try {
+        const saved = await postJson("/api/files/settings", { settings: draft.config }, AbortSignal.timeout(15000));
+        if (draft !== fileSettings || !settingsPanel.open) return;
+        draft.config = saved;
+        draft.initial = JSON.stringify(saved);
+        renderFileSettings(draft);
+      } catch (error) {
+        if (draft !== fileSettings || !settingsPanel.open) return;
+        selectSettingsTab("files");
+        throw new Error("文件设置保存失败：" + error.message);
+      }
+    }
     if (modelsPayload !== null) {
       await postJson("/api/models", modelsPayload);
       modelsDirty = false;
@@ -4640,8 +4921,11 @@ async function saveSettings() {
   } catch (error) {
     settingsError.textContent = error.message;
   } finally {
-    settingsSave.disabled = false;
-    settingsSave.textContent = "保存";
+    if (!draft || draft === fileSettings) {
+      viewer.inert = false;
+      settingsSave.disabled = false;
+      settingsSave.textContent = "保存";
+    }
   }
 }
 
@@ -6004,8 +6288,32 @@ function renderInteraction(item, sessionId, workspace) {
         radio.name = "answer";
         radio.value = option;
         label.append(radio, option);
+        if (option === item.recommended) {
+          const badge = document.createElement("span");
+          badge.className = "interaction__badge";
+          badge.textContent = "推荐";
+          label.append(badge);
+        }
         interactionFields.append(label);
       }
+      const customLabel = document.createElement("label");
+      customLabel.id = "interaction-custom-label";
+      const customRadio = document.createElement("input");
+      customRadio.type = "radio";
+      customRadio.name = "answer";
+      customRadio.dataset.custom = "true";
+      const customText = document.createElement("textarea");
+      customText.name = "custom";
+      customText.spellcheck = false;
+      customText.placeholder = "自定义输入";
+      customText.setAttribute("aria-labelledby", question.id + " " + customLabel.id);
+      customText.addEventListener("input", () => { customRadio.checked = true; });
+      customText.addEventListener("focus", () => { customRadio.checked = true; });
+      customRadio.addEventListener("change", () => {
+        if (customRadio.checked) customText.focus();
+      });
+      customLabel.append(customRadio, "其他（自定义输入）");
+      interactionFields.append(customLabel, customText);
     } else {
       const answer = document.createElement("textarea");
       answer.name = "answer";
@@ -6026,10 +6334,16 @@ async function respondToInteraction(dismiss) {
   } else if (dismiss) {
     payload.action = "skip";
   } else {
-    const answer = new FormData(interactionForm).get("answer");
-    if (!answer?.trim()) {
-      interactionStatus.textContent = item.options.length ? "请选择一个选项" : "请输入回答";
-      interactionFields.querySelector("input, textarea").focus();
+    const picked = interactionFields.querySelector('input[name="answer"]:checked');
+    const custom = interactionFields.querySelector('textarea[name="custom"]');
+    const answer = item.options.length
+      ? picked?.dataset.custom ? custom?.value.trim() || "" : picked?.value || ""
+      : interactionFields.querySelector('textarea[name="answer"]')?.value.trim() || "";
+    if (!answer) {
+      interactionStatus.textContent = item.options.length
+        ? picked?.dataset.custom ? "请输入自定义回答" : "请选择选项或填写自定义回答"
+        : "请输入回答";
+      (picked?.dataset.custom && custom ? custom : interactionFields.querySelector("input, textarea"))?.focus();
       return;
     }
     payload.action = "answer";
@@ -6699,7 +7013,7 @@ const fileViewer = createFileViewer({
     return apiUrl(`/api/files/raw?${params}`);
   },
   open: (ref) => postJson("/api/files/open", { ...ref, session_id: fileSession }),
-  markdown, copyText, openImageLightbox, notify: showToast,
+  markdown, copyText, openImageLightbox, notify: showToast, settings: () => openFileSettings(),
 });
 
 initTheme();

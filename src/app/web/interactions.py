@@ -31,6 +31,7 @@ class Pending:
                 "kind": "question",
                 "question": req.text,
                 "options": list(req.options),
+                "recommended": req.recommended,
             }
         return {
             "request_id": self.id,
@@ -57,8 +58,6 @@ class Pending:
                 or not text.strip()
             ):
                 raise ValueError("请输入回答或跳过问题")
-            if self.request.options and text not in self.request.options:
-                raise ValueError("请选择列出的选项")
             self.answer.set_result(text.strip())
 
 

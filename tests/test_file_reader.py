@@ -8,6 +8,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from textwrap import dedent
 
+from app.files import reader
+from app.files.resolver import read_position
 from app.web.file_reader import (
     Preview,
     PreviewError,
@@ -62,12 +64,34 @@ class FileReaderTest(unittest.TestCase):
             with self.assertRaises(PreviewError):
                 read_preview(self.root, self.file.name, offset=offset, line=line)
 
+    def test_position_only_recovers_stale_lines(self) -> None:
+        self.assertIs(read_preview, reader.read_preview)
+        for encoding in ("utf-8", "utf-16"):
+            self.file.write_bytes("one\ntwo".encode(encoding))
+            page = read_position(self.root, self.file.name, offset=0, line=3)
+            self.assertEqual((page.data, page.line, page.offset), ("one\ntwo", 1, 0))
+            self.assertEqual(read_position(self.root, self.file.name, offset=0, line=2).data, "two")
+            for offset, line in ((0, 0), (-1, 3), (100, 3)):
+                with self.assertRaises(PreviewError):
+                    read_position(self.root, self.file.name, offset=offset, line=line)
+        with self.assertRaises(PreviewError):
+            read_position(self.root, ".env", offset=0, line=3)
+
+    def test_position_binary_hex_is_bounded(self) -> None:
+        payload = bytes(range(256)) * 1024
+        self.file.write_bytes(payload)
+        page = read_position(self.root, self.file.name, offset=0, line=1)
+        self.assertEqual((page.kind, page.size), ("binary", len(payload)))
+        self.assertEqual(bytes.fromhex(page.data), payload[:512])
+
     def test_scan_limit(self) -> None:
         with self.file.open("wb") as stream:
             for _ in range(144):
                 stream.write(b"x" * 65536)
         with self.assertRaisesRegex(PreviewError, "扫描"):
             read_preview(self.root, self.file.name, line=2)
+        with self.assertRaisesRegex(PreviewError, "扫描"):
+            read_position(self.root, self.file.name, offset=0, line=2)
 
     def test_blocked_paths(self) -> None:
         outside = self.root.parent / "outside"

@@ -67,6 +67,7 @@ class FakeOpenAI(BaseHTTPRequestHandler):
     retry_after: ClassVar[str | None] = None
     bodies: ClassVar[list[dict[str, object]]] = []
     auths: ClassVar[list[str]] = []
+    error_body: ClassVar[bytes] = b'{"error": {"message": "boom"}}'
 
     def do_POST(self) -> None:
         length = int(self.headers.get("content-length") or 0)
@@ -83,7 +84,7 @@ class FakeOpenAI(BaseHTTPRequestHandler):
                 self.send_header("Retry-After", retry_after)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"error": {"message": "boom"}}')
+            self.wfile.write(type(self).error_body)
             return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -109,10 +110,12 @@ def fake_server(
     chunks: list[str] | None = None,
     statuses: list[int] | None = None,
     retry_after: str | None = None,
+    error_body: bytes | None = None,
 ) -> Generator[FakeServer]:
     FakeOpenAI.chunks = list(chunks or ['{"choices":[{"delta":{"content":"ok"}}]}'])
     FakeOpenAI.statuses = list(statuses or [])
     FakeOpenAI.retry_after = retry_after
+    FakeOpenAI.error_body = error_body or b'{"error": {"message": "boom"}}'
     FakeOpenAI.bodies.clear()
     FakeOpenAI.auths.clear()
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOpenAI)
@@ -613,6 +616,31 @@ class ProviderTest(unittest.TestCase):
         names = [as_dict(as_dict(item)["function"])["name"] for item in raw_tools]
         self.assertEqual(names, ["write"])
 
+    def test_unanswered_tool_call_gets_placeholder_result(self) -> None:
+        messages: list[Message] = [
+            UserMessage(content="跑个工具", timestamp=1),
+            AssistantMessage(
+                content=[ToolCall(id="call_1", name="read", arguments={"path": "a.py"})],
+                stop_reason="toolUse",
+                usage=Usage(),
+                provider="test",
+                model="test-1",
+                timestamp=2,
+            ),
+            UserMessage(content="如何了", timestamp=3),
+        ]
+        with fake_server(chunks=[]) as server:
+            list(stream_for(server)(request_for(messages)))
+            body = server.bodies[0]
+        raw_messages = as_list(body["messages"])
+        self.assertEqual(
+            [as_dict(item)["role"] for item in raw_messages],
+            ["user", "assistant", "tool", "user"],
+        )
+        tool = as_dict(raw_messages[2])
+        self.assertEqual(tool["tool_call_id"], "call_1")
+        self.assertNotEqual(as_text(tool["content"]), "")
+
     def test_reasoning_field_controls_thinking_replay(self) -> None:
         def messages() -> list[Message]:
             return [
@@ -760,7 +788,7 @@ class ProviderTest(unittest.TestCase):
         issue = result[0]
         assert isinstance(issue, RunIssue)
         self.assertEqual((issue.code, issue.status, issue.delay_ms), ("RATE_LIMIT", 429, 0))
-        self.assertNotIn("boom", repr(issue))
+        self.assertIn("boom", issue.message)
         done = result[-1]
         assert isinstance(done, StreamDone)
         self.assertEqual(done.content, "ok")
@@ -793,7 +821,7 @@ class ProviderTest(unittest.TestCase):
         error = caught.exception
         self.assertEqual(error.status, 500)
         self.assertIn("boom", error.body)
-        self.assertNotIn("boom", repr(error.issue))
+        self.assertIn("boom", error.issue.message)
         self.assertEqual((error.issue.code, error.issue.attempt), ("SERVER", 2))
         self.assertIn("500", str(error))
         self.assertEqual(attempts, 3)
@@ -822,6 +850,29 @@ class ProviderTest(unittest.TestCase):
         self.assertNotIn("boom", str(caught.exception))
         self.assertNotIn("boom", caught.exception.body)
         self.assertIn("[REDACTED]", caught.exception.body)
+
+    def test_http_error_reports_provider_detail(self) -> None:
+        with (
+            fake_server(statuses=[400]) as server,
+            self.assertRaises(ProviderError) as caught,
+        ):
+            list(stream_for(server)(request_for([UserMessage(content="嗨", timestamp=1)])))
+        issue = caught.exception.issue
+        self.assertEqual((issue.code, issue.status), ("REQUEST", 400))
+        self.assertIn("boom", issue.message)
+        self.assertIn("boom", issue.description)
+
+    def test_http_error_plain_body_is_flattened_and_capped(self) -> None:
+        body = b"upstream gateway\n" * 40
+        with (
+            fake_server(statuses=[400], error_body=body) as server,
+            self.assertRaises(ProviderError) as caught,
+        ):
+            list(stream_for(server)(request_for([UserMessage(content="嗨", timestamp=1)])))
+        message = caught.exception.issue.message
+        self.assertIn("upstream gateway", message)
+        self.assertNotIn("\n", message)
+        self.assertLessEqual(len(message), 240)
 
     def test_non_retryable_status_does_not_retry(self) -> None:
         sleeps: list[float] = []

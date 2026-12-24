@@ -49,6 +49,7 @@ from agent.session import (
 from agent.skills import SkillCatalog
 from agent.team import TeamBoardError
 from agent.titles import normalize_title, title_from_entries
+from ai.event import ToolExecutionEnd
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -78,6 +79,10 @@ from ..changeset import (
     pr_url_from_output,
     requirement_from,
 )
+from ..files import opener
+from ..files.preferences import AppSelection, preferences
+from ..files.reader import PreviewError, RawFile, containing_directory, read_raw, resolve_file
+from ..files.service import FileSource, choices, locate
 from ..repl import (
     _STAMP_FORMAT,
     _STAMP_NAME,
@@ -116,14 +121,6 @@ from ..settings import (
 )
 from ..worktrees import branch_status, create_worktree, rollback_worktree
 from .attachments import Attachment, manifest, restore, store
-from .file_reader import (
-    PreviewError,
-    RawFile,
-    containing_directory,
-    read_preview,
-    read_raw,
-    resolve_file,
-)
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
@@ -484,7 +481,7 @@ def _history_messages(
     for index, message in enumerate(messages):
         row = _history_message(message, attachments)
         if row is not None:
-            if entry_ids and isinstance(message, AssistantMessage):
+            if entry_ids and isinstance(message, (UserMessage, AssistantMessage)):
                 row["entry_id"] = entry_ids[index]
             if legacy_source and isinstance(message, UserMessage) and message.source_text is None:
                 text = row["text"]
@@ -492,6 +489,28 @@ def _history_messages(
                     row["text"] = legacy_source(text)
             rows.append(row)
     return rows
+
+
+def _history_nav(
+    messages: Sequence[Message],
+    entry_ids: Sequence[str | None],
+    legacy_source: Callable[[str], str] | None = None,
+) -> list[JsonValue]:
+    """完整会话的用户消息索引, 供前端在不加载全部页时也能展示全量导航."""
+    nav: list[JsonValue] = []
+    for index, message in enumerate(messages):
+        if not isinstance(message, UserMessage) or message.settings_notice:
+            continue
+        entry_id = entry_ids[index] if index < len(entry_ids) else None
+        if not isinstance(entry_id, str):
+            continue
+        text = message.source_text or (
+            message.content if isinstance(message.content, str) else _joined_text(message.content)
+        )
+        if legacy_source and message.source_text is None and "\n\n" in text:
+            text = legacy_source(text)
+        nav.append({"entry_id": entry_id, "text": text[:240]})
+    return nav
 
 
 def _model_image_input(provider: str, model: str) -> bool | None:
@@ -597,6 +616,7 @@ class _Session:
     events: _SessionEvents
     client_id: str = field(init=False)
     attachments: dict[str, Attachment] = field(default_factory=dict[str, Attachment])
+    recent_files: deque[str] = field(default_factory=lambda: deque[str](maxlen=256))
     latest: _Run | None = None
     turn: asyncio.Task[None] | None = None
     wake_pending: bool = False
@@ -626,6 +646,32 @@ class _Session:
                 and bool(self.runtime.subagent_manager.running or self.runtime.jobs.running)
             )
         )
+
+    def restore_file_history(self, messages: Sequence[Message]) -> None:
+        successful: set[str] = set()
+        for message in reversed(messages):
+            if len(self.recent_files) == self.recent_files.maxlen:
+                break
+            if isinstance(message, ToolResultMessage) and not message.is_error:
+                successful.add(message.tool_call_id)
+            if not isinstance(message, AssistantMessage):
+                continue
+            for call in reversed(message.content):
+                if not isinstance(call, ToolCall) or call.id not in successful:
+                    continue
+                raw = call.arguments.get("path")
+                if not isinstance(raw, str) or call.name not in {"read", "write", "edit"}:
+                    continue
+                if (
+                    call.name == "write"
+                    and call.arguments.get("temporary") is True
+                    and Path(raw).parts[:1] != ("temp",)
+                ):
+                    raw = str(Path("temp") / raw)
+                if raw not in self.recent_files:
+                    self.recent_files.append(raw)
+                    if len(self.recent_files) == self.recent_files.maxlen:
+                        break
 
     def pending(self) -> dict[str, JsonValue] | None:
         pending = self.interaction.pending
@@ -697,6 +743,7 @@ class WebApp:
         self._changeset_auto = changeset_auto_config()
         self._default_changeset_auto = self._changeset_auto
         self._auto_review = auto_review_config()
+        self._file_apps = AppSelection()
         runtime.set_auto_title_rounds(rounds if enabled else None)
         self._services = services
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -1021,17 +1068,50 @@ class WebApp:
     def preview_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._preview_file(payload))
 
-    def _file_source(self, payload: dict[str, JsonValue]) -> tuple[Path, str, Attachment | None]:
-        """预览与系统打开共用: 从当前会话的附件或会话根目录解析出文件位置."""
+    def file_preferences(
+        self, payload: dict[str, JsonValue], *, pick: bool
+    ) -> dict[str, JsonValue]:
+        try:
+            if not payload:
+                return {"path": self._file_apps.pick()} if pick else preferences()
+            if pick or set(payload) != {"settings"}:
+                raise WebRequestError(400, "无效的文件设置请求")
+            return self._file_apps.save(payload["settings"])
+        except ValueError as error:
+            raise WebRequestError(400, str(error)) from error
+        except OSError as error:
+            raise WebRequestError(400, "无法选择应用" if pick else "无法保存文件设置") from error
+
+    def _file_source(self, payload: dict[str, JsonValue]) -> FileSource:
         path, ident = payload.get("path"), payload.get("attachment")
+        files = self._active.attachments
+        folder = attachments_dir()
         if isinstance(ident, str) and "path" not in payload:
-            ref = self._active.attachments.get(ident)
+            ref = files.get(ident)
             if ref is None:
                 raise WebRequestError(404, "当前会话没有这个附件")
-            return attachments_dir(), ref.filename, ref
+            return FileSource(folder, ref.filename, ref.id, ref.name)
         if isinstance(path, str) and "attachment" not in payload:
-            return Path(self._session_cwd), path, None
+            requested = Path(path.replace("\\", "/"))
+            if requested.parent == folder:
+                ref = files.get(requested.name[:32])
+                if ref and requested == folder / ref.filename:
+                    return FileSource(folder, ref.filename, ref.id, ref.name)
+            return FileSource(Path(self._session_cwd), path)
         raise WebRequestError(400, "请指定文件路径或附件 ID")
+
+    async def _locate(self, source: FileSource) -> FileSource | list[FileSource]:
+        session = self._active
+        folder = attachments_dir()
+        attachments = tuple(
+            FileSource(folder, ref.filename, ref.id, ref.name)
+            for ref in session.attachments.values()
+            if ref.name == source.path
+        )
+        sources = await asyncio.to_thread(locate, source, attachments, tuple(session.recent_files))
+        if session is not self._active or self._switching:
+            raise WebRequestError(409, "会话已切换")
+        return sources
 
     async def _preview_file(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         session = self._active
@@ -1040,23 +1120,26 @@ class WebApp:
         offset, line = payload.get("offset", 0), payload.get("line", 1)
         if type(offset) is not int or type(line) is not int:
             raise WebRequestError(400, "无效的预览位置")
-        root, path, ref = self._file_source(payload)
+        source = self._file_source(payload)
         try:
-            page = await asyncio.to_thread(read_preview, root, path, offset=offset, line=line)
+            if not offset:
+                match = await self._locate(source)
+                if isinstance(match, list):
+                    return choices(match)
+                source = match
+            settings = await asyncio.to_thread(preferences)
+            page = await asyncio.to_thread(
+                source.preview,
+                settings,
+                offset=offset,
+                line=line,
+                builtin=payload.get("builtin") is True,
+            )
         except PreviewError as error:
             raise WebRequestError(400, str(error)) from error
         if session is not self._active:
             raise WebRequestError(409, "会话已切换")
-        return {
-            "kind": page.kind,
-            "path": ref.name if ref else page.path,
-            "mime": page.mime,
-            "data": page.data,
-            "line": page.line,
-            "offset": page.offset,
-            "next_offset": page.next_offset,
-            "size": page.size,
-        }
+        return page
 
     def raw_file(self, payload: dict[str, JsonValue]) -> RawFile:
         return self._submit(self._raw_file(payload))
@@ -1065,9 +1148,9 @@ class WebApp:
         session = self._active
         if self._switching or payload.get("session_id") != session.client_id:
             raise WebRequestError(409, "会话已变化, 请刷新后再打开文件")
-        root, path, _ = self._file_source(payload)
+        source = self._file_source(payload)
         try:
-            raw = await asyncio.to_thread(read_raw, root, path)
+            raw = await asyncio.to_thread(read_raw, source.root, source.path)
         except PreviewError as error:
             raise WebRequestError(400, str(error)) from error
         if session is not self._active:
@@ -1081,32 +1164,52 @@ class WebApp:
         session = self._active
         if self._switching or payload.get("session_id") != session.client_id:
             raise WebRequestError(409, "会话已变化, 请刷新后再打开文件")
-        root, path, _ = self._file_source(payload)
+        source = self._file_source(payload)
+        mode, line = payload.get("mode", "external"), payload.get("line", 0)
+        if not isinstance(mode, str) or type(line) is not int or not 0 <= line <= 2**53 - 1:
+            raise WebRequestError(400, "无效的打开方式或行号")
         result: dict[str, JsonValue] = {"ok": True}
-        if payload.get("folder") is True:
+        folder = payload.get("folder") is True
+        try:
             try:
-                await self._open_folder(root, path)
-            except PreviewError as error:
-                raise WebRequestError(400, str(error)) from error
-            result["folder"] = True
-        else:
-            try:
-                target, _ = await asyncio.to_thread(resolve_file, root, path)
-            except PreviewError as error:
-                try:
-                    await self._open_folder(root, path)
-                except PreviewError:
-                    raise WebRequestError(400, str(error)) from error
-                result["folder"] = True
+                match = await self._locate(source)
+            except PreviewError:
+                if not folder and "mode" in payload:
+                    raise
+                folder = True
             else:
-                try:
-                    await asyncio.to_thread(open_with_system, target)
-                except OSError:
+                if isinstance(match, list):
+                    return choices(match)
+                source = match
+            if not folder:
+                if mode == "choose":
                     try:
-                        await self._open_folder(root, path)
-                    except PreviewError:
-                        raise WebRequestError(400, "系统无法打开这个文件") from None
-                    result["folder"] = True
+                        selected = await asyncio.to_thread(self._file_apps.pick, remember=False)
+                    except OSError:
+                        raise WebRequestError(400, "无法选择应用") from None
+                    if not selected:
+                        return {"cancelled": True}
+                    settings: dict[str, JsonValue] = {"default": selected}
+                else:
+                    settings = await asyncio.to_thread(preferences)
+                target, _ = await asyncio.to_thread(resolve_file, source.root, source.path)
+                if session is not self._active or self._switching:
+                    raise WebRequestError(409, "会话已切换")
+                try:
+                    await asyncio.to_thread(
+                        opener.launch, target, settings, mode, line, open_with_system
+                    )
+                except OSError:
+                    if "mode" in payload:
+                        raise WebRequestError(400, "外部打开失败, 请检查应用设置") from None
+                    folder = True
+            if folder:
+                if session is not self._active or self._switching:
+                    raise WebRequestError(409, "会话已切换")
+                await self._open_folder(source.root, source.path)
+                result["folder"] = True
+        except ValueError as error:
+            raise WebRequestError(400, str(error)) from error
         if session is not self._active:
             raise WebRequestError(409, "会话已切换")
         return result
@@ -1800,11 +1903,13 @@ class WebApp:
                     "file_session": self._active.client_id,
                     "has_more": False,
                     "cursor": None,
+                    "nav": [],
                 }
             target = Path(self.session_path).resolve()
         else:
             target = self._session_path_from({"path": raw_path}, allow_archived=True)
         messages: list[JsonValue] = []
+        nav: list[JsonValue] = []
         current = target == self._session_file()
         has_more = False
         cursor: str | None = None
@@ -1823,8 +1928,11 @@ class WebApp:
                 )
             except SessionError as error:
                 raise WebRequestError(400, str(error)) from error
+            nav = _history_nav(view.messages, view.message_ids, self._legacy_skill_source)
             has_more = page.has_more
             cursor = page.cursor
+            if current:
+                self._active.restore_file_history(page.view.messages)
             messages = _history_messages(
                 page.view.messages,
                 self._legacy_skill_source,
@@ -1837,6 +1945,7 @@ class WebApp:
             "last_event_id": self.events.latest_id,
             "has_more": has_more,
             "cursor": cursor,
+            "nav": nav,
         }
         history["tool_labels"] = dict(self.runtime.tool_labels)
         if current:
@@ -2232,6 +2341,16 @@ class WebApp:
             async for event in runtime.run(prompt):
                 if isinstance(event, RunIssue) and event.phase == "failed":
                     failure = event
+                if isinstance(event, ToolExecutionEnd) and event.tool_name in {
+                    "read",
+                    "write",
+                    "edit",
+                }:
+                    info = event.result.structured_content
+                    if not event.result.is_error and isinstance(info, dict):
+                        path = info.get("path")
+                        if isinstance(path, str):
+                            session.recent_files.appendleft(path)
                 if not isinstance(runtime, GeneralAgent):
                     events.publish(self._encoder.encode(event, runtime.session_id))
                 await asyncio.sleep(0)

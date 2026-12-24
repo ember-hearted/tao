@@ -98,6 +98,10 @@ def test_workspace_bash(tmp_path: Path, command: str) -> None:
     check(tmp_path, "exec", "bash", {"command": command}, True)
 
 
+def test_windows_drive_read_is_native_only_on_windows(tmp_path: Path) -> None:
+    check(tmp_path, "exec", "bash", {"command": "cat 'C:/private/data'"}, os.name == "nt")
+
+
 @pytest.mark.parametrize(
     "command",
     [
@@ -118,6 +122,7 @@ def test_workspace_bash(tmp_path: Path, command: str) -> None:
                 reason="Windows 上 C:/ 是本地绝对路径, workspace-write 允许工作区外读取",
             ),
         ),
+        "rm 'C:/private/data'",
     ],
 )
 def test_outside_or_unknown_bash(tmp_path: Path, command: str) -> None:

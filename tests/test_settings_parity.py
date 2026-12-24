@@ -105,6 +105,7 @@ class KeepOpenServer:
 class SettingsRegistryTest(unittest.TestCase):
     def test_registry_lists_approval_and_sandbox_for_web_and_tui(self) -> None:
         keys = {item.key: item for item in UI_SETTINGS}
+        self.assertEqual(keys["file_viewer"].surfaces, ("web",))
         self.assertIn("approval", keys)
         self.assertIn("auto_review", keys)
         self.assertIn("sandbox", keys)
@@ -212,8 +213,11 @@ class SettingsParityTest(unittest.TestCase):
         for spec in UI_SETTINGS:
             if "web" not in spec.surfaces:
                 continue
-            self.assertTrue(_web_keys(cast(dict[str, object], payload), spec.key), spec.key)
-            self.assertTrue(_web_keys(cast(dict[str, object], get_payload), spec.key), spec.key)
+            if spec.key == "file_viewer":
+                self.assertIn('postJson("/api/files/settings",', script)
+            else:
+                self.assertTrue(_web_keys(cast(dict[str, object], payload), spec.key), spec.key)
+                self.assertTrue(_web_keys(cast(dict[str, object], get_payload), spec.key), spec.key)
             marker = f'data-setting="{spec.key}"'
             self.assertIn(marker, html, f"设置页缺少 {marker}")
             self.assertIn(spec.key, script, f"app.js 未读写设置 {spec.key}")

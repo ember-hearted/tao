@@ -62,6 +62,7 @@ _FINISH_REASONS: dict[str, StopReason] = {
 
 DEFAULT_MAX_RETRIES = 3
 _MAX_RETRY_DELAY = 60.0
+_MISSING_TOOL_RESULT = "(interrupted: no tool result was recorded)"
 _TRANSIENT = {"TIMEOUT", "TRANSPORT", "RATE_LIMIT", "SERVER", "EMPTY_RESPONSE"}
 
 PayloadHook = Callable[[dict[str, object], ModelInfo], dict[str, object] | None]
@@ -230,6 +231,7 @@ def _payload(request: StreamRequest, model: ModelInfo) -> dict[str, object]:
             images.clear()
         messages.extend(_encode_message(message, model))
     messages.extend(images)
+    messages = _close_tool_calls(messages)
     payload: dict[str, object] = {
         "model": model.id,
         "stream": True,
@@ -255,6 +257,44 @@ def _payload(request: StreamRequest, model: ModelInfo) -> dict[str, object]:
     if tools and model.tools:
         payload["tools"] = [_tool(declaration) for declaration in tools]
     return merge_extra_body(payload, model.extra_body)
+
+
+def _close_tool_calls(messages: list[dict[str, object]]) -> list[dict[str, object]]:
+    """给没有结果的 tool_call 补一条占位 tool 消息。
+
+    兼容 OpenAI 的端点要求 assistant.tool_calls 后紧跟每个调用的 tool 消息。
+    进程在工具执行中途退出会留下只有调用的历史, 补齐后请求才能发出去。
+    """
+    out: list[dict[str, object]] = []
+    index = 0
+    while index < len(messages):
+        item = messages[index]
+        index += 1
+        out.append(item)
+        if item.get("role") != "assistant" or not item.get("tool_calls"):
+            continue
+        calls = _call_ids(item["tool_calls"])
+        answered: set[str] = set()
+        while index < len(messages) and messages[index].get("role") == "tool":
+            current = messages[index]
+            index += 1
+            out.append(current)
+            answered.add(str(current.get("tool_call_id") or ""))
+        for call_id in calls:
+            if call_id not in answered:
+                out.append(
+                    {"role": "tool", "tool_call_id": call_id, "content": _MISSING_TOOL_RESULT}
+                )
+    return out
+
+
+def _call_ids(raw: object) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    ids: list[str] = []
+    for item in cast("list[dict[str, object]]", raw):
+        ids.append(str(item.get("id") or ""))
+    return ids
 
 
 def _instruction_role(model: ModelInfo) -> str:

@@ -356,17 +356,30 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
           .map(button => button.ariaLabel).sort();
         const closed = actions();
         const trigger = visible(more.querySelector('svg')) && !more.disabled;
+        const archive = item.querySelector('button[aria-label="归档会话"]');
+        const placement = archive ? {
+          inMenu: Boolean(archive.closest('.conv__menu')),
+          besideMore: archive.parentElement === more.parentElement && archive.nextElementSibling === more,
+          hasIcon: visible(archive.querySelector('svg')),
+          tip: archive.dataset.tip,
+        } : null;
         more.click();
         const open = actions();
         more.click();
-        snapshots.push({ trigger, closed, open, afterClose: actions() });
+        snapshots.push({ trigger, closed, open, afterClose: actions(), placement });
       }
       return snapshots;
     })()`);
     const common = ['复制会话 ID', '打开会话文件', '重命名会话'].sort();
     assert.deepEqual(menus, [
-      { trigger: true, closed: [], open: [...common, '归档会话'].sort(), afterClose: [] },
-      { trigger: true, closed: [], open: common, afterClose: [] },
+      {
+        trigger: true,
+        closed: ['归档会话'],
+        open: ['归档会话', ...common].sort(),
+        afterClose: ['归档会话'],
+        placement: { inMenu: false, besideMore: true, hasIcon: true, tip: '归档会话' },
+      },
+      { trigger: true, closed: [], open: common, afterClose: [], placement: null },
     ]);
 
     const openDir = await evaluate(page.cdp, `(async () => {

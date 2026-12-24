@@ -78,20 +78,7 @@ function token(theme, name) {
   return hex(match[1]);
 }
 
-function selectionContrast(theme, surface, foreground) {
-  const under = token(theme, surface);
-  const ink = token(theme, foreground);
-  const match = /--selection-bg:\s*rgb\(([\d.]+)\s+([\d.]+)\s+([\d.]+)\s*\/\s*([\d.]+)%\)/.exec(theme);
-  assert.ok(match, "selection background uses rgb with an alpha percentage");
-  const alpha = Number(match[4]) / 100;
-  const blended = [1, 2, 3].map((index) => {
-    const foreground = Number(match[index]);
-    return Math.round(foreground * alpha + under[index - 1] * (1 - alpha));
-  });
-  return contrast(blended, ink);
-}
-
-test("text selection palette uses a soft background without forcing ink color", () => {
+test("text selection palette uses a solid background without forcing ink color", () => {
   const css = fs.readFileSync(path.join(ROOT, "style.css"), "utf8");
   const dark = block(css, /:root\s*\{([\s\S]*?)\n\}/);
   const light = block(css, /:root\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/);
@@ -105,19 +92,17 @@ test("text selection palette uses a soft background without forcing ink color", 
   assert.match(moz, /background:\s*var\(--selection-bg\)/);
   assert.doesNotMatch(moz, /\bcolor\s*:/);
   assert.doesNotMatch(css, /::selection\s*\{[^}]*background:\s*var\(--accent\)/s);
-  assert.match(dark, /--selection-bg:\s*rgb\(217 119 87 \/ 22%\)/);
-  assert.match(light, /--selection-bg:\s*rgb\(217 119 87 \/ 18%\)/);
-  for (const surface of ["--stage-bg", "--surface", "--surface-2", "--field-bg", "--code-bg", "--bubble-bg"]) {
-    for (const foreground of ["--text", "--muted", "--ink", "--accent-text"]) {
-      assert.ok(
-        selectionContrast(dark, surface, foreground) >= 4.5,
-        `dark ${foreground} on ${surface}`,
-      );
-      assert.ok(
-        selectionContrast(light, surface, foreground) >= 4.5,
-        `light ${foreground} on ${surface}`,
-      );
-    }
+  assert.match(dark, /--selection-bg:\s*#4a332b/);
+  assert.match(light, /--selection-bg:\s*#f4e2d9/);
+  for (const foreground of ["--text", "--muted", "--ink", "--accent-text"]) {
+    assert.ok(
+      contrast(token(dark, "--selection-bg"), token(dark, foreground)) >= 4.5,
+      `dark ${foreground} on selection`,
+    );
+    assert.ok(
+      contrast(token(light, "--selection-bg"), token(light, foreground)) >= 4.5,
+      `light ${foreground} on selection`,
+    );
   }
 });
 
@@ -135,12 +120,25 @@ test("input, message and file link selection use the theme token", { timeout: 60
       fileSession = "local";
       renderHistory([
         { role: "user", text: "用户消息可选择", files: [{ name: "sample.txt", id: "ref" }] },
-        { role: "assistant", text: "看 src/app.js:2:3 这里" },
+        { role: "assistant", text: "看 \`alpha\` 与 \`tests/test_web.py\` 这里" },
       ]);
       const input = document.getElementById("input");
       const userText = document.querySelector(".msg--user .msg__body");
       const assistantText = document.querySelector(".msg--agent .text");
       const fileLink = chatEl.querySelector("button.file-link");
+      const inlineCode = assistantText.querySelector("code");
+      const codeLink = assistantText.querySelector("code button.file-link");
+      const codeStyle = getComputedStyle(inlineCode);
+      const textStyle = getComputedStyle(assistantText);
+      const code = {
+        paddingLeft: codeStyle.paddingLeft,
+        paddingRight: codeStyle.paddingRight,
+        borderLeftWidth: codeStyle.borderLeftWidth,
+        borderRightWidth: codeStyle.borderRightWidth,
+        lineHeight: codeStyle.lineHeight,
+        textLineHeight: textStyle.lineHeight,
+        codeLinkLineHeight: getComputedStyle(codeLink).lineHeight,
+      };
       const probe = document.createElement("div");
       probe.style.backgroundColor = "var(--selection-bg)";
       document.body.append(probe);
@@ -163,9 +161,18 @@ test("input, message and file link selection use the theme token", { timeout: 60
       applyTheme("light", false);
       const light = sample();
       probe.remove();
-      return { dark, light };
+      return { dark, light, code };
     })()`);
-    for (const [name, theme] of Object.entries(result)) {
+    assert.deepEqual(result.code, {
+      paddingLeft: "0px",
+      paddingRight: "0px",
+      borderLeftWidth: "0px",
+      borderRightWidth: "0px",
+      lineHeight: "26.25px",
+      textLineHeight: "26.25px",
+      codeLinkLineHeight: "26.25px",
+    });
+    for (const [name, theme] of Object.entries({ dark: result.dark, light: result.light })) {
       for (const key of ["input", "user", "assistant", "link"]) {
         assert.equal(theme[key], theme.expected, `${name} ${key} selection`);
       }
@@ -173,8 +180,8 @@ test("input, message and file link selection use the theme token", { timeout: 60
       assert.equal(theme.messageUserSelect, "auto");
       assert.equal(theme.linkUserSelect, "text");
     }
-    assert.match(result.dark.expected, /^rgba\(217, 119, 87, 0\.22\)$/);
-    assert.match(result.light.expected, /^rgba\(217, 119, 87, 0\.18\)$/);
+    assert.equal(result.dark.expected, "rgb(74, 51, 43)");
+    assert.equal(result.light.expected, "rgb(244, 226, 217)");
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));

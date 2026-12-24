@@ -69,6 +69,7 @@ UI_SETTINGS: tuple[SettingSpec, ...] = (
     ),
     SettingSpec("changeset_auto", "PR 后自动评审", "toggle", ("web", "tui"), False),
     SettingSpec("format", "默认 SSE 格式", "select", ("web",), "ag-ui"),
+    SettingSpec("file_viewer", "文件打开方式", "select", ("web",), None),
     SettingSpec("thinking", "思考档位", "select", ("web", "tui"), None),
     SettingSpec("provider", "provider", "select", ("web", "tui"), ""),
     SettingSpec("model", "model", "select", ("web", "tui"), ""),
@@ -290,8 +291,11 @@ def save_defaults(
     output_language: str | None = None,
     changeset_auto: bool | None = None,
     auto_review: bool | None = None,
+    file_viewer: Mapping[str, object] | None = None,
 ) -> None:
     data = load_settings()
+    if file_viewer is not None:
+        data["file_viewer"] = dict(file_viewer)
     if wire is not None:
         data["format"] = wire
     if approval is not None:
