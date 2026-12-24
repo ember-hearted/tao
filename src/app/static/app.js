@@ -6231,13 +6231,7 @@ function renderTasks(data) {
 
 function updateActivityTriggers() {
   const data = activityData;
-  const live = data
-    ? data.running ||
-      data.subagents.some((item) => item.status === "running") ||
-      data.schedule.some((item) => item.status === "active") ||
-      data.tasks.some((item) => item.status === "in_progress")
-    : false;
-  activityDot.hidden = !live;
+  activityDot.hidden = !activityLive(data);
   const title = data
     ? "会话概览：" +
       data.subagents.length +
