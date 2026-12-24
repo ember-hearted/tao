@@ -200,9 +200,12 @@ def _pending(request: Row, width: int) -> Iterator[str]:
     else:
         yield from _plain(str(request.get("question")), "33", width)
         options = request.get("options")
-        if isinstance(options, list):
+        recommended = request.get("recommended")
+        if isinstance(options, list) and options:
             for i, option in enumerate(options, 1):
-                yield from _plain(f"{i}. {option}", "33", width)
+                marker = " [推荐]" if option == recommended else ""
+                yield from _plain(f"{i}. {option}{marker}", "33", width)
+            yield from _plain("直接输入其他内容作为自定义回答", "90", width)
 
 
 class Transcript:

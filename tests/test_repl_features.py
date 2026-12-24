@@ -313,17 +313,35 @@ class ReplFeaturesTest(unittest.TestCase):
 
     def test_ask_user_collects_a_choice_without_extra_approval(self) -> None:
         call = ToolCall(
-            id="q", name="ask_user", arguments={"question": "格式?", "options": ["JSON", "CSV"]}
+            id="q",
+            name="ask_user",
+            arguments={"question": "格式?", "options": ["JSON", "CSV"], "recommended": "CSV"},
+        )
+        for typed, expected in (("2", "CSV"), ("YAML", "YAML"), ("JSON", "JSON")):
+            stream = FauxStream(
+                [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="完成")]
+            )
+            _, _, err, _ = self.execute(self.options(), ["选择", typed], stream)
+            self.assertIn("格式?", err)
+            self.assertIn("[推荐]", err)
+            self.assertNotIn("[confirm]", err)
+            self.assertNotIn("(queued)", err)
+            result = tool_results(stream.requests[1].messages)[0]
+            self.assertEqual(result.details, {"status": "answered", "answer": expected})
+
+    def test_ask_user_reprompts_on_blank_answer(self) -> None:
+        call = ToolCall(
+            id="q",
+            name="ask_user",
+            arguments={"question": "格式?", "options": ["JSON", "CSV"], "recommended": "CSV"},
         )
         stream = FauxStream(
             [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="完成")]
         )
-        _, _, err, _ = self.execute(self.options(), ["选择", "3", "2"], stream)
-        self.assertIn("格式?", err)
-        self.assertNotIn("[confirm]", err)
-        self.assertNotIn("(queued)", err)
+        _, _, err, _ = self.execute(self.options(), ["选择", "", "自定义格式"], stream)
+        self.assertIn("请输入回答或选项序号", err)
         result = tool_results(stream.requests[1].messages)[0]
-        self.assertEqual(result.details, {"status": "answered", "answer": "CSV"})
+        self.assertEqual(result.details, {"status": "answered", "answer": "自定义格式"})
 
     def test_ask_user_rejects_entire_mixed_batch_before_writing(self) -> None:
         write = ToolCall(id="w", name="write", arguments={"path": "mixed.txt", "content": "x"})

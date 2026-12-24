@@ -6004,8 +6004,32 @@ function renderInteraction(item, sessionId, workspace) {
         radio.name = "answer";
         radio.value = option;
         label.append(radio, option);
+        if (option === item.recommended) {
+          const badge = document.createElement("span");
+          badge.className = "interaction__badge";
+          badge.textContent = "推荐";
+          label.append(badge);
+        }
         interactionFields.append(label);
       }
+      const customLabel = document.createElement("label");
+      customLabel.id = "interaction-custom-label";
+      const customRadio = document.createElement("input");
+      customRadio.type = "radio";
+      customRadio.name = "answer";
+      customRadio.dataset.custom = "true";
+      const customText = document.createElement("textarea");
+      customText.name = "custom";
+      customText.spellcheck = false;
+      customText.placeholder = "自定义输入";
+      customText.setAttribute("aria-labelledby", question.id + " " + customLabel.id);
+      customText.addEventListener("input", () => { customRadio.checked = true; });
+      customText.addEventListener("focus", () => { customRadio.checked = true; });
+      customRadio.addEventListener("change", () => {
+        if (customRadio.checked) customText.focus();
+      });
+      customLabel.append(customRadio, "其他（自定义输入）");
+      interactionFields.append(customLabel, customText);
     } else {
       const answer = document.createElement("textarea");
       answer.name = "answer";
@@ -6026,10 +6050,16 @@ async function respondToInteraction(dismiss) {
   } else if (dismiss) {
     payload.action = "skip";
   } else {
-    const answer = new FormData(interactionForm).get("answer");
-    if (!answer?.trim()) {
-      interactionStatus.textContent = item.options.length ? "请选择一个选项" : "请输入回答";
-      interactionFields.querySelector("input, textarea").focus();
+    const picked = interactionFields.querySelector('input[name="answer"]:checked');
+    const custom = interactionFields.querySelector('textarea[name="custom"]');
+    const answer = item.options.length
+      ? picked?.dataset.custom ? custom?.value.trim() || "" : picked?.value || ""
+      : interactionFields.querySelector('textarea[name="answer"]')?.value.trim() || "";
+    if (!answer) {
+      interactionStatus.textContent = item.options.length
+        ? picked?.dataset.custom ? "请输入自定义回答" : "请选择选项或填写自定义回答"
+        : "请输入回答";
+      (picked?.dataset.custom && custom ? custom : interactionFields.querySelector("input, textarea"))?.focus();
       return;
     }
     payload.action = "answer";

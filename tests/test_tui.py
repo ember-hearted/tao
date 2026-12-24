@@ -194,17 +194,21 @@ def test_approval_needs_explicit_answer_and_current_request() -> None:
     assert service.actions[-1] == ("allow_once", "existing", "b", "")
 
 
-def test_answer_by_number_and_skip() -> None:
+def test_answer_by_number_custom_text_and_skip() -> None:
     question: Row = {
         "request_id": "q",
         "kind": "question",
         "question": "颜色",
         "options": ["红", "蓝"],
+        "recommended": "蓝",
     }
     service = Service(replace(IDLE, running=True, pending=question))
-    output = run(service, "3\r", "\x15", "2\r", "\x04")
-    assert "2. 蓝" in output and "请填写" in output
+    output = run(service, "2\r", "\x04")
+    assert "2. 蓝 [推荐]" in output and "直接输入其他内容作为自定义回答" in output
     assert service.actions == [("answer", "existing", "q", "蓝")]
+    service.current = replace(service.current, pending=question)
+    run(service, "绿色\r", "\x04")
+    assert service.actions[-1] == ("answer", "existing", "q", "绿色")
     service.current = replace(service.current, pending=question)
     run(service, "/skip\r", "\x04")
     assert service.actions[-1] == ("skip", "existing", "q", "")

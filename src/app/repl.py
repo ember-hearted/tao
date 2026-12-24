@@ -335,20 +335,24 @@ class _ConfirmGate:
     async def ask_user(self, question: Question) -> str | None:
         self.err.write(f"[提问] {json.dumps(question.text, ensure_ascii=False)}\n")
         for i, option in enumerate(question.options, 1):
-            self.err.write(f"  {i}. {json.dumps(option, ensure_ascii=False)}\n")
-        prompt = "输入选项序号" if question.options else "输入回答"
+            marker = " [推荐]" if option == question.recommended else ""
+            self.err.write(f"  {i}. {json.dumps(option, ensure_ascii=False)}{marker}\n")
+        if question.options:
+            self.err.write("  直接输入其他内容作为自定义回答\n")
+        prompt = "输入选项序号或自定义回答" if question.options else "输入回答"
         while True:
             self.err.write(f"{prompt}, /skip 跳过: ")
             self.err.flush()
             answer = await self.ask()
             if answer == "/skip" or not self.enabled:
                 return None
-            if not question.options and answer:
-                return answer
+            if not answer.strip():
+                self.err.write("请输入回答或选项序号。\n")
+                continue
             for i, option in enumerate(question.options, 1):
                 if answer == str(i):
                     return option
-            self.err.write("回答无效, 请重试。\n")
+            return answer
 
 
 def _describe_commands(runtime: Runtime, out: TextIO) -> None:
