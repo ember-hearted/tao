@@ -746,5 +746,56 @@ class ToolProtocolTest(SubagentToolsTestCase):
             asyncio.run(call_tool(tool, {"target": "lead/worker"}, self.tmp))
 
 
+class BackgroundSpawnTest(SubagentToolsTestCase):
+    def test_background_child_is_silent_and_frees_active_slot(self) -> None:
+        lead = self.install_lead()
+        for suffix in ("", "-2", "-3", "-4"):
+            self.child_stream(f"reviewer{suffix}", [FauxStep(text="完成")])
+
+        async def first() -> tuple[str, ...]:
+            names: list[str] = []
+            for _ in range(4):
+                names.append(await self.manager.spawn_background(task="审一遍"))
+            with self.assertRaises(AgentRegistryError):
+                await self.manager.spawn_background(task="第五个")
+            await lead.runtime.wait_for_idle()
+            return tuple(names)
+
+        names = asyncio.run(first())
+
+        self.assertEqual(names, tuple(f"lead/reviewer{s}" for s in ("", "-2", "-3", "-4")))
+        self.assertEqual(notices(lead.runtime.messages), [])
+        self.assertEqual(user_texts(lead.runtime.messages), [])
+        self.assertEqual(self.registry.active_count, 0)
+        rows = {row.name: row for row in self.manager.list_agents()}
+        self.assertFalse(rows["lead/reviewer"].active)
+        self.assertEqual(rows["lead/reviewer"].status, "completed")
+
+        self.child_stream("reviewer-5", [FauxStep(text="完成")])
+
+        async def second() -> str:
+            name = await self.manager.spawn_background(task="再来一个")
+            await lead.runtime.wait_for_idle()
+            return name
+
+        self.assertEqual(asyncio.run(second()), "lead/reviewer-5")
+        self.assertEqual(notices(lead.runtime.messages), [])
+
+    def test_background_spawn_ignores_management_mode(self) -> None:
+        lead = self.install_lead()
+        self.manager.management = True
+        self.child_stream("reviewer", [FauxStep(text="完成")])
+
+        async def scenario() -> tuple[str, tuple[AgentInfo, ...]]:
+            name = await self.manager.spawn_background(task="审一遍")
+            await lead.runtime.wait_for_idle()
+            return name, self.manager.list_agents()
+
+        name, rows = asyncio.run(scenario())
+        self.assertEqual(name, "lead/reviewer")
+        self.assertFalse(next(row for row in rows if row.name == name).active)
+        self.assertEqual(notices(lead.runtime.messages), [])
+
+
 if __name__ == "__main__":
     unittest.main()

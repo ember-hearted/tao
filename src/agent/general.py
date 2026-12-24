@@ -172,9 +172,12 @@ class GeneralAgent(Runtime):
         effective_permissions = replace(
             base, approvals={**base.approvals, **profile.approvals}, confirm=confirm or base.confirm
         )
+        host: SessionHost | None = None
+        if not isinstance(extensions, ExtensionRegistry):
+            host = SessionHost(cwd=cwd, session=session)
         registry = _load_extension_registry(
             profile.extensions if extensions is None else extensions,
-            host=SessionHost(cwd=cwd, session=session),
+            host=host,
         )
         if skills is None:
             skills = profile.skills
@@ -210,6 +213,8 @@ class GeneralAgent(Runtime):
             on_idle_results=self._notify_idle_results,
         )
         self._subagent_manager = manager
+        if host is not None and profile.subagents:
+            host.set_spawner(manager.spawn_background)
         self._ask_user = AskUserTool(interaction) if interaction is not None else None
         if interaction is not None:
             if any(t.name == "ask_user" for t in (*profile.tools, *mcp_tools)) or (

@@ -183,6 +183,12 @@ class ExtensionError:
     error: str
 
 
+class SubagentSpawner(Protocol):
+    """宿主接入的子代理派生函数, 形状与 ExtensionAPI.spawn_subagent 一致."""
+
+    async def __call__(self, task: str, *, name: str | None = None) -> str: ...
+
+
 class ExtensionHost(Protocol):
     """扩展能看到的会话宿主能力: 当前工作目录, 会话条目与记录写入."""
 
@@ -192,6 +198,8 @@ class ExtensionHost(Protocol):
 
     def append_record(self, kind: str, data: JsonValue) -> None: ...
 
+    async def spawn_subagent(self, task: str, *, name: str | None = None) -> str: ...
+
 
 class SessionHost:
     """绑定一个会话存储的宿主实现. 没有会话时读为空, 写入报错."""
@@ -199,6 +207,11 @@ class SessionHost:
     def __init__(self, cwd: str, session: SessionStore | None = None) -> None:
         self.cwd = cwd
         self._session = session
+        self._spawner: SubagentSpawner | None = None
+
+    def set_spawner(self, spawner: SubagentSpawner | None) -> None:
+        """接入子代理派生能力; 不设或 None 时 spawn_subagent 报不支持."""
+        self._spawner = spawner
 
     def session_entries(self) -> list[SessionEntry]:
         if self._session is None:
@@ -209,6 +222,11 @@ class SessionHost:
         if self._session is None:
             raise RuntimeError("当前宿主不支持会话记录写入")
         self._session.append_custom(kind, data)
+
+    async def spawn_subagent(self, task: str, *, name: str | None = None) -> str:
+        if self._spawner is None:
+            raise RuntimeError("当前宿主不支持子代理")
+        return await self._spawner(task, name=name)
 
 
 class ExtensionAPI(Protocol):
@@ -224,6 +242,8 @@ class ExtensionAPI(Protocol):
     def session_entries(self) -> list[SessionEntry]: ...
 
     def append_record(self, kind: str, data: JsonValue) -> None: ...
+
+    async def spawn_subagent(self, task: str, *, name: str | None = None) -> str: ...
 
     def register_tool(self, tool: Tool) -> None: ...
 
@@ -281,4 +301,5 @@ __all__ = (
     "RegisteredCommand",
     "RegisteredSection",
     "SessionHost",
+    "SubagentSpawner",
 )

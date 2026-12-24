@@ -65,6 +65,8 @@ from .settings import (
     approval_mode,
     auto_title_choice,
     auto_title_config,
+    changeset_auto_choice,
+    changeset_auto_config,
     parse_auto_title_rounds,
     sandbox_choice,
     save_defaults,
@@ -136,6 +138,8 @@ _HELP = (
     "                      每多少轮对话更新一次标题\n"
     f"  /settings worktree {WORKTREE_USAGE}\n"
     "                      Worktree 存放位置, 默认工作区 .worktree\n"
+    "  /settings changeset_auto <on|off>\n"
+    "                      开关 PR 后自动变更评审, 默认关闭\n"
     "  /commands           列出扩展命令\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /quit               退出; /exit 与 exit 同效\n"
@@ -190,6 +194,7 @@ class _Settings:
     auto_title: bool = False
     auto_title_rounds: int = DEFAULT_AUTO_TITLE_ROUNDS
     worktree: str = DEFAULT_WORKTREE_MODE
+    changeset_auto: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -394,10 +399,12 @@ def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
     if settings.pending_sandbox is not None:
         sandbox += f" (待生效: {'开' if settings.pending_sandbox else '关'})"
     auto_title = "开" if settings.auto_title else "关"
+    changeset_auto = "开" if settings.changeset_auto else "关"
     out.write(
         f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n"
         f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
         f"auto_title_rounds: {settings.auto_title_rounds}\nworktree: {settings.worktree}\n"
+        f"changeset_auto: {changeset_auto}\n"
     )
     out.flush()
 
@@ -626,10 +633,27 @@ async def _handle_settings(
         out.write(f"worktree: {mode}\n")
         out.flush()
         return runtime
+    if name == "changeset_auto":
+        try:
+            enabled = changeset_auto_choice(argument)
+        except ValueError as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        try:
+            save_defaults(changeset_auto=enabled)
+        except (OSError, ValueError) as error:
+            err.write(f"{error}\n")
+            err.flush()
+            return runtime
+        settings.changeset_auto = enabled
+        out.write(f"changeset_auto: {'开' if enabled else '关'}\n")
+        out.flush()
+        return runtime
     err.write(
         "用法: /settings [thinking <off|low|medium|high> | model <provider>/<model> | "
         f"approval {APPROVAL_USAGE} | sandbox <on|off> | auto_title <on|off> | "
-        f"auto_title_rounds <1-99> | worktree {WORKTREE_USAGE}]\n"
+        f"auto_title_rounds <1-99> | worktree {WORKTREE_USAGE} | changeset_auto <on|off>]\n"
     )
     err.flush()
     return runtime
@@ -981,6 +1005,7 @@ async def run_repl(
         auto_title=enabled,
         auto_title_rounds=rounds,
         worktree=worktree_config(),
+        changeset_auto=changeset_auto_config(),
     )
     gate = _ConfirmGate(err, options.cwd)
     profile = resolve_profile(options.agent, options.cwd)

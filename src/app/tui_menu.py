@@ -26,7 +26,7 @@ _LOCAL = {
     "/tasks": "查看任务",
     "/sessions": "列出会话编号",
     "/load": "切换到指定编号或 ID",
-    "/settings": "查看或修改模型、审批、沙箱与自动标题",
+    "/settings": "查看或修改模型、审批、沙箱、自动标题与变更评审",
     "/compact": "立即压缩上下文",
     "/cancel": "中止当前轮次  Ctrl+C",
     "/quit": "断开终端  Ctrl+D",
@@ -114,11 +114,17 @@ def option(selected: bool, name: str, description: str, width: int) -> str:
     return label + paint(detail, "90")
 
 
+_REVIEW_LABELS = {"accept": "接受", "revise": "要求修改", "reject": "拒绝"}
+
+
 def session_label(row: Row) -> str:
     title = str(row.get("title") or "未命名")
     url = row.get("pr_url")
     if isinstance(url, str) and url:
-        return f"{title} [PR #{url.rsplit('/', 1)[-1]}]"
+        title = f"{title} [PR #{url.rsplit('/', 1)[-1]}]"
+    verdict = row.get("review_verdict")
+    if isinstance(verdict, str) and verdict in _REVIEW_LABELS:
+        title = f"{title} [评审 {_REVIEW_LABELS[verdict]}]"
     return title
 
 

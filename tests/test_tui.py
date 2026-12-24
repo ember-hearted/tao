@@ -361,6 +361,26 @@ def test_session_lists_mark_pr_without_changing_load_target() -> None:
         assert screen.snapshot.session_id == "existing"
 
 
+def test_session_label_appends_review_verdict() -> None:
+    from app.tui_menu import session_label
+
+    url = "https://github.com/org/repo/pull/42"
+    assert (
+        session_label({"id": "a", "title": "已提交", "pr_url": url, "review_verdict": "accept"})
+        == "已提交 [PR #42] [评审 接受]"
+    )
+    assert (
+        session_label({"id": "b", "title": "改一下", "review_verdict": "revise"})
+        == "改一下 [评审 要求修改]"
+    )
+    assert (
+        session_label({"id": "c", "title": "拒绝", "review_verdict": "reject"})
+        == "拒绝 [评审 拒绝]"
+    )
+    assert session_label({"id": "d", "title": "普通"}) == "普通"
+    assert session_label({"id": "e", "title": "未知", "review_verdict": "bogus"}) == "未知"
+
+
 def test_resume_fork_and_invalidation_on_external_session_switch() -> None:
     service = Interactive()
     screen = _Screen(replace(IDLE, session_id="second"))

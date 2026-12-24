@@ -59,7 +59,7 @@ from ai.tool import (
     ToolResult,
     ToolUpdate,
 )
-from app.changeset import change_version, record_changeset, record_review
+from app.changeset import ChangeVersion, change_version, record_changeset, record_review
 from app.main import DEFAULT_MODEL, DEFAULT_PROVIDER, main
 from app.profiles.default import build_profile
 from app.repl import StreamFactory
@@ -3491,6 +3491,54 @@ class SessionsTest(SessionTestCase):
         for row in rows:
             self.assertIsInstance(row["bytes"], int)
             self.assertIsInstance(row["updated_at"], str)
+
+    def test_sessions_rows_carry_review_verdict_and_client_passes_it(self) -> None:
+        other = self.write_session("旧会话.jsonl", "旧问题")
+        version = ChangeVersion(
+            repo="repo",
+            branch="feature",
+            base="main",
+            base_commit="a",
+            head="b",
+            digest="c",
+        )
+
+        def record(path: Path, verdict: str, title: str) -> None:
+            store = SessionStore(path, cwd=str(self.root))
+            request = store.append_message(UserMessage(content="需求", timestamp=0))
+            store.set_session_info(title)
+            record_review(
+                store,
+                {
+                    "version": version.to_dict(),
+                    "requirement_source": request.id,
+                    "verdict": verdict,
+                    "reason": "理由",
+                    "findings": [],
+                },
+            )
+
+        record(self.initial, "revise", "当前评审")
+        record(other, "accept", "旧会话")
+        server = self.start_with_sessions()
+        status, payload = self.get_json(server, "/api/sessions")
+        self.assertEqual(status, 200)
+        rows = {
+            cast(str, row["name"]): row
+            for row in cast(list[dict[str, JsonValue]], payload["sessions"])
+        }
+        self.assertEqual(rows[self.initial.name]["review_verdict"], "revise")
+        self.assertTrue(rows[self.initial.name]["current"])
+        self.assertEqual(rows[other.name]["review_verdict"], "accept")
+
+        status, data = self.post_json(server, "/api/client", {"method": "sessions"})
+        self.assertEqual(status, 200)
+        clients = {
+            cast(str, row["title"]): row
+            for row in cast(list[dict[str, JsonValue]], data["sessions"])
+        }
+        self.assertEqual(clients["当前评审"]["review_verdict"], "revise")
+        self.assertEqual(clients["旧会话"]["review_verdict"], "accept")
 
     def test_sessions_mark_only_successful_pr_creation_and_keep_it_in_archive(self) -> None:
         url = "https://github.com/example/test-repo/pull/42"

@@ -2,13 +2,16 @@
 
 注册提示段 changeset_method、工具 changeset_evidence、changeset_record 与
 review_record、快捷动作 changeset-generate 与 review-run, 以及命令
-changes、commit、pr、mr、review. 扩展通过 api.session_entries() 读当前会话
-条目, 通过 api.append_record() 写入 tao.changeset 与 tao.review 记录.
+changes、commit、pr、mr、review 与统一入口 changeset. 设置 changeset_auto
+打开后, 成功的 PR 创建会触发后台子代理生成变更说明并做独立评审, 主代理
+不收到注入提示. 扩展通过 api.session_entries() 读当前会话条目, 通过
+api.append_record() 写入 tao.changeset 与 tao.review 记录.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -22,8 +25,10 @@ from agent.extensions import (
     RegisteredCommand,
     RegisteredSection,
 )
-from ai.message import JsonValue
+from agent.loop import AfterToolCallContext, AfterToolCallHook
+from ai.message import JsonValue, TextContent
 from ai.tool import (
+    AbortHandle,
     ConstrainedSampling,
     JsonSchemaObject,
     ToolCategory,
@@ -40,12 +45,15 @@ from app.changeset import (
     change_version,
     collect_evidence,
     current_records,
+    is_pr_create_command,
     parse_changeset,
     parse_review,
+    pr_url_from_output,
     render_changeset,
     render_review,
     requirement_from,
 )
+from app.settings import changeset_auto_config
 
 _METHOD_TEXT = """变更说明写法:
 - 先写用户可见的结果, 再写实现机制。
@@ -61,7 +69,8 @@ _METHOD_TEXT = """变更说明写法:
 - 提交信息与 PR/MR 正文由同一份已记录变更说明生成; 记录过期须重新生成后再发布。
 - 评审独立于开发说明: 自己核对 git 改动、需求与证据, 不复用开发说明的结论;
   发现与变更说明矛盾时在 finding 里指出, 证据只引用 changeset_evidence 返回的 id;
-  结论与发现用 review_record 记录。"""
+  结论与发现用 review_record 记录。
+- 手动操作用 /cmd changeset; 设置 changeset_auto 打开后, 创建 PR 会自动生成变更说明并做独立评审。"""
 
 _GENERATE_PROMPT = (
     "请为本次改动生成结构化变更说明。先调用 changeset_evidence 取会话证据 id, "
@@ -78,6 +87,29 @@ _REVIEW_PROMPT = (
     "没验证的写清楚, 不要编造证据或数字。本轮不要修改项目文件。"
     "完成后简述结论, 并提示可用 /cmd review 与评审台查看。"
 )
+
+
+def _auto_review_prompt(base: str) -> str:
+    return (
+        f"PR 已创建。请按范围 base={base} 独立评审当前改动。"
+        "不要相信已记录的开发变更说明的结论, 自己核对 git 改动、原始需求与会话证据。"
+        "先调用 changeset_evidence 取证据 id, 再用 review_record 记录结论与发现, "
+        f'base: "{base}", 证据只引用 changeset_evidence 返回的 id。'
+        "开发说明与事实矛盾时在 finding 里直接指出; 没验证的写清楚, 不要编造证据或数字。"
+        "本轮不要修改项目文件。完成后简要总结, 并提示可用 /cmd changeset 查看。"
+    )
+
+
+def _auto_flow_prompt(base: str) -> str:
+    return (
+        f"PR 已创建。请按范围 base={base} 完成变更说明与独立评审。"
+        "先调用 changeset_evidence 取会话证据 id, 再调用 changeset_record 记录变更说明, "
+        f'base: "{base}", 结果只引用 changeset_evidence 返回的证据 id。'
+        "随后做独立评审: 不要复用开发变更说明的结论, 自己核对 git diff、原始需求与证据, "
+        f'再调用 review_record 记录, base: "{base}", 证据只引用 changeset_evidence 返回的 id。'
+        "本轮不要修改项目文件。完成后简要总结, 并提示可用 /cmd changeset 查看或操作。"
+    )
+
 
 _RECORD_PROPERTIES: dict[str, JsonValue] = {
     "title": {"type": "string", "description": "一句话标题"},
@@ -436,11 +468,59 @@ def _review_action_handler(ctx: QuickActionContext) -> None:
     ctx.send_message(_REVIEW_PROMPT)
 
 
-def _changes_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
+def _fresh_record(record: object) -> bool:
+    if not isinstance(record, dict):
+        return False
+    return cast("dict[str, JsonValue]", record).get("stale") is not True
+
+
+async def _spawn_auto_flow(api: ExtensionAPI, base: str) -> None:
+    """按当前记录状态启动后台评审子代理; 设置关闭或记录已齐全时跳过."""
+    if not changeset_auto_config():
+        return
+    entries = api.session_entries()
+    requirement = requirement_from(entries)
+    if requirement is None:
+        return
+    version = await asyncio.to_thread(change_version, Path(api.cwd), base)
+    records = current_records(entries, version.key, requirement.source)
+    changeset_fresh = _fresh_record(records.get("changeset"))
+    review_fresh = _fresh_record(records.get("review"))
+    if changeset_fresh and review_fresh:
+        return
+    prompt = _auto_review_prompt(base) if changeset_fresh else _auto_flow_prompt(base)
+    await api.spawn_subagent(prompt)
+
+
+def _after_tool_call(api: ExtensionAPI) -> AfterToolCallHook:
+    async def handler(context: AfterToolCallContext, signal: AbortHandle) -> None:
+        del signal
+        if context.is_error or context.tool_call.name != "bash":
+            return None
+        try:
+            if not is_pr_create_command(context.args.get("command")):
+                return None
+            output = "\n".join(
+                block.text for block in context.result.content if isinstance(block, TextContent)
+            )
+            if pr_url_from_output(output) is None:
+                return None
+            await _spawn_auto_flow(api, "branch")
+        except Exception:
+            # 钩子异常不能替换主代理的工具结果, 自动流程失败按跳过处理.
+            return None
+        return None
+
+    return handler
+
+
+def _changes_command(
+    api: ExtensionAPI, usage: str = "/cmd changes [worktree|branch]"
+) -> Callable[[str], Awaitable[str]]:
     async def handler(args: str) -> str:
         base = args.strip() or "worktree"
         if base not in ("worktree", "branch"):
-            return "用法: /cmd changes [worktree|branch]"
+            return f"用法: {usage}"
         try:
             version = await asyncio.to_thread(change_version, Path(api.cwd), base)
         except (OSError, ValueError) as error:
@@ -480,9 +560,11 @@ async def _load_record(
     return cast("dict[str, JsonValue]", record), requirement, ""
 
 
-def _commit_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
+def _commit_command(
+    api: ExtensionAPI, usage: str = "/cmd commit [worktree|branch]"
+) -> Callable[[str], Awaitable[str]]:
     async def handler(args: str) -> str:
-        record, requirement, error = await _load_record(api, args, "/cmd commit [worktree|branch]")
+        record, requirement, error = await _load_record(api, args, usage)
         if record is None:
             return error
         return app.changeset.render_commit(record, requirement)
@@ -490,24 +572,31 @@ def _commit_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
     return handler
 
 
-def _pr_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
+def _pr_command(
+    api: ExtensionAPI, usage: str = "/cmd pr [worktree|branch]"
+) -> Callable[[str], Awaitable[str]]:
     async def handler(args: str) -> str:
-        record, requirement, error = await _load_record(api, args, "/cmd pr [worktree|branch]")
+        record, requirement, error = await _load_record(api, args, usage)
         if record is None:
             return error
         title = app.changeset.commit_subject(record)
         body = app.changeset.render_pr_body(record, requirement)
         try:
-            return await asyncio.to_thread(app.changeset.publish_pr, Path(api.cwd), title, body)
+            result = await asyncio.to_thread(app.changeset.publish_pr, Path(api.cwd), title, body)
         except OSError as exc:
             return f"创建 PR 失败: {exc}"
+        with contextlib.suppress(Exception):
+            await _spawn_auto_flow(api, args.strip() or "worktree")
+        return result
 
     return handler
 
 
-def _mr_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
+def _mr_command(
+    api: ExtensionAPI, usage: str = "/cmd mr [worktree|branch]"
+) -> Callable[[str], Awaitable[str]]:
     async def handler(args: str) -> str:
-        record, requirement, error = await _load_record(api, args, "/cmd mr [worktree|branch]")
+        record, requirement, error = await _load_record(api, args, usage)
         if record is None:
             return error
         title = app.changeset.commit_subject(record)
@@ -520,11 +609,13 @@ def _mr_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
     return handler
 
 
-def _review_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
+def _review_command(
+    api: ExtensionAPI, usage: str = "/cmd review [worktree|branch]"
+) -> Callable[[str], Awaitable[str]]:
     async def handler(args: str) -> str:
         base = args.strip() or "worktree"
         if base not in ("worktree", "branch"):
-            return "用法: /cmd review [worktree|branch]"
+            return f"用法: {usage}"
         try:
             version = await asyncio.to_thread(change_version, Path(api.cwd), base)
         except (OSError, ValueError) as error:
@@ -542,11 +633,46 @@ def _review_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
     return handler
 
 
+_CHANGESET_USAGE = "用法: /cmd changeset [show|commit|pr|mr|review] [worktree|branch]"
+
+
+def _changeset_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
+    async def handler(args: str) -> str:
+        parts = args.split()
+        if not parts:
+            action, base = "show", ""
+        elif parts[0] in ("worktree", "branch"):
+            if len(parts) != 1:
+                return _CHANGESET_USAGE
+            action, base = "show", parts[0]
+        elif len(parts) == 1:
+            action, base = parts[0], ""
+        elif len(parts) == 2:
+            action, base = parts
+        else:
+            return _CHANGESET_USAGE
+        usage = f"/cmd changeset {action} [worktree|branch]"
+        if action in ("show", "changes"):
+            return await _changes_command(api, usage)(base)
+        if action == "commit":
+            return await _commit_command(api, usage)(base)
+        if action == "pr":
+            return await _pr_command(api, usage)(base)
+        if action == "mr":
+            return await _mr_command(api, usage)(base)
+        if action == "review":
+            return await _review_command(api, usage)(base)
+        return _CHANGESET_USAGE
+
+    return handler
+
+
 def activate(api: ExtensionAPI) -> None:
     api.register_section(RegisteredSection(name="changeset_method", order=1250, text=_METHOD_TEXT))
     api.register_tool(EvidenceTool(api))
     api.register_tool(RecordTool(api))
     api.register_tool(ReviewRecordTool(api))
+    api.on("after_tool_call", _after_tool_call(api))
     api.register_quick_action(
         QuickAction(
             id="changeset-generate",
@@ -563,6 +689,13 @@ def activate(api: ExtensionAPI) -> None:
             kind="button",
             description="让助手独立核对改动与需求, 记录评审结论和发现",
             handler=_review_action_handler,
+        )
+    )
+    api.register_command(
+        RegisteredCommand(
+            name="changeset",
+            description="变更说明与评审的统一入口",
+            handler=_changeset_command(api),
         )
     )
     api.register_command(

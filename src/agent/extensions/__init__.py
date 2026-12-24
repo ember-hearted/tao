@@ -20,6 +20,7 @@ from .types import (
     RegisteredCommand,
     RegisteredSection,
     SessionHost,
+    SubagentSpawner,
 )
 
 __all__ = (
@@ -43,5 +44,6 @@ __all__ = (
     "RegisteredCommand",
     "RegisteredSection",
     "SessionHost",
+    "SubagentSpawner",
     "load_extensions",
 )
