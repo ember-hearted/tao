@@ -302,6 +302,137 @@ test("file paths show a floating open-location menu on hover, focus and keyboard
   }
 });
 
+test("viewer resolves choices, routes canonical refs and suppresses stale or repeated launches", { timeout: 60000 }, async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: READY });
+    const result = await evaluate(page.cdp, `(async () => {
+      const container = document.createElement('div');
+      const link = document.createElement('button');
+      link.dataset.filePath = 'alias';
+      link.dataset.line = '12';
+      container.append(link);
+      document.body.append(container);
+      let reply, opener, settings = 0;
+      const calls = [];
+      const viewer = createFileViewer({
+        container,
+        request: async (ref, signal) => { calls.push(ref); return reply(ref, signal); },
+        open: async ref => { calls.push(ref); return opener?.(ref); },
+        rawUrl: ref => { calls.push(ref); return '/api/files/raw?path=test.png'; },
+        settings: () => settings++,
+      });
+      const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+      const menu = [...document.querySelectorAll('.file-open-menu')].at(-1);
+      const panel = selector => document.querySelector('.file-viewer ' + selector);
+      const context = async selector => {
+        const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+        link.dispatchEvent(event);
+        if (!event.defaultPrevented || menu.hidden || menu.querySelector('.fv-options').hidden) throw Error('context');
+        menu.querySelector(selector).click();
+        await tick();
+      };
+      const click = async element => { element.click(); await tick(); };
+      const choices = { kind: 'choices', choices: [{ path: 'src/file' }, { attachment: 'key', name: 'report' }] };
+      const binary = { kind: 'binary', data: '4142ff', size: 3, path: 'bytes', auto_fallback: true };
+      const preferred = { kind: 'external', ref: { path: 'real' }, path: 'real' };
+      const output = {};
+      output.paths = ['probe.txt', 'temp/probe.txt', './temp/probe.txt'].map(path => {
+        const entry = buildTool({ name: 'write', args: { path, temporary: true } });
+        return entry.box.querySelector('[data-file-path]').dataset.filePath;
+      });
+      reply = () => ({ kind: 'text', data: 'standalone', line: 2, path: 'demo.py', size: 10, next_offset: null });
+      viewer.open({ path: 'demo.py', line: 2 });
+      await tick();
+      output.standalone = [panel('.fv-source mark').textContent, calls.shift()];
+      viewer.close();
+      await context('[data-settings]');
+      output.settings = settings;
+      opener = ref => ref.path === 'alias' ? choices : undefined;
+      await context('button');
+      output.labels = [...panel('.fv-choices').querySelectorAll('button')].map(b => b.textContent);
+      await click(panel('.fv-choices button:last-child'));
+      await context('[data-system]');
+      await click(panel('.fv-choices button'));
+      output.manual = calls.splice(0);
+      opener = undefined;
+      reply = ref => ref.path === 'alias' ? choices : { ...binary, ref: { attachment: 'resolved' } };
+      await context('[data-builtin]');
+      await click(panel('.fv-choices button'));
+      output.hex = panel('.fv-hex').textContent;
+      await click(panel('[data-external]'));
+      output.forced = calls.splice(0);
+      reply = ref => ref.builtin ? binary : preferred;
+      opener = () => { throw Error('no editor'); };
+      await click(link);
+      output.failed = calls.splice(0);
+      output.warning = panel('[role=status]').textContent;
+      opener = undefined;
+      await click(link);
+      output.preferred = calls.splice(0);
+      output.closed = !document.querySelector('.file-viewer');
+      reply = () => binary;
+      await click(link);
+      output.binary = calls.splice(0);
+      reply = () => ({ kind: 'text', path: 'display', ref: { path: 'canonical' }, data: 'a\\n', line: 1,
+        size: 10, offset: 0, next_offset: 2 });
+      await click(link);
+      output.notice = panel('[role=status]').textContent;
+      await click(panel('[data-next]'));
+      await click(panel('[data-open]'));
+      output.paging = calls.splice(0);
+      let resolve, signal;
+      reply = (_, s) => new Promise(done => { resolve = done; signal = s; });
+      link.click();
+      reply = () => ({ kind: 'image', path: 'display', ref: { attachment: 'image' }, auto_fallback: true });
+      await click(link);
+      resolve(preferred);
+      await tick();
+      const image = panel('img');
+      image.dispatchEvent(new Event('error'));
+      image.dispatchEvent(new Event('error'));
+      await tick();
+      await click(link);
+      const stale = panel('img');
+      viewer.close();
+      stale.dispatchEvent(new Event('error'));
+      output.aborted = signal.aborted;
+      output.media = calls.splice(0);
+      return output;
+    })()`);
+    const first = { path: "alias", line: 12, offset: 0 };
+    const preferred = { path: "real", mode: "preferred", line: 12 };
+    assert.deepEqual(result.paths, ['temp/probe.txt', 'temp/probe.txt', './temp/probe.txt']);
+    assert.deepEqual(result.standalone, ['standalone', { path: 'demo.py', line: 2, offset: 0 }]);
+    assert.equal(result.settings, 1);
+    assert.deepEqual(result.labels, ["src/file", "report"]);
+    assert.deepEqual(result.manual, [
+      { path: "alias", folder: true }, { attachment: "key", folder: true },
+      { path: "alias", mode: "system", line: 12 }, { path: "src/file", mode: "system", line: 12 },
+    ]);
+    assert.match(result.hex, /41 42 ff +AB\./);
+    assert.deepEqual(result.forced, [
+      { ...first, builtin: true }, { ...first, path: "src/file", builtin: true },
+      { attachment: "resolved", mode: "external", line: 12 },
+    ]);
+    assert.deepEqual(result.failed, [first, preferred, { ...first, path: "real", builtin: true }]);
+    assert.match(result.warning, /no editor/);
+    assert.deepEqual(result.preferred, [first, preferred]);
+    assert.equal(result.closed, true);
+    assert.deepEqual(result.binary, [first, { path: "alias", mode: "fallback", line: 12 }]);
+    assert.match(result.notice, /第 12 行.*第 1 行/);
+    assert.deepEqual(result.paging, [first, { path: "canonical", line: 2, offset: 2 }, { path: "canonical", folder: true }]);
+    assert.equal(result.aborted, true);
+    const image = { attachment: "image" };
+    assert.deepEqual(result.media, [first, first, image, { ...image, mode: "fallback", line: 12 }, first, image]);
+  } finally {
+    if (page) await page.dispose();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("file viewer renders every preview kind and guards text selection", { timeout: 90000 }, async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();

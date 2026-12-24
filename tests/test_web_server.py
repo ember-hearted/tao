@@ -3164,6 +3164,128 @@ class SessionTestCase(ServerTest):
         return self.serve(KeepOpenServer.instances[0].app)
 
 
+class FileViewerTest(SessionTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.preferences = self.root / "settings.json"
+        self.enterContext(mock.patch("app.settings.settings_file", return_value=self.preferences))
+        self.server = self.start_with_sessions()
+        self.session = self.get_json(self.server, "/api/history")[1]["file_session"]
+
+    def test_file_settings_and_explicit_preview(self) -> None:
+        url = "/api/files/settings"
+        config: dict[str, JsonValue] = {
+            "default": "preview",
+            "fallback": "ask",
+            "rules": {".txt": "system"},
+        }
+        self.preferences.write_text('{"other": 42}', encoding="utf-8")
+        self.assertEqual(self.post_json(self.server, url, {"settings": config}), (200, config))
+        self.assertEqual(json.loads(self.preferences.read_text(encoding="utf-8"))["other"], 42)
+        self.assertEqual(self.post_json(self.start_with_sessions(), url, {}), (200, config))
+        target = self.root / "input.txt"
+        target.write_bytes(b"content")
+        ref = {"path": target.name, "session_id": self.session, "line": 900}
+        preview = "/api/files/preview"
+        with mock.patch("app.web.handlers.open_with_system") as opener:
+            self.assertEqual(self.post_json(self.server, preview, ref)[1]["kind"], "external")
+            page = self.post_json(self.server, preview, {**ref, "builtin": True})[1]
+            self.assertEqual((page["line"], page["data"]), (1, "content"))
+            opener.assert_not_called()
+            self.assertEqual(
+                self.post(self.server, "/api/files/open", {**ref, "mode": "preferred"})[0], 200
+            )
+            opener.assert_called_once_with(target.resolve())
+
+    def test_settings_require_local_origin_and_native_selection(self) -> None:
+        for url in ("/api/files/pick", "/api/files/settings"):
+            for headers in [{"Host": "remote"}, {"Origin": "https://remote.invalid"}]:
+                self.assertEqual(self.request(self.server, "POST", url, b"{}", headers)[0], 403)
+        path = str(self.root / ("Code.exe" if os.name == "nt" else "code"))
+        config: dict[str, JsonValue] = {"default": path, "fallback": "ask", "rules": {}}
+        url = "/api/files/settings"
+        self.assertEqual(self.post(self.server, url, {"settings": config})[0], 400)
+        with mock.patch("app.files.opener.pick_application", return_value=path):
+            self.assertEqual(
+                self.post_json(self.server, "/api/files/pick", {}), (200, {"path": path})
+            )
+        self.assertEqual(self.post_json(self.server, url, {"settings": config}), (200, config))
+
+    def test_one_off_picker_does_not_save_or_fall_through_on_cancel(self) -> None:
+        (self.root / "demo.txt").write_bytes(b"hi")
+        payload = {"path": "demo.txt", "session_id": self.session, "mode": "choose"}
+        url = "/api/files/open"
+        with (
+            mock.patch("app.files.opener.pick_application", return_value=None) as pick,
+            mock.patch("app.web.handlers.open_with_system") as launch,
+        ):
+            self.assertEqual(self.post_json(self.server, url, payload), (200, {"cancelled": True}))
+            path = str(self.root / ("Missing.exe" if os.name == "nt" else "missing"))
+            pick.return_value = path
+            self.assertEqual(self.post(self.server, url, payload)[0], 400)
+            config = {"settings": {"default": path}}
+            self.assertEqual(self.post(self.server, "/api/files/settings", config)[0], 400)
+            launch.assert_not_called()
+
+    def test_auto_fallback_never_executes_scripts_or_claims_folder_success(self) -> None:
+        url = "/api/files/settings"
+        config = {"settings": {"fallback": "system"}}
+        self.assertEqual(self.post(self.server, url, config)[0], 200)
+        (self.root / "app.py").write_bytes(b"hi")
+        (self.root / "unknown.dat").write_bytes(b"\0\xff")
+        ref = {"path": "unknown.dat", "session_id": self.session}
+        page = self.post_json(self.server, "/api/files/preview", ref)[1]
+        self.assertIs(page["auto_fallback"], True)
+        url = "/api/files/open"
+        with mock.patch("app.web.handlers.open_with_system", side_effect=OSError) as launch:
+            for mode in ("system", "fallback", "external"):
+                payload = {**ref, "path": "app.py", "mode": mode}
+                self.assertEqual(self.post(self.server, url, payload)[0], 400)
+            launch.assert_not_called()
+            self.assertEqual(self.post(self.server, url, {**ref, "mode": "fallback"})[0], 400)
+            launch.assert_called_once_with((self.root / "unknown.dat").resolve())
+
+    def test_recent_tool_path_ranks_first_live_and_after_session_reload(self) -> None:
+        for folder in ("a", "z"):
+            (self.root / folder).mkdir()
+            (self.root / folder / "file.txt").write_bytes(folder.encode())
+        call = ToolCall(id="r", name="read", arguments={"path": "z/file.txt"})
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="ok")]
+        )
+        server = self.start_with_sessions(stream=stream)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        session = self.get_json(server, "/api/history")[1]["file_session"]
+        self.assertEqual(self.post(server, "/api/chat", {"text": "read"})[0], 200)
+        events.wait("agent_end")
+        for reload in (False, True):
+            if reload:
+                server = self.start_with_sessions()
+                session = self.get_json(server, "/api/history")[1]["file_session"]
+            ref = {"path": "file.txt", "session_id": session}
+            status, result = self.post_json(server, "/api/files/preview", ref)
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result["choices"], [{"path": "z/file.txt"}, {"path": "a/file.txt"}])
+
+    def test_resolved_refs_and_choices_are_scoped_to_session(self) -> None:
+        url = "/api/files/preview"
+        ref = {"session_id": self.session, "path": "guide.md"}
+        for name in ("a", "b"):
+            (self.root / name).mkdir()
+            (self.root / name / "guide.md").write_bytes(name.encode())
+            status, page = self.post_json(self.server, url, ref)
+            self.assertEqual(status, 200, page)
+            if name == "a":
+                self.assertEqual(page["ref"], {"path": "a/guide.md"})
+        self.assertEqual(page["kind"], "choices")
+        self.assertCountEqual(
+            cast(list[JsonValue], page["choices"]), [{"path": "a/guide.md"}, {"path": "b/guide.md"}]
+        )
+        self.assertEqual(self.post(self.server, url, {**ref, "path": "../guide.md"})[0], 400)
+        self.assertEqual(self.post(self.server, url, {**ref, "session_id": "old"})[0], 409)
+
+
 class FilePreviewTest(SessionTestCase):
     def test_attachment_only_round_trip_and_resend(self) -> None:
         folder = self.root / ".tao" / "attachments"
@@ -3188,6 +3310,14 @@ class FilePreviewTest(SessionTestCase):
         self.assertEqual(status, 200, page)
         self.assertEqual(page["data"], "hello")
         self.assertEqual(page["path"], upload["name"])
+        stored_path = next(folder.iterdir())
+        path_ref = {"session_id": history["file_session"], "path": str(stored_path)}
+        status, resolved = self.post_json(reopened, "/api/files/preview", path_ref)
+        self.assertEqual(status, 200, resolved)
+        self.assertEqual(resolved["ref"], {"attachment": refs[0]["id"]})
+        self.assertEqual(resolved["data"], "hello")
+        path_ref["path"] = str(folder / "unregistered.txt")
+        self.assertEqual(self.post(reopened, "/api/files/preview", path_ref)[0], 400)
         status, replay = self.post_json(reopened, "/api/chat", {"text": "重发", "files": refs})
         self.assertEqual(status, 200, replay)
         self.assertEqual(replay["files"], refs)
@@ -3248,7 +3378,7 @@ class FilePreviewTest(SessionTestCase):
                     page["line"],
                     page["size"],
                 ),
-                (kind, mime, "", 0, None, 1, len(data)),
+                (kind, mime, data.hex(" ") if kind == "binary" else "", 0, None, 1, len(data)),
                 name,
             )
 
@@ -3476,9 +3606,9 @@ class FileOpenTest(SessionTestCase):
         history = self.get_json(server, "/api/history")[1]
         folder = self.root / "src"
         folder.mkdir()
-        file = folder / "app.py"
-        file.write_bytes(b"print('hi')\n")
-        payload = {"session_id": history["file_session"], "path": "src/app.py"}
+        file = folder / "report.txt"
+        file.write_bytes(b"hi\n")
+        payload = {"session_id": history["file_session"], "path": "src/report.txt"}
         with mock.patch(
             "app.web.handlers.open_with_system", side_effect=[OSError("没有关联应用"), None]
         ) as opener:
@@ -3520,8 +3650,8 @@ class FileOpenTest(SessionTestCase):
         server = self.start_with_sessions()
         history = self.get_json(server, "/api/history")[1]
         (self.root / "src").mkdir()
-        (self.root / "src" / "app.py").write_bytes(b"hi")
-        payload = {"session_id": history["file_session"], "path": "src/app.py"}
+        (self.root / "src" / "report.txt").write_bytes(b"hi")
+        payload = {"session_id": history["file_session"], "path": "src/report.txt"}
         with mock.patch(
             "app.web.handlers.open_with_system",
             side_effect=[OSError("文件打不开"), OSError("目录打不开")],

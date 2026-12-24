@@ -79,6 +79,7 @@ const settingsTabs = Array.from(document.querySelectorAll("[data-settings-tab]")
 const settingsPanes = {
   general: byId("settings-pane-general"),
   models: byId("settings-pane-models"),
+  files: byId("settings-pane-files"),
 };
 const modelsButton = byId("models-settings-button");
 const modelsAddProvider = byId("models-add-provider");
@@ -2641,7 +2642,9 @@ function buildTool(data) {
     link.type = "button";
     link.className = "file-link";
     link.textContent = "预览文件";
-    link.dataset.filePath = args.path;
+    const temporary = toolName === "write" && args.temporary === true;
+    const relative = args.path.replace(/^(?:\.[/\\])+/, "");
+    link.dataset.filePath = temporary && !/^temp[/\\]/.test(relative) ? `temp/${relative}` : args.path;
     if (toolName === "read" && args.offset > 0) link.dataset.line = String(args.offset);
     inLabel.append(" · ", link);
   }
@@ -4101,7 +4104,7 @@ function normalizeProviders(catalog) {
 }
 
 // 焦点留在按钮上。方向键只移动高亮，确认后才触发联动。
-function createPicker(button) {
+function createPicker(button, signal) {
   const panel = button.closest("dialog");
   const caption = document.createElement("span");
   button.append(caption, icon("chevron"));
@@ -4183,9 +4186,9 @@ function createPicker(button) {
     if (row) commit(row);
   });
   button.addEventListener("blur", close);
-  panel?.addEventListener("close", close);
-  panel?.addEventListener("scroll", close, true);
-  window.addEventListener("resize", close);
+  panel?.addEventListener("close", close, { signal });
+  panel?.addEventListener("scroll", close, { capture: true, signal });
+  window.addEventListener("resize", close, { signal });
 
   return (options, value) => {
     close();
@@ -4304,8 +4307,167 @@ function renderSettingsSelections(providerValue, modelValue) {
   fillModels(modelOptions, modelValue);
 }
 
+const fileCategories = {
+  code: "代码", image: "图片", document: "文档", audio: "音频",
+  video: "视频", archive: "压缩包", text: "文本",
+};
+let fileSettings = null;
+
+function openFileSettings() {
+  if (!settingsPanel.open) return openSettings("files");
+  selectSettingsTab("files");
+  byId("settings-tab-files").focus();
+  return fileSettings.ready;
+}
+
+async function loadFileSettings(state) {
+  const status = byId("file-settings-status");
+  const fields = byId("file-settings-fields");
+  const retry = byId("file-settings-retry");
+  fields.hidden = retry.hidden = true;
+  status.textContent = "正在加载文件设置…";
+  try {
+    const config = await postJson("/api/files/settings", {}, AbortSignal.timeout(15000));
+    if (state !== fileSettings) return;
+    state.config = config;
+    state.initial = JSON.stringify(config);
+    renderFileSettings(state);
+    fields.hidden = false;
+    status.textContent = "";
+  } catch (error) {
+    if (state !== fileSettings) return;
+    state.config = null;
+    status.textContent = "文件设置加载失败：" + error.message;
+    retry.hidden = false;
+    retry.onclick = () => { state.ready = loadFileSettings(state); };
+  }
+}
+
+function renderFileSettings(state) {
+  const config = state.config;
+  const extensions = byId("file-extensions");
+  const input = byId("file-extension");
+  const status = byId("file-settings-status");
+  const fields = byId("file-settings-fields");
+  const opening = byId("file-opening");
+  const categories = byId("file-categories");
+  state.pickers?.abort();
+  state.pickers = new AbortController();
+  opening.replaceChildren();
+  extensions.replaceChildren();
+  categories.replaceChildren();
+
+  function addRow(parent, key, label) {
+    const values = parent === opening ? config : config.rules;
+    const row = document.createElement("div");
+    row.className = "field";
+    const title = document.createElement("label");
+    title.textContent = label;
+    const controls = document.createElement("div");
+    controls.className = "file-rule";
+    const select = document.createElement("button");
+    select.type = "button";
+    select.className = "picker";
+    select.setAttribute("role", "combobox");
+    title.htmlFor = select.id = "file-rule-" + key;
+    const path = document.createElement("small");
+    path.id = select.id + "-path";
+    select.setAttribute("aria-describedby", path.id);
+    controls.append(select);
+    row.append(title, controls);
+    parent.append(row);
+    const fill = createPicker(select, state.pickers.signal);
+    function update() {
+      const value = values[key] ?? "";
+      const choices = [];
+      if (parent === categories) choices.push({ label: "跟随默认", value: "" });
+      choices.push(key === "fallback" ? { label: "手动打开", value: "ask" } : { label: "内置预览", value: "preview" });
+      choices.push({ label: "系统默认应用", value: "system" });
+      const custom = !choices.some(option => option.value === value);
+      path.textContent = custom ? value : "";
+      path.hidden = !custom;
+      if (custom) choices.push({ label: value.split(/[\\/]/).pop(), value });
+      choices.push({ label: custom ? "更换应用…" : "选择应用…", value: "pick" });
+      fill(choices, value);
+    }
+    select.onchange = async () => {
+      let value = select.value;
+      status.textContent = "";
+      if (value === "pick") {
+        update();
+        fields.inert = settingsSave.disabled = true;
+        status.textContent = "正在选择应用…";
+        try {
+          const result = await postJson("/api/files/pick", {});
+          if (state !== fileSettings) return;
+          status.textContent = "";
+          if (!result.path) return;
+          value = result.path;
+        } catch (error) {
+          if (state === fileSettings) status.textContent = "选择应用失败：" + error.message;
+          return;
+        } finally {
+          if (state === fileSettings) {
+            fields.inert = settingsSave.disabled = false;
+            select.focus();
+          }
+        }
+      }
+      if (value) values[key] = value;
+      else delete values[key];
+      update();
+    };
+    update();
+    if (parent === extensions) {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "btn btn--ghost";
+      remove.textContent = "移除";
+      remove.setAttribute("aria-label", "移除 " + key + " 规则");
+      remove.onclick = () => {
+        delete values[key];
+        row.remove();
+        input.focus();
+      };
+      controls.append(remove);
+    }
+    controls.append(path);
+    return select;
+  }
+
+  addRow(opening, "default", "默认打开方式");
+  addRow(opening, "fallback", "无法预览时");
+  for (const key of Object.keys(config.rules)) {
+    if (key.startsWith(".")) addRow(extensions, key, key);
+  }
+  for (const [key, label] of Object.entries(fileCategories)) addRow(categories, key, label);
+  input.value = "";
+  input.setCustomValidity("");
+  input.oninput = () => input.setCustomValidity("");
+  byId("file-extension-form").onsubmit = (event) => {
+    event.preventDefault();
+    const key = "." + input.value.trim().toLowerCase().replace(/^\./, "");
+    if (!/^\.[\p{L}\p{N}_+-]+(?:\.[\p{L}\p{N}_+-]+)*$/u.test(key)) {
+      input.setCustomValidity("请输入扩展名，例如 .pdf");
+      input.reportValidity();
+      return;
+    }
+    input.value = "";
+    if (Object.hasOwn(config.rules, key)) {
+      byId("file-rule-" + key).focus();
+      return;
+    }
+    config.rules[key] = config.default;
+    addRow(extensions, key, key).focus();
+  };
+}
+
 function selectSettingsTab(name) {
-  settingsTab = name === "models" ? "models" : "general";
+  settingsTab = Object.hasOwn(settingsPanes, name) ? name : "general";
+  if (settingsTab === "files" && !fileSettings) {
+    fileSettings = {};
+    fileSettings.ready = loadFileSettings(fileSettings);
+  }
   for (const tab of settingsTabs) {
     const active = tab.dataset.settingsTab === settingsTab;
     tab.setAttribute("aria-selected", String(active));
@@ -4314,7 +4476,7 @@ function selectSettingsTab(name) {
   for (const [key, pane] of Object.entries(settingsPanes)) {
     pane.hidden = key !== settingsTab;
   }
-  settingsTitle.textContent = settingsTab === "models" ? "模型" : "常规";
+  settingsTitle.textContent = { general: "常规", models: "模型", files: "文件打开方式" }[settingsTab];
   settingsBody.scrollTop = 0;
 }
 
@@ -4399,9 +4561,17 @@ async function openSettings(tab = "general") {
 
     updateModelChip(data);
     syncApproval(data);
+    fileSettings?.pickers?.abort();
+    fileSettings = null;
+    settingsPanes.files.inert = false;
+    byId("file-settings-fields").inert = settingsSave.disabled = false;
+    settingsSave.textContent = "保存";
     selectSettingsTab(tab);
     if (!settingsPanel.open) settingsPanel.showModal();
-    if (settingsTab === "models") providerEl.focus();
+    if (settingsTab === "files") {
+      byId("settings-tab-files").focus();
+      await fileSettings.ready;
+    } else if (settingsTab === "models") providerEl.focus();
     else byId("stats-view").focus();
   } catch (error) {
     showToast(error.message, true);
@@ -4551,6 +4721,7 @@ function focusProviderIssue(providerKey, focus) {
 }
 
 async function saveSettings() {
+  if (settingsSave.disabled) return;
   settingsError.textContent = "";
   let modelsPayload = null;
   if (modelsDirty) {
@@ -4606,7 +4777,23 @@ async function saveSettings() {
   if (autoReview.checked !== (autoReview.dataset.initial === "1")) {
     payload.auto_review = autoReview.checked;
   }
+  const viewer = settingsPanel.querySelector('[data-setting="file_viewer"]');
+  const draft = fileSettings;
+  viewer.inert = true;
   try {
+    if (draft?.config && JSON.stringify(draft.config) !== draft.initial) {
+      try {
+        const saved = await postJson("/api/files/settings", { settings: draft.config }, AbortSignal.timeout(15000));
+        if (draft !== fileSettings || !settingsPanel.open) return;
+        draft.config = saved;
+        draft.initial = JSON.stringify(saved);
+        renderFileSettings(draft);
+      } catch (error) {
+        if (draft !== fileSettings || !settingsPanel.open) return;
+        selectSettingsTab("files");
+        throw new Error("文件设置保存失败：" + error.message);
+      }
+    }
     if (modelsPayload !== null) {
       await postJson("/api/models", modelsPayload);
       modelsDirty = false;
@@ -4640,8 +4827,11 @@ async function saveSettings() {
   } catch (error) {
     settingsError.textContent = error.message;
   } finally {
-    settingsSave.disabled = false;
-    settingsSave.textContent = "保存";
+    if (!draft || draft === fileSettings) {
+      viewer.inert = false;
+      settingsSave.disabled = false;
+      settingsSave.textContent = "保存";
+    }
   }
 }
 
@@ -6699,7 +6889,7 @@ const fileViewer = createFileViewer({
     return apiUrl(`/api/files/raw?${params}`);
   },
   open: (ref) => postJson("/api/files/open", { ...ref, session_id: fileSession }),
-  markdown, copyText, openImageLightbox, notify: showToast,
+  markdown, copyText, openImageLightbox, notify: showToast, settings: () => openFileSettings(),
 });
 
 initTheme();
