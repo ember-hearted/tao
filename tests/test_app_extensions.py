@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import textwrap
+from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 from unittest import mock
@@ -20,10 +21,11 @@ from unittest import mock
 import pytest
 
 import app.agents as app_agents
-from agent.entry import CustomEntry
+from agent.entry import CustomEntry, SessionEntry
+from agent.general import GeneralAgent
 from agent.profile import AgentProfile
 from agent.session import SessionStore
-from ai.message import JsonValue, TextContent, ToolCall, ToolResultMessage
+from ai.message import JsonValue, TextContent, ToolCall, ToolResultMessage, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from app.agents import build_general_agent, builtin_extensions_dir, merge_extension_dirs
 from app.changeset import (
@@ -38,6 +40,7 @@ from app.changeset import (
 from app.print_mode import PrintOptions, run_print
 from app.profiles.default import build_profile
 from app.repl import ReplOptions, run_repl
+from app.settings import save_defaults
 from app.web import ServeOptions, WebApp
 from app.web.server import run_web
 
@@ -784,6 +787,117 @@ def test_cli_and_profile_extension_dirs_still_load(tmp_path: Path) -> None:
     assert code == 0
     assert {"cli_tool", "profile_tool"} <= tool_names(stream)
     assert err.getvalue() == ""
+
+
+def _auto_agent(
+    repo: Path,
+    session_path: Path,
+    main_stream: FauxStream,
+    child_streams: list[FauxStream],
+) -> GeneralAgent:
+    streams = iter(child_streams)
+
+    def stream_factory(provider: str, model: str) -> FauxStream:
+        del provider, model
+        return next(streams)
+
+    return build_general_agent(
+        profile=build_profile(),
+        stream=main_stream,
+        provider="faux",
+        model="faux-1",
+        cwd=str(repo),
+        approval="bypass",
+        extensions=[str(builtin_extensions_dir())],
+        session=SessionStore(session_path, cwd=str(repo)),
+        stream_factory=stream_factory,
+    )
+
+
+def _records_of(entries: Sequence[SessionEntry], kind: str) -> list[dict[str, JsonValue]]:
+    return [
+        cast("dict[str, JsonValue]", entry.data)
+        for entry in entries
+        if isinstance(entry, CustomEntry) and entry.custom_kind == kind
+    ]
+
+
+async def _drain_auto(agent: GeneralAgent, prompt: str) -> None:
+    async for _event in agent.run(prompt):
+        pass
+    for _ in range(200):
+        if not agent.subagent_manager.running:
+            break
+        await asyncio.sleep(0.01)
+
+
+@needs_git
+def test_changeset_auto_generates_after_turn_when_worktree_changed(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    session_path = tmp_path / "session.jsonl"
+    save_defaults(changeset_auto=True)
+    main_stream = FauxStream([FauxStep(text="改动完成.")])
+    child_stream = FauxStream(
+        [
+            FauxStep(
+                tool_calls=(
+                    ToolCall(
+                        id="call-record",
+                        name="changeset_record",
+                        arguments={"base": "worktree", "title": "加说明文件"},
+                    ),
+                ),
+                stop_reason="toolUse",
+            ),
+            FauxStep(
+                tool_calls=(
+                    ToolCall(
+                        id="call-review",
+                        name="review_record",
+                        arguments={"base": "worktree", "verdict": "accept", "reason": "符合改动"},
+                    ),
+                ),
+                stop_reason="toolUse",
+            ),
+            FauxStep(text="变更评审已生成."),
+        ]
+    )
+    agent = _auto_agent(repo, session_path, main_stream, [child_stream])
+
+    asyncio.run(_drain_auto(agent, "给项目加一个说明文件"))
+
+    assert child_stream.requests
+    task = child_stream.requests[0].messages[-1]
+    assert isinstance(task, UserMessage)
+    assert isinstance(task.content, str)
+    assert "Changes completed." in task.content
+    assert "base=worktree" in task.content and "changeset_record" in task.content
+    assert "review_record" in task.content
+    entries = SessionStore(session_path, cwd=str(repo)).branch()
+    assert len(_records_of(entries, CHANGESET_KIND)) == 1
+    assert len(_records_of(entries, REVIEW_KIND)) == 1
+    children = [row for row in agent.subagent_manager.list_agents() if row.parent == "lead"]
+    assert len(children) == 1, "后台生成不应再派生子代理"
+
+
+@needs_git
+def test_changeset_auto_off_skips_after_turn(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    session_path = tmp_path / "session.jsonl"
+    save_defaults(changeset_auto=False)
+    main_stream = FauxStream([FauxStep(text="改动完成.")])
+    child_stream = FauxStream([FauxStep(text="不该跑.")])
+    agent = _auto_agent(repo, session_path, main_stream, [child_stream])
+
+    asyncio.run(_drain_auto(agent, "给项目加一个说明文件"))
+
+    assert child_stream.requests == []
+    assert [row for row in agent.subagent_manager.list_agents() if row.parent == "lead"] == []
+    entries = SessionStore(session_path, cwd=str(repo)).branch()
+    assert _records_of(entries, CHANGESET_KIND) == []
+    assert _records_of(entries, REVIEW_KIND) == []
 
 
 @needs_git

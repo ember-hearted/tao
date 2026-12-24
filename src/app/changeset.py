@@ -1123,6 +1123,24 @@ def is_fresh_record(record: JsonValue) -> bool:
     return isinstance(record, dict) and record.get("stale") is not True
 
 
+def has_worktree_changes(cwd: Path) -> bool:
+    """工作区相对 HEAD 是否有已跟踪改动或未跟踪文件."""
+    try:
+        status = _git(
+            cwd,
+            "-c",
+            "core.fsmonitor=false",
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--",
+            ".",
+        )
+    except (OSError, ValueError):
+        return False
+    return bool(status.strip())
+
+
 def changeset_pr_prompt(
     base: str, record: dict[str, JsonValue], requirement: Requirement | None
 ) -> str:
@@ -1182,6 +1200,7 @@ __all__ = (
     "commit_subject",
     "current_records",
     "fork_point",
+    "has_worktree_changes",
     "is_fresh_record",
     "is_pr_create_command",
     "latest_changeset",
