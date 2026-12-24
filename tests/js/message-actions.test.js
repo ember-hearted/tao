@@ -292,7 +292,7 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
     const { point, ...badge } = await evaluate(page.cdp, `(() => {
       const row = { path: 'test.jsonl', title: '长标题'.repeat(30), bytes: 200, running: true };
       const url = 'https://github.com/example/test-repo/pull/42';
-      const item = sessionRow({ ...row, pr_url: url });
+      const item = sessionRow({ ...row, prs: [{ url, followups: 0 }] });
       sessionList.replaceChildren(item);
       const link = item.querySelector('a');
       const rect = link.getBoundingClientRect();
@@ -305,7 +305,7 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
         titleKept: item.querySelector('.conv__title').textContent === row.title,
         running: item.querySelector('.conv__meta').textContent,
         plain: sessionRow(row).querySelector('a') === null,
-        invalid: sessionRow({ ...row, pr_url: 'javascript:alert(1)' }).querySelector('a') === null,
+        invalid: sessionRow({ ...row, prs: [{ url: 'javascript:alert(1)', followups: 0 }] }).querySelector('a') === null,
       };
     })()`);
     assert.deepEqual(badge, {
@@ -316,10 +316,73 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
     await page.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...point });
     assert.equal(await evaluate(page.cdp, 'tipEl.checkVisibility() && tipEl.textContent'), 'PR #42');
 
+    const {
+      point: multiPoint,
+      followedColor,
+      freshColor,
+      ...prHistory
+    } = await evaluate(page.cdp, `(() => {
+      const row = { path: 'multi.jsonl', title: '多个 PR', bytes: 200 };
+      const first = 'https://github.com/example/test-repo/pull/41';
+      const second = 'https://github.com/example/test-repo/pull/42';
+      const fresh = sessionRow({ ...row, prs: [{ url: first, followups: 0 }] });
+      const multi = sessionRow({ ...row, prs: [{ url: first, followups: 3 }, { url: second, followups: 2 }] });
+      const follow = sessionRow({ ...row, prs: [{ url: first, followups: 1 }] });
+      const mixed = sessionRow({
+        ...row,
+        prs: [{ url: 'javascript:alert(1)', followups: 0 }, { url: second, followups: 0 }],
+      });
+      sessionList.replaceChildren(multi, follow, fresh, mixed);
+      const link = multi.querySelector('.conv__pr');
+      const freshLink = fresh.querySelector('.conv__pr');
+      const rect = link.getBoundingClientRect();
+      const followLink = follow.querySelector('.conv__pr');
+      const mixedLink = mixed.querySelector('.conv__pr');
+      return {
+        point: { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 },
+        href: link.href,
+        tip: link.dataset.tip,
+        followup: link.dataset.followup,
+        label: link.getAttribute('aria-label'),
+        followFollowup: followLink.dataset.followup,
+        followTip: followLink.dataset.tip,
+        mixedHref: mixedLink.href,
+        mixedTip: mixedLink.dataset.tip,
+        mixedFollowup: mixedLink.hasAttribute('data-followup'),
+        freshFollowup: freshLink.hasAttribute('data-followup'),
+        followedColor: getComputedStyle(link).color,
+        freshColor: getComputedStyle(freshLink).color,
+        followedDot: getComputedStyle(link, '::after').content !== 'none',
+        freshDot: getComputedStyle(freshLink, '::after').content !== 'none',
+        empty: sessionRow({ ...row, prs: [] }).querySelector('.conv__pr') === null,
+      };
+    })()`);
+    assert.deepEqual(prHistory, {
+      href: 'https://github.com/example/test-repo/pull/42',
+      tip: 'PR #41\nPR #42 · 后续 2 轮对话',
+      followup: 'true',
+      label: '打开最近提交的 PR #42，共 2 个 PR，此后有 2 轮对话',
+      followFollowup: 'true',
+      followTip: 'PR #41 · 后续 1 轮对话',
+      mixedHref: 'https://github.com/example/test-repo/pull/42',
+      mixedTip: 'PR #42',
+      mixedFollowup: false,
+      freshFollowup: false,
+      followedDot: true,
+      freshDot: false,
+      empty: true,
+    });
+    assert.notEqual(followedColor, freshColor);
+    await page.cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', ...multiPoint });
+    assert.equal(
+      await evaluate(page.cdp, 'tipEl.checkVisibility() && tipEl.textContent'),
+      'PR #41\nPR #42 · 后续 2 轮对话',
+    );
+
     const reviewTag = await evaluate(page.cdp, `(() => {
       const row = { path: 'review.jsonl', title: '评审会话', bytes: 200 };
       const url = 'https://github.com/example/test-repo/pull/42';
-      const item = sessionRow({ ...row, pr_url: url, review_verdict: 'revise' });
+      const item = sessionRow({ ...row, prs: [{ url, followups: 0 }], review_verdict: 'revise' });
       sessionList.replaceChildren(item);
       const tag = item.querySelector('.conv__review');
       return {

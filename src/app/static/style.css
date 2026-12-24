@@ -601,6 +601,22 @@ svg {
   color: var(--accent-text);
 }
 
+.conv__pr[data-followup="true"] {
+  position: relative;
+  color: var(--muted);
+}
+
+.conv__pr[data-followup="true"]::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent-text);
+}
+
 .conv__review {
   flex: none;
   align-self: center;
