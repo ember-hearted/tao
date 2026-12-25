@@ -4023,6 +4023,23 @@ function updateModelChip(data) {
   }
 }
 
+let notifiedExtensionErrors = new Set();
+
+function notifyExtensionErrors(data) {
+  const rows = data && Array.isArray(data.extension_errors) ? data.extension_errors : [];
+  const current = new Set();
+  for (const row of rows) {
+    if (!row || typeof row.path !== "string" || typeof row.error !== "string") continue;
+    const key = row.path + "\u0000" + row.error;
+    if (current.has(key)) continue;
+    current.add(key);
+    if (!notifiedExtensionErrors.has(key)) {
+      showToast("扩展加载失败: " + row.path + ": " + row.error, true);
+    }
+  }
+  notifiedExtensionErrors = current;
+}
+
 async function loadSettingsSummary() {
   try {
     const seq = historySeq;
@@ -4031,6 +4048,7 @@ async function loadSettingsSummary() {
     updateModelChip(data);
     syncMode(data);
     syncApproval(data);
+    notifyExtensionErrors(data);
   } catch {
     modelName.textContent = "未连接";
   }

@@ -15,7 +15,9 @@ import shutil
 import subprocess
 import textwrap
 from collections.abc import Sequence
+from http.client import HTTPConnection
 from pathlib import Path
+from threading import Thread
 from typing import cast
 from unittest import mock
 
@@ -43,8 +45,8 @@ from app.print_mode import PrintOptions, run_print
 from app.profiles.default import build_profile
 from app.repl import ReplOptions, run_repl
 from app.settings import save_defaults
-from app.web import ServeOptions, WebApp
-from app.web.server import run_web
+from app.web import ServeOptions, WebApp, WebServer
+from app.web.server import build_app, run_web
 
 needs_git = pytest.mark.skipif(not shutil.which("git"), reason="Git not installed")
 
@@ -358,6 +360,61 @@ def test_broken_global_extension_is_reported_by_serve(tmp_path: Path) -> None:
     assert str(bad_path) in errors[0]
     assert "RuntimeError" in errors[0]
     assert "全局扩展坏了" in errors[0]
+
+
+def _web_post(server: WebServer, path: str, body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    conn = HTTPConnection("127.0.0.1", server.port, timeout=4)
+    try:
+        conn.request(
+            "POST",
+            "/api/" + path,
+            json.dumps(body),
+            {"Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        data = json.loads(response.read())
+        assert response.status == 200, data
+        return cast(dict[str, JsonValue], data)
+    finally:
+        conn.close()
+
+
+def test_web_reports_extension_errors_in_settings_and_session_rebuild(tmp_path: Path) -> None:
+    global_dir = tmp_path / ".tao" / "extensions"
+    bad_path = write_extension(global_dir, "bad.py", BAD_EXTENSION)
+    err = io.StringIO()
+    options = ServeOptions(
+        provider="faux",
+        model="faux-1",
+        session_path=str(tmp_path / "session.jsonl"),
+        cwd=str(tmp_path),
+        port=0,
+    )
+    app = build_app(options, stream=FauxStream([]), err=err)
+    with WebServer(app) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        try:
+            settings = _web_post(server, "settings", {})
+            rows = settings["extension_errors"]
+            assert isinstance(rows, list)
+            assert len(rows) == 1
+            row = rows[0]
+            assert isinstance(row, dict)
+            assert row["path"] == str(bad_path)
+            error = row["error"]
+            assert isinstance(error, str)
+            assert "全局扩展坏了" in error
+            before = len(extension_error_lines(err.getvalue()))
+            assert before == 1
+            _web_post(server, "sessions/new", {})
+            lines = extension_error_lines(err.getvalue())
+            assert len(lines) == before + 1
+            assert str(bad_path) in lines[-1]
+            assert "全局扩展坏了" in lines[-1]
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
 
 
 def _git(path: Path, *args: str) -> str:

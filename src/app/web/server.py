@@ -776,7 +776,7 @@ def build_app(
             session_path=target.path,
         )
         new_stream = fallback_stream if factory is None else factory(target.provider, target.model)
-        return _build_runtime(
+        runtime = _build_runtime(
             switched,
             new_stream,
             interaction=target.interaction,
@@ -786,6 +786,8 @@ def build_app(
             im=host.im,
             profile=profile,
         )
+        write_extension_errors(runtime, err)
+        return runtime
 
     return WebApp(
         runtime,
