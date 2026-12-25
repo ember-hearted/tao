@@ -23,7 +23,7 @@
 
 这里的目录顺序和文件顺序就是钩子处理器的执行顺序, 也是重名判定的先后.
 
-加载错误在 `print`、`run`、`serve` 启动时逐条写到 stderr, 每行格式如下:
+加载错误在每次构造 Runtime 时逐条写到 stderr (`print`、`run`、`serve` 启动与 Web 切换、新建会话重建都算), 每行格式如下; Web 的 `/api/settings` 另把这些错误放进 `extension_errors`, 页面逐条弹提示:
 
 ```text
 [extension] <路径>: <错误>
