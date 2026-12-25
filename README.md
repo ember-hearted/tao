@@ -10,33 +10,21 @@
   <img alt="Python 3.13+" src="https://img.shields.io/badge/Python-3.13%2B-3776AB?logo=python&logoColor=white">
   <img alt="uv" src="https://img.shields.io/badge/uv-managed-DE5FE9">
   <img alt="just" src="https://img.shields.io/badge/just-tasks-1f6feb">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
 </p>
 
 ## 结构
 
 四层单向依赖：`ai` 不导入上层；`agent` 与 `workspace` 只导入 `ai`；`app` 装配三者。
 
-```mermaid
-flowchart BT
-  app["app · print / REPL / Web / TUI / ACP"]
-  agent["agent · 循环、会话、权限"]
-  workspace["workspace · 读写与命令"]
-  ai["ai · 消息、工具契约、流、供应商"]
-  app --> agent
-  app --> workspace
-  agent --> ai
-  workspace --> ai
-```
+| 层 | 职责 |
+| --- | --- |
+| `app` | print / REPL / Web / TUI / ACP 装配 |
+| `agent` | 循环、会话、权限 |
+| `workspace` | 读写与命令 |
+| `ai` | 消息、工具契约、流、供应商 |
 
-`tao` 在启动目录独立运行全屏终端（开发中 / 实验性）。要和网页、编辑器共享会话，先运行 `tao serve`，再用 `tao attach` 接入。ACP 接入同样是开发中 / 实验性。
-
-```mermaid
-flowchart LR
-  Web --> serve["tao serve"]
-  attach["tao attach"] --> serve
-  ACP --> serve
-  serve --> shared["共享本机会话与工作区"]
-```
+`tao` 在启动目录独立运行全屏终端。`tao serve` 启动共享服务，Web、`tao attach` 和 ACP 都连接到它并共享本机会话与工作区。TUI 与 ACP 为开发中 / 实验性。
 
 ## 快速开始
 
@@ -140,3 +128,7 @@ just web-test
 - [AGENTS.md](AGENTS.md) — 分层依赖、不变量与门禁
 
 </details>
+
+## 开源与参与
+
+本项目以 [MIT License](LICENSE) 开源。开发与提交约定见 [CONTRIBUTING.md](CONTRIBUTING.md)，社区行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告。缺陷和功能建议请使用 [issue 模板](.github/ISSUE_TEMPLATE/)。

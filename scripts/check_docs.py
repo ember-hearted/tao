@@ -29,8 +29,11 @@ ALLOWED_MARKDOWN_FILES: frozenset[str] = frozenset(
     {
         ".github/pull_request_template.md",
         "AGENTS.md",
+        "CODE_OF_CONDUCT.md",
+        "CONTRIBUTING.md",
         "PERSONAL.md",
         "README.md",
+        "SECURITY.md",
         "docs/README.md",
         "docs/deployment.md",
         "docs/extensions.md",
