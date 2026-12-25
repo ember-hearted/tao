@@ -1,10 +1,11 @@
 """文档一致性检查。
 
-检查四件事:
-1. README.md、AGENTS.md 与 docs/**/*.md 里的本地链接指向存在的文件, 锚点也存在。
+检查五件事:
+1. 根目录白名单文档与 docs/**/*.md 里的本地链接指向存在的文件, 锚点也存在。
 2. 说明文档不写死测试通过数和覆盖率。
 3. 仓库里的 .md 必须落在 ALLOWED_MARKDOWN_FILES 白名单内。
 4. README.md 与 AGENTS.md 不超过入口文档行数上限。
+5. 说明文档里不使用手机端不渲染的 Mermaid 图。
 
 跑法:
 
@@ -77,6 +78,10 @@ _STATUS_FILES: tuple[str, ...] = (
 _GATE_NUMBER = re.compile(r"\d+\s+passed|覆盖率\s*\d+(?:\.\d+)?\s*%")
 
 _FENCE = re.compile(r"```.*?```", re.DOTALL)
+_MERMAID_FENCE = re.compile(
+    r"(?m)^[ \t]*(?:`{3,}|~{3,})[ \t]*mermaid(?:[ \t]|$)",
+    re.IGNORECASE,
+)
 _MD_LINK = re.compile(r"!?\[[^\]]*]\(([^)]+)\)")
 _HTML_REF = re.compile(
     r"""<(?:img|a)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']""",
@@ -104,7 +109,7 @@ def _strip_fences(text: str) -> str:
 
 def _markdown_files(root: Path) -> list[Path]:
     """需要检查本地链接的说明文件。"""
-    files = [root / "README.md", root / "AGENTS.md"]
+    files = [root / rel for rel in sorted(ALLOWED_MARKDOWN_FILES) if "/" not in rel]
     docs = root / "docs"
     if docs.is_dir():
         files.extend(sorted(docs.rglob("*.md")))
@@ -270,6 +275,18 @@ def _whitelist_errors(root: Path) -> list[str]:
     return errors
 
 
+def _mermaid_errors(root: Path) -> list[str]:
+    """Mermaid 在手机端不渲染, 说明文档里一律拒绝。"""
+    errors: list[str] = []
+    for rel in _markdown_inventory(root):
+        path = root / rel
+        if not path.is_file():
+            continue
+        if _MERMAID_FENCE.search(path.read_text(encoding="utf-8")):
+            errors.append(f"{rel} 含 Mermaid 图; 手机端不渲染, 改用表格或文字")
+    return errors
+
+
 def _line_count(path: Path) -> int:
     """按文本行计数, 末尾无换行的最后一行也算一行。"""
     return len(path.read_text(encoding="utf-8").splitlines())
@@ -296,6 +313,7 @@ def check_repo(root: Path = REPO_ROOT) -> list[str]:
     errors.extend(_link_errors(root))
     errors.extend(_status_number_errors(root))
     errors.extend(_whitelist_errors(root))
+    errors.extend(_mermaid_errors(root))
     errors.extend(_entry_doc_line_errors(root))
     return errors
 
