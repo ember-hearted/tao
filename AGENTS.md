@@ -68,7 +68,7 @@
 - `scripts/check_comments.py` 扫描 `src/` 的 `.py`/`.js`/`.css`: 禁止装饰分隔注释, 非空行不少于 30 的文件纯注释密度不超过 20%
 - GitHub Actions (`.github/workflows/ci.yml`) 在 push 到 `main` 与 pull request 时自动跑 lint、format、pyright、docs、comments、pytest 和 `just web-test` 的等价命令
 
-当前门禁: 1780 passed, 13 skipped, 覆盖率 91.03% (22453 statements, 2014 miss). pyright 无错误. ruff 通过.
+当前门禁: 1786 passed, 13 skipped, 覆盖率 91.04% (22491 statements, 2015 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 
