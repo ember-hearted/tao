@@ -58,7 +58,12 @@ from app.changeset import (
 from app.settings import changeset_auto_config
 
 _METHOD_TEXT = """Changeset writing rules:
+- Restate the user's requirement in your own words in goal: what the user wants and why, \
+not a copy of their message.
 - State user-visible outcomes first, then the implementation mechanism.
+- Write implementation.steps as 3 to 6 macro-level milestones in plain words: no function \
+names, file paths, or code snippets.
+- Keep comparisons and findings short; the review board condenses them into a single score bar.
 - Bind every claim to session evidence: first call changeset_evidence to get evidence ids, then \
 record with changeset_record; evidence in results may cite only those ids.
 - Write unknown for anything not verified; do not invent numbers.
@@ -68,6 +73,8 @@ record with changeset_record; evidence in results may cite only those ids.
 - Commit messages use type(scope): subject.
 - PR/MR body headings in order: ## Why, ## What changed, ## Scope, ## Tradeoffs, ## Blast Radius, \
 ## Verification; drop empty sections.
+- If one PR covers several requirements, list each under ## Why with a ### heading and mirror \
+the same ### heading under ## What changed; the review board shows them as breadcrumbs.
 - The commit message and PR/MR body are generated from the same recorded changeset; if the record \
 is stale, regenerate it before publishing.
 - Review is independent of development notes: verify git changes, requirements, and evidence \
@@ -80,6 +87,10 @@ _MISSING_CHANGESET = "还没有记录变更说明。评审台「变更评审」�
 
 _RECORD_PROPERTIES: dict[str, JsonValue] = {
     "title": {"type": "string", "description": "One-line title"},
+    "goal": {
+        "type": "string",
+        "description": "The user's requirement restated in your own words: what the user wants",
+    },
     "base": {
         "type": "string",
         "enum": ["worktree", "branch"],
@@ -102,7 +113,10 @@ _RECORD_PROPERTIES: dict[str, JsonValue] = {
         "type": "object",
         "properties": {
             "summary": {"type": "string"},
-            "steps": {"type": "array", "items": {"type": "string"}},
+            "steps": {
+                "type": "array",
+                "items": {"type": "string", "description": "Macro milestone; no code or paths"},
+            },
         },
     },
     "comparisons": {
@@ -207,6 +221,7 @@ _REVIEW_PROPERTIES: dict[str, JsonValue] = {
 
 _RECORD_FIELDS = (
     "title",
+    "goal",
     "commit",
     "outcomes",
     "implementation",

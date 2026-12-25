@@ -425,6 +425,9 @@ def render_changeset(
     blocks.append("\n".join(header))
 
     requirement_lines = [requirement.text] if requirement is not None else ["未记录"]
+    goal = _record_text(record.get("goal"))
+    if goal:
+        requirement_lines.append(f"复述: {goal}")
     blocks.append("需求\n" + "\n".join(requirement_lines))
 
     outcomes = _record_rows(record.get("outcomes"))
@@ -1038,6 +1041,7 @@ def parse_changeset(data: JsonValue) -> dict[str, JsonValue]:
     version = _version(raw.get("version"))
     requirement_source = _required_text(raw, "requirement_source")
     title = _required_text(raw, "title")
+    goal = _text(raw, "goal", _MAX_LONG)
     evidence = [_evidence(row) for row in _rows(raw.get("evidence"), "evidence", _MAX_EVIDENCE)]
     known: set[str] = set()
     for row in evidence:
@@ -1052,6 +1056,7 @@ def parse_changeset(data: JsonValue) -> dict[str, JsonValue]:
         "version": version,
         "requirement_source": requirement_source,
         "title": title,
+        "goal": goal,
         "commit": _commit(raw.get("commit"), title),
         "outcomes": cast("list[JsonValue]", outcomes),
         "implementation": _implementation(raw.get("implementation")),

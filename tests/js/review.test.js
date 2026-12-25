@@ -5,6 +5,12 @@ const {
   rvCostValues,
   rvDirectories,
   parsePrSections,
+  parsePrRequirements,
+  parseVerificationItems,
+  parseVerificationRows,
+  outcomeCounts,
+  scoreTone,
+  reviewScores,
   resolveEvidence,
   resolveOutcomes,
   outcomeStatus,
@@ -75,14 +81,17 @@ test('stale banners only show for stale records and errors beat missing records'
   assert.equal(changesetState(null).kind, 'error');
 });
 
-test('requirement falls back when missing and the version key is shortened', () => {
+test('requirement prefers the restated goal and falls back to the original text', () => {
+  assert.deepEqual(requirementView({ requirement: { text: '给列表加分页', source: 'e1' } }, { goal: '让列表可以按页查看' }), {
+    text: '让列表可以按页查看', goal: '让列表可以按页查看', raw: '给列表加分页', source: 'e1', recorded: true,
+  });
   assert.deepEqual(requirementView({ requirement: { text: '给列表加分页', source: 'e1' } }), {
-    text: '给列表加分页', source: 'e1', recorded: true,
+    text: '给列表加分页', goal: '', raw: '给列表加分页', source: 'e1', recorded: true,
   });
   assert.deepEqual(requirementView({ requirement: { text: '  ', source: 'e1' } }), {
-    text: '未记录需求', source: '', recorded: false,
+    text: '未记录需求', goal: '', raw: '', source: '', recorded: false,
   });
-  assert.deepEqual(requirementView({}), { text: '未记录需求', source: '', recorded: false });
+  assert.deepEqual(requirementView({}), { text: '未记录需求', goal: '', raw: '', source: '', recorded: false });
   assert.deepEqual(versionView({ version: { key: 'f7906eff5af28c09', branch: 'feat', base: 'HEAD' } }), {
     key: 'f7906eff', detail: 'feat · HEAD',
   });
@@ -134,4 +143,80 @@ test('PR body sections split by level two headings and fall back to one text blo
   ]);
   assert.deepEqual(parsePrSections('没有标题的说明'), [{ title: 'PR 说明', text: '没有标题的说明' }]);
   assert.deepEqual(parsePrSections(''), []);
+});
+
+test('outcome counts group statuses for the pie chart', () => {
+  assert.deepEqual(outcomeCounts(record.outcomes), { pass: 1, fail: 1, unknown: 1, total: 3 });
+  assert.deepEqual(outcomeCounts([]), { pass: 0, fail: 0, unknown: 0, total: 0 });
+});
+
+test('verification lines with status tokens become pie rows', () => {
+  const text = '- [pass] 分页\n- [passed] command: pytest\n- [failed] 导出\n- 普通说明';
+  assert.deepEqual(parseVerificationItems(text), [
+    { name: '分页', status: 'pass' },
+    { name: 'command: pytest', status: 'pass' },
+    { name: '导出', status: 'fail' },
+  ]);
+  assert.deepEqual(parseVerificationItems('测试未完成'), []);
+});
+
+test('multi-requirement PR bodies pair level three headings across sections', () => {
+  const body = '## Why\n### 分页\n翻页困难\n### 导出\n需要导出\n' +
+    '## What changed\n### 分页\n- 支持末页\n### 导出\n- 新增导出\n' +
+    '## Verification\n### 分页\n- [pass] 末页\n';
+  assert.deepEqual(parsePrRequirements(body), [
+    { title: '分页', why: '翻页困难', changes: '- 支持末页', verification: '- [pass] 末页' },
+    { title: '导出', why: '需要导出', changes: '- 新增导出', verification: '' },
+  ]);
+  assert.equal(parsePrRequirements('## Why\n翻页困难\n## What changed\n支持末页'), null);
+});
+
+test('verification rows fall back to bullet heuristics when tokens are absent', () => {
+  assert.deepEqual(parseVerificationRows('- 65 passed'), [{ name: '65 passed', status: 'pass' }]);
+  assert.deepEqual(parseVerificationRows('- 3 failed, 5 passed'), [{ name: '3 failed, 5 passed', status: 'fail' }]);
+  assert.deepEqual(parseVerificationRows('- 测试未完成'), [{ name: '测试未完成', status: 'unknown' }]);
+  assert.deepEqual(parseVerificationRows('只有一句说明'), [{ name: '只有一句说明', status: 'unknown' }]);
+  assert.deepEqual(parseVerificationRows('- [pass] 分页'), [{ name: '分页', status: 'pass' }]);
+});
+
+test('review scores condense outcomes, scope, findings and verdict into one bar', () => {
+  const rough = {
+    outcomes: [
+      { name: 'a', status: 'pass' },
+      { name: 'b', status: 'fail' },
+      { name: 'c', status: 'unknown' },
+    ],
+    impact: [{ scope: 'related' }, { scope: 'extra' }, { scope: 'unknown' }],
+  };
+  const roughReview = { verdict: 'revise', findings: [{ severity: 'high' }, { severity: 'critical' }] };
+  const scored = reviewScores(rough, roughReview);
+  assert.deepEqual(scored.dimensions.map(row => [row.label, row.share, row.score]), [
+    ['验收', 20, 10], ['范围', 20, 7], ['风险', 20, 12], ['评审', 20, 11], ['就绪', 20, 7],
+  ]);
+  assert.equal(scored.dimensions.reduce((sum, row) => sum + row.score, 0), scored.overall);
+  assert.equal(scored.label, '先修改再提');
+  assert.equal(scored.overall, 47);
+  assert.equal(scored.tone, 'warn');
+
+  const clean = { outcomes: [{ status: 'pass' }], impact: [{ scope: 'related' }] };
+  const cleanReview = { verdict: 'accept', findings: [{ severity: 'low' }] };
+  const good = reviewScores(clean, cleanReview);
+  assert.deepEqual(good.dimensions.map(row => row.score), [20, 20, 19, 20, 19]);
+  assert.equal(good.label, '可提出 PR');
+  assert.equal(good.overall, 98);
+  assert.equal(good.tone, 'good');
+
+  const full = reviewScores(clean, { verdict: 'accept', findings: [] });
+  assert.deepEqual(full.dimensions.map(row => row.score), [20, 20, 20, 20, 20]);
+  assert.equal(full.overall, 100);
+  assert.equal(full.label, '可提出 PR');
+
+  const stale = reviewScores({ ...clean, stale: true }, cleanReview);
+  assert.equal(stale.label, '需重新评审');
+  assert.equal(stale.overall, 67);
+  assert.equal(reviewScores(clean, null).label, '待评审');
+  assert.equal(reviewScores(clean, { verdict: 'reject', findings: [] }).label, '不建议提出');
+  assert.equal(scoreTone(80), 'good');
+  assert.equal(scoreTone(60), 'warn');
+  assert.equal(scoreTone(59), 'bad');
 });
