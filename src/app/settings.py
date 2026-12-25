@@ -50,7 +50,7 @@ class SettingSpec:
 UI_SETTINGS: tuple[SettingSpec, ...] = (
     SettingSpec("approval", "默认审批模式", "select", ("web", "tui"), "ask"),
     SettingSpec("auto_review", "显示自动审批档位", "toggle", ("web", "tui"), False),
-    SettingSpec("sandbox", "执行沙箱", "toggle", ("web", "tui"), False),
+    SettingSpec("sandbox", "执行沙箱 (实验性)", "toggle", ("web", "tui"), False),
     SettingSpec("auto_title", "自动更新会话标题", "toggle", ("web", "tui"), False),
     SettingSpec(
         "auto_title_rounds",

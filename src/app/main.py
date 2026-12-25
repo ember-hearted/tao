@@ -121,16 +121,19 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--sandbox",
         action="store_true",
-        help="启用可选执行沙箱; 默认关闭",
+        help="启用可选执行沙箱 (实验性); 默认关闭",
     )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="tao", description="tao 应用层")
+    parser = argparse.ArgumentParser(
+        prog="tao",
+        description="tao 应用层. TUI、ACP、执行沙箱与 IM 为开发中 / 实验性.",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
-    tui = commands.add_parser("tui", help="在当前目录启动独立全屏终端")
+    tui = commands.add_parser("tui", help="在当前目录启动独立全屏终端 (开发中 / 实验性)")
     attach = commands.add_parser("attach", help="通过全屏终端连接常驻服务")
-    acp = commands.add_parser("acp", help="通过标准输入输出接入 ACP 编辑器")
+    acp = commands.add_parser("acp", help="通过标准输入输出接入 ACP 编辑器 (开发中 / 实验性)")
     for client in (attach, acp):
         client.add_argument(
             "--url", default=f"http://{HOST}:{DEFAULT_PORT}", help="本机 tao serve 地址"
