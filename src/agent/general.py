@@ -14,6 +14,7 @@ GeneralAgent 继承 Runtime, 在构造时把与领域无关的能力全部接好
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -25,7 +26,7 @@ from ai.providers.config import ProviderError, find_model, find_provider
 from ai.relay import RelayEncoder
 from ai.sandbox import SandboxAdapter
 from ai.sse import EventBuffer, EventRelay
-from ai.stream import StreamFn, with_input_rule
+from ai.stream import StreamFn, StreamRequest, TextDelta, with_input_rule
 from ai.tool import AbortHandle, Tool
 
 from .agents import (
@@ -82,6 +83,7 @@ _MANAGEMENT = "tao.management"
 _PR = "tao.pr"
 _BRIEF = "tao.brief"
 _QUICK_PREFIX = "tao.quick."
+_COMPLETE_TIMEOUT = 30.0
 _PR_TOOLS = ("pr_list", "pr_merge", "pr_cleanup")
 _PLAN_PROMPT = """Plan only in this turn. First check existing tasks, then save goals, steps, \
 dependencies, and acceptance criteria in one team_plan call.
@@ -249,8 +251,12 @@ class GeneralAgent(Runtime):
             on_idle_results=self._notify_idle_results,
         )
         self._subagent_manager = manager
-        if host is not None and profile.subagents:
-            host.set_spawner(manager.spawn_background)
+        if host is not None:
+            if profile.subagents:
+                host.set_spawner(manager.spawn_background)
+            if interaction is not None:
+                host.set_asker(interaction.ask_user)
+            host.set_completer(self._complete)
         self._ask_user = AskUserTool(interaction) if interaction is not None else None
         if interaction is not None:
             if any(t.name == "ask_user" for t in (*profile.tools, *mcp_tools)) or (
@@ -651,6 +657,29 @@ class GeneralAgent(Runtime):
         receipt = self.subagent_manager.dispatch(name, task, task_id)
         self._retries.discard(receipt.task_id)
         return receipt
+
+    async def _complete(self, instructions: str, prompt: str) -> str | None:
+        """用当前会话模型做一次不带工具的补全; 失败、超时或空结果返回 None."""
+        now = self._now_ms()
+        request = StreamRequest(
+            messages=[
+                SystemMessage(content=instructions, timestamp=now),
+                UserMessage(content=prompt, timestamp=now),
+            ],
+            tools=[],
+        )
+
+        def consume() -> str:
+            return "".join(
+                chunk.text for chunk in self._stream(request) if isinstance(chunk, TextDelta)
+            )
+
+        try:
+            async with asyncio.timeout(_COMPLETE_TIMEOUT):
+                text = await asyncio.to_thread(consume)
+        except Exception:
+            return None
+        return text.strip() or None
 
     def _prepare_request(
         self, request: RequestContext, signal: AbortHandle

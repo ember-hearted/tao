@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ from unittest import mock
 import pytest
 
 import app.agents as app_agents
+from agent.ask_user import Interaction, Question
 from agent.entry import CustomEntry, SessionEntry
 from agent.general import GeneralAgent
 from agent.profile import AgentProfile
@@ -794,6 +796,7 @@ def _auto_agent(
     session_path: Path,
     main_stream: FauxStream,
     child_streams: list[FauxStream],
+    interaction: object | None = None,
 ) -> GeneralAgent:
     streams = iter(child_streams)
 
@@ -810,8 +813,31 @@ def _auto_agent(
         approval="bypass",
         extensions=[str(builtin_extensions_dir())],
         session=SessionStore(session_path, cwd=str(repo)),
+        interaction=cast("Interaction", interaction),
         stream_factory=stream_factory,
     )
+
+
+def _judge_step(intent: str, reason: str = "") -> FauxStep:
+    payload = json.dumps({"intent": intent, "reason": reason}, ensure_ascii=False)
+    return FauxStep(text=payload)
+
+
+class _AnswerInteraction:
+    """只回答提问的假交互通道; confirm 直接放行."""
+
+    def __init__(self, answer: str | None) -> None:
+        self.enabled = True
+        self.answer = answer
+        self.questions: list[Question] = []
+
+    async def ask_user(self, question: Question) -> str | None:
+        self.questions.append(question)
+        return self.answer
+
+    async def confirm(self, name: str, args: dict[str, JsonValue]) -> bool:
+        del name, args
+        return True
 
 
 def _records_of(entries: Sequence[SessionEntry], kind: str) -> list[dict[str, JsonValue]]:
@@ -837,7 +863,7 @@ def test_changeset_auto_generates_after_turn_when_worktree_changed(tmp_path: Pat
     (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
     session_path = tmp_path / "session.jsonl"
     save_defaults(changeset_auto=True)
-    main_stream = FauxStream([FauxStep(text="改动完成.")])
+    main_stream = FauxStream([FauxStep(text="改动完成."), _judge_step("change", "要求加文件")])
     child_stream = FauxStream(
         [
             FauxStep(
@@ -867,6 +893,9 @@ def test_changeset_auto_generates_after_turn_when_worktree_changed(tmp_path: Pat
 
     asyncio.run(_drain_auto(agent, "给项目加一个说明文件"))
 
+    judge = main_stream.requests[-1]
+    assert judge.tools == []
+    assert "给项目加一个说明文件" in str(judge.messages[-1].content)
     assert child_stream.requests
     task = child_stream.requests[0].messages[-1]
     assert isinstance(task, UserMessage)
@@ -898,6 +927,85 @@ def test_changeset_auto_off_skips_after_turn(tmp_path: Path) -> None:
     entries = SessionStore(session_path, cwd=str(repo)).branch()
     assert _records_of(entries, CHANGESET_KIND) == []
     assert _records_of(entries, REVIEW_KIND) == []
+
+
+@needs_git
+def test_changeset_auto_skips_discussion_turn(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    session_path = tmp_path / "session.jsonl"
+    save_defaults(changeset_auto=True)
+    main_stream = FauxStream([FauxStep(text="这段是说明."), _judge_step("discuss", "只是询问")])
+    child_stream = FauxStream([FauxStep(text="不该跑.")])
+    agent = _auto_agent(repo, session_path, main_stream, [child_stream])
+
+    asyncio.run(_drain_auto(agent, "这个文件是做什么的?"))
+
+    assert child_stream.requests == []
+    assert [row for row in agent.subagent_manager.list_agents() if row.parent == "lead"] == []
+    entries = SessionStore(session_path, cwd=str(repo)).branch()
+    assert _records_of(entries, CHANGESET_KIND) == []
+    assert _records_of(entries, REVIEW_KIND) == []
+
+
+@needs_git
+def test_changeset_auto_asks_user_when_intent_unclear(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    session_path = tmp_path / "session.jsonl"
+    save_defaults(changeset_auto=True)
+    interaction = _AnswerInteraction("生成")
+    main_stream = FauxStream([FauxStep(text="看完了."), _judge_step("unclear")])
+    child_stream = FauxStream([FauxStep(text="变更评审已生成.")])
+    agent = _auto_agent(repo, session_path, main_stream, [child_stream], interaction)
+
+    asyncio.run(_drain_auto(agent, "看一下"))
+
+    assert len(interaction.questions) == 1
+    question = interaction.questions[0]
+    assert "变更说明与独立评审" in question.text
+    assert question.options == ("生成", "不生成")
+    assert question.recommended == "不生成"
+    assert child_stream.requests, "用户选择生成后才派子代理"
+    task = child_stream.requests[0].messages[-1]
+    assert isinstance(task, UserMessage) and isinstance(task.content, str)
+    assert "Changes completed." in task.content
+
+
+@needs_git
+def test_changeset_auto_skips_when_user_declines(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    session_path = tmp_path / "session.jsonl"
+    save_defaults(changeset_auto=True)
+    interaction = _AnswerInteraction("不生成")
+    main_stream = FauxStream([FauxStep(text="看完了."), _judge_step("unclear")])
+    child_stream = FauxStream([FauxStep(text="不该跑.")])
+    agent = _auto_agent(repo, session_path, main_stream, [child_stream], interaction)
+
+    asyncio.run(_drain_auto(agent, "看一下"))
+
+    assert len(interaction.questions) == 1
+    assert child_stream.requests == []
+    assert [row for row in agent.subagent_manager.list_agents() if row.parent == "lead"] == []
+
+
+@needs_git
+def test_changeset_auto_without_ask_channel_skips_unclear(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path / "repo")
+    (repo / "a.txt").write_text("one\ntwo\n", encoding="utf-8")
+    session_path = tmp_path / "session.jsonl"
+    save_defaults(changeset_auto=True)
+    main_stream = FauxStream([FauxStep(text="看完了."), FauxStep(text="不是 JSON")])
+    child_stream = FauxStream([FauxStep(text="不该跑.")])
+    agent = _auto_agent(repo, session_path, main_stream, [child_stream])
+
+    asyncio.run(_drain_auto(agent, "看一下"))
+
+    assert child_stream.requests == []
+    assert [row for row in agent.subagent_manager.list_agents() if row.parent == "lead"] == []
+    entries = SessionStore(session_path, cwd=str(repo)).branch()
+    assert _records_of(entries, CHANGESET_KIND) == []
 
 
 @needs_git

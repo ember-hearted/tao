@@ -15,6 +15,7 @@ from typing import Literal, cast, overload
 # AfterToolCallResult 用哨兵 Unset 区分没给的字段与显式 None. 合成时必须沿用
 # 同一个哨兵, 否则无法按字段合并.
 from agent import Unset
+from agent.ask_user import Question
 from agent.entry import SessionEntry
 from agent.loop import (
     AfterToolCallContext,
@@ -93,6 +94,16 @@ class ExtensionDraft:
         if self._host is None:
             raise RuntimeError("当前宿主不支持子代理")
         return await self._host.spawn_subagent(task, name=name)
+
+    async def ask_user(self, question: Question) -> str | None:
+        if self._host is None:
+            raise RuntimeError("当前宿主不支持向用户提问")
+        return await self._host.ask_user(question)
+
+    async def complete(self, instructions: str, prompt: str) -> str | None:
+        if self._host is None:
+            raise RuntimeError("当前宿主不支持模型补全")
+        return await self._host.complete(instructions, prompt)
 
     def register_tool(self, tool: Tool) -> None:
         if tool.name in self._tools:

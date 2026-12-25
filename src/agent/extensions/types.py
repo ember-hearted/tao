@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol, overload
 
+from agent.ask_user import Question
 from agent.entry import SessionEntry
 from agent.loop import (
     AfterToolCallHook,
@@ -25,6 +26,10 @@ from agent.loop import (
 from agent.session import SessionBackend, SessionStore
 from ai.message import JsonValue
 from ai.tool import Tool
+
+# 宿主接入的提问与单轮补全回调, 形状与 ExtensionAPI.ask_user / complete 一致.
+type AskUserFn = Callable[[Question], Awaitable[str | None]]
+type CompleteFn = Callable[[str, str], Awaitable[str | None]]
 
 # 扩展能挂的循环钩子名. 顺序只用于文档, 不决定执行顺序.
 type HookName = Literal[
@@ -206,6 +211,10 @@ class ExtensionHost(Protocol):
 
     async def spawn_subagent(self, task: str, *, name: str | None = None) -> str: ...
 
+    async def ask_user(self, question: Question) -> str | None: ...
+
+    async def complete(self, instructions: str, prompt: str) -> str | None: ...
+
 
 class SessionHost:
     """绑定一个会话存储的宿主实现. 没有会话时读为空, 写入报错."""
@@ -214,10 +223,20 @@ class SessionHost:
         self.cwd = cwd
         self._session = session
         self._spawner: SubagentSpawner | None = None
+        self._asker: AskUserFn | None = None
+        self._completer: CompleteFn | None = None
 
     def set_spawner(self, spawner: SubagentSpawner | None) -> None:
         """接入子代理派生能力; 不设或 None 时 spawn_subagent 报不支持."""
         self._spawner = spawner
+
+    def set_asker(self, asker: AskUserFn | None) -> None:
+        """接入前台提问通道; 不设或 None 时 ask_user 报不支持."""
+        self._asker = asker
+
+    def set_completer(self, completer: CompleteFn | None) -> None:
+        """接入会话模型的单轮补全; 不设或 None 时 complete 报不支持."""
+        self._completer = completer
 
     @property
     def session_backend(self) -> SessionBackend | None:
@@ -242,6 +261,16 @@ class SessionHost:
             raise RuntimeError("当前宿主不支持子代理")
         return await self._spawner(task, name=name)
 
+    async def ask_user(self, question: Question) -> str | None:
+        if self._asker is None:
+            raise RuntimeError("当前宿主不支持向用户提问")
+        return await self._asker(question)
+
+    async def complete(self, instructions: str, prompt: str) -> str | None:
+        if self._completer is None:
+            raise RuntimeError("当前宿主不支持模型补全")
+        return await self._completer(instructions, prompt)
+
 
 class ExtensionAPI(Protocol):
     """扩展在 activate 里拿到的能力面.
@@ -264,6 +293,10 @@ class ExtensionAPI(Protocol):
     def append_record(self, kind: str, data: JsonValue) -> None: ...
 
     async def spawn_subagent(self, task: str, *, name: str | None = None) -> str: ...
+
+    async def ask_user(self, question: Question) -> str | None: ...
+
+    async def complete(self, instructions: str, prompt: str) -> str | None: ...
 
     def register_tool(self, tool: Tool) -> None: ...
 
@@ -305,8 +338,10 @@ class Extension(Protocol):
 
 __all__ = (
     "ActivateFunction",
+    "AskUserFn",
     "CommandHandler",
     "CommandResult",
+    "CompleteFn",
     "Extension",
     "ExtensionAPI",
     "ExtensionError",

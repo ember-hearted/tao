@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import cast
 
 from agent import ManualAbort
+from agent.ask_user import Question
 from agent.entry import CustomEntry
 from agent.extensions import (
     ExtensionDraft,
@@ -676,6 +677,40 @@ class ExtensionLoadingTest(unittest.TestCase):
         host.set_spawner(None)
         with self.assertRaises(RuntimeError):
             asyncio.run(draft.spawn_subagent("做事"))
+
+    def test_session_host_delegates_ask_and_complete_to_injected_callbacks(self) -> None:
+        asked: list[Question] = []
+        completed: list[tuple[str, str]] = []
+        host = SessionHost(cwd=".", session=None)
+        draft = ExtensionDraft(host)
+
+        with self.assertRaises(RuntimeError) as missing:
+            asyncio.run(draft.ask_user(Question(text="要生成吗?")))
+        self.assertEqual(str(missing.exception), "当前宿主不支持向用户提问")
+        with self.assertRaises(RuntimeError) as no_complete:
+            asyncio.run(draft.complete("规则", "输入"))
+        self.assertEqual(str(no_complete.exception), "当前宿主不支持模型补全")
+
+        async def asker(question: Question) -> str | None:
+            asked.append(question)
+            return "生成"
+
+        async def completer(instructions: str, prompt: str) -> str | None:
+            completed.append((instructions, prompt))
+            return '{"intent":"change"}'
+
+        host.set_asker(asker)
+        host.set_completer(completer)
+        self.assertEqual(asyncio.run(draft.ask_user(Question(text="要生成吗?"))), "生成")
+        self.assertEqual(asyncio.run(draft.complete("规则", "输入")), '{"intent":"change"}')
+        self.assertEqual([question.text for question in asked], ["要生成吗?"])
+        self.assertEqual(completed, [("规则", "输入")])
+        host.set_asker(None)
+        host.set_completer(None)
+        with self.assertRaises(RuntimeError):
+            asyncio.run(draft.ask_user(Question(text="要生成吗?")))
+        with self.assertRaises(RuntimeError):
+            asyncio.run(draft.complete("规则", "输入"))
 
     def test_host_exposes_session_entries_and_append_record(self) -> None:
         store = SessionStore(self.root / "session.jsonl", cwd=str(self.root))

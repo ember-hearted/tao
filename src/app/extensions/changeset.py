@@ -3,8 +3,9 @@
 注册提示段 changeset_method、工具 changeset_evidence、changeset_record 与
 review_record, 以及命令 changes、commit、pr、mr、review 与统一入口 changeset.
 手动操作走评审台「变更评审」或 /cmd changeset; 设置 changeset_auto 开启后,
-主回合结束且工作区有改动时自动派后台子代理生成变更说明与独立评审. 扩展通过
-api.session_entries() 读当前会话条目, 通过 api.append_record() 写入
+主回合结束且工作区有改动时先用会话模型判断最新一条用户消息是要改代码还是只是
+询问讨论, 确认要改后才派后台子代理生成变更说明与独立评审; 判断不出来时问用户.
+扩展通过 api.session_entries() 读当前会话条目, 通过 api.append_record() 写入
  tao.changeset 与 tao.review 记录.
 """
 
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 import app.changeset
+from agent.ask_user import Question
 from agent.extensions import (
     ExtensionAPI,
     RegisteredCommand,
@@ -45,6 +47,8 @@ from app.changeset import (
     current_records,
     has_worktree_changes,
     is_fresh_record,
+    judge_request,
+    last_request_from,
     parse_changeset,
     parse_review,
     render_changeset,
@@ -585,8 +589,37 @@ def _changeset_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
     return handler
 
 
+_AUTO_QUESTION = "刚刚这轮像是询问或讨论。要生成变更说明与独立评审吗?"
+_AUTO_OPTIONS = ("生成", "不生成")
+_AUTO_RECOMMENDED = "不生成"
+_NEGATIVE_HINTS = ("不", "别", "无需", "不用", "no", "skip", "later")
+_POSITIVE_HINTS = ("生成", "要", "是", "好", "可以", "需要", "yes", "ok")
+
+
+def _wants_generation(answer: str) -> bool:
+    text = answer.strip().lower()
+    if text == _AUTO_OPTIONS[0]:
+        return True
+    if text == _AUTO_OPTIONS[1]:
+        return False
+    if any(hint in text for hint in _NEGATIVE_HINTS):
+        return False
+    return any(hint in text for hint in _POSITIVE_HINTS)
+
+
+async def _ask_generate(api: ExtensionAPI) -> bool:
+    """判断不出来时问用户要不要生成; 没有提问通道、跳过或答不清都按不生成处理."""
+    try:
+        answer = await api.ask_user(
+            Question(text=_AUTO_QUESTION, options=_AUTO_OPTIONS, recommended=_AUTO_RECOMMENDED)
+        )
+    except Exception:
+        return False
+    return answer is not None and _wants_generation(answer)
+
+
 def _auto_generate(api: ExtensionAPI) -> FinishTurnHook:
-    """改动完成后按开关派后台子代理生成变更说明与独立评审."""
+    """改动完成后按开关与用户意图派后台子代理生成变更说明与独立评审."""
     tried: str | None = None
 
     async def handler(context: TurnContext, signal: AbortHandle) -> None:
@@ -613,6 +646,16 @@ def _auto_generate(api: ExtensionAPI) -> FinishTurnHook:
             records = current_records(entries, version.key, requirement.source)
             changeset_fresh = is_fresh_record(records.get("changeset"))
             if changeset_fresh and is_fresh_record(records.get("review")):
+                return None
+            request = last_request_from(entries)
+            if request is None:
+                return None
+            judgement = await judge_request(api.complete, request.text)
+            if judgement.intent == "discuss":
+                tried = version.key
+                return None
+            if judgement.intent == "unclear" and not await _ask_generate(api):
+                tried = version.key
                 return None
             tried = version.key
             prompt = changeset_task_prompt(
