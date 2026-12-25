@@ -1,0 +1,72 @@
+name: 缺陷报告
+description: 报告可复现的缺陷或异常行为
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **注意**：不要在 issue 中粘贴密钥、令牌、密码、私人路径或未脱敏日志。安全漏洞请按 [SECURITY.md](https://github.com/ember-hearted/tao/blob/main/SECURITY.md) 私下报告。
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简要说明发生了什么。
+      placeholder: 我在做什么时遇到了什么问题？
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 提供最小、可重复的操作步骤。
+      placeholder: |
+        1. 运行 `tao ...`
+        2. 执行 ...
+        3. 看到 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 预期行为
+      placeholder: 你期望发生什么？
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      placeholder: 实际发生了什么？是否稳定复现？
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境信息
+      description: 请填写 tao 版本或提交、操作系统、Python 版本，以及相关的模型或供应商配置。
+      placeholder: |
+        tao 版本:
+        操作系统:
+        Python:
+        模型/供应商:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与诊断
+      description: 可选。只保留已脱敏的相关片段；不要粘贴密钥、令牌、私人路径或未脱敏日志。
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 issue，确认这不是重复问题。
+          required: true
+        - label: 我已移除或脱敏日志和配置中的密钥、令牌、私人路径等敏感信息。
+          required: true

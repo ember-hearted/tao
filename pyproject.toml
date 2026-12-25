@@ -2,6 +2,8 @@
 name = "tao"
 version = "0.1.0rc1"
 description = "通用 agent"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.13"
 dependencies = [
     "pillow>=13.0.0",
