@@ -13,42 +13,56 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green"></a>
 </p>
 
-## 结构
+## 项目结构
 
-四层单向依赖：`ai` 不导入上层；`agent` 与 `workspace` 只导入 `ai`；`app` 装配三者。
+```text
+.
+├── src
+│   ├── app          入口与装配：print / REPL / Web
+│   ├── agent        循环、会话、权限
+│   ├── workspace    读写与命令
+│   └── ai           消息、工具契约、流、供应商
+├── tests            单元测试与前端测试
+├── docs             使用与开发文档
+├── scripts          发布、检查与基准脚本
+├── pyproject.toml   依赖与工具配置
+└── justfile         常用任务入口
+```
 
-| 层 | 职责 |
-| --- | --- |
-| `app` | print / REPL / Web / TUI / ACP 装配 |
-| `agent` | 循环、会话、权限 |
-| `workspace` | 读写与命令 |
-| `ai` | 消息、工具契约、流、供应商 |
-
-`tao` 在启动目录独立运行全屏终端。`tao serve` 启动共享服务，Web、`tao attach` 和 ACP 都连接到它并共享本机会话与工作区。TUI 与 ACP 为开发中 / 实验性。
+四层单向依赖：`app` 装配 `agent` 与 `workspace`，二者只导入 `ai`；`ai` 不导入上层。
 
 ## 快速开始
 
-1. **安装**（需要 Python 3.13+ 与 [uv](https://docs.astral.sh/uv/)）
+### 安装
 
-```powershell
+需要 Python 3.13+ 与 [uv](https://docs.astral.sh/uv/)。
+
+在仓库目录安装：
+
+```bash
 uv sync
 uv tool install --python 3.13 --editable ".[server]"
 ```
 
-装到 `~/.local/bin`。未安装时可用仓库里的 `tao.cmd`。
+也可以从远程仓库安装（需要 `git`）：
 
-2. **配置模型**
+```bash
+uv tool install --python 3.13 "tao[server] @ git+https://github.com/ember-hearted/tao.git"
+```
 
-把密钥写进 `~/.tao/models.json`，或启动后在网页「设置 → 模型」里改。字段说明见 [docs/providers.md](docs/providers.md)。
+工具装在 `~/.local/bin`。未安装时可用仓库里的 `tao.cmd`。
 
-3. **启动**
+### 配置模型
 
-在项目目录运行 `tao`。用 `/resume` 查看这个目录的会话。退出独立终端会停止本次运行中的任务。
+把密钥写进 `~/.tao/models.json`，或启动后在网页「设置 → 模型」里改。字段说明见 [模型配置](docs/providers.md)。
 
-要用网页，运行 `tao serve` 后打开 <http://127.0.0.1:8000>。行式对话用 `tao run`。
+### 启动
 
-<details>
-<summary>在网页评审改动</summary>
+在项目目录运行 `tao run` 进入行式对话；用 `/resume` 查看这个目录的会话。要用网页，运行 `tao serve` 后打开 <http://127.0.0.1:8000>。
+
+## 使用
+
+### 网页评审
 
 打开 **评审**，选择 **工作区变更**、**分支提交** 或 **PR**。工作区变更比较 HEAD 和当前目录，另列未跟踪的文件。分支提交比较主分支分叉点和 HEAD，不含未提交改动。PR 读取当前会话成功提交的 PR 的标题、正文和文件统计，需要本机可用的 `gh`。文件统计最多显示 500 项。会话记录不证明当前版本通过了测试。
 
@@ -67,28 +81,20 @@ uv tool install --python 3.13 --editable ".[server]"
 
 `status` 可选 `pass`、`fail`、`unknown`。`scope` 可选 `related`、`extra`、`unknown`。`pages` 可省略，`received` 是数据库返回的行数，未知填 `null`。报告中的证据由提供者声明，网页不执行查询。**要求修改** 只把勾选项加入会话草稿。**通过评审** 只标记当前页面，不会合并或发布。
 
-</details>
-
-<details>
-<summary>CLI 常用命令与运行模式</summary>
+### CLI 常用命令
 
 | 命令 | 作用 |
 | --- | --- |
 | `tao print "…"` | 一轮文本，不启动常驻宿主 |
 | `tao run` | 行式 REPL。`--continue` 续最近未归档会话 |
 | `tao serve` 或 `tao web` | 常驻服务和网页，默认 `http://127.0.0.1:8000` |
-| `tao` 或 `tao tui` | 在当前目录独立运行全屏终端（开发中 / 实验性）。`tao tui --continue` 续最近的会话 |
 | `tao attach` | 接入已有服务，支持 `--url` 和 `--workspace`。断开后任务继续运行 |
-| `tao acp` | 编辑器经标准输入输出接入同一服务（开发中 / 实验性） |
 
-运行中用 `/settings model 供应商/模型` 或 `/settings thinking high`。下一次模型请求就会使用新设置，不打断当前输出。全屏终端还可以按 Ctrl+L 选模型，用 `/approval` 选审批模式。
+运行中用 `/settings model 供应商/模型` 或 `/settings thinking high`。下一次模型请求就会使用新设置，不打断当前输出。
 
-常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|bypass|auto-review`、`--sandbox`（实验性）。未配置审批时沿用 `ask`。自动审查是实验功能，可能误放行。详见[审批与提问](docs/internals/ask-user.md)。
+常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|bypass`。未配置审批时沿用 `ask`。详见[审批与提问](docs/internals/ask-user.md)。
 
-</details>
-
-<details>
-<summary>本地配置与数据目录（<code>~/.tao/</code>）</summary>
+### 本地配置与数据目录（`~/.tao/`）
 
 | 项 | 位置 |
 | --- | --- |
@@ -96,39 +102,37 @@ uv tool install --python 3.13 --editable ".[server]"
 | 模型覆盖 | `~/.tao/models.json`（可用 `TAO_MODELS_FILE` 改路径） |
 | 设置 | `~/.tao/settings.json` |
 | 用户扩展 | `~/.tao/extensions` |
-| 项目任务 / IM（实验性） / 扩展 | `<cwd>/.tao/schedule.json`、`<cwd>/.tao/im`、`<cwd>/.tao/extensions` |
+| 项目任务 / 扩展 | `<cwd>/.tao/schedule.json`、`<cwd>/.tao/extensions` |
 
 内置模型表在 `src/ai/providers/models.json`。凭据也可放在 `~/.dsh/.credentials.yaml`。
 
-</details>
+## 开发
 
-<details>
-<summary>开发与检查</summary>
+### 检查与测试
 
-```powershell
+```bash
 just check
 just web-test
 ```
 
-`just check` 跑 lint、类型检查、`scripts/check_docs.py`、`scripts/check_comments.py` 和 pytest。`just web-test` 跑 `node --test tests/js/*.js`。
+`just check` 跑 lint、类型检查、文档检查、注释检查和 pytest。`just web-test` 跑 `node --test tests/js/*.js`。
 
-提交说明用 `.gitmessage`。PR 用 `.github/pull_request_template.md`。本机开发偏好可写在 `PERSONAL.md`，该文件不入库。任务入口是 `justfile`。
+提交说明用 [.gitmessage](.gitmessage)，PR 用 [.github/pull_request_template.md](.github/pull_request_template.md)。本机开发偏好可写在 `PERSONAL.md`，该文件不入库；任务入口是 `justfile`。
 
-</details>
+## 文档
 
-<details>
-<summary>文档导航</summary>
-
-- [docs/README.md](docs/README.md) — 文档索引
-- [docs/providers.md](docs/providers.md) — 模型配置
-- [docs/deployment.md](docs/deployment.md) — 部署、存储、中继、MCP
-- [docs/extensions.md](docs/extensions.md) — 扩展开发
-- [docs/internals/ask-user.md](docs/internals/ask-user.md) — 提问与单次审批
-- [docs/internals/out-of-scope.md](docs/internals/out-of-scope.md) — 明确不做的事
+- [文档索引](docs/README.md)
+- [模型配置](docs/providers.md)
+- [部署、存储、中继、MCP](docs/deployment.md)
+- [扩展开发](docs/extensions.md)
+- [提问与单次审批](docs/internals/ask-user.md)
+- [明确不做的事](docs/internals/out-of-scope.md)
 - [AGENTS.md](AGENTS.md) — 分层依赖、不变量与门禁
-
-</details>
 
 ## 开源与参与
 
-本项目以 [MIT License](LICENSE) 开源。开发与提交约定见 [CONTRIBUTING.md](CONTRIBUTING.md)，社区行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)，安全漏洞请按 [SECURITY.md](SECURITY.md) 私下报告。缺陷和功能建议请使用 [issue 模板](.github/ISSUE_TEMPLATE/)。
+- 许可证：[MIT License](LICENSE)
+- 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 行为准则：[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- 安全策略：[SECURITY.md](SECURITY.md)
+- 问题与建议：[issue 模板](.github/ISSUE_TEMPLATE/)
