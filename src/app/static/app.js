@@ -131,6 +131,7 @@ let busy = false;
 let connected = false;
 let current = null;
 let follow = true;
+let lastScrollTop = 0;
 let currentPath = "";
 let viewPath = "";
 let fileSession = null;
@@ -704,7 +705,7 @@ function switchAgent(name) {
   } else {
     leadPosition = {
       top: threadScroll.scrollTop,
-      follow: threadScroll.scrollHeight - threadScroll.scrollTop - threadScroll.clientHeight < 2,
+      follow: isAtBottom(),
     };
     hideMenu();
   }
@@ -793,24 +794,41 @@ function isNearBottom() {
   return threadScroll.scrollHeight - threadScroll.scrollTop - threadScroll.clientHeight < 140;
 }
 
+function isAtBottom() {
+  return threadScroll.scrollHeight - threadScroll.scrollTop - threadScroll.clientHeight < 2;
+}
+
 function syncScrollButton() {
-  const near = isNearBottom();
-  if (!agentView) follow = near;
-  scrollBottom.classList.toggle("hidden", near);
+  scrollBottom.classList.toggle("hidden", isNearBottom());
 }
 
 // 上滑阅读时暂停自动跟随; 只有 force 或仍在底部时才滚.
 function scrollToEnd(force = false) {
   if (agentView) return;
-  if (force || follow) threadScroll.scrollTop = threadScroll.scrollHeight;
+  if (force) follow = true;
+  if (force || follow) {
+    threadScroll.scrollTop = threadScroll.scrollHeight;
+    lastScrollTop = threadScroll.scrollTop;
+  }
   syncScrollButton();
 }
 
 threadScroll.addEventListener(
   "scroll",
   () => {
+    const top = threadScroll.scrollTop;
+    if (!agentView && top !== lastScrollTop) follow = isAtBottom();
+    lastScrollTop = top;
     syncScrollButton();
     if (!agentView) maybeLoadOlderHistory();
+  },
+  { passive: true },
+);
+
+threadScroll.addEventListener(
+  "wheel",
+  (event) => {
+    if (!agentView && event.deltaY < 0) follow = false;
   },
   { passive: true },
 );
@@ -1553,6 +1571,7 @@ function resetChat() {
   toolLines.clear();
   follow = true;
   threadScroll.scrollTop = 0;
+  lastScrollTop = 0;
   historyHasMore = false;
   historyCursor = null;
   historyLoadingMore = false;
