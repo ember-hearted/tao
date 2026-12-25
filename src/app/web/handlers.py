@@ -2715,7 +2715,14 @@ class WebApp:
             "brief": isinstance(self.runtime, GeneralAgent) and self.runtime.brief,
             "brief_available": isinstance(self.runtime, GeneralAgent),
             "quick_actions": self._quick_actions_payload(),
+            "extension_errors": self._extension_errors_payload(),
         }
+
+    def _extension_errors_payload(self) -> list[JsonValue]:
+        registry = self.runtime.extensions
+        if registry is None:
+            return []
+        return [{"path": error.path, "error": error.error} for error in registry.errors]
 
     def _quick_actions_payload(self) -> list[JsonValue]:
         runtime = self.runtime
