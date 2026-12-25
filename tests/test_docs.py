@@ -38,6 +38,32 @@ def test_checker_reports_injected_drift(tmp_path: Path) -> None:
     assert any("providers.md#没有这一节" in error for error in errors)
 
 
+def test_checker_checks_links_in_root_docs(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    _write(docs / "README.md", "# docs\n")
+    _write(tmp_path / "README.md", "# tao\n")
+    _write(tmp_path / "AGENTS.md", "# AGENTS\n")
+    _write(tmp_path / "CONTRIBUTING.md", "# 参与贡献\n\n见 [缺失](missing.md)。\n")
+
+    errors = check_repo(tmp_path)
+
+    assert any("CONTRIBUTING.md 引用不存在: missing.md" in error for error in errors)
+
+
+def test_checker_rejects_mermaid_fences(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    _write(docs / "README.md", "# docs\n")
+    _write(
+        tmp_path / "README.md",
+        "# tao\n\n```mermaid\nflowchart LR\n  Web --> serve\n```\n",
+    )
+    _write(tmp_path / "AGENTS.md", "# AGENTS\n")
+
+    errors = check_repo(tmp_path)
+
+    assert any("README.md 含 Mermaid 图" in error for error in errors)
+
+
 @pytest.mark.parametrize("in_hook", [False, True], ids=["standalone", "pre-push"])
 def test_checker_rejects_markdown_outside_whitelist(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, in_hook: bool
