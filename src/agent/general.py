@@ -14,7 +14,6 @@ GeneralAgent 继承 Runtime, 在构造时把与领域无关的能力全部接好
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -26,7 +25,7 @@ from ai.providers.config import ProviderError, find_model, find_provider
 from ai.relay import RelayEncoder
 from ai.sandbox import SandboxAdapter
 from ai.sse import EventBuffer, EventRelay
-from ai.stream import StreamFn, StreamRequest, TextDelta, with_input_rule
+from ai.stream import StreamFn, with_input_rule
 from ai.tool import AbortHandle, Tool
 
 from .agents import (
@@ -39,6 +38,7 @@ from .agents import (
     SubagentManager,
 )
 from .ask_user import AskUserTool, Interaction
+from .decision import complete_once
 from .entry import CustomEntry
 from .extensions import ExtensionHost, ExtensionRegistry, QuickAction, SessionHost, load_extensions
 from .im import ImHistoryTool, ImReadTool, ImReplyTool, ImSendTool, ImService
@@ -83,7 +83,6 @@ _MANAGEMENT = "tao.management"
 _PR = "tao.pr"
 _BRIEF = "tao.brief"
 _QUICK_PREFIX = "tao.quick."
-_COMPLETE_TIMEOUT = 30.0
 _PR_TOOLS = ("pr_list", "pr_merge", "pr_cleanup")
 _PLAN_PROMPT = """Plan only in this turn. First check existing tasks, then save goals, steps, \
 dependencies, and acceptance criteria in one team_plan call.
@@ -660,26 +659,13 @@ class GeneralAgent(Runtime):
 
     async def _complete(self, instructions: str, prompt: str) -> str | None:
         """用当前会话模型做一次不带工具的补全; 失败、超时或空结果返回 None."""
-        now = self._now_ms()
-        request = StreamRequest(
-            messages=[
-                SystemMessage(content=instructions, timestamp=now),
-                UserMessage(content=prompt, timestamp=now),
-            ],
-            tools=[],
-        )
-
-        def consume() -> str:
-            return "".join(
-                chunk.text for chunk in self._stream(request) if isinstance(chunk, TextDelta)
-            )
-
         try:
-            async with asyncio.timeout(_COMPLETE_TIMEOUT):
-                text = await asyncio.to_thread(consume)
+            outcome = await complete_once(stream=self._stream, policy=instructions, payload=prompt)
         except Exception:
             return None
-        return text.strip() or None
+        if outcome.status != "ok":
+            return None
+        return outcome.text.strip() or None
 
     def _prepare_request(
         self, request: RequestContext, signal: AbortHandle

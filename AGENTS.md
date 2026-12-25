@@ -25,6 +25,7 @@
 - `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 主选项为 `read-only`、`workspace-write`、`bypass`、`auto-review`. 兼容 `ask`（默认）、`allow`; 旧值 `full-access`、`danger-full-access` 并入 `bypass`
 - `read-only` 只留 `category == "read"`. 点名 `deny` 始终拒绝. `auto-review` 只用真实用户原文授权, AI 按低/中/高风险判定, 仅高危询问用户, 拒绝或异常直接拒绝, 无通道则拒绝. 模型和思考档位从下一请求生效，不改变已发出的请求和工具批
 - 工具只执行动作. `agent.rules` 按会话 `PathContext.root` 判断边界. `workspace-write` 工作区内完全放行, 工作区外读取允许, 非读取操作直接拒绝. 沙箱独立且默认关闭, `--sandbox` 或设置 `sandbox` 打开. 设置 `auto_review` 控制审批选择器是否显示 `auto-review`, 默认隐藏
+- 自动审批与扩展的 `complete` 共用 `src/agent/decision.py` 的单轮判定管道: 不带工具, 30 秒超时, 尊重中止, 只接受正常收尾且无工具调用的答复; 策略、允许组合与失败兜底留在各自调用方
 - 用户可改设置以 `src/app/settings.py` 的 `UI_SETTINGS` 为清单. Web 设置页与 TUI `/settings` 按 `surfaces` 同步接入, `tests/test_settings_parity.py` 检查两边都接上
 - PR 模式只在主分支可用, 开关存 `tao.pr`, 工具 `pr_list`、`pr_merge`、`pr_cleanup` 只在开启时出现; 列表用 Markdown 无序列表, 合并或整理后必须用 `ask_user` 询问是否归档开发对话和清理 Worktree
 - 扩展按内置、命令行、profile、`~/.tao/extensions`、`<cwd>/.tao/extensions` 收集, 同一解析路径只留第一次
@@ -67,7 +68,7 @@
 - `scripts/check_comments.py` 扫描 `src/` 的 `.py`/`.js`/`.css`: 禁止装饰分隔注释, 非空行不少于 30 的文件纯注释密度不超过 20%
 - GitHub Actions (`.github/workflows/ci.yml`) 在 push 到 `main` 与 pull request 时自动跑 lint、format、pyright、docs、comments、pytest 和 `just web-test` 的等价命令
 
-当前门禁: 1768 passed, 13 skipped, 覆盖率 91.03% (22435 statements, 2013 miss). pyright 无错误. ruff 通过.
+当前门禁: 1780 passed, 13 skipped, 覆盖率 91.03% (22453 statements, 2014 miss). pyright 无错误. ruff 通过.
 
 ## 文档地图
 
