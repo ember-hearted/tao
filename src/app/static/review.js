@@ -2,7 +2,6 @@
 
 const OUTCOME_LABELS = { pass: "通过", fail: "不符合", unknown: "未验证" };
 const EVIDENCE_LABELS = { passed: "通过", failed: "失败", unknown: "未核实" };
-const SCOPE_LABELS = { related: "相关", extra: "需求外", unknown: "范围不明" };
 const VERDICT_LABELS = { accept: "接受", revise: "要求修改", reject: "拒绝" };
 const SEVERITY_LABELS = { high: "高", medium: "中", low: "低" };
 
@@ -16,6 +15,114 @@ function rvList(value) {
 
 function outcomeStatus(status) {
   return Object.hasOwn(OUTCOME_LABELS, status) ? status : "unknown";
+}
+
+function outcomeCounts(rows) {
+  const counts = { pass: 0, fail: 0, unknown: 0, total: 0 };
+  for (const row of rvList(rows)) {
+    counts[outcomeStatus(row && row.status)]++;
+    counts.total++;
+  }
+  return counts;
+}
+
+function clampScore(value) {
+  return Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
+}
+
+function scoreTone(score) {
+  return score >= 80 ? "good" : score >= 60 ? "warn" : "bad";
+}
+
+function reviewScores(record, review) {
+  const counts = outcomeCounts(rvList(record && record.outcomes));
+  const acceptance = counts.total
+    ? clampScore((counts.pass + counts.unknown * 0.5) / counts.total * 100)
+    : 0;
+  const impactRows = rvList(record && record.impact);
+  let scope = impactRows.length ? 100 : 60;
+  for (const row of impactRows) {
+    if (row && row.scope === "extra") scope -= 45;
+    else if (row && row.scope === "unknown") scope -= 20;
+  }
+  scope = clampScore(scope);
+  const findings = rvList(review && review.findings);
+  let risk = review ? 100 : 50;
+  for (const row of findings) {
+    const severity = row && row.severity;
+    if (severity === "high") risk -= 40;
+    else if (severity === "medium") risk -= 20;
+    else if (severity === "low") risk -= 5;
+  }
+  risk = clampScore(risk);
+  let reviewScore = 40;
+  if (review) {
+    const verdict = review.verdict;
+    reviewScore = verdict === "accept" ? 100 : verdict === "revise" ? 55 : verdict === "reject" ? 15 : 40;
+  }
+  const stale = (record && record.stale === true) || (review && review.stale === true);
+  const failed = counts.fail > 0;
+  const extra = impactRows.some(row => row && row.scope === "extra");
+  const highFinding = findings.some(row => row && row.severity === "high");
+  if (stale) reviewScore = Math.min(reviewScore, 20);
+  let ready = Math.min(acceptance, scope, risk, reviewScore);
+  let label = "可提出 PR";
+  let tone = "good";
+  if (stale) {
+    ready = Math.min(ready, 20);
+    label = "需重新评审";
+    tone = "bad";
+  } else if (review && review.verdict === "reject") {
+    ready = Math.min(ready, 25);
+    label = "不建议提出";
+    tone = "bad";
+  } else if (!review) {
+    ready = Math.min(ready, 60);
+    label = "待评审";
+    tone = "warn";
+  } else if (failed || extra || highFinding || review.verdict === "revise") {
+    ready = Math.min(ready, 60);
+    label = "先修改再提";
+    tone = "warn";
+  }
+  ready = clampScore(ready);
+  const ratios = [
+    { key: "acceptance", label: "验收", ratio: acceptance },
+    { key: "scope", label: "范围", ratio: scope },
+    { key: "risk", label: "风险", ratio: risk },
+    { key: "review", label: "评审", ratio: reviewScore },
+    { key: "ready", label: "就绪", ratio: ready },
+  ];
+  const base = Math.floor(100 / ratios.length);
+  const remainder = 100 - base * ratios.length;
+  const dimensions = ratios.map((item, index) => {
+    const share = base + (index < remainder ? 1 : 0);
+    const deduction = Math.min(share, Math.ceil(share * (100 - item.ratio) / 100));
+    return { ...item, share, deduction, score: share - deduction };
+  });
+  const overall = dimensions.reduce((sum, item) => sum + item.score, 0);
+  return { dimensions, overall, label, tone };
+}
+
+function rvProjectTree(groups) {
+  function directory(name) {
+    return { name, children: new Map(), files: [], count: 0, added: 0, deleted: 0, missing: 0 };
+  }
+  const root = directory("./");
+  for (const group of groups) {
+    let parent = root;
+    const parts = group.dir === "./" ? [] : group.dir.slice(0, -1).split("/");
+    for (const name of parts) {
+      if (!parent.children.has(name)) parent.children.set(name, directory(name + "/"));
+      parent = parent.children.get(name);
+      parent.count += group.files.length;
+      parent.added += group.added;
+      parent.deleted += group.deleted;
+      parent.missing += group.missing;
+    }
+    parent.files = group.files;
+  }
+  return root;
 }
 
 function verdictLabel(verdict) {
@@ -64,8 +171,7 @@ function resolveOutcomes(record) {
 function outcomeHint(outcomes) {
   const rows = rvList(outcomes);
   if (!rows.length) return "未记录";
-  const counts = { pass: 0, fail: 0, unknown: 0 };
-  for (const row of rows) counts[outcomeStatus(row && row.status)]++;
+  const counts = outcomeCounts(rows);
   const parts = [`${rows.length} 项`];
   for (const key of ["pass", "fail", "unknown"]) {
     if (counts[key]) parts.push(`${counts[key]} ${OUTCOME_LABELS[key]}`);
@@ -86,11 +192,13 @@ function staleBanner(record) {
     : "";
 }
 
-function requirementView(payload) {
+function requirementView(payload, record) {
   const requirement = payload && typeof payload.requirement === "object" ? payload.requirement : null;
-  const body = rvText(requirement && requirement.text).trim();
-  if (!body) return { text: "未记录需求", source: "", recorded: false };
-  return { text: body, source: rvText(requirement && requirement.source), recorded: true };
+  const raw = rvText(requirement && requirement.text).trim();
+  const goal = rvText(record && record.goal).trim();
+  const source = rvText(requirement && requirement.source);
+  if (!goal && !raw) return { text: "未记录需求", goal: "", raw: "", source: "", recorded: false };
+  return { text: goal || raw, goal, raw, source, recorded: true };
 }
 
 function versionView(payload) {
@@ -147,6 +255,81 @@ function parsePrSections(body) {
   return sections.map(item => ({ title: item.title, text: item.lines.join("\n").trim() }));
 }
 
+function splitSubheadings(text) {
+  const groups = [];
+  let current = null;
+  for (const line of rvText(text).split(/\r?\n/)) {
+    const heading = /^###\s+(.+?)\s*$/.exec(line);
+    if (heading) {
+      current = { title: heading[1], lines: [] };
+      groups.push(current);
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  return groups
+    .map(group => ({ title: group.title, text: group.lines.join("\n").trim() }))
+    .filter(group => group.title.trim());
+}
+
+function parsePrRequirements(body) {
+  const sections = parsePrSections(body);
+  const gather = title =>
+    sections.filter(section => section.title === title).map(section => section.text).join("\n\n");
+  const why = splitSubheadings(gather("Why"));
+  if (why.length < 2) return null;
+  const changes = splitSubheadings(gather("What changed"));
+  const verification = splitSubheadings(gather("Verification"));
+  const pick = (rows, title) => rows.find(row => row.title === title)?.text || "";
+  return why.map(row => ({
+    title: row.title,
+    why: row.text,
+    changes: pick(changes, row.title),
+    verification: pick(verification, row.title),
+  }));
+}
+
+function parseVerificationItems(text) {
+  const rows = [];
+  for (const line of rvText(text).split(/\r?\n/)) {
+    const match = /^\s*[-*+]\s*\[(pass|fail|unknown|passed|failed)\]\s*(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const status = match[1] === "passed" ? "pass" : match[1] === "failed" ? "fail" : match[1];
+    rows.push({ name: match[2].replace(/`([^`]+)`/g, "$1"), status });
+  }
+  return rows;
+}
+
+function parseVerificationRows(text) {
+  const explicit = parseVerificationItems(text);
+  if (explicit.length) return explicit;
+  const rows = [];
+  for (const line of rvText(text).split(/\r?\n/)) {
+    const match = /^\s*[-*+]\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const name = match[1].replace(/`([^`]+)`/g, "$1");
+    const failed = /(\d+)\s+failed\b/i.exec(name);
+    const passed = /(\d+)\s+passed\b/i.exec(name);
+    let status = "unknown";
+    if ((failed && Number(failed[1]) > 0) || /^(?:失败|不符合)/.test(name)) status = "fail";
+    else if ((passed && Number(passed[1]) >= 0) || /0 errors/i.test(name) || /通过|全过/.test(name)) status = "pass";
+    rows.push({ name, status });
+  }
+  if (rows.length) return rows;
+  const body = rvText(text).trim();
+  return body ? [{ name: body, status: "unknown" }] : [];
+}
+
+function textItems(text) {
+  const raw = rvText(text).trim();
+  if (!raw) return [];
+  return raw
+    .split(/\r?\n(?=[-*+]\s|\d+\.\s)|\r?\n\s*\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+    .map(line => line.replace(/^(?:[-*+]|\d+\.)\s+/, "").replace(/`([^`]+)`/g, "$1"));
+}
+
 function rvCostValues(row) {
   const parse = value => /^(\d+(?:\.\d+)?)\s*([a-zA-Z%\u4e00-\u9fff]*)$/.exec(rvText(value).trim());
   const a = parse(row?.baseline), b = parse(row?.current);
@@ -170,27 +353,6 @@ function rvDirectories(files) {
   return [...groups.values()].sort((a, b) => (b.added + b.deleted) - (a.added + a.deleted));
 }
 
-function rvProjectTree(groups) {
-  function directory(name) {
-    return { name, children: new Map(), files: [], count: 0, added: 0, deleted: 0, missing: 0 };
-  }
-  const root = directory("./");
-  for (const group of groups) {
-    let parent = root;
-    const parts = group.dir === "./" ? [] : group.dir.slice(0, -1).split("/");
-    for (const name of parts) {
-      if (!parent.children.has(name)) parent.children.set(name, directory(name + "/"));
-      parent = parent.children.get(name);
-      parent.count += group.files.length;
-      parent.added += group.added;
-      parent.deleted += group.deleted;
-      parent.missing += group.missing;
-    }
-    parent.files = group.files;
-  }
-  return root;
-}
-
 function createReviewBoard({ getJson, session, prepare, draft, run }) {
   const $ = id => document.getElementById(id);
   const board = $("review-board"), content = $("review-content"), sources = $("review-source");
@@ -211,6 +373,11 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     if (text !== undefined) item.textContent = text;
     return item;
   }
+  function svgEl(tag, attrs = {}) {
+    const item = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [key, value] of Object.entries(attrs)) item.setAttribute(key, String(value));
+    return item;
+  }
   function button(label, onClick) {
     const item = node("button", "", label);
     item.type = "button";
@@ -224,15 +391,26 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     box.append(bar);
     return box;
   }
-  function fold(label, ...children) {
-    const details = node("details", "rv-fold");
-    details.append(node("summary", "", label), ...children);
-    return details;
-  }
-  function requirementBlock(view) {
-    const box = fold("需求", node("p", "rv-answer", view.text));
-    if (view.source) box.append(node("small", "", `来源条目 ${view.source}`));
+  function section(title, hint, tone) {
+    const box = node("section", "rv-section");
+    const head = node("div", "rv-section-head");
+    head.append(node("h2", "", title));
+    if (hint) head.append(node("span", `rv-end ${tone || ""}`.trim(), hint));
+    box.append(head);
     return box;
+  }
+  function indexedSections(sections) {
+    const items = sections.filter(Boolean);
+    for (const [index, item] of items.entries()) {
+      const head = item.querySelector(".rv-section-head");
+      if (head) head.prepend(node("span", "rv-index", String(index + 1).padStart(2, "0")));
+    }
+    return items;
+  }
+  function numberSections(sections) {
+    const wrap = node("div", "rv-waterfall");
+    for (const item of indexedSections(sections)) wrap.append(item);
+    return wrap;
   }
   function segments(parts, total) {
     const track = node("div", "rv-track");
@@ -265,215 +443,305 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     select(Math.max(0, initial));
     return wrap;
   }
-  function evidenceRefs(refs, missingSuffix) {
-    const line = node("div", "rv-refs");
-    line.append(node("small", "", "证据："));
-    if (!refs.length) {
-      line.append(node("span", "rv-ref rv-missing", "未核实"));
-      return line;
-    }
-    for (const ref of refs) {
-      if (!ref.found) {
-        line.append(node("span", "rv-ref rv-missing", `${ref.id} ${missingSuffix}`));
-      } else {
-        const label = ref.label || ref.kind || ref.id;
-        const details = fold(`${EVIDENCE_LABELS[ref.outcome]} · ${label}`,
-          node("small", "rv-mono", ref.id), node("pre", "", ref.detail || "无详情"));
-        details.classList.add(`rv-ev-${ref.outcome}`);
-        line.append(details);
-      }
-    }
-    return line;
-  }
-
-  function outcomesPanel(record) {
-    const rows = resolveOutcomes(record);
-    const failed = rows.filter(row => row.status === "fail").length;
-    const box = panel("验收结果", failed ? "优先检查不符合项" : "选择一项查看证据", failed ? "rv-alert" : "");
-    if (!rows.length) {
-      box.append(node("p", "rv-dim", "未记录验收结果。"));
-      return box;
-    }
-    box.append(segments(rows.map(row => [row.status, 1]), rows.length));
-    const priority = failed ? "fail" : "unknown";
-    const checks = switcher("验收项", rows, row => {
-      const title = node("span", `rv-check rv-outcome-${row.status}`);
-      title.append(node("span", "rv-tag", row.label), row.name || "未命名验收项");
-      return title;
-    }, row => {
-      const item = node("div"), pair = node("div", "rv-check-pair");
-      for (const [label, text] of [["预期", row.expected], ["实际", row.actual]]) {
-        const side = node("div");
-        side.append(node("small", "", label), node("p", "", text || "未填写"));
-        pair.append(side);
-      }
-      item.append(pair, evidenceRefs(row.evidence, "未核实"));
-      return item;
-    }, rows.findIndex(row => row.status === priority));
-    checks.classList.add("rv-checks");
-    box.append(checks);
+  function goalSection(view) {
+    const box = section("需求", view.goal ? "复述" : view.recorded ? "原文" : "未记录");
+    box.append(node("p", "rv-goal", view.text));
     return box;
   }
 
-  function comparisonsPanel(record) {
+  function stepsDiagram(steps) {
+    const shown = steps.length > 7 ? [...steps.slice(0, 6), `另有 ${steps.length - 6} 步`] : steps;
+    const width = 960, height = 190, midY = 100, padX = 84;
+    const wide = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+    const unit = ch => (wide.test(ch) ? 1 : 0.55);
+    function wrap(text) {
+      const clean = rvText(text).replace(/\s+/g, " ").trim() || "未命名步骤";
+      const lines = [];
+      let rest = clean;
+      while (rest && lines.length < 2) {
+        let units = 0, cut = 0, lastBreak = -1;
+        for (let i = 0; i < rest.length; i++) {
+          const next = units + unit(rest[i]);
+          if (next > 22) break;
+          units = next;
+          cut = i + 1;
+          if (/[\s,，。；;、:：)）]/.test(rest[i])) lastBreak = i + 1;
+        }
+        if (cut <= 0) cut = 1;
+        if (cut < rest.length && lastBreak > cut * 0.6) cut = lastBreak;
+        lines.push(rest.slice(0, cut).trimEnd());
+        rest = rest.slice(cut).trimStart();
+      }
+      if (rest) lines[lines.length - 1] = lines[lines.length - 1].slice(0, -1) + "…";
+      return lines;
+    }
+    const count = shown.length;
+    const xs = count === 1 ? [width / 2] : shown.map((_, i) => padX + (width - padX * 2) * i / (count - 1));
+    const wave = count > 1 ? 16 : 0;
+    const ys = shown.map((_, i) => midY + (i % 2 === 0 ? -wave : wave));
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${width} ${height}`,
+      class: "rv-steps",
+      role: "img",
+      "aria-label": `实现步骤流程：${steps.map((step, i) => `${i + 1}. ${step}`).join("；")}`,
+    });
+    let d = `M ${xs[0]} ${ys[0]}`;
+    for (let i = 1; i < count; i++) {
+      const px = xs[i - 1], py = ys[i - 1], cx = xs[i], cy = ys[i];
+      const dx = cx - px;
+      d += ` C ${px + dx * 0.42} ${py}, ${cx - dx * 0.42} ${cy}, ${cx} ${cy}`;
+    }
+    svg.append(svgEl("path", { d, class: "rv-step-path" }));
+    for (const [index, step] of shown.entries()) {
+      const x = xs[index], y = ys[index];
+      const group = svgEl("g");
+      const title = svgEl("title");
+      title.textContent = step;
+      group.append(title);
+      group.append(svgEl("circle", { cx: x, cy: y, r: 18, class: "rv-step-halo" }));
+      group.append(svgEl("circle", { cx: x, cy: y, r: 12, class: "rv-step-node" }));
+      const num = svgEl("text", { x, y: y + 4, "text-anchor": "middle", class: "rv-step-num" });
+      num.textContent = String(index + 1);
+      group.append(num);
+      const lines = wrap(step);
+      const lineHeight = 17;
+      const above = index % 2 === 0;
+      const startY = above ? y - 32 - (lines.length - 1) * lineHeight : y + 40;
+      for (const [lineIndex, line] of lines.entries()) {
+        const text = svgEl("text", { x, y: startY + lineIndex * lineHeight, "text-anchor": "middle", class: "rv-step-text" });
+        text.textContent = line;
+        group.append(text);
+      }
+      svg.append(group);
+    }
+    return svg;
+  }
+
+  function implementationSection(record) {
+    const impl = record.implementation && typeof record.implementation === "object" ? record.implementation : {};
+    const steps = rvList(impl.steps).map(rvText).filter(Boolean);
+    const box = section("实现步骤", steps.length ? `${steps.length} 步` : "未记录");
+    if (steps.length) {
+      const figure = node("figure", "rv-diagram");
+      figure.append(stepsDiagram(steps));
+      box.append(figure);
+    } else if (rvText(impl.summary)) {
+      box.append(node("p", "rv-lead", rvText(impl.summary)));
+    } else {
+      box.append(node("p", "rv-dim", "未记录实现步骤。"));
+    }
+    return box;
+  }
+
+  function comparisonsSection(record) {
     const rows = rvList(record.comparisons);
-    const box = panel("前后对照", `${rows.length} 项`);
-    const title = row => rvText(row?.title) || "未命名对照";
+    if (!rows.length) return null;
+    const box = section("前后对照", `${rows.length} 项`);
+    const content = node("div");
     function compare(row) {
       const item = node("div", "rv-compare");
-      if (rows.length === 1) item.append(node("b", "", title(row)));
+      const title = rvText(row?.title) || "未命名对照";
+      item.append(node("b", "rv-compare-title", title));
+      const controls = node("div", "rv-compare-modes");
+      controls.setAttribute("role", "group");
+      controls.setAttribute("aria-label", "对照方式");
       const pair = node("div", "rv-pair");
-      for (const [cls, label, values] of [
-        ["rv-before", "之前", rvList(row && row.before)],
-        ["rv-after", "之后", rvList(row && row.after)],
+      const sides = {};
+      function setMode(mode) {
+        pair.dataset.mode = mode;
+        sides.before.hidden = mode === "after";
+        sides.after.hidden = mode === "before";
+        for (const btn of controls.children) btn.setAttribute("aria-pressed", String(btn.dataset.mode === mode));
+      }
+      for (const [mode, label] of [["both", "并排"], ["before", "改前"], ["after", "改后"]]) {
+        const btn = button(label, () => setMode(mode));
+        btn.dataset.mode = mode;
+        controls.append(btn);
+      }
+      for (const [key, cls, label, values] of [
+        ["before", "rv-before", "之前", rvList(row && row.before)],
+        ["after", "rv-after", "之后", rvList(row && row.after)],
       ]) {
         const side = node("div", cls);
         side.append(node("small", "", label));
         const list = node("ol", "rv-flow");
         if (!values.length) list.append(node("li", "rv-dim", "未记录"));
-        else for (const value of values) list.append(node("li", "", rvText(value)));
+        else {
+          for (const value of values.slice(0, 4)) list.append(node("li", "", rvText(value)));
+          if (values.length > 4) list.append(node("li", "rv-dim", `… 其余 ${values.length - 4} 项`));
+        }
         side.append(list);
+        sides[key] = side;
         pair.append(side);
       }
-      item.append(pair);
-      if (rvText(row && row.note)) item.append(node("p", "rv-note", rvText(row.note)));
+      setMode("both");
+      item.append(controls, pair);
+      if (rvText(row && row.note)) item.append(node("p", "rv-note", rvText(row && row.note)));
       return item;
     }
-    box.append(rows.length === 1 ? compare(rows[0]) : switcher("对照项", rows, title, compare));
+    if (rows.length === 1) content.append(compare(rows[0]));
+    else {
+      const nav = node("div", "rv-switches");
+      nav.setAttribute("role", "group");
+      nav.setAttribute("aria-label", "对照项");
+      const buttons = rows.map((row, index) => {
+        const btn = button(rvText(row?.title) || "未命名对照", () => select(index));
+        nav.append(btn);
+        return btn;
+      });
+      function select(index) {
+        buttons.forEach((btn, i) => btn.setAttribute("aria-pressed", String(i === index)));
+        content.replaceChildren(compare(rows[index]));
+      }
+      select(0);
+      box.append(nav);
+    }
+    box.append(content);
     return box;
   }
 
-  function implementationPanel(record) {
-    const impl = record.implementation && typeof record.implementation === "object" ? record.implementation : {};
-    const summary = rvText(impl.summary);
-    const steps = rvList(impl.steps).map(rvText).filter(Boolean);
-    const costs = rvList(record.costs), reuse = rvList(record.reuse);
-    const hint = [costs.length && `${costs.length} 项代价`, reuse.length && `${reuse.length} 项复用`].filter(Boolean).join(" · ");
-    const box = panel("实现与代价", hint, "");
-    const description = node("div");
-    if (summary) description.append(node("p", "rv-answer", summary));
-    if (steps.length) {
-      const list = node("ol", "rv-steps");
-      for (const step of steps) list.append(node("li", "", step));
-      description.append(list);
+  function outcomeChart(rows) {
+    const counts = outcomeCounts(rows);
+    const size = 132, cx = 66, cy = 66, r = 46, stroke = 20;
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${size} ${size}`,
+      class: "rv-pie rv-outcome-pie",
+      role: "img",
+      "aria-label": `验收结果：通过 ${counts.pass}，不符合 ${counts.fail}，未验证 ${counts.unknown}`,
+    });
+    svg.append(svgEl("circle", { cx, cy, r, fill: "none", class: "rv-pie-track", "stroke-width": stroke }));
+    const circumference = 2 * Math.PI * r;
+    let offset = 0;
+    for (const key of ["pass", "fail", "unknown"]) {
+      const value = counts[key];
+      if (!value || !counts.total) continue;
+      const dash = value / counts.total * circumference;
+      svg.append(svgEl("circle", {
+        cx, cy, r, fill: "none",
+        class: `rv-pie-seg rv-pie-${key}`,
+        "stroke-width": stroke,
+        "stroke-dasharray": `${dash} ${circumference - dash}`,
+        "stroke-dashoffset": String(-offset),
+        transform: `rotate(-90 ${cx} ${cy})`,
+      }));
+      offset += dash;
     }
-    if (costs.length) {
-      const wrap = node("div", "rv-costs");
-      for (const row of costs) {
-        const item = node("div", "rv-cost");
-        item.append(node("b", "", rvText(row && row.label) || "未命名代价"));
-        const values = rvCostValues(row);
-        if (values) {
-          for (const [i, label] of ["基线", "当前"].entries()) {
-            const bar = node("div", "rv-metric");
-            bar.append(node("small", "", label), segments([[i ? "current" : "unknown", values[i]]], Math.max(...values)),
-              node("span", "rv-mono", i ? row.current : row.baseline));
-            item.append(bar);
-          }
-        } else {
-          item.append(node("span", "rv-change", `${rvText(row?.baseline) || "基线未知"} → ${rvText(row?.current) || "当前未知"}`));
-        }
-        if (rvText(row && row.note)) item.append(node("small", "", rvText(row.note)));
-        wrap.append(item);
-      }
-      box.append(wrap);
-    }
-    if (reuse.length) {
-      const wrap = node("div", "rv-reuse");
-      for (const row of reuse) {
-        const reused = row && row.reused === true;
-        const item = node("div", `rv-reuse-row ${reused ? "rv-related" : "rv-unknown"}`);
-        item.append(node("b", "rv-tag", reused ? "复用" : "未复用"), node("span", "", rvText(row && row.name) || "未命名"));
-        if (rvText(row && row.note)) item.append(node("small", "", rvText(row.note)));
-        wrap.append(item);
-      }
-      box.append(fold(`复用情况 · ${reuse.length} 项`, wrap));
-    }
-    if (summary || steps.length) box.append(fold("实现说明", description));
-    if (!summary && !steps.length && !costs.length && !reuse.length) box.append(node("p", "rv-dim", "未记录实现说明。"));
-    return box;
+    const total = svgEl("text", { x: cx, y: cy + 2, "text-anchor": "middle", class: "rv-pie-total" });
+    total.textContent = String(counts.total);
+    const caption = svgEl("text", { x: cx, y: cy + 18, "text-anchor": "middle", class: "rv-pie-label" });
+    caption.textContent = "项验收";
+    svg.append(total, caption);
+    return { svg, counts };
   }
 
-  function impactPanel(record) {
-    const rows = rvList(record.impact);
-    const extra = rows.filter(row => row && row.scope === "extra").length;
-    const box = panel("影响范围", impactHint(record.impact), extra ? "rv-alert" : "");
+  function outcomeSummary(rows) {
+    const counts = outcomeCounts(rows);
+    const { svg } = outcomeChart(rows);
+    const top = node("div", "rv-outcome-top");
+    top.append(svg);
+    const side = node("div", "rv-outcome-side");
+    const legend = node("div", "rv-legend");
+    for (const key of ["pass", "fail", "unknown"]) {
+      if (!counts[key]) continue;
+      legend.append(node("span", `rv-tag rv-status-${key}`, `${OUTCOME_LABELS[key]} ${counts[key]}`));
+    }
+    side.append(legend);
+    const flagged = rvList(rows).filter(row => row && row.status !== "pass");
+    if (flagged.length) {
+      const flags = node("div", "rv-fail-list");
+      for (const row of flagged) {
+        const name = rvText(row.name).trim() || "未命名验收项";
+        const brief = name.length > 32 ? `${name.slice(0, 30)}…` : name;
+        flags.append(node("span", `rv-tag rv-status-${row.status}`, `${OUTCOME_LABELS[outcomeStatus(row.status)]} · ${brief}`));
+      }
+      side.append(flags);
+    }
+    top.append(side);
+    return top;
+  }
+
+  function outcomesSection(record) {
+    const rows = resolveOutcomes(record);
+    const box = section("测试结果", outcomeHint(record.outcomes));
     if (!rows.length) {
-      box.append(node("p", "rv-dim", "未记录影响范围。"));
+      box.append(node("p", "rv-dim", "未记录验收结果。"));
       return box;
     }
-    const wrap = node("div", "rv-impact-list");
-    const pathsByArea = rows.map(row => rvList(row?.paths).map(rvText).filter(Boolean));
-    const maxPaths = Math.max(...pathsByArea.map(paths => paths.length));
-    for (const [i, row] of rows.entries()) {
-      const scope = row && Object.hasOwn(SCOPE_LABELS, row.scope) ? row.scope : "unknown";
-      const paths = pathsByArea[i];
-      const item = node(paths.length ? "details" : "div", `rv-impact rv-${scope}`);
-      const top = node(paths.length ? "summary" : "div");
-      top.append(node("b", "", rvText(row?.name) || "未命名范围"),
-        node("span", "rv-scope", ` · ${SCOPE_LABELS[scope]}`));
-      if (paths.length) top.append(node("small", "", ` · ${paths.length} 个文件`),
-        segments([[scope, paths.length]], maxPaths));
-      item.append(top);
-      if (paths.length) {
-        const list = node("ul", "rv-paths");
-        for (const path of paths) list.append(node("li", "", path));
-        item.append(list);
+    box.append(outcomeSummary(rows));
+    return box;
+  }
+
+  function scoreChart(scores) {
+    const size = 132, cx = 66, cy = 66, r = 46, stroke = 20;
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${size} ${size}`,
+      class: "rv-pie rv-score-pie",
+      role: "img",
+      "aria-label": `智能体评分：${scores.dimensions.map(dim => `${dim.label} ${dim.score}/${dim.share}`).join("，")}，总分 ${scores.overall}`,
+    });
+    svg.append(svgEl("circle", { cx, cy, r, fill: "none", class: "rv-pie-track", "stroke-width": stroke }));
+    const circumference = 2 * Math.PI * r;
+    let offset = 0;
+    let angle = -90;
+    for (const dim of scores.dimensions) {
+      const earned = dim.score / 100 * circumference;
+      const lost = dim.deduction / 100 * circumference;
+      if (earned > 0) {
+        svg.append(svgEl("circle", {
+          cx, cy, r, fill: "none",
+          class: `rv-pie-seg rv-score-earned rv-score-tone-${scoreTone(dim.ratio)}`,
+          "stroke-width": stroke,
+          "stroke-dasharray": `${earned} ${circumference - earned}`,
+          "stroke-dashoffset": String(-offset),
+          transform: `rotate(-90 ${cx} ${cy})`,
+        }));
       }
-      if (rvText(row && row.note)) item.append(node("p", "rv-note", rvText(row.note)));
-      wrap.append(item);
+      offset += earned;
+      if (lost > 0) {
+        svg.append(svgEl("circle", {
+          cx, cy, r, fill: "none",
+          class: "rv-pie-seg rv-score-lost",
+          "stroke-width": stroke,
+          "stroke-dasharray": `${lost} ${circumference - lost}`,
+          "stroke-dashoffset": String(-offset),
+          transform: `rotate(-90 ${cx} ${cy})`,
+        }));
+      }
+      offset += lost;
     }
-    box.append(wrap);
-    return box;
+    for (const dim of scores.dimensions) {
+      const rad = angle * Math.PI / 180;
+      svg.append(svgEl("line", {
+        x1: cx + (r - stroke / 2) * Math.cos(rad),
+        y1: cy + (r - stroke / 2) * Math.sin(rad),
+        x2: cx + (r + stroke / 2) * Math.cos(rad),
+        y2: cy + (r + stroke / 2) * Math.sin(rad),
+        class: "rv-pie-divider",
+      }));
+      angle += dim.share / 100 * 360;
+    }
+    const total = svgEl("text", { x: cx, y: cy + 2, "text-anchor": "middle", class: "rv-pie-total" });
+    total.textContent = String(scores.overall);
+    const caption = svgEl("text", { x: cx, y: cy + 18, "text-anchor": "middle", class: "rv-pie-label" });
+    caption.textContent = "总分";
+    svg.append(total, caption);
+    return svg;
   }
 
-  function evidencePanel(record) {
-    const rows = rvList(record.evidence);
-    const box = node("div");
-    if (!rows.length) {
-      box.append(node("p", "rv-dim", "未记录证据。"));
-      return box;
+  function scoreSection(record, review) {
+    const scores = reviewScores(record, review);
+    const box = section("智能体评分", `${scores.label} · ${scores.overall}`, `rv-score-${scores.tone}`);
+    const top = node("div", "rv-outcome-top");
+    top.append(scoreChart(scores));
+    const side = node("div", "rv-outcome-side");
+    const legend = node("div", "rv-legend");
+    for (const dim of scores.dimensions) {
+      legend.append(node("span", `rv-tag rv-score-tag rv-score-tag-${scoreTone(dim.ratio)}`,
+        `${dim.label} ${dim.score}`));
     }
-    const wrap = node("div", "rv-evidence-list");
-    for (const row of rows) {
-      const outcome = rvText(row && row.outcome);
-      const key = Object.hasOwn(EVIDENCE_LABELS, outcome) ? outcome : "unknown";
-      const item = node("details", "rv-evidence");
-      const summary = node("summary");
-      summary.append(
-        node("b", "rv-mono", rvText(row && row.id) || "无 id"),
-        node("span", `rv-tag rv-ev-${key}`, EVIDENCE_LABELS[key]),
-        node("span", "", rvText(row && row.kind) || "未标类型"),
-        node("span", "", rvText(row && row.label) || "未写标签"));
-      item.append(summary);
-      if (rvText(row && row.detail)) item.append(node("pre", "", rvText(row.detail)));
-      else item.append(node("p", "rv-dim", "无详情"));
-      wrap.append(item);
-    }
-    box.append(wrap);
-    return box;
-  }
-
-  function reviewPanel(review, record) {
-    const box = node("div", "rv-findings");
-    if (review.stale === true) box.append(node("p", "rv-banner", staleBanner(review)));
-    const reason = rvText(review.reason);
-    const label = `评审意见 · ${verdictLabel(review.verdict)}`;
-    if (reason) box.append(fold(label, node("p", "rv-answer", reason)));
-    else if (!record) box.append(node("p", "rv-note", label));
-    const findings = rvList(review.findings);
-    for (const row of findings) {
-      const severity = row && Object.hasOwn(SEVERITY_LABELS, row.severity) ? row.severity : "unknown";
-      const refs = resolveEvidence(row?.evidence, record?.evidence);
-      const expandable = rvText(row?.detail) || refs.length;
-      const item = node(expandable ? "details" : "div", `rv-finding rv-sev-${severity}`);
-      const top = node(expandable ? "summary" : "div");
-      top.append(node("b", "rv-tag", severityLabel(row?.severity)), " ", node("b", "", rvText(row?.title) || "未说明问题"));
-      item.append(top);
-      if (rvText(row?.detail)) item.append(node("p", "", row.detail));
-      if (refs.length) item.append(evidenceRefs(refs, "未核实"));
-      box.append(item);
-    }
+    side.append(legend);
+    top.append(side);
+    box.append(top);
     return box;
   }
 
@@ -524,65 +792,6 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     else approve.classList.add("rv-primary");
     foot.append(decision, approve, change);
     return foot;
-  }
-
-  function renderError(message) {
-    activeRecord = null;
-    content.replaceChildren(node("p", "rv-banner rv-alert", message));
-  }
-
-  function renderEmpty(payload, scope) {
-    activeRecord = null;
-    const version = versionView(payload);
-    const head = node("div", "rv-head");
-    head.append(node("h1", "", "本次改动"));
-    head.append(node("small", "rv-meta", [version.key ? `版本 ${version.key}` : "版本未知", version.detail].filter(Boolean).join(" · ")));
-    const box = panel("还没有变更说明", "未记录");
-    box.append(node("p", "rv-dim", "点击上方「变更评审」，或让 Agent 根据当前改动记录一份变更说明。"));
-    const blocks = [head, requirementBlock(requirementView(payload)), projectPanel(scope), box];
-    if (payload.review) blocks.push(reviewPanel(payload.review, null));
-    content.replaceChildren(...blocks);
-  }
-
-  function renderChangeset(payload, scope, base = "worktree") {
-    const state = changesetState(payload);
-    if (state.kind === "error") {
-      renderError(state.message);
-      return;
-    }
-    if (state.kind === "empty") {
-      renderEmpty(payload, scope);
-      return;
-    }
-    const record = payload.changeset;
-    activeRecord = record;
-    const version = versionView(payload);
-    const blocks = [];
-    const head = node("div", "rv-head");
-    head.append(node("h1", "", rvText(record.title) || "本次改动"));
-    head.append(node("small", "rv-meta", [version.key ? `版本 ${version.key}` : "版本未知", version.detail].filter(Boolean).join(" · ")));
-    blocks.push(head);
-    if (record.stale === true) blocks.push(node("p", "rv-banner", staleBanner(record)));
-    const review = payload.review;
-    const verdict = review ? verdictLabel(review.verdict) : "暂无评审结论";
-    const summary = node("div", "rv-bar rv-summary");
-    const attention = revisionItems(record, review).length || review?.stale || record.stale || ["revise", "reject"].includes(review?.verdict);
-    if (attention) summary.classList.add("rv-attention");
-    else if (review?.verdict === "accept") summary.classList.add("rv-clean");
-    summary.append(node("strong", "", review?.stale ? "评审已过期" : verdict),
-      node("span", "", `验收 ${outcomeHint(record.outcomes)}`), node("span", "", `范围 ${impactHint(record.impact)}`));
-    if (review) summary.append(node("span", "", `${rvList(review.findings).length} 项发现`));
-    blocks.push(summary);
-    if (review) blocks.push(reviewPanel(review, record));
-    blocks.push(requirementBlock(requirementView(payload)));
-    const grid = node("div", "rv-columns"), left = node("div", "rv-stack"), right = node("div", "rv-stack");
-    left.append(outcomesPanel(record));
-    if (rvList(record.comparisons).length) right.append(comparisonsPanel(record));
-    right.append(projectPanel(scope));
-    left.append(impactPanel(record), implementationPanel(record));
-    grid.append(left, right);
-    blocks.push(grid, fold(`全部证据 · ${rvList(record.evidence).length} 条`, evidencePanel(record)), footer(record, review, base));
-    content.replaceChildren(...blocks);
   }
 
   function changeCounts(target, row) {
@@ -672,9 +881,9 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     return wrap;
   }
 
-  function projectPanel(scope, groups = rvDirectories(rvList(scope?.files))) {
+  function projectPanel(scope, groups = rvDirectories(rvList(scope?.files)), record = null) {
     const files = rvList(scope?.files);
-    const box = panel("项目结构", files.length ? `${files.length} 个变更文件` : "");
+    const box = section("项目结构变化", files.length ? `${files.length} 个变更文件` : "");
     if (!files.length) {
       box.append(node("p", "rv-dim", rvText(scope?.error) || "没有返回文件变更。"));
       return box;
@@ -686,6 +895,137 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
       label => label === "目录树" ? tree : (ranking ??= directoryRanking(groups)));
     views.classList.add("rv-project-views");
     box.append(views);
+    return box;
+  }
+
+  function renderError(message) {
+    activeRecord = null;
+    content.replaceChildren(node("p", "rv-banner rv-alert", message));
+  }
+
+  function renderEmpty(payload, scope) {
+    activeRecord = null;
+    const version = versionView(payload);
+    const head = node("div", "rv-head");
+    head.append(node("h1", "", "本次改动"));
+    head.append(node("small", "rv-meta", [version.key ? `版本 ${version.key}` : "版本未知", version.detail].filter(Boolean).join(" · ")));
+    const missing = section("还没有变更说明", "未记录");
+    missing.append(node("p", "rv-dim", "点击上方「变更评审」，或让 Agent 根据当前改动记录一份变更说明。"));
+    const sections = [goalSection(requirementView(payload, null)), missing];
+    if (payload.review) sections.push(scoreSection({}, payload.review));
+    sections.push(projectPanel(scope, undefined, null));
+    content.replaceChildren(head, numberSections(sections));
+  }
+
+  function renderChangeset(payload, scope, base = "worktree") {
+    const state = changesetState(payload);
+    if (state.kind === "error") {
+      renderError(state.message);
+      return;
+    }
+    if (state.kind === "empty") {
+      renderEmpty(payload, scope);
+      return;
+    }
+    const record = payload.changeset;
+    activeRecord = record;
+    const version = versionView(payload);
+    const blocks = [];
+    const head = node("div", "rv-head");
+    head.append(node("h1", "", rvText(record.title) || "本次改动"));
+    head.append(node("small", "rv-meta", [version.key ? `版本 ${version.key}` : "版本未知", version.detail].filter(Boolean).join(" · ")));
+    blocks.push(head);
+    if (record.stale === true) blocks.push(node("p", "rv-banner", staleBanner(record)));
+    const review = payload.review;
+    const outcomes = outcomesSection(record);
+    const score = scoreSection(record, review);
+    const waterfall = node("div", "rv-waterfall");
+    for (const item of indexedSections([
+      goalSection(requirementView(payload, record)),
+      implementationSection(record),
+      comparisonsSection(record),
+      outcomes,
+      score,
+      projectPanel(scope, undefined, record),
+    ])) {
+      if (item === outcomes) {
+        const split = node("div", "rv-split");
+        split.append(item, score);
+        waterfall.append(split);
+      } else if (item !== score) {
+        waterfall.append(item);
+      }
+    }
+    blocks.push(waterfall, footer(record, review, base));
+    content.replaceChildren(...blocks);
+  }
+
+  function prHead(pr, files, groups) {
+    const head = node("div", "rv-head");
+    head.append(node("h1", "", rvText(pr.title) || "PR"));
+    const meta = [
+      pr.number != null ? `PR #${pr.number}` : "PR",
+      rvText(pr.state),
+      [rvText(pr.head), rvText(pr.base)].filter(Boolean).join(" → "),
+    ].filter(Boolean).join(" · ");
+    head.append(node("small", "rv-meta", meta));
+    const summary = node("div", "rv-bar rv-summary");
+    summary.append(node("strong", "", `${files.length} 个文件`), node("span", "", `分布在 ${groups.length} 个目录`));
+    if (Number.isFinite(pr.additions) && Number.isFinite(pr.deletions)) {
+      summary.append(node("b", "rv-ok", `+${pr.additions} 新增`), node("b", "rv-alert", `−${pr.deletions} 删除`),
+        segments([["pass", pr.additions], ["fail", pr.deletions]], pr.additions + pr.deletions));
+    }
+    return [head, summary];
+  }
+
+  function prCompareSection(why, changes) {
+    const box = section("改动对照", "");
+    const tabs = node("div", "rv-switches");
+    tabs.setAttribute("role", "group");
+    tabs.setAttribute("aria-label", "改动对照");
+    const body = node("div");
+    const rows = [
+      { label: "原有问题", text: rvText(why?.text) },
+      { label: "本次改动", text: rvText(changes?.text) },
+    ];
+    const buttons = rows.map((row, index) => {
+      const btn = button(row.label, () => select(index));
+      tabs.append(btn);
+      return btn;
+    });
+    function select(index) {
+      buttons.forEach((btn, i) => btn.setAttribute("aria-pressed", String(i === index)));
+      const row = rows[index];
+      if (!row.text.trim()) {
+        body.replaceChildren(node("p", "rv-dim", "未记录"));
+        return;
+      }
+      const items = textItems(row.text);
+      if (index === 0) {
+        const list = node("ol", "rv-flow");
+        const values = items.length ? items : [row.text];
+        for (const item of values.slice(0, 4)) list.append(node("li", "", item));
+        if (values.length > 4) list.append(node("li", "rv-dim", `… 其余 ${values.length - 4} 项`));
+        body.replaceChildren(list);
+        return;
+      }
+      const figure = node("figure", "rv-diagram");
+      figure.append(stepsDiagram(items.length ? items : [row.text]));
+      body.replaceChildren(figure);
+    }
+    select(rvText(changes?.text).trim() ? 1 : 0);
+    box.append(tabs, body);
+    return box;
+  }
+
+  function prVerificationSection(verification) {
+    const rows = parseVerificationRows(rvText(verification?.text).trim());
+    const box = section("测试结果", rows.length ? `${rows.length} 项` : "");
+    if (!rows.length) {
+      box.append(node("p", "rv-dim", "未记录验证信息。"));
+      return box;
+    }
+    box.append(outcomeSummary(rows));
     return box;
   }
 
@@ -856,6 +1196,61 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     content.replaceChildren(header, banner, grid, project);
   }
 
+  function renderMultiPr(pr, groups, requirements, sections) {
+    const blocks = prHead(pr, rvList(pr.files), groups);
+    const crumbs = node("nav", "rv-breadcrumb");
+    crumbs.setAttribute("aria-label", "需求导航");
+    const pages = node("div");
+    const labels = ["全部", ...requirements.map(row => row.title)];
+    const buttons = [];
+    labels.forEach((label, index) => {
+      if (index) crumbs.append(node("span", "rv-crumb-sep", "›"));
+      const btn = button(label, () => select(index));
+      buttons.push(btn);
+      crumbs.append(btn);
+    });
+    function select(index) {
+      buttons.forEach((btn, i) => {
+        btn.setAttribute("aria-pressed", String(i === index));
+        if (i === index) btn.setAttribute("aria-current", "page");
+        else btn.removeAttribute("aria-current");
+      });
+      const parts = [];
+      if (index === 0) {
+        const overview = section("需求列表", `${requirements.length} 个需求`);
+        for (const req of requirements) {
+          const card = node("div", "rv-req-card");
+          card.append(node("b", "", req.title), node("p", "", req.why));
+          overview.append(card);
+        }
+        parts.push(overview);
+        const verification = sections.find(row => row.title === "Verification");
+        if (verification) parts.push(prVerificationSection(verification));
+        parts.push(projectPanel(pr, groups));
+      } else {
+        const req = requirements[index - 1];
+        parts.push(goalSection({ text: req.why || "未记录需求", goal: "", raw: req.why, source: "", recorded: Boolean(req.why) }));
+        const changeItems = textItems(req.changes);
+        const impl = section("实现步骤", changeItems.length ? `${changeItems.length} 步` : "");
+        if (changeItems.length) {
+          const figure = node("figure", "rv-diagram");
+          figure.append(stepsDiagram(changeItems));
+          impl.append(figure);
+        } else if (req.changes) {
+          impl.append(node("p", "rv-lead", req.changes));
+        } else {
+          impl.append(node("p", "rv-dim", "未记录该需求的实现步骤。"));
+        }
+        parts.push(impl);
+        if (req.verification) parts.push(prVerificationSection({ text: req.verification }));
+      }
+      pages.replaceChildren(numberSections(parts));
+    }
+    select(1);
+    blocks.push(crumbs, pages);
+    content.replaceChildren(...blocks);
+  }
+
   function renderPr(payload) {
     if (rvText(payload && payload.error)) {
       renderError(payload.error);
@@ -870,65 +1265,23 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
       renderQuestionWorkbench(pr, groups);
       return;
     }
-    const blocks = [];
-    const head = node("div", "rv-head");
-    head.append(node("h1", "", rvText(pr.title) || "PR"));
-    const meta = [
-      pr.number != null ? `PR #${pr.number}` : "PR",
-      rvText(pr.state),
-      [rvText(pr.head), rvText(pr.base)].filter(Boolean).join(" → "),
-    ].filter(Boolean).join(" · ");
-    head.append(node("small", "rv-meta", meta));
-    blocks.push(head);
-    const summary = node("div", "rv-bar rv-summary");
-    summary.append(node("strong", "", `${files.length} 个文件`), node("span", "", `分布在 ${groups.length} 个目录`));
-    if (Number.isFinite(pr.additions) && Number.isFinite(pr.deletions)) {
-      summary.append(node("b", "rv-ok", `+${pr.additions} 新增`), node("b", "rv-alert", `−${pr.deletions} 删除`),
-        segments([["pass", pr.additions], ["fail", pr.deletions]], pr.additions + pr.deletions));
+    const sections = parsePrSections(pr.body);
+    const requirements = parsePrRequirements(pr.body);
+    if (requirements && requirements.length > 1) {
+      renderMultiPr(pr, groups, requirements, sections);
+      return;
     }
-    const grid = node("div", "rv-columns rv-workbench");
-    const story = node("div", "rv-stack"), side = node("div", "rv-stack");
-    const { sections, changes, why } = prQuestionContext(pr);
-    const preview = [why, changes].filter(row => row?.text);
-    if (!preview.length && sections.length) preview.push(sections[0]);
-    if (preview.length) {
-      const box = panel("改动对照");
-      const focus = row => {
-        const items = row.text.split(/\n(?=[-*+]\s|\d+\.\s)|\n\s*\n/).map(line => line.trim()).filter(Boolean);
-        const wrap = node("div", "rv-highlights");
-        const more = fold(`其余 ${items.length - 5} 项`);
-        for (const [index, line] of items.entries()) {
-          const text = line.replace(/^(?:[-*+]|\d+\.)\s+/, "").replace(/`([^`]+)`/g, "$1");
-          const item = node("div", "rv-highlight");
-          item.append(node("small", "rv-mono", String(index + 1).padStart(2, "0")));
-          if (text.length > 56) {
-            const cut = text.slice(0, 52).search(/[，。；\n]/);
-            const brief = text.slice(0, cut >= 12 ? cut : 52);
-            item.append(fold(`${brief}…`, node("p", "rv-note", text)));
-          } else item.append(node("span", "", text));
-          (index < 5 ? wrap : more).append(item);
-        }
-        if (items.length > 5) wrap.append(more);
-        return wrap;
-      };
-      if (preview.length > 1) box.append(switcher("改动对照", preview, row => row === why ? "原有问题" : "本次改动", focus, 1));
-      else box.append(focus(preview[0]));
-      story.append(box);
-    }
-    const names = new Map([["Why", "原因"], ["What changed", "改动"], ["Scope", "范围"],
-      ["Tradeoffs", "取舍"], ["Blast Radius", "影响"], ["Verification", "验证"]]);
-    if (sections.length) {
-      const section = switcher("PR 章节", sections, row => names.get(row.title) || row.title, row => {
-        const body = node("div", "rv-prose");
-        if (window.LearnMarkdown) body.innerHTML = window.LearnMarkdown.render(row.text);
-        else body.textContent = row.text;
-        return body;
-      }, sections.findIndex(row => row.title === "What changed"));
-      story.append(fold("查看说明 · PR 原文", section));
-    } else story.append(node("p", "rv-dim", "PR 正文为空。"));
-    side.append(projectPanel(pr, groups));
-    grid.append(story, side);
-    blocks.push(summary, grid);
+    const why = sections.find(row => row.title === "Why");
+    const changes = sections.find(row => row.title === "What changed");
+    const verification = sections.find(row => row.title === "Verification");
+    const blocks = prHead(pr, files, groups);
+    const parts = [goalSection(requirementView({
+      requirement: { text: rvText(why?.text), source: "" },
+    }, null))];
+    if (why || changes) parts.push(prCompareSection(why, changes));
+    if (verification) parts.push(prVerificationSection(verification));
+    parts.push(projectPanel(pr, groups));
+    blocks.push(numberSections(parts));
     content.replaceChildren(...blocks);
   }
 
@@ -1063,6 +1416,12 @@ if (typeof module !== "undefined") {
     rvCostValues,
     rvDirectories,
     parsePrSections,
+    parsePrRequirements,
+    parseVerificationItems,
+    parseVerificationRows,
+    outcomeCounts,
+    scoreTone,
+    reviewScores,
     resolveEvidence,
     resolveOutcomes,
     outcomeStatus,

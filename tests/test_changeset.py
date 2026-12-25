@@ -87,6 +87,7 @@ def changeset_data(
         "version": version_dict() if version is None else version,
         "requirement_source": source,
         "title": "分页",
+        "goal": "让列表可以按页查看",
         "commit": {"type": "feat", "scope": "list", "subject": "加分页"},
         "outcomes": [
             {
@@ -393,11 +394,12 @@ def test_parse_changeset_commit_defaults_and_rejects_bad_type() -> None:
 
 def test_old_record_without_commit_parses_with_defaults(tmp_path: Path) -> None:
     store = new_store(tmp_path)
-    old = {k: v for k, v in changeset_data().items() if k != "commit"}
+    old = {k: v for k, v in changeset_data().items() if k not in ("commit", "goal")}
     store.append_custom(CHANGESET_KIND, old)
     found = latest_changeset(store.entries())
     assert found is not None
     assert found["commit"] == {"type": "", "scope": "", "subject": "分页"}
+    assert found["goal"] == ""
     assert commit_subject(found) == "分页"
 
 
@@ -582,6 +584,10 @@ def test_parse_rejects_invalid_records() -> None:
         parse_changeset(changeset_data(title="x" * 501))
     with pytest.raises(ChangesetError):
         parse_changeset(changeset_data(title="  "))
+    with pytest.raises(ChangesetError):
+        parse_changeset(changeset_data(goal="x" * 4001))
+    with pytest.raises(ChangesetError):
+        parse_changeset(changeset_data(goal=12))
     with pytest.raises(ChangesetError):
         parse_changeset(
             changeset_data(version={k: v for k, v in version_dict().items() if k != "key"})
