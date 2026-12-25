@@ -438,6 +438,20 @@
 #review-board .rv-highlight summary { padding: 2px 0; color: var(--ink); font: inherit; }
 .rv-highlight summary::marker { color: var(--accent-text); }
 .rv-project-views .rv-switches { margin-top: 0; }
+.rv-cta { display: grid; justify-items: center; gap: 10px; padding: 40px 20px; text-align: center; }
+.rv-cta .rv-banner { justify-self: stretch; margin: 0; text-align: left; }
+.rv-cta h2 { margin: 0; }
+.rv-cta .rv-generate { padding: 10px 22px; min-height: 44px; font-size: 15px; }
+.rv-run { display: grid; gap: 14px; }
+.rv-run-steps { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.rv-run-step { display: flex; align-items: center; gap: 10px; color: var(--muted); }
+.rv-run-dot { flex: none; width: 10px; height: 10px; border-radius: 999px; border: 2px solid var(--line-strong); }
+.rv-run-step.is-done { color: var(--ok); }
+.rv-run-step.is-done .rv-run-dot { border-color: var(--ok); background: var(--ok); }
+.rv-run-step.is-current { color: var(--ink); font-weight: 600; }
+.rv-run-step.is-current .rv-run-dot { border-color: var(--accent); background: var(--accent); }
+.rv-run-track { height: 6px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+.rv-run-fill { display: block; height: 100%; border-radius: inherit; background: var(--accent); transition: width .4s ease; }
 @container (width >= 940px) {
   .rv-workbench .rv-project-views:has(.rv-tree-actions) { display: flex; flex-wrap: wrap; align-items: baseline; }
   .rv-workbench .rv-project-views .rv-selection:has(.rv-tree-actions), .rv-workbench .rv-tree:has(.rv-tree-actions) { display: contents; }

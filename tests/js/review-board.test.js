@@ -33,6 +33,7 @@ const PAGE = `<!doctype html>
   <script src="/review.js"></script>
   <script>
     window.runs = [];
+    window.posts = [];
     window.board = createReviewBoard({
       getJson: async url => window.payloads?.[url] || ({
         path: "s.jsonl",
@@ -41,6 +42,7 @@ const PAGE = `<!doctype html>
         changeset: null,
         review: null,
       }),
+      postJson: async (url, body) => { window.posts.push([url, body]); return { ok: true }; },
       session: () => ({ path: "s.jsonl", seq: 1, busy: false }),
       prepare: () => true,
       draft: () => {},
@@ -76,7 +78,7 @@ async function withBoard(check) {
   }
 }
 
-test("two tabs keep changeset review on the workbench and hide run on PR description", () =>
+test("empty workbench shows one centered generate button that starts the builtin reviewer", () =>
   withBoard(async evaluate => {
     const result = await evaluate(`(async () => {
       const wait = () => new Promise(resolve => setTimeout(resolve, 20));
@@ -84,35 +86,94 @@ test("two tabs keep changeset review on the workbench and hide run on PR descrip
       document.getElementById("review-tab").click();
       await wait();
       const emptyCopy = document.getElementById("review-content").textContent;
-      run.click();
+      const topHidden = run.hidden;
+      const cta = Array.from(document.querySelectorAll('#review-content button'))
+        .find(el => el.innerText.includes("生成变更说明与评审"));
+      cta.click();
+      await wait();
       window.board.reset();
       document.getElementById("review-tab").click();
       await wait();
       document.querySelector('#review-source [value="pr"]').click();
       await wait();
       const prHidden = run.hidden;
-      run.click();
-      const prRunCount = window.runs.length;
       window.board.reset();
       return {
+        posts: window.posts.slice(),
         runs: window.runs.slice(),
         emptyCopy,
+        topHidden,
         prHidden,
-        prRunCount,
         resetVisible: !run.hidden,
         workbenchPressed: document.querySelector('#review-source [value="workbench"]').getAttribute("aria-pressed"),
         prPressed: document.querySelector('#review-source [value="pr"]').getAttribute("aria-pressed"),
-        label: run.textContent.trim(),
       };
     })()`);
-    assert.deepEqual(result.runs, ["worktree"]);
-    assert.match(result.emptyCopy, /变更评审/);
+    assert.deepEqual(result.posts, [["/api/changeset/run", { base: "worktree", action: "review" }]]);
+    assert.deepEqual(result.runs, []);
+    assert.match(result.emptyCopy, /生成变更说明与评审/);
+    assert.equal(result.topHidden, true);
     assert.equal(result.prHidden, true);
-    assert.equal(result.prRunCount, 1);
     assert.equal(result.resetVisible, true);
     assert.equal(result.workbenchPressed, "true");
     assert.equal(result.prPressed, "false");
-    assert.equal(result.label, "变更评审");
+  }));
+
+test("running review shows stage progress and reloads when it finishes", () =>
+  withBoard(async evaluate => {
+    const payloads = {
+      '/api/changeset?base=worktree': {
+        path: 's.jsonl',
+        version: { key: 'demo' },
+        requirement: { text: '给列表加分页', source: 'e1' },
+        changeset: null,
+        review: null,
+        run: { status: 'running', stage: 'changeset', base: 'worktree', review_only: false },
+      },
+      '/api/review?base=worktree': { path: 's.jsonl', files: [] },
+      '/api/review?base=pr': { path: 's.jsonl', error: '当前会话还没有成功提交的 PR。' },
+    };
+    const text = () => evaluate(`document.getElementById('review-content').innerText`);
+    await evaluate(`window.payloads = ${JSON.stringify(payloads)}; document.getElementById('review-tab').click()`);
+    const running = await text();
+    assert.match(running, /正在生成评审/);
+    assert.match(running, /收集改动证据[\s\S]*记录变更说明[\s\S]*独立评审/);
+    assert.equal(await evaluate(`document.querySelectorAll('#review-content .rv-run-step.is-done').length`), 1);
+    assert.equal(await evaluate(`document.querySelectorAll('#review-content .rv-run-step.is-current').length`), 1);
+    assert.equal(await evaluate(`document.querySelector('#review-content .rv-run-track').getAttribute('aria-valuenow')`), '1');
+    assert.match(await evaluate(`document.querySelector('#review-content .rv-run-fill').style.width`), /50%|0\.5/);
+    await evaluate(`(async () => {
+      const payload = window.payloads['/api/changeset?base=worktree'];
+      payload.run = { status: 'done', stage: 'done', base: 'worktree', review_only: false };
+      payload.changeset = { title: '分页', outcomes: [], impact: [], evidence: [] };
+      payload.review = { verdict: 'accept', reason: '一致', findings: [] };
+      await new Promise(resolve => setTimeout(resolve, 900));
+    })()`);
+    assert.match(await text(), /分页/);
+    assert.doesNotMatch(await text(), /正在生成评审/);
+  }));
+
+test("failed review shows the reason and a retry button", () =>
+  withBoard(async evaluate => {
+    const payloads = {
+      '/api/changeset?base=worktree': {
+        path: 's.jsonl',
+        version: { key: 'demo' },
+        requirement: { text: '给列表加分页', source: 'e1' },
+        changeset: null,
+        review: null,
+        run: { status: 'failed', stage: 'evidence', base: 'worktree', review_only: false, error: '评审员没有留下最新的变更说明' },
+      },
+      '/api/review?base=worktree': { path: 's.jsonl', files: [] },
+      '/api/review?base=pr': { path: 's.jsonl', error: '当前会话还没有成功提交的 PR。' },
+    };
+    await evaluate(`window.payloads = ${JSON.stringify(payloads)}; document.getElementById('review-tab').click()`);
+    const text = () => evaluate(`document.getElementById('review-content').innerText`);
+    assert.match(await text(), /上次生成失败 · 评审员没有留下最新的变更说明/);
+    const retry = await evaluate(`document.querySelector('#review-content .rv-generate').innerText`);
+    assert.match(retry, /重新生成/);
+    await evaluate(`document.querySelector('#review-content .rv-generate').click()`);
+    assert.deepEqual(await evaluate('window.posts'), [["/api/changeset/run", { base: "worktree", action: "review" }]]);
   }));
 
 test("approve starts the PR task and refuses a stale changeset", () =>

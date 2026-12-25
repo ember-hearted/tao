@@ -2,10 +2,8 @@
 
 注册提示段 changeset_method、工具 changeset_evidence、changeset_record 与
 review_record, 以及命令 changes、commit、pr、mr、review 与统一入口 changeset.
-手动操作走评审台「变更评审」或 /cmd changeset; 设置 changeset_auto 开启后,
-主回合结束且工作区有改动时先用会话模型判断最新一条用户消息是要改代码还是只是
-询问讨论, 确认要改后才派后台子代理生成变更说明与独立评审; 判断不出来时问用户.
-扩展通过 api.session_entries() 读当前会话条目, 通过 api.append_record() 写入
+生成由评审台的内置评审员发起, 手动也走 /cmd changeset; 扩展通过
+api.session_entries() 读当前会话条目, 通过 api.append_record() 写入
  tao.changeset 与 tao.review 记录.
 """
 
@@ -18,16 +16,13 @@ from pathlib import Path
 from typing import Literal, cast
 
 import app.changeset
-from agent.ask_user import Question
 from agent.extensions import (
     ExtensionAPI,
     RegisteredCommand,
     RegisteredSection,
 )
-from agent.loop import FinishTurnHook, TurnContext
-from ai.message import JsonValue, ToolCall
+from ai.message import JsonValue
 from ai.tool import (
-    AbortHandle,
     ConstrainedSampling,
     JsonSchemaObject,
     ToolCategory,
@@ -38,50 +33,19 @@ from ai.tool import (
 )
 from app.changeset import (
     CHANGESET_KIND,
+    METHOD_TEXT,
     REVIEW_KIND,
     ChangesetError,
     Requirement,
     change_version,
-    changeset_task_prompt,
     collect_evidence,
     current_records,
-    has_worktree_changes,
-    is_fresh_record,
-    judge_request,
-    last_request_from,
     parse_changeset,
     parse_review,
     render_changeset,
     render_review,
     requirement_from,
 )
-from app.settings import changeset_auto_config
-
-_METHOD_TEXT = """Changeset writing rules:
-- Restate the user's requirement in your own words in goal: what the user wants and why, \
-not a copy of their message.
-- State user-visible outcomes first, then the implementation mechanism.
-- Write implementation.steps as 3 to 6 macro-level milestones in plain words: no function \
-names, file paths, or code snippets.
-- Keep comparisons and findings short; the review board condenses them into a single score bar.
-- Bind every claim to session evidence: first call changeset_evidence to get evidence ids, then \
-record with changeset_record; evidence in results may cite only those ids.
-- Write unknown for anything not verified; do not invent numbers.
-- State costs, existing capabilities reused, and out-of-scope changes.
-- Explain symptom, cause, and fix; do not write a step-by-step log.
-- Use short sentences, cut filler, and avoid exclamation marks.
-- Commit messages use type(scope): subject.
-- PR/MR body headings in order: ## Why, ## What changed, ## Scope, ## Tradeoffs, ## Blast Radius, \
-## Verification; drop empty sections.
-- If one PR covers several requirements, list each under ## Why with a ### heading and mirror \
-the same ### heading under ## What changed; the review board shows them as breadcrumbs.
-- The commit message and PR/MR body are generated from the same recorded changeset; if the record \
-is stale, regenerate it before publishing.
-- Review is independent of development notes: verify git changes, requirements, and evidence \
-yourself and do not reuse the development notes' conclusions; when a finding contradicts the \
-changeset, state it directly in the finding, and cite only ids returned by changeset_evidence; \
-record the verdict and findings with review_record.
-- Manual actions use the review board's "Changeset review" or /cmd changeset."""
 
 _MISSING_CHANGESET = "还没有记录变更说明。评审台「变更评审」可生成变更说明, 或让助手先取证据记录。"
 
@@ -604,92 +568,11 @@ def _changeset_command(api: ExtensionAPI) -> Callable[[str], Awaitable[str]]:
     return handler
 
 
-_AUTO_QUESTION = "刚刚这轮像是询问或讨论。要生成变更说明与独立评审吗?"
-_AUTO_OPTIONS = ("生成", "不生成")
-_AUTO_RECOMMENDED = "不生成"
-_NEGATIVE_HINTS = ("不", "别", "无需", "不用", "no", "skip", "later")
-_POSITIVE_HINTS = ("生成", "要", "是", "好", "可以", "需要", "yes", "ok")
-
-
-def _wants_generation(answer: str) -> bool:
-    text = answer.strip().lower()
-    if text == _AUTO_OPTIONS[0]:
-        return True
-    if text == _AUTO_OPTIONS[1]:
-        return False
-    if any(hint in text for hint in _NEGATIVE_HINTS):
-        return False
-    return any(hint in text for hint in _POSITIVE_HINTS)
-
-
-async def _ask_generate(api: ExtensionAPI) -> bool:
-    """判断不出来时问用户要不要生成; 没有提问通道、跳过或答不清都按不生成处理."""
-    try:
-        answer = await api.ask_user(
-            Question(text=_AUTO_QUESTION, options=_AUTO_OPTIONS, recommended=_AUTO_RECOMMENDED)
-        )
-    except Exception:
-        return False
-    return answer is not None and _wants_generation(answer)
-
-
-def _auto_generate(api: ExtensionAPI) -> FinishTurnHook:
-    """改动完成后按开关与用户意图派后台子代理生成变更说明与独立评审."""
-    tried: str | None = None
-
-    async def handler(context: TurnContext, signal: AbortHandle) -> None:
-        nonlocal tried
-        del signal
-        if not changeset_auto_config():
-            return None
-        message = context.message
-        if message.stop_reason != "stop" or any(
-            isinstance(block, ToolCall) for block in message.content
-        ):
-            return None
-        try:
-            cwd = Path(api.cwd)
-            if not await asyncio.to_thread(has_worktree_changes, cwd):
-                return None
-            entries = api.session_entries()
-            requirement = requirement_from(entries)
-            if requirement is None:
-                return None
-            version = await asyncio.to_thread(change_version, cwd, "worktree")
-            if version.key == tried:
-                return None
-            records = current_records(entries, version.key, requirement.source)
-            changeset_fresh = is_fresh_record(records.get("changeset"))
-            if changeset_fresh and is_fresh_record(records.get("review")):
-                return None
-            request = last_request_from(entries)
-            if request is None:
-                return None
-            judgement = await judge_request(api.complete, request.text)
-            if judgement.intent == "discuss":
-                tried = version.key
-                return None
-            if judgement.intent == "unclear" and not await _ask_generate(api):
-                tried = version.key
-                return None
-            tried = version.key
-            prompt = changeset_task_prompt(
-                "worktree", review_only=changeset_fresh, prefix="Changes completed. "
-            )
-            await api.spawn_subagent(prompt)
-        except Exception:
-            return None
-        return None
-
-    return handler
-
-
 def activate(api: ExtensionAPI) -> None:
-    api.register_section(RegisteredSection(name="changeset_method", order=1250, text=_METHOD_TEXT))
+    api.register_section(RegisteredSection(name="changeset_method", order=1250, text=METHOD_TEXT))
     api.register_tool(EvidenceTool(api))
     api.register_tool(RecordTool(api))
     api.register_tool(ReviewRecordTool(api))
-    api.on("finish_turn", _auto_generate(api))
     api.register_command(
         RegisteredCommand(
             name="changeset",
