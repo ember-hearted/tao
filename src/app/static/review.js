@@ -4,6 +4,11 @@ const OUTCOME_LABELS = { pass: "通过", fail: "不符合", unknown: "未验证"
 const EVIDENCE_LABELS = { passed: "通过", failed: "失败", unknown: "未核实" };
 const VERDICT_LABELS = { accept: "接受", revise: "要求修改", reject: "拒绝" };
 const SEVERITY_LABELS = { high: "高", medium: "中", low: "低" };
+const RUN_STAGES = [
+  { key: "evidence", label: "收集改动证据" },
+  { key: "changeset", label: "记录变更说明" },
+  { key: "review", label: "独立评审" },
+];
 
 function rvText(value) {
   return typeof value === "string" ? value : "";
@@ -353,13 +358,13 @@ function rvDirectories(files) {
   return [...groups.values()].sort((a, b) => (b.added + b.deleted) - (a.added + a.deleted));
 }
 
-function createReviewBoard({ getJson, session, prepare, draft, run }) {
+function createReviewBoard({ getJson, postJson, session, prepare, draft, run }) {
   const $ = id => document.getElementById(id);
   const board = $("review-board"), content = $("review-content"), sources = $("review-source");
   const status = $("review-status"), dialog = $("review-dialog");
   const choices = $("review-choices"), question = $("review-question");
   const confirmButton = $("review-confirm"), runButton = $("review-run");
-  let ticket = 0, request = null, activeRecord = null;
+  let ticket = 0, request = null, activeRecord = null, pollTimer = null;
 
   function selectSource(value) {
     for (const item of sources.children) item.setAttribute("aria-pressed", String(item.value === value));
@@ -903,30 +908,112 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     content.replaceChildren(node("p", "rv-banner rv-alert", message));
   }
 
-  function renderEmpty(payload, scope) {
+  function stopPoll() {
+    if (pollTimer !== null) window.clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+
+  function schedulePoll() {
+    stopPoll();
+    pollTimer = window.setTimeout(() => {
+      pollTimer = null;
+      if (!board.hidden) load();
+    }, 700);
+  }
+
+  async function startGeneration() {
+    if (source() === "pr") return;
+    const current = session();
+    stopPoll();
+    status.textContent = "正在启动内置评审…";
+    try {
+      await postJson("/api/changeset/run", { base: "worktree", action: "review" });
+    } catch (error) {
+      status.textContent = `无法开始生成 · ${error.message}`;
+      return;
+    }
+    if (current.seq !== session().seq || board.hidden) return;
+    load();
+  }
+
+  function runStages(run) {
+    return run && run.review_only === true
+      ? RUN_STAGES.filter(item => item.key !== "changeset")
+      : RUN_STAGES;
+  }
+
+  function renderRun(payload, run) {
     activeRecord = null;
+    runButton.hidden = true;
+    const version = versionView(payload);
+    const head = node("div", "rv-head");
+    head.append(node("h1", "", "正在生成评审"));
+    head.append(node("small", "rv-meta", [version.key ? `版本 ${version.key}` : "", "内置评审员"]
+      .filter(Boolean).join(" · ")));
+    const steps = runStages(run);
+    const index = Math.max(0, steps.findIndex(item => item.key === run.stage));
+    const box = node("section", "rv-section rv-run");
+    const list = node("ol", "rv-run-steps");
+    steps.forEach((step, i) => {
+      const tone = i < index ? "is-done" : i === index ? "is-current" : "is-waiting";
+      const item = node("li", `rv-run-step ${tone}`);
+      item.append(node("span", "rv-run-dot"), node("span", "", step.label));
+      list.append(item);
+    });
+    box.append(list);
+    const track = node("div", "rv-run-track");
+    track.setAttribute("role", "progressbar");
+    track.setAttribute("aria-label", "评审生成进度");
+    track.setAttribute("aria-valuemin", "0");
+    track.setAttribute("aria-valuemax", String(steps.length));
+    track.setAttribute("aria-valuenow", String(index));
+    const fill = node("i", "rv-run-fill");
+    fill.style.width = `${Math.round((index + 0.5) / steps.length * 100)}%`;
+    track.append(fill);
+    box.append(track);
+    box.append(node("p", "rv-dim", "生成完成后页面会自动刷新。"));
+    content.replaceChildren(head, box);
+  }
+
+  function renderEmpty(payload, scope, failure = null) {
+    activeRecord = null;
+    runButton.hidden = true;
     const version = versionView(payload);
     const head = node("div", "rv-head");
     head.append(node("h1", "", "本次改动"));
     head.append(node("small", "rv-meta", [version.key ? `版本 ${version.key}` : "版本未知", version.detail].filter(Boolean).join(" · ")));
-    const missing = section("还没有变更说明", "未记录");
-    missing.append(node("p", "rv-dim", "点击上方「变更评审」，或让 Agent 根据当前改动记录一份变更说明。"));
-    const sections = [goalSection(requirementView(payload, null)), missing];
+    const cta = node("section", "rv-section rv-cta");
+    if (failure) {
+      cta.append(node("p", "rv-banner rv-alert", `上次生成失败 · ${rvText(failure.error) || "未知原因"}`));
+    }
+    cta.append(node("h2", "", "还没有变更说明"));
+    cta.append(node("p", "rv-dim", "内置评审员会读改动证据、写变更说明并做独立评审。"));
+    const generate = button(failure ? "重新生成变更说明与评审" : "生成变更说明与评审", startGeneration);
+    generate.classList.add("rv-primary", "rv-generate");
+    cta.append(generate);
+    const sections = [goalSection(requirementView(payload, null)), cta];
     if (payload.review) sections.push(scoreSection({}, payload.review));
     sections.push(projectPanel(scope, undefined, null));
     content.replaceChildren(head, numberSections(sections));
   }
 
   function renderChangeset(payload, scope, base = "worktree") {
+    const run = payload.run && typeof payload.run === "object" ? payload.run : null;
+    if (run && run.status === "running") {
+      renderRun(payload, run);
+      return;
+    }
+    const failure = run && run.status === "failed" ? run : null;
     const state = changesetState(payload);
     if (state.kind === "error") {
       renderError(state.message);
       return;
     }
     if (state.kind === "empty") {
-      renderEmpty(payload, scope);
+      renderEmpty(payload, scope, failure);
       return;
     }
+    runButton.hidden = base === "pr";
     const record = payload.changeset;
     activeRecord = record;
     const version = versionView(payload);
@@ -935,6 +1022,7 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
     head.append(node("h1", "", rvText(record.title) || "本次改动"));
     head.append(node("small", "rv-meta", [version.key ? `版本 ${version.key}` : "版本未知", version.detail].filter(Boolean).join(" · ")));
     blocks.push(head);
+    if (failure) blocks.push(node("p", "rv-banner rv-alert", `上次生成失败 · ${rvText(failure.error) || "未知原因"}`));
     if (record.stale === true) blocks.push(node("p", "rv-banner", staleBanner(record)));
     const review = payload.review;
     const outcomes = outcomesSection(record);
@@ -1326,6 +1414,7 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
   }
 
   async function load() {
+    stopPoll();
     const id = ++ticket;
     request?.abort();
     request = new AbortController();
@@ -1362,6 +1451,7 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
           const matches = scope && (scope.path || "") === (current.path || "") &&
             (!scope.head || !payload.version?.head || scope.head === payload.version.head);
           renderChangeset(payload, matches ? scope : { error: "无法核对当前目录变更，请刷新。" }, "worktree");
+          if (payload.run && payload.run.status === "running") schedulePoll();
         }
       }
       status.textContent = current.busy ? "会话仍在运行。完成后请刷新。" : "";
@@ -1378,6 +1468,7 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
   function leave() {
     if (board.hidden) return;
     ticket++;
+    stopPoll();
     request?.abort();
     if (dialog.open) dialog.close();
     toggle(false);
@@ -1402,8 +1493,7 @@ function createReviewBoard({ getJson, session, prepare, draft, run }) {
   };
   runButton.onclick = () => {
     if (source() === "pr") return;
-    leave();
-    if (typeof run === "function") run("worktree");
+    startGeneration();
   };
   function updated() {
     if (!board.hidden) status.textContent = "会话已有新结果，点击刷新或切换来源重新读取。";

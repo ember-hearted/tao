@@ -736,6 +736,11 @@ class Runtime:
         self._stream = stream
         self._agent.set_stream(stream)
 
+    @property
+    def stream(self) -> StreamFn:
+        """当前请求用的流函数; 只读, 供同会话派生的内置运行复用."""
+        return self._stream
+
     def set_thinking_level(self, level: str) -> None:
         """换思考档位. 落一条 model/thinking 条目, 下一条请求生效.
 

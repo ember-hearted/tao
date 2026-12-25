@@ -67,7 +67,6 @@ UI_SETTINGS: tuple[SettingSpec, ...] = (
         ("web", "tui"),
         OUTPUT_LANGUAGE_DEFAULT,
     ),
-    SettingSpec("changeset_auto", "改动后自动生成评审", "toggle", ("web", "tui"), False),
     SettingSpec("format", "默认 SSE 格式", "select", ("web",), "ag-ui"),
     SettingSpec("file_viewer", "文件打开方式", "select", ("web",), None),
     SettingSpec("thinking", "思考档位", "select", ("web", "tui"), None),
@@ -128,30 +127,6 @@ def auto_title_choice(value: str) -> bool:
     if token in {"off", "false", "0", "关"}:
         return False
     raise ValueError("用法: /settings auto_title <on|off>")
-
-
-def changeset_auto_flag(value: object) -> bool:
-    if not isinstance(value, bool):
-        raise ValueError("changeset_auto 应为 true 或 false")
-    return value
-
-
-def changeset_auto_choice(value: str) -> bool:
-    token = value.strip().lower()
-    if token in {"on", "true", "1", "开"}:
-        return True
-    if token in {"off", "false", "0", "关"}:
-        return False
-    raise ValueError("用法: /settings changeset_auto <on|off>")
-
-
-def changeset_auto_config() -> bool:
-    """读用户设置里的自动变更评审开关; 文件不可读或格式坏时按关闭处理."""
-    try:
-        config = load_settings()
-    except (OSError, ValueError):
-        return False
-    return config.get("changeset_auto") is True
 
 
 def auto_review_flag(value: object) -> bool:
@@ -289,7 +264,6 @@ def save_defaults(
     auto_title_rounds: int | None = None,
     worktree: str | None = None,
     output_language: str | None = None,
-    changeset_auto: bool | None = None,
     auto_review: bool | None = None,
     file_viewer: Mapping[str, object] | None = None,
 ) -> None:
@@ -310,8 +284,6 @@ def save_defaults(
         data["worktree"] = worktree_mode(worktree)
     if output_language is not None:
         data["output_language"] = output_language_mode(output_language)
-    if changeset_auto is not None:
-        data["changeset_auto"] = changeset_auto_flag(changeset_auto)
     if auto_review is not None:
         data["auto_review"] = auto_review_flag(auto_review)
     path = settings_file()

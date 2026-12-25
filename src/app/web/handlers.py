@@ -73,7 +73,6 @@ from ..changeset import (
     ChangeVersion,
     change_version,
     changeset_pr_prompt,
-    changeset_task_prompt,
     current_records,
     is_fresh_record,
     latest_review_verdict,
@@ -96,6 +95,7 @@ from ..repl import (
     _run_extension_command,
     _session_is_empty,
 )
+from ..reviewer import Stage, run_review, verify_records
 from ..settings import (
     OUTPUT_LANGUAGE_USAGE,
     WORKTREE_USAGE,
@@ -106,9 +106,6 @@ from ..settings import (
     auto_title_choice,
     auto_title_config,
     auto_title_flag,
-    changeset_auto_choice,
-    changeset_auto_config,
-    changeset_auto_flag,
     output_language_choice,
     output_language_config,
     output_language_mode,
@@ -136,11 +133,6 @@ DEFAULT_PORT = 8000
 SUBMIT_TIMEOUT_SECONDS = 30.0
 # 按钮触发的会话消息界面只显示按钮文字; 完整提示进会话文件可溯源.
 MAX_DISPLAY_CHARS = 80
-# 评审台按钮文字与变更动作一一对应.
-_CHANGESET_ACTION_LABELS: dict[str, str] = {
-    "review": "变更评审",
-    "pr": "通过评审并提 PR",
-}
 
 
 def send_item(text: str, display: str) -> dict[str, JsonValue]:
@@ -196,7 +188,7 @@ HELP_TEXT = (
     "  /reload             重新加载扩展、技能与命令\n"
     "  /help               显示这段帮助\n"
     "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox/\n"
-    "                      auto_title/worktree/output_language/changeset_auto/auto_review\n"
+    "                      auto_title/worktree/output_language/auto_review\n"
     "  /commands           列出内置命令, 扩展命令与技能\n"
     "  /cmd <名字> [参数]  执行一条扩展命令\n"
     "  /<技能名> [要求]    可在消息中途插入技能, 保留完整原文\n"
@@ -657,6 +649,8 @@ class _Session:
     pending_sandbox: bool | None = None
     approval_waiter: asyncio.Task[None] | None = None
     sandbox_waiter: asyncio.Task[None] | None = None
+    review_run: dict[str, JsonValue] | None = None
+    review_task: asyncio.Task[None] | None = None
 
     def __post_init__(self) -> None:
         self.client_id = (
@@ -773,8 +767,6 @@ class WebApp:
         self._output_language = output_language_config()
         self._default_output_language = self._output_language
         self._worktree = worktree_config()
-        self._changeset_auto = changeset_auto_config()
-        self._default_changeset_auto = self._changeset_auto
         self._auto_review = auto_review_config()
         self._file_apps = AppSelection()
         runtime.set_auto_title_rounds(rounds if enabled else None)
@@ -875,6 +867,11 @@ class WebApp:
             await runtime.close()
 
     async def _retire(self, session: _Session) -> None:
+        task = session.review_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        session.review_task = None
         await self._close_runtime(session.runtime)
         session.events.close()
 
@@ -1042,11 +1039,12 @@ class WebApp:
             "requirement": requirement.to_dict() if requirement is not None else None,
             "changeset": records["changeset"],
             "review": records["review"],
+            "run": session.review_run,
             "error": error,
         }
 
     def run_changeset(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        """按当前记录状态生成变更评审任务提示, 供评审台发给会话。"""
+        """评审台的变更动作: 生成跑内置评审员, 提 PR 发给会话。"""
         return self._submit(self._run_changeset(payload))
 
     async def _run_changeset(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
@@ -1079,13 +1077,63 @@ class WebApp:
             if record.get("stale") is True:
                 raise WebRequestError(400, "变更说明已过期, 请先重新运行变更评审")
             prompt = changeset_pr_prompt(base, cast(dict[str, JsonValue], record), requirement)
+            return {"ok": True, "send": [send_item(prompt, "通过评审并提 PR")]}
+        running = session.review_run
+        if isinstance(running, dict) and running.get("status") == "running":
+            raise WebRequestError(409, "评审正在生成, 请稍候")
+        review_only = is_fresh_record(records["changeset"])
+        session.review_run = {
+            "status": "running",
+            "stage": "evidence",
+            "base": base,
+            "review_only": review_only,
+            "error": None,
+        }
+        session.review_task = asyncio.create_task(self._review_task(session, base, review_only))
+        return {"ok": True}
+
+    async def _review_task(self, session: _Session, base: str, review_only: bool) -> None:
+        """在后台跑完一次内置评审, 把阶段与结局写回会话的 review_run."""
+
+        def update(**fields: JsonValue) -> None:
+            current = session.review_run
+            if current is None:
+                return
+            session.review_run = {**current, **fields}
+
+        def on_stage(stage: Stage) -> None:
+            update(stage=stage)
+
+        try:
+            await run_review(
+                session.runtime,
+                provider=session.provider,
+                model=session.model,
+                base=base,
+                review_only=review_only,
+                on_stage=on_stage,
+            )
+        except asyncio.CancelledError:
+            update(status="failed", error="生成已取消")
+            raise
+        except Exception as error:  # 模型或工具层失败都落到面板上
+            update(status="failed", error=str(error) or "生成失败")
+            return
+        entries = await asyncio.to_thread(
+            self._entries_at, Path(session.path) if session.path is not None else None
+        )
+        problem = await asyncio.to_thread(
+            verify_records, entries, Path(session.runtime.cwd), base, review_only=review_only
+        )
+        if problem is None:
+            update(status="done", stage="done", error=None)
         else:
-            review_only = is_fresh_record(records["changeset"])
-            prompt = changeset_task_prompt(base, review_only=review_only)
-        return {"ok": True, "send": [send_item(prompt, _CHANGESET_ACTION_LABELS[raw_action])]}
+            update(status="failed", error=problem)
 
     def _session_entries(self) -> list[SessionEntry]:
-        target = self._session_file()
+        return self._entries_at(self._session_file())
+
+    def _entries_at(self, target: Path | None) -> list[SessionEntry]:
         if target is None or not self.session_backend.exists(target):
             return []
         try:
@@ -2118,13 +2166,12 @@ class WebApp:
         if self._active.pending_sandbox is not None:
             sandbox += f" (待生效: {'开' if self._active.pending_sandbox else '关'})"
         auto_title = "开" if self._auto_title else "关"
-        changeset_auto = "开" if self._changeset_auto else "关"
         auto_review = "开" if self._auto_review else "关"
         return (
             f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}\n"
             f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
             f"auto_title_rounds: {self._auto_title_rounds}\nworktree: {self._worktree}\n"
-            f"changeset_auto: {changeset_auto}\nauto_review: {auto_review}\n"
+            f"auto_review: {auto_review}\n"
             f"output_language: {self._output_language}"
         )
 
@@ -2290,12 +2337,6 @@ class WebApp:
                         except ValueError as error:
                             raise WebRequestError(400, str(error)) from error
                         await self._update_settings({"output_language": language})
-                    case [_, "changeset_auto", choice]:
-                        try:
-                            enabled = changeset_auto_choice(choice)
-                        except ValueError as error:
-                            raise WebRequestError(400, str(error)) from error
-                        await self._update_settings({"changeset_auto": enabled})
                     case [_, "auto_review", choice]:
                         try:
                             enabled = auto_review_choice(choice)
@@ -2310,7 +2351,6 @@ class WebApp:
                             "/settings auto_title <on|off>、/settings auto_title_rounds <1-99>、"
                             f"/settings worktree {WORKTREE_USAGE}、"
                             f"/settings output_language {OUTPUT_LANGUAGE_USAGE} 或 "
-                            "/settings changeset_auto <on|off>、"
                             "/settings auto_review <on|off>",
                         )
             return {"ok": True, "output": self._settings_output()}
@@ -2761,8 +2801,6 @@ class WebApp:
             "worktree": self._worktree,
             "output_language": self._output_language,
             "default_output_language": self._default_output_language,
-            "changeset_auto": self._changeset_auto,
-            "default_changeset_auto": self._default_changeset_auto,
             "auto_review": self._auto_review,
             "tool_labels": dict(self.runtime.tool_labels),
             "management": isinstance(self.runtime, GeneralAgent) and self.runtime.management,
@@ -2964,13 +3002,6 @@ class WebApp:
                 raise WebRequestError(400, str(error)) from error
         else:
             worktree = self._worktree
-        if "changeset_auto" in payload:
-            try:
-                changeset_auto = changeset_auto_flag(payload["changeset_auto"])
-            except ValueError as error:
-                raise WebRequestError(400, str(error)) from error
-        else:
-            changeset_auto = self._changeset_auto
         if "auto_review" in payload:
             try:
                 auto_review = auto_review_flag(payload["auto_review"])
@@ -3072,7 +3103,6 @@ class WebApp:
         change_auto = (auto_title, auto_title_rounds) != (self._auto_title, self._auto_title_rounds)
         change_worktree = worktree != self._worktree
         change_output_language = output_language != self._output_language
-        change_changeset = changeset_auto != self._changeset_auto
         change_auto_review = auto_review != self._auto_review
         stream = self._model_stream(*target) if target is not None else None
         if (
@@ -3081,7 +3111,6 @@ class WebApp:
             or change_auto
             or change_worktree
             or change_output_language
-            or change_changeset
             or change_auto_review
         ):
             try:
@@ -3092,7 +3121,6 @@ class WebApp:
                     auto_title_rounds=auto_title_rounds if change_auto else None,
                     worktree=worktree if change_worktree else None,
                     output_language=output_language if change_output_language else None,
-                    changeset_auto=changeset_auto if change_changeset else None,
                     auto_review=auto_review if change_auto_review else None,
                 )
             except (OSError, ValueError) as error:
@@ -3106,9 +3134,6 @@ class WebApp:
                 self._worktree = worktree
             if change_output_language:
                 self._set_output_language(output_language)
-            if change_changeset:
-                self._changeset_auto = changeset_auto
-                self._default_changeset_auto = changeset_auto
             if change_auto_review:
                 self._auto_review = auto_review
         if "sandbox" in payload:
@@ -3125,7 +3150,6 @@ class WebApp:
             or change_auto
             or change_worktree
             or change_output_language
-            or change_changeset
             or change_auto_review
         ):
             self._publish(WireEvent(type="settings_changed", data={}))

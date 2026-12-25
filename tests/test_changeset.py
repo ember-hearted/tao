@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import os
@@ -19,13 +18,10 @@ from app.changeset import (
     REVIEW_KIND,
     ChangesetError,
     ChangeVersion,
-    RequestJudgement,
     Requirement,
     change_version,
     commit_subject,
     current_records,
-    judge_request,
-    last_request_from,
     latest_changeset,
     latest_review,
     parse_changeset,
@@ -286,58 +282,6 @@ def test_requirement_skips_empty_text(tmp_path: Path) -> None:
     found = requirement_from(store.entries())
     assert found is not None
     assert found.source == wanted.id
-
-
-def test_last_request_picks_latest_real_user_message(tmp_path: Path) -> None:
-    store = new_store(tmp_path)
-    first = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
-    store.append_message(UserMessage(content="切换了模型", settings_notice=True, timestamp=1))
-    store.append_message(
-        UserMessage(
-            content="source=subagent name=lead/a status=completed\n\n子代理回报", timestamp=2
-        )
-    )
-    latest = store.append_message(UserMessage(content="这个函数为何这么写?", timestamp=3))
-    entries = store.entries()
-    found = last_request_from(entries)
-    assert found is not None
-    assert found.text == "这个函数为何这么写?"
-    assert found.source == latest.id
-    assert found.at == latest.at
-    earlier = requirement_from(entries)
-    assert earlier is not None and earlier.source == first.id
-    assert last_request_from([]) is None
-
-
-def test_judge_request_classifies_and_falls_back_to_unclear() -> None:
-    replies: list[str | None] = [
-        '{"intent":"discuss","reason":"只是问问题"}',
-        '{"intent":"ship","reason":"x"}',
-        "不是 JSON",
-        '{"intent":"change","reason":"x","extra":1}',
-        None,
-    ]
-    seen: list[tuple[str, str]] = []
-
-    async def complete(instructions: str, prompt: str) -> str | None:
-        seen.append((instructions, prompt))
-        return replies.pop(0)
-
-    async def run() -> list[RequestJudgement]:
-        return [await judge_request(complete, "这个文件是做什么的?") for _ in range(5)]
-
-    outcomes = asyncio.run(run())
-    assert [item.intent for item in outcomes] == [
-        "discuss",
-        "unclear",
-        "unclear",
-        "unclear",
-        "unclear",
-    ]
-    assert outcomes[0].reason == "只是问问题"
-    assert all(item.reason for item in outcomes[1:])
-    assert seen[0][1] == json.dumps({"message": "这个文件是做什么的?"}, ensure_ascii=False)
-    assert "intent" in seen[0][0]
 
 
 def test_parse_changeset_round_trip_is_exact() -> None:
