@@ -1,5 +1,9 @@
 # 部署领域 Agent
 
+发布版本只接受 PEP 440 的 `X.Y.Z`（稳定版）、`X.Y.ZrcN`（候选版，默认预发布校验）和 `X.Y.ZaN`（alpha，仅用于功能冻结前的重大或破坏性改动）。`dev`、`beta`、`nightly`、`canary` 以及 `-rc.1`、`-alpha.1` 这类连字符后缀一律拒绝。Git 标签为 `v<version>`，例如 `v0.1.0rc1`、`v0.1.0`。`aN` 或 `rcN` 的 GitHub Release 必须带 `--prerelease`。校验与预演用 `uv run python scripts/release.py --check` 和 `--dry-run`。
+
+TUI（`tao tui`）、ACP（`tao acp`）、执行沙箱（`--sandbox` / `sandbox`）和 IM 为开发中 / 实验性。
+
 把下面的文件放在工作区 .agents/agents/reports.py。用 `tao run --agent reports` 在终端运行，或用 `tao serve --agent reports` 启动本机 Web 服务。插件目录里的 Python 文件通过 `activate(api)` 注册工具、命令、提示段或循环钩子，写法见 [扩展开发手册](extensions.md)。只加载可信的 Python 代码。
 
 ~~~python
@@ -41,9 +45,9 @@ profile = AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_
 
 按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。支持 `read-only`、`workspace-write`、`bypass`、`auto-review`，旧值 `full-access`、`danger-full-access` 并入 `bypass`。显式指定 `--approval` 会锁定审批模式。服务器部署可用 `--approval read-only` 固定只读。
 
-TUI 用 `/approval`，行式终端用 `/settings approval workspace-write`。行式终端会同时保存默认值。运行中可以提交变更，审批和沙箱等本轮结束再重建，Web 和 TUI 还会等待后台作业和子代理结束。待答的审批必须单独回应。模型与思考档位的生效时机见[运行时切换](providers.md#运行时切换)。
+TUI（开发中 / 实验性）用 `/approval`，行式终端用 `/settings approval workspace-write`。行式终端会同时保存默认值。运行中可以提交变更，审批和沙箱等本轮结束再重建，Web 和 TUI 还会等待后台作业和子代理结束。待答的审批必须单独回应。模型与思考档位的生效时机见[运行时切换](providers.md#运行时切换)。
 
-Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、自动审批档位显示、SSE 格式、执行沙箱和 Worktree 位置到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。`workspace-write` 工作区内完全放行，工作区外读取允许，非读取操作直接拒绝。`bypass` 跳过审批。`auto-review` 由 AI 审批，仅高危操作询问用户，可能误放行且会额外调用模型；设置 `auto_review` 默认关闭，关闭时选择器不显示这一档，已有会话继续生效。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
+Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、自动审批档位显示、SSE 格式、执行沙箱和 Worktree 位置到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。`workspace-write` 工作区内完全放行，工作区外读取允许，非读取操作直接拒绝。`bypass` 跳过审批。`auto-review` 由 AI 审批，仅高危操作询问用户，可能误放行且会额外调用模型；设置 `auto_review` 默认关闭，关闭时选择器不显示这一档，已有会话继续生效。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱为实验性，默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
 
 沙箱执行器按平台选择：Linux 用 `bubblewrap`；macOS 用系统自带 `sandbox-exec` 的 Seatbelt 配置，允许读取，写入只限工作区与临时目录；Windows 用 WSL 里的 `bubblewrap`，需要盘符路径和可用的 WSL。找不到执行器时命令被拒绝，不退回不受限执行。只读沙箱以只读方式绑定工作区与临时目录。
 
@@ -67,7 +71,7 @@ Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`�
 
 ## 存储和中继
 
-不需要配置即可使用内存中继和 `~/.tao/sessions/*.jsonl`。旧目录可以用 `--sessions-dir .tao/sessions` 指定，不会搬迁或删除旧记录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL。独立 TUI 按启动目录隔离历史，默认保存在 `~/.tao/sessions/workspaces/<目录标识>/`。`tao run` 和 `tao serve` 的主工作区默认共享历史，需要隔离时分别指定 `--sessions-dir`。
+不需要配置即可使用内存中继和 `~/.tao/sessions/*.jsonl`。旧目录可以用 `--sessions-dir .tao/sessions` 指定，不会搬迁或删除旧记录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL。独立 TUI（开发中 / 实验性）按启动目录隔离历史，默认保存在 `~/.tao/sessions/workspaces/<目录标识>/`。IM 数据在 `<cwd>/.tao/im`，同为实验性。`tao run` 和 `tao serve` 的主工作区默认共享历史，需要隔离时分别指定 `--sessions-dir`。
 
 以下是 `~/.tao/settings.json` 的服务器示例。命令行参数优先。运行 `uv run --extra server python -m app.main serve` 可加载可选依赖。环境变量请在服务进程中配置。
 

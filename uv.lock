@@ -1379,7 +1379,7 @@ wheels = [
 
 [[package]]
 name = "tao"
-version = "0.8.10"
+version = "0.1.0rc1"
 source = { editable = "." }
 dependencies = [
     { name = "pillow" },

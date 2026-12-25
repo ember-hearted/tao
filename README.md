@@ -28,7 +28,7 @@ flowchart BT
   workspace --> ai
 ```
 
-`tao` 在启动目录独立运行全屏终端。要和网页、编辑器共享会话，先运行 `tao serve`，再用 `tao attach` 接入。
+`tao` 在启动目录独立运行全屏终端（开发中 / 实验性）。要和网页、编辑器共享会话，先运行 `tao serve`，再用 `tao attach` 接入。ACP 接入同样是开发中 / 实验性。
 
 ```mermaid
 flowchart LR
@@ -89,13 +89,13 @@ uv tool install --python 3.13 --editable ".[server]"
 | `tao print "…"` | 一轮文本，不启动常驻宿主 |
 | `tao run` | 行式 REPL。`--continue` 续最近未归档会话 |
 | `tao serve` 或 `tao web` | 常驻服务和网页，默认 `http://127.0.0.1:8000` |
-| `tao` 或 `tao tui` | 在当前目录独立运行全屏终端。`tao tui --continue` 续最近的会话 |
+| `tao` 或 `tao tui` | 在当前目录独立运行全屏终端（开发中 / 实验性）。`tao tui --continue` 续最近的会话 |
 | `tao attach` | 接入已有服务，支持 `--url` 和 `--workspace`。断开后任务继续运行 |
-| `tao acp` | 编辑器经标准输入输出接入同一服务 |
+| `tao acp` | 编辑器经标准输入输出接入同一服务（开发中 / 实验性） |
 
 运行中用 `/settings model 供应商/模型` 或 `/settings thinking high`。下一次模型请求就会使用新设置，不打断当前输出。全屏终端还可以按 Ctrl+L 选模型，用 `/approval` 选审批模式。
 
-常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|bypass|auto-review`、`--sandbox`。未配置审批时沿用 `ask`。自动审查是实验功能，可能误放行。详见[审批与提问](docs/internals/ask-user.md)。
+常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|bypass|auto-review`、`--sandbox`（实验性）。未配置审批时沿用 `ask`。自动审查是实验功能，可能误放行。详见[审批与提问](docs/internals/ask-user.md)。
 
 </details>
 
@@ -108,7 +108,7 @@ uv tool install --python 3.13 --editable ".[server]"
 | 模型覆盖 | `~/.tao/models.json`（可用 `TAO_MODELS_FILE` 改路径） |
 | 设置 | `~/.tao/settings.json` |
 | 用户扩展 | `~/.tao/extensions` |
-| 项目任务 / IM / 扩展 | `<cwd>/.tao/schedule.json`、`<cwd>/.tao/im`、`<cwd>/.tao/extensions` |
+| 项目任务 / IM（实验性） / 扩展 | `<cwd>/.tao/schedule.json`、`<cwd>/.tao/im`、`<cwd>/.tao/extensions` |
 
 内置模型表在 `src/ai/providers/models.json`。凭据也可放在 `~/.dsh/.credentials.yaml`。
 

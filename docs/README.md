@@ -5,7 +5,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [providers.md](providers.md) | 模型表、密钥与加载时机 |
-| [deployment.md](deployment.md) | 领域 Agent、审批、存储、中继与 MCP |
+| [deployment.md](deployment.md) | 领域 Agent、审批、发布版本、存储、中继与 MCP |
 | [extensions.md](extensions.md) | 扩展加载、工具、命令、提示段与钩子 |
 | [internals/ask-user.md](internals/ask-user.md) | 内置 `ask_user` 与单次审批 |
 | [internals/out-of-scope.md](internals/out-of-scope.md) | 明确不做的事 |

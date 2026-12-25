@@ -137,7 +137,7 @@ _HELP = (
     "  /settings auto_review <on|off>\n"
     "                      显示自动审批档位, 默认隐藏\n"
     "  /settings sandbox <on|off>\n"
-    "                      开关执行沙箱, 默认关闭\n"
+    "                      开关执行沙箱 (实验性), 默认关闭\n"
     "  /settings auto_title <on|off>\n"
     "                      开关自动更新会话标题, 默认关闭\n"
     "  /settings auto_title_rounds <1-99>\n"
