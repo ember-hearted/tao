@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -646,6 +647,16 @@ type SessionFile = tuple[float, str, Path, int]
 
 def sessions_dir() -> Path:
     return Path.home() / ".tao" / "sessions"
+
+
+def workspace_key(path: Path | str) -> str:
+    """工作区目录标识. 同一目录无论从哪个入口启动都得到同一个键."""
+    return hashlib.sha256(os.fsencode(os.path.normcase(Path(path)))).hexdigest()[:24]
+
+
+def workspace_sessions_dir(root: Path, workspace: Path | str) -> Path:
+    """工作区的会话目录. 会话属于工作目录, 不跟随进程启动目录或端口共享."""
+    return root / "workspaces" / workspace_key(Path(workspace).resolve())
 
 
 class SessionBackend(Protocol):
@@ -1420,4 +1431,6 @@ __all__ = (
     "page_history",
     "session_id_from_path",
     "sessions_dir",
+    "workspace_key",
+    "workspace_sessions_dir",
 )

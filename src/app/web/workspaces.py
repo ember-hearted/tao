@@ -2,33 +2,28 @@
 
 from __future__ import annotations
 
-import hashlib
-import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
 
+from agent.session import workspace_key
 from ai.message import JsonValue
 
 from .folder_dialog import FolderDialogError, pick_folder
 from .handlers import WebApp, WebRequestError
 
 
-def workspace_key(path: Path) -> str:
-    return hashlib.sha256(os.fsencode(os.path.normcase(path))).hexdigest()[:24]
-
-
 class Workspaces:
     def __init__(self, main: WebApp) -> None:
         self.main = main
-        self.build: Callable[[Path, Path], WebApp] | None = None
+        self.build: Callable[[Path], WebApp] | None = None
         self._apps = {"main": main}
         self._creation = threading.Lock()
         self._closed = False
 
     @property
     def directory(self) -> Path:
-        return self.main.session_backend.directory / "workspaces"
+        return self.main.sessions_root / "workspaces"
 
     def get(self, key: str) -> WebApp:
         app = self._apps.get(key)
@@ -84,7 +79,7 @@ class Workspaces:
                     if directory.resolve() != directory:
                         raise ValueError("工作区会话目录不能是符号链接")
                     marker = directory / "path.txt"
-                    app = self.build(path, directory)
+                    app = self.build(path)
                     try:
                         if not marker.exists():
                             with marker.open("x", encoding="utf-8") as file:

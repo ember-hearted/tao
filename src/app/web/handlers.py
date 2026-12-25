@@ -731,10 +731,12 @@ class WebApp:
         session_backend: SessionBackend | None = None,
         services: BackgroundServices | None = None,
         interaction: WebInteraction | None = None,
+        sessions_root: Path | None = None,
     ) -> None:
-        self.workspace_builder: Callable[[Path, Path], WebApp] | None = None
+        self.workspace_builder: Callable[[Path], WebApp] | None = None
         self.cwd = cwd
         self.session_backend = session_backend or JsonlBackend()
+        self.sessions_root = sessions_root or self.session_backend.directory
         self.events: EventRelay = relay if relay is not None else EventBuffer(buffer_size)
         self._buffer_size = buffer_size
         self._background: dict[Path, _Session] = {}

@@ -36,7 +36,7 @@
 - 技能文件 `.agents/skills/<名字>/SKILL.md`. 默认根 `~/.agents/skills` 与 `cwd/.agents/skills` (`src/agent/skills/catalog.py` 的 `default_skill_roots`)
 - `.tao/skills` 不是默认根, 用 `--skills`. 工作区在本仓库时, `src/agent/prompt.py` 才读本文件并附 docs 段
 - 会话工作目录属于会话, 不绑进程 cwd. 相对路径从该会话的根解析
-- 会话 `~/.tao/sessions`. 任务 `<cwd>/.tao/schedule.json`. IM `<cwd>/.tao/im`
+- 会话按工作区存放 `~/.tao/sessions/workspaces/<目录标识>/`. `tui`、`run`、`print`、`serve` 主工作区与 Web 添加的工作区按工作目录解析同一目录, 不跟进程启动目录走. 旧版平铺在根目录的 jsonl 会话启动时按能判断出的归属搬进工作区目录. 任务 `<cwd>/.tao/schedule.json`. IM `<cwd>/.tao/im`
 - 重新编辑或重发用户消息走 `/api/chat` 的 `edit_entry_id`: 只追加 `context/edit`, 原位改该条内容并删掉它之后的旧消息, 下一轮从这条消息重新开始. 旧行留在日志里, 不改写
 - 模型 `src/ai/providers/models.json`. 覆盖 `~/.tao/models.json` (`TAO_MODELS_FILE`)
 - bash 注入 `TAO_SESSION_ID`、`TAO_SESSION_PROVIDER`、`TAO_SESSION_MODEL`、`TAO_WORKSPACE`、`TAO_TEMP_DIR`。运行时子进程统一由 `ai.process.spawn` 启动。Windows 管道子进程用 `CREATE_NO_WINDOW`; Bash 保留控制台继承并用 `SW_HIDE` 隐藏新窗口, 不显式创建控制台。`allow` 下普通命令自动执行, 点名 `.tao`、`/proc/`、凭据或密钥变量时仍要确认; `bypass` 跳过确认与这类拦截

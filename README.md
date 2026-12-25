@@ -98,7 +98,7 @@ uv tool install --python 3.13 "tao[server] @ git+https://github.com/ember-hearte
 
 | 项 | 位置 |
 | --- | --- |
-| 会话 | `~/.tao/sessions` |
+| 会话 | `~/.tao/sessions/workspaces/<目录标识>`（按工作区目录） |
 | 模型覆盖 | `~/.tao/models.json`（可用 `TAO_MODELS_FILE` 改路径） |
 | 设置 | `~/.tao/settings.json` |
 | 用户扩展 | `~/.tao/extensions` |

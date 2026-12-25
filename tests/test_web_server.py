@@ -34,7 +34,13 @@ from agent.permissions import Permissions
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
 from agent.schedule import ScheduleService
-from agent.session import JsonlBackend, MessageEntry, SessionStore, session_id_from_path
+from agent.session import (
+    JsonlBackend,
+    MessageEntry,
+    SessionStore,
+    session_id_from_path,
+    workspace_sessions_dir,
+)
 from agent.team import TeamBoard
 from ai.event import AgentEvent, AgentStart, RunIssue
 from ai.message import (
@@ -3282,7 +3288,7 @@ class SessionTestCase(ServerTest):
 
     def setUp(self) -> None:
         super().setUp()
-        self.sessions_dir = self.root / ".tao" / "sessions"
+        self.sessions_dir = workspace_sessions_dir(self.root / ".tao" / "sessions", self.root)
         self.sessions_dir.mkdir(parents=True)
         self.initial = self.sessions_dir / "20261211-100000.jsonl"
         self.initial.touch()
@@ -4598,7 +4604,13 @@ class SessionsTest(SessionTestCase):
     def test_history_restores_live_argument_counts_only_while_generating(self) -> None:
         runtime = self.runtime(FauxStream([]))
         server = self.start_app(
-            WebApp(runtime, provider="faux", model="faux-1", session_path=str(self.initial))
+            WebApp(
+                runtime,
+                provider="faux",
+                model="faux-1",
+                session_path=str(self.initial),
+                session_backend=JsonlBackend(self.sessions_dir),
+            )
         )
         release = threading.Event()
         ready = threading.Event()
@@ -4700,6 +4712,7 @@ class SessionsTest(SessionTestCase):
             cwd=str(self.root),
             session_path=str(self.initial),
             session_builder=broken,
+            session_backend=JsonlBackend(self.sessions_dir),
         )
         self.addCleanup(app.close)
         server = self.serve(app)
@@ -5242,6 +5255,7 @@ class SessionActionsTest(SessionTestCase):
             cwd=str(self.root),
             session_path=str(self.initial),
             session_builder=broken,
+            session_backend=JsonlBackend(self.sessions_dir),
         )
         self.addCleanup(app.close)
         server = self.serve(app)
@@ -5365,6 +5379,7 @@ class SessionActionsTest(SessionTestCase):
             model="faux-1",
             cwd=str(self.root),
             session_path=str(self.initial),
+            session_backend=JsonlBackend(self.sessions_dir),
         )
         self.addCleanup(app.close)
         server = self.serve(app)
@@ -5837,6 +5852,47 @@ class HistoryTest(SessionTestCase):
             [row["text"] for row in cast(list[dict[str, JsonValue]], payload["messages"])],
             ["已经加载"],
         )
+
+
+class WorkspaceSessionTest(SessionTestCase):
+    def test_new_session_lands_in_the_launch_workspace_directory(self) -> None:
+        server = self.start_with_sessions(new=True)
+        sessions = cast(
+            list[dict[str, JsonValue]], self.get_json(server, "/api/sessions")[1]["sessions"]
+        )
+        current = next(row for row in sessions if row["current"])
+        self.assertEqual(Path(str(current["path"])).parent, self.sessions_dir)
+        for row in sessions:
+            self.assertEqual(Path(str(row["path"])).parent, self.sessions_dir)
+        sessions_root = self.root / ".tao" / "sessions"
+        self.assertEqual(list(sessions_root.glob("*.jsonl")), [])
+
+    def test_added_workspace_sees_only_its_own_sessions(self) -> None:
+        other = self.root / "other project"
+        other.mkdir()
+        other_dir = workspace_sessions_dir(self.root / ".tao" / "sessions", other)
+        other_dir.mkdir(parents=True)
+        other_session = other_dir / "20261211-120000.jsonl"
+        SessionStore(str(other_session), cwd=str(other)).append_message(
+            UserMessage(content="别处的问题", timestamp=0)
+        )
+        server = self.start_with_sessions()
+        status, data = self.post_json(server, "/api/workspaces", {"path": str(other)})
+        self.assertEqual(status, 200, data)
+        key = data["id"]
+        main_rows = cast(
+            list[dict[str, JsonValue]], self.get_json(server, "/api/sessions")[1]["sessions"]
+        )
+        other_rows = cast(
+            list[dict[str, JsonValue]],
+            self.get_json(server, f"/api/sessions?workspace={key}")[1]["sessions"],
+        )
+        main_names = [str(row["name"]) for row in main_rows]
+        other_names = [str(row["name"]) for row in other_rows]
+        self.assertIn(self.initial.name, main_names)
+        self.assertNotIn(other_session.name, main_names)
+        self.assertIn(other_session.name, other_names)
+        self.assertNotIn(self.initial.name, other_names)
 
 
 class FakeWebServer:
@@ -6545,8 +6601,8 @@ class RunWebTest(ServerTest):
 
 class WorkspacePickTest(ServerTest):
     def allow_add(self, server: WebServer) -> None:
-        def build(path: Path, directory: Path) -> WebApp:
-            del path, directory
+        def build(path: Path) -> WebApp:
+            del path
             raise AssertionError("选择文件夹不应直接创建工作区")
 
         server.workspaces.build = build
@@ -6564,8 +6620,8 @@ class WorkspacePickTest(ServerTest):
             def close(self) -> None:
                 return None
 
-        def build_app(path: Path, directory: Path) -> FakeApp:
-            del path, directory
+        def build_app(path: Path) -> FakeApp:
+            del path
             return FakeApp()
 
         server.workspaces.build = cast(Any, build_app)
@@ -6741,7 +6797,8 @@ class CliTest(unittest.TestCase):
         ):
             self.assertEqual(main(["serve", "--cwd", "first"]), 0)
             self.assertEqual(
-                [call.kwargs["cwd"] for call in servers.call_args_list], ["first", "other"]
+                [call.kwargs["cwd"] for call in servers.call_args_list],
+                [str(Path("first").resolve()), "other"],
             )
 
     def test_serve_rejects_conflicting_session_flags(self) -> None:

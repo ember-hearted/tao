@@ -57,6 +57,7 @@ from .agents import (
 from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _TurnStderr, _write_event
+from .session_layout import scope_session_backend
 from .settings import (
     APPROVAL_USAGE,
     APPROVAL_WARNING,
@@ -1039,6 +1040,8 @@ async def run_repl(
             err.flush()
             return 2
 
+    backend, _root = scope_session_backend(options.session_backend, options.cwd)
+    options = replace(options, session_backend=backend)
     session_path = _session_path(options)
     options = replace(options, session_path=session_path)
     enabled, rounds = auto_title_config()

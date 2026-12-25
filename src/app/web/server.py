@@ -17,7 +17,6 @@ import os
 import stat
 import sys
 from collections.abc import Mapping
-from copy import copy
 from dataclasses import replace
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +35,7 @@ from ..agents import resolve_agent_skills, resolve_profile, write_extension_erro
 from ..files.reader import RawFile
 from ..host import AgentHost
 from ..repl import StreamFactory, _build_runtime, _session_path, live_stream_factory
+from ..session_layout import scope_session_backend
 from .handlers import (
     HOST,
     FileUpload,
@@ -682,16 +682,13 @@ def run_web(
         err.flush()
         return 2
 
-    def build_workspace(path: Path, directory: Path) -> WebApp:
-        backend = copy(options.session_backend)
-        backend.directory = directory
+    def build_workspace(path: Path) -> WebApp:
         child = replace(
             options,
             cwd=str(path),
             agent=options.workspace_profile(str(path))
             if options.workspace_profile
             else options.agent,
-            session_backend=backend,
             session_path=None,
             new_session=False,
             continue_latest=True,
@@ -729,6 +726,8 @@ def build_app(
     else:
         stream = ThreadedStream(stream)
     settings = options.repl_options()
+    backend, sessions_root = scope_session_backend(settings.session_backend, options.cwd)
+    settings = replace(settings, session_backend=backend)
     profile = resolve_profile(settings.agent, options.cwd)
     skills = resolve_agent_skills(profile, settings.skills, cwd=options.cwd)
     host = AgentHost(
@@ -804,6 +803,7 @@ def build_app(
         sandbox=options.sandbox,
         session_backend=settings.session_backend,
         services=host if factory is not None and host.can_start else None,
+        sessions_root=sessions_root,
     )
 
 
