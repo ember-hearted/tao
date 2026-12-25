@@ -201,7 +201,7 @@ def test_failed_session_setup_rolls_back_and_can_retry(options: ServeOptions) ->
         app.update_settings({"thinking": "medium"})
         session = str(status(app)["session"])
         with (
-            patch.object(options.session_backend, "append", side_effect=OSError("disk full")),
+            patch.object(app.session_backend, "append", side_effect=OSError("disk full")),
             pytest.raises(WebRequestError),
         ):
             app.chat("test", worktree_session=session)

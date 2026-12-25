@@ -73,7 +73,7 @@ Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`�
 
 ## 存储和中继
 
-不需要配置即可使用内存中继和 `~/.tao/sessions/*.jsonl`。旧目录可以用 `--sessions-dir .tao/sessions` 指定，不会搬迁或删除旧记录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL。独立 TUI（开发中 / 实验性）按启动目录隔离历史，默认保存在 `~/.tao/sessions/workspaces/<目录标识>/`。IM 数据在 `<cwd>/.tao/im`，同为实验性。`tao run` 和 `tao serve` 的主工作区默认共享历史，需要隔离时分别指定 `--sessions-dir`。
+不需要配置即可使用内存中继，会话按所属工作区存放：每个工作目录对应 `~/.tao/sessions/workspaces/<目录标识>/`。`tao tui`、`tao run`、`tao print`、`tao serve` 的主工作区以及 Web 添加的工作区都按工作目录解析这一个目录，与启动目录和端口无关；从任何目录启动的 tao 打开同一个工作区都会看到同一份会话，不同工作区互不可见。旧版平铺在 `~/.tao/sessions/` 根目录的 jsonl 会话在启动时按文件头 cwd 或会话开头记录的项目上下文搬进所属工作区目录，能认出 `.worktree/<标识>` 的归到主仓库；判断不出归属和空文件留在根目录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL，新会话同样写进工作区目录，根目录下的旧 SQL 记录不搬迁。`--sessions-dir` 覆盖 sessions 根目录。IM 数据在 `<cwd>/.tao/im`，同为实验性。
 
 以下是 `~/.tao/settings.json` 的服务器示例。命令行参数优先。运行 `uv run --extra server python -m app.main serve` 可加载可选依赖。环境变量请在服务进程中配置。
 

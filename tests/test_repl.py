@@ -19,7 +19,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from agent.permissions import ApprovalMode
-from agent.session import SessionStore, session_id_from_path
+from agent.session import JsonlBackend, SessionStore, session_id_from_path, workspace_sessions_dir
 from ai.message import AssistantMessage, TextContent, ToolCall, UserMessage
 from ai.providers.config import ProviderError
 from ai.providers.faux import FauxStep, FauxStream
@@ -82,6 +82,7 @@ class ReplTest(unittest.TestCase):
         self.enterContext(
             mock.patch("agent.session.sessions_dir", return_value=self.root / ".tao" / "sessions")
         )
+        self.sessions_dir = workspace_sessions_dir(self.root / ".tao" / "sessions", self.root)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -134,8 +135,8 @@ class ReplTest(unittest.TestCase):
         return path
 
     def session_files(self) -> list[Path]:
-        """临时目录里落下的会话文件, 按文件名排序."""
-        return sorted((self.root / ".tao" / "sessions").glob("*.jsonl"))
+        """工作区目录里落下的会话文件, 按文件名排序."""
+        return sorted(self.sessions_dir.glob("*.jsonl"))
 
     def execute(
         self,
@@ -334,7 +335,7 @@ class ReplTest(unittest.TestCase):
         )
 
     def test_continue_resumes_the_latest_session_file(self) -> None:
-        directory = self.root / ".tao" / "sessions"
+        directory = self.sessions_dir
         older = directory / "20200101-000000.jsonl"
         newer = directory / "20200102-000000.jsonl"
         for path, question in ((older, "旧问"), (newer, "新问")):
@@ -360,9 +361,9 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(old_texts, ["旧问"])
 
     def test_continue_skips_archived_sessions_after_restart(self) -> None:
-        backend = self.options().session_backend
-        latest = backend.directory / "20201231-120001.jsonl"
-        older = backend.directory / "20201231-120000.jsonl"
+        backend = JsonlBackend(self.sessions_dir)
+        latest = self.sessions_dir / "20201231-120001.jsonl"
+        older = self.sessions_dir / "20201231-120000.jsonl"
         for path in (older, latest):
             SessionStore(path, cwd=str(self.root), backend=backend).append_message(
                 UserMessage(content=path.stem, timestamp=0)
@@ -373,12 +374,10 @@ class ReplTest(unittest.TestCase):
         self.assertEqual(code, 0)
         texts = [m.content for m in stream.requests[0].messages if isinstance(m, UserMessage)]
         self.assertEqual(texts, [older.stem, "再问"])
-        self.assertEqual(
-            [row[2] for row in self.options().session_backend.files(archived=True)], [latest]
-        )
+        self.assertEqual([row[2] for row in backend.files(archived=True)], [latest])
 
     def test_continue_accepts_the_old_live_jsonl(self) -> None:
-        live = self.root / ".tao" / "sessions" / "live.jsonl"
+        live = self.sessions_dir / "live.jsonl"
         self.execute(
             self.options(session_path=str(live)),
             ["旧问", "/quit"],
@@ -402,7 +401,7 @@ class ReplTest(unittest.TestCase):
         self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}-[0-9a-f]{32}\.jsonl$")
 
     def test_continue_with_an_empty_sessions_dir_creates_a_file(self) -> None:
-        (self.root / ".tao" / "sessions").mkdir(parents=True)
+        self.sessions_dir.mkdir(parents=True)
         stream = FauxStream([FauxStep(text="新会话")])
         code, out, _, _ = self.execute(
             self.options(continue_latest=True), ["你好", "/quit"], stream
@@ -413,7 +412,7 @@ class ReplTest(unittest.TestCase):
         self.assertRegex(self.session_files()[0].name, r"^\d{8}-\d{6}-[0-9a-f]{32}\.jsonl$")
 
     def test_explicit_session_path_wins_over_continue(self) -> None:
-        directory = self.root / ".tao" / "sessions"
+        directory = self.sessions_dir
         directory.mkdir(parents=True)
         existing = directory / "20200101-000000.jsonl"
         existing.touch()
@@ -453,7 +452,7 @@ class ReplTest(unittest.TestCase):
         )
         self.assertEqual(first[0], 0)
         self.assertEqual(second[0], 0)
-        sessions = sorted((self.root / ".tao" / "sessions").glob("*.jsonl"))
+        sessions = sorted(self.sessions_dir.glob("*.jsonl"))
         self.assertEqual(len(sessions), 2)
         self.assertNotEqual(sessions[0], sessions[1])
         self.assertNotIn("live.jsonl", [path.name for path in sessions])

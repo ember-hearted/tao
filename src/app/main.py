@@ -29,7 +29,6 @@ from .settings import (
     session_backend,
 )
 from .web import DEFAULT_FORMAT, DEFAULT_PORT, HOST, ServeOptions, format_names, run_web
-from .web.workspaces import workspace_key
 
 DEFAULT_PROVIDER = "tai-test"
 DEFAULT_MODEL = "deepseek-v4.1-flash-1017"
@@ -311,10 +310,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.sessions_dir or config.get("sessions_dir"),
                 args.database or config.get("database"),
             )
-            if args.command == "tui":
-                root = Path.cwd().resolve()
-                args.cwd = str(root)
-                args.backend.directory = args.backend.directory / "workspaces" / workspace_key(root)
+            raw_cwd = Path.cwd() if args.command == "tui" else Path(args.cwd)
+            args.cwd = str(raw_cwd.resolve())
             if args.command == "serve":
                 args.format_name = args.format_name or config.get("format", DEFAULT_FORMAT)
                 if args.format_name not in format_names():

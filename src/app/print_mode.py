@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TextIO
 
@@ -33,6 +33,7 @@ from .agents import (
 )
 from .credentials import credentials_env
 from .host import AgentHost
+from .session_layout import scope_session_backend
 from .settings import auto_title_config
 
 
@@ -159,6 +160,8 @@ async def run_print(
             err.flush()
             return 2
 
+    backend, _root = scope_session_backend(options.session_backend, options.cwd)
+    options = replace(options, session_backend=backend)
     profile = resolve_profile(options.agent, options.cwd)
     skills = resolve_agent_skills(profile, options.skills, cwd=options.cwd)
     host = AgentHost(
