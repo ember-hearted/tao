@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
-import threading
-import time
 from dataclasses import dataclass
 from typing import Literal, cast
 
-from ai.message import JsonValue, SystemMessage, UserMessage
-from ai.stream import StreamDone, StreamFn, StreamRequest
+from ai.message import JsonValue
+from ai.stream import StreamFn
 from ai.tool import AbortHandle
 
-REVIEW_TIMEOUT = 30.0
+from .decision import complete_once
+
 type ReviewRisk = Literal["low", "medium", "high"]
 type ReviewDecision = Literal["allow", "deny"]
 _VALID_VERDICTS = {
@@ -102,39 +100,14 @@ async def review_action(
         ensure_ascii=False,
         allow_nan=False,
     )
-    now = time.time_ns() // 1_000_000
-    stopped = threading.Event()
-    request = StreamRequest(
-        messages=[
-            SystemMessage(content=_POLICY, timestamp=now),
-            UserMessage(content=payload, timestamp=now),
-        ],
-        tools=[],
-        cancelled=lambda: stopped.is_set() or signal.aborted,
+    outcome = await complete_once(
+        stream=stream,
+        policy=_POLICY,
+        payload=payload,
+        signal=signal,
     )
-
-    def consume() -> ReviewResult:
-        result: ReviewResult | None = None
-        for chunk in stream(request):
-            if stopped.is_set() or signal.aborted:
-                return _failed("操作已中止")
-            if isinstance(chunk, StreamDone):
-                if result is not None:
-                    return _failed("自动审批输出无效")
-                if chunk.stop_reason != "stop" or chunk.tool_calls:
-                    return _failed("自动审批输出无效")
-                result = _parse(chunk.content)
-        return result if result is not None else _failed("自动审批输出无效")
-
-    # ThreadedStream 仍是同步迭代器。整次审批放到工作线程, 不阻塞取消和超时。
-    task = asyncio.create_task(asyncio.to_thread(consume))
-    try:
-        async with asyncio.timeout(REVIEW_TIMEOUT):
-            while not task.done() and not signal.aborted:
-                await asyncio.wait({task}, timeout=0.1)
-            if signal.aborted:
-                return _failed("操作已中止")
-            return task.result()
-    finally:
-        stopped.set()
-        task.cancel()
+    if outcome.status == "aborted":
+        return _failed("操作已中止")
+    if outcome.status != "ok":
+        return _failed("自动审批输出无效")
+    return _parse(outcome.text)

@@ -139,7 +139,7 @@ def test_abort_before_verdict() -> None:
 
 
 def test_timeout_cannot_approve(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("agent.review.REVIEW_TIMEOUT", 0.01)
+    monkeypatch.setattr("agent.decision.DECISION_TIMEOUT", 0.01)
 
     def slow(request: StreamRequest) -> Iterator[StreamChunk]:
         threading.Event().wait(0.05)

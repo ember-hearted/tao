@@ -154,7 +154,7 @@ def activate(api: ExtensionAPI) -> None:
 
 `ask_user` 与内置 `ask_user` 工具共用同一条前台提问通道, 卡片和终端输出形式相同. 只有带交互通道、从路径加载扩展的 `GeneralAgent` 才接入; `print`、后台定时任务、IM 投递、未声明 `interactive` 的 Web 请求或传入预加载 `ExtensionRegistry` 的 `GeneralAgent` 没有这个能力, 抛 `RuntimeError("当前宿主不支持向用户提问")`. `ask_user` 只提问, 不发起权限审批. 内置 Changeset 扩展在自动评审拿不准用户意图时用它确认.
 
-`complete` 用当前会话模型的流做一次不带工具的单轮补全: 第一条是 `instructions` 系统消息, 第二条是 `prompt` 用户消息. 30 秒超时; 模型失败、超时、空结果或其它异常都返回 `None`, 不报错, 也不落盘到会话. 同样只有从路径加载扩展的 `GeneralAgent` 接入, 其它宿主抛 `RuntimeError("当前宿主不支持模型补全")`. 它会额外消耗一次模型用量.
+`complete` 用当前会话模型的流做一次不带工具的单轮补全: 第一条是 `instructions` 系统消息, 第二条是 `prompt` 用户消息. 30 秒超时; 模型失败、超时、空结果、答复没有正常收尾或带了工具调用都返回 `None`, 不报错, 也不落盘到会话. 与自动审批共用同一条单轮判定管道. 同样只有从路径加载扩展的 `GeneralAgent` 接入, 其它宿主抛 `RuntimeError("当前宿主不支持模型补全")`. 它会额外消耗一次模型用量.
 
 `RegisteredCommand`、`RegisteredSection` 与 `QuickAction` 是 keyword-only 数据类, 构造时必须写参数名. `api.on` 接受的钩子名见[钩子](#钩子). 钩子处理器、命令处理函数和快捷动作处理器可以同步也可以异步.
 
