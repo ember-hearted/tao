@@ -2,6 +2,8 @@
 
 发布版本只接受 PEP 440 的 `X.Y.Z`（稳定版）、`X.Y.ZrcN`（候选版，默认预发布校验）和 `X.Y.ZaN`（alpha，仅用于功能冻结前的重大或破坏性改动）。`dev`、`beta`、`nightly`、`canary` 以及 `-rc.1`、`-alpha.1` 这类连字符后缀一律拒绝。Git 标签为 `v<version>`，例如 `v0.1.0rc1`、`v0.1.0`。`aN` 或 `rcN` 的 GitHub Release 必须带 `--prerelease`。校验与预演用 `uv run python scripts/release.py --check` 和 `--dry-run`。
 
+发布说明用双语 Markdown：仅允许一个 `## 中文` 在前和一个 `## English` 在后；每个语言区至少一个 `### ` 小节，每个小节至少一条 `- ` 列表项，每条列表项都要含 `#<数字>` 的 PR 引用。语言区内只允许 `### ` 小节和 `- ` 列表项（空行与 `---` 分隔线除外），不接受 `* `、`+ `、有序列表、裸段落以及第一个 `### ` 之前的列表项。任何位置出现 `TODO`、`TBD`、`FIXME`、`#<`、`#PR`、`<!--`、`{{`、`}}`、`待填写`、`待补充`、`请填写`、`在此填写` 等未填占位符都会失败。用 `uv run python scripts/release.py --init-notes` 打印模板（传 `-` 相同），`--init-notes FILE` 创建父目录并写入模板，目标已存在时拒绝覆盖；该命令不需要 pyproject.toml 或版本。用 `--notes-file FILE` 校验说明，合法时输出 `notes: OK` 与 `languages`、`subsections`、`bullets` 计数，可与 `--check` 同用或单独使用，非法时把原因输出到 stderr 并退出 1。与 `--dry-run` 同用时先校验，通过后预演输出含 `notes: OK`，`gh release create` 命令追加 `--notes-file <路径>`；校验失败时不打印命令。
+
 TUI（`tao tui`）、ACP（`tao acp`）、执行沙箱（`--sandbox` / `sandbox`）和 IM 为开发中 / 实验性。
 
 把下面的文件放在工作区 .agents/agents/reports.py。用 `tao run --agent reports` 在终端运行，或用 `tao serve --agent reports` 启动本机 Web 服务。插件目录里的 Python 文件通过 `activate(api)` 注册工具、命令、提示段或循环钩子，写法见 [扩展开发手册](extensions.md)。只加载可信的 Python 代码。
