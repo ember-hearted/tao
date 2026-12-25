@@ -193,6 +193,7 @@ HELP_TEXT = (
     "命令:\n"
     "  /plan <目标>         只规划或调整任务树, 本轮不执行\n"
     "  /compact            立即压缩历史上下文\n"
+    "  /reload             重新加载扩展、技能与命令\n"
     "  /help               显示这段帮助\n"
     "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox/\n"
     "                      auto_title/worktree/output_language/changeset_auto/auto_review\n"
@@ -227,6 +228,7 @@ class CommandEntry:
 
 BUILTIN_COMMANDS: tuple[CommandEntry, ...] = (
     CommandEntry(name="/compact", description="立即压缩历史上下文", kind="builtin"),
+    CommandEntry(name="/reload", description="重新加载扩展、技能与命令", kind="builtin"),
     CommandEntry(name="/help", description="显示帮助", kind="builtin"),
     CommandEntry(
         name="/settings",
@@ -290,7 +292,7 @@ class ServeOptions:
 class SessionSwitch:
     """切换会话时交给装配器的输入: 目标文件与目标会话的设置.
 
-    skills 传当前已加载的目录, 让新 Runtime 原样复用; None 表示仍按默认根发现.
+    skills 传当前已加载的目录, 让新 Runtime 原样复用; None 表示按原始选项或默认根重新发现.
     """
 
     path: str
@@ -867,10 +869,13 @@ class WebApp:
                 await asyncio.gather(session.turn, return_exceptions=True)
             await self._retire(session)
 
+    async def _close_runtime(self, runtime: Runtime) -> None:
+        if isinstance(runtime, GeneralAgent):
+            runtime.set_idle_results_hook(None)
+            await runtime.close()
+
     async def _retire(self, session: _Session) -> None:
-        if isinstance(session.runtime, GeneralAgent):
-            session.runtime.set_idle_results_hook(None)
-            await session.runtime.close()
+        await self._close_runtime(session.runtime)
         session.events.close()
 
     def _submit(
@@ -1805,7 +1810,7 @@ class WebApp:
         finally:
             self._switching = False
 
-    def _build_session(
+    def _assemble(
         self,
         path: str,
         *,
@@ -1813,7 +1818,9 @@ class WebApp:
         approval: ApprovalMode | None = None,
         source: _Session | None = None,
         resume: bool = False,
-    ) -> _Session:
+        interaction: WebInteraction | None = None,
+        refresh_skills: bool = False,
+    ) -> tuple[Runtime, SessionSwitch]:
         origin = source or self._active
         builder = self._session_builder
         if builder is None:
@@ -1830,14 +1837,29 @@ class WebApp:
                 provider=provider,
                 model=model,
                 thinking=thinking,
-                skills=origin.runtime.skills,
+                skills=None if refresh_skills else origin.runtime.skills,
                 approval=approval or self._default_approval,
                 sandbox=self._sandbox,
                 store=store,
+                interaction=interaction or WebInteraction(),
             )
             runtime = builder(switch)
         except Exception as error:
             raise WebRequestError(400, f"{failure}: {error}") from error
+        return runtime, switch
+
+    def _build_session(
+        self,
+        path: str,
+        *,
+        failure: str,
+        approval: ApprovalMode | None = None,
+        source: _Session | None = None,
+        resume: bool = False,
+    ) -> _Session:
+        runtime, switch = self._assemble(
+            path, failure=failure, approval=approval, source=source, resume=resume
+        )
         session = _Session(
             runtime,
             path,
@@ -1848,6 +1870,29 @@ class WebApp:
         )
         self._bind(session)
         return session
+
+    async def _reload_runtime(self) -> str:
+        session = self._active
+        if session.busy:
+            raise WebRequestError(409, "请在本轮结束后重新加载")
+        path = self._session_file()
+        if path is None:
+            raise WebRequestError(400, "当前会话没有会话文件")
+        runtime, switch = self._assemble(
+            str(path),
+            failure="重新加载失败",
+            source=session,
+            resume=True,
+            interaction=session.interaction,
+            refresh_skills=True,
+        )
+        previous = session.runtime
+        session.runtime = runtime
+        session.provider, session.model = switch.provider, switch.model
+        self._bind(session)
+        await self._close_runtime(previous)
+        self._publish(WireEvent(type="settings_changed", data={}))
+        return "已重新加载扩展与技能"
 
     def _busy_path(self, path: Path) -> bool:
         if path == self._session_file():
@@ -2174,10 +2219,19 @@ class WebApp:
         message = text.strip()
         command = message.split(maxsplit=1)[0] if message else ""
         attached = bool(images or files)
-        no_attachment = {"/help", "/commands", "/quit", "/settings", "/cmd", "/compact"}
+        no_attachment = {"/help", "/commands", "/quit", "/settings", "/cmd", "/compact", "/reload"}
         if attached and command in no_attachment:
             raise WebRequestError(400, f"{command} 不接收附件, 请移除附件或另发消息")
-        slash_commands = {"/compact", "/plan", "/settings", "/help", "/commands", "/quit", "/cmd"}
+        slash_commands = {
+            "/compact",
+            "/reload",
+            "/plan",
+            "/settings",
+            "/help",
+            "/commands",
+            "/quit",
+            "/cmd",
+        }
         if edit_entry_id is not None:
             if worktree_session is not None:
                 raise WebRequestError(400, "重新编辑不支持创建 Worktree")
@@ -2190,6 +2244,10 @@ class WebApp:
                 raise WebRequestError(409, "请在本轮结束后压缩上下文")
             compressed = self.runtime.compact()
             return {"ok": True, "output": "已压缩历史上下文" if compressed else "暂无可压缩的历史"}
+        if command == "/reload":
+            if message != "/reload":
+                raise WebRequestError(400, "用法: /reload, 不带参数")
+            return {"ok": True, "output": await self._reload_runtime()}
         if command == "/plan":
             if message == "/plan" and not attached:
                 raise WebRequestError(400, "用法: /plan <目标或调整要求>")

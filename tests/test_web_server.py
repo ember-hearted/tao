@@ -899,6 +899,118 @@ class CommandsTest(ServerTest):
         self.assertIn("炸了", cast(str, payload["error"]))
 
 
+class ReloadTest(ServerTest):
+    """`/reload` 重建当前会话的 Runtime 并重读扩展与技能目录."""
+
+    def build(
+        self,
+        *,
+        extensions: Sequence[Path] = (),
+        skills: Sequence[Path] = (),
+        stream: StreamFn | None = None,
+    ) -> WebServer:
+        options = ServeOptions(
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            session_path=str(self.root / "session.jsonl"),
+            extensions=tuple(str(path) for path in extensions),
+            skills=tuple(skills) if skills else None,
+        )
+        app = build_app(options, stream=stream or FauxStream([]), err=io.StringIO())
+        self.addCleanup(app.close)
+        return self.start_app(app)
+
+    def write_command_extension(self, note: str) -> Path:
+        directory = self.root / "ext"
+        directory.mkdir(exist_ok=True)
+        path = directory / "commands.py"
+        path.write_text(
+            textwrap.dedent(
+                f"""
+                from agent.extensions import RegisteredCommand
+
+
+                def handler(args: str) -> str:
+                    return "{note} " + args
+
+
+                def activate(api) -> None:
+                    api.register_command(
+                        RegisteredCommand(name="{note}", description="测试命令", handler=handler)
+                    )
+                """
+            ).lstrip(),
+            encoding="utf-8",
+        )
+        return path
+
+    def command_names(self, server: WebServer) -> list[str]:
+        status, payload = self.get_json(server, "/api/commands")
+        self.assertEqual(status, 200)
+        entries = cast(list[JsonValue], payload["commands"])
+        return [cast(str, cast(dict[str, JsonValue], entry)["name"]) for entry in entries]
+
+    def test_reload_rereads_extension_files(self) -> None:
+        (self.root / "ext").mkdir()
+        server = self.build(extensions=(self.root / "ext",))
+        self.assertNotIn("first", self.command_names(server))
+        self.write_command_extension("first")
+        status, payload = self.post_json(server, "/api/chat", {"text": "/reload"})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["output"], "已重新加载扩展与技能")
+        names = self.command_names(server)
+        self.assertIn("first", names)
+        self.assertIn("/reload", names)
+        self.write_command_extension("second")
+        status, payload = self.post_json(server, "/api/chat", {"text": "/reload"})
+        self.assertEqual(status, 200, payload)
+        names = self.command_names(server)
+        self.assertIn("second", names)
+        self.assertNotIn("first", names)
+        status, payload = self.post_json(server, "/api/chat", {"text": "/cmd second 参数"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["output"], "second 参数")
+
+    def test_reload_rereads_skill_dirs(self) -> None:
+        root = self.root / "skills"
+        skill = root / "demo" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: alpha\ndescription: 技能\n---\n正文\n", encoding="utf-8")
+        server = self.build(skills=(root,))
+        self.assertIn("/alpha", self.command_names(server))
+        skill.write_text("---\nname: beta\ndescription: 技能\n---\n正文\n", encoding="utf-8")
+        status, payload = self.post_json(server, "/api/chat", {"text": "/reload"})
+        self.assertEqual(status, 200, payload)
+        names = self.command_names(server)
+        self.assertIn("/beta", names)
+        self.assertNotIn("/alpha", names)
+
+    def test_reload_rejects_arguments(self) -> None:
+        server = self.build()
+        status, payload = self.post_json(server, "/api/chat", {"text": "/reload x"})
+        self.assertEqual(status, 400)
+        self.assertIn("用法: /reload", cast(str, payload["error"]))
+
+    def test_reload_is_refused_while_a_turn_runs(self) -> None:
+        gate = threading.Event()
+
+        def blocking(request: StreamRequest) -> Iterator[StreamChunk]:
+            del request
+            gate.wait(timeout=5)
+            yield StreamDone(
+                content="好", tool_calls=[], stop_reason="stop", usage=Usage(), thinking=""
+            )
+
+        server = self.build(stream=blocking)
+        status, _ = self.post_json(server, "/api/chat", {"text": "第一问"})
+        self.assertEqual(status, 200)
+        status, payload = self.post_json(server, "/api/chat", {"text": "/reload"})
+        self.assertEqual(status, 409)
+        self.assertIn("本轮结束后重新加载", cast(str, payload["error"]))
+        gate.set()
+
+
 class RoutingTest(ServerTest):
     """路由层只调 WebApp 的公开方法, 不自己读 Runtime 或事件缓冲."""
 
@@ -1597,7 +1709,7 @@ class ChatImagesTest(ServerTest):
 
     def test_slash_command_with_images_is_a_400(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
-        for command in ("/help", "/commands", "/settings", "/cmd"):
+        for command in ("/help", "/commands", "/settings", "/cmd", "/compact", "/reload"):
             status, payload = self.post_json(
                 server, "/api/chat", {"text": command, "images": [self.image()]}
             )
@@ -1741,7 +1853,7 @@ class AttachmentsTest(ServerTest):
 
     def test_slash_command_with_files_is_a_400(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
-        for command in ("/help", "/commands", "/settings", "/cmd"):
+        for command in ("/help", "/commands", "/settings", "/cmd", "/compact", "/reload"):
             status, payload = self.post_json(
                 server, "/api/chat", {"text": command, "files": [self.file()]}
             )

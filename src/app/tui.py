@@ -40,6 +40,7 @@ _HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史   Ct
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
 审批   /approval 选择模式   /settings approval <模式>   运行中审批和沙箱等本轮结束后生效
 扩展   /actions 快捷动作   /cmd 名字   /skill:名字   /commands 查看目录
+重载   /reload 重新加载扩展与技能
 执行   /tasks 任务   /allow 仅允许本次   /deny 拒绝   /skip 跳过问题
 离开   Ctrl+C 中止当前轮次   Ctrl+D 或 /quit 退出终端"""
 _NAV = {
@@ -61,6 +62,8 @@ _NAV = {
     "27;5;13~": "\n",
 }
 _CSI = re.compile(r"\x1b(?:\[|O)([0-9;]*[~A-Za-z])")
+# 运行中不当作插话发给模型, 由 _submit 直接走命令分派.
+_UNSTEERED_COMMANDS = frozenset({"/settings", "/compact", "/cmd", "/plan", "/commands", "/reload"})
 
 
 def _reply(client: Client, session: str, pending: Row, text: str) -> None:
@@ -264,6 +267,7 @@ class _Screen:
             "/approval",
             "/model",
             "/thinking",
+            "/reload",
         ):
             _reply(client, s.session_id, s.pending, text)
             return ""
@@ -308,11 +312,7 @@ class _Screen:
             if not target:
                 raise ClientError("用法 /load 编号或ID")
             self.update(client.load(target))
-        elif (
-            s.running
-            and s.can_steer
-            and command not in ("/settings", "/compact", "/cmd", "/plan", "/commands")
-        ):
+        elif s.running and s.can_steer and command not in _UNSTEERED_COMMANDS:
             client.steer(s.session_id, s.turn_id, text)
             return "已加入队列"
         else:
