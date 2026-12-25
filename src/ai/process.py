@@ -20,7 +20,6 @@ from .providers.config import ProviderError, load_providers
 type Poll = Callable[[], int | None]
 
 # Win32 进程创建标志. 数值写死, 这样 Linux 上的测试也能核对 Windows 分支.
-_CREATE_NEW_CONSOLE = 0x00000010
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_NO_WINDOW = 0x08000000
 _STARTF_USESHOWWINDOW = 0x00000001
@@ -54,18 +53,15 @@ def pipe_creationflags() -> int:
     return int(getattr(subprocess, "CREATE_NO_WINDOW", _CREATE_NO_WINDOW))
 
 
-def shell_creationflags(*, console_window: bool) -> tuple[int, bool]:
-    """Bash 的创建标志, 以及是否要把新建控制台藏起来.
+def shell_creationflags() -> int:
+    """Bash 的创建标志. 保留控制台继承, 不显式创建新控制台.
 
-    Git Bash 在没有控制台窗口时, 再拉起 python.exe 这类原生程序会各自分配可见窗口.
-    宿主已有窗口时让 Bash 继承; 否则新建控制台并隐藏, 让后代继承这块隐藏控制台.
+    新控制台由系统在需要时建立, 配合 STARTUPINFO 的 SW_HIDE 隐藏; 显式加
+    CREATE_NEW_CONSOLE 会让 Windows Terminal 先出现再隐藏, 偶发闪窗.
     """
     if os.name != "nt":
-        return 0, False
-    flags = _CREATE_NEW_PROCESS_GROUP
-    if console_window:
-        return flags, False
-    return flags | _CREATE_NEW_CONSOLE, True
+        return 0
+    return _CREATE_NEW_PROCESS_GROUP
 
 
 def console_window() -> int:
@@ -169,17 +165,15 @@ async def _windows_tree(
             startup.hStdOutput = startup.hStdError = crt.get_osfhandle(log.fileno())
             os.set_inheritable(null.fileno(), True)
             os.set_inheritable(log.fileno(), True)
-            flags, hide_window = shell_creationflags(console_window=bool(console_window()))
-            if hide_window:
-                startup.dwFlags |= getattr(constants, "STARTF_USESHOWWINDOW", _STARTF_USESHOWWINDOW)
-                startup.wShowWindow = getattr(constants, "SW_HIDE", _SW_HIDE)
+            startup.dwFlags |= getattr(constants, "STARTF_USESHOWWINDOW", _STARTF_USESHOWWINDOW)
+            startup.wShowWindow = getattr(constants, "SW_HIDE", _SW_HIDE)
             process, thread, _, _ = processes.CreateProcess(
                 argv[0],
                 subprocess.list2cmdline(argv),
                 None,
                 None,
                 True,
-                constants.CREATE_SUSPENDED | flags,
+                constants.CREATE_SUSPENDED | shell_creationflags(),
                 env,
                 cwd,
                 startup,

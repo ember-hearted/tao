@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -37,6 +38,7 @@ _CREATE_NEW_CONSOLE = 0x00000010
 _CREATE_NEW_PROCESS_GROUP = 0x00000200
 _CREATE_NO_WINDOW = 0x08000000
 _DETACHED_PROCESS = 0x00000008
+_STARTF_USESHOWWINDOW = 0x00000001
 HAS_BASH = shutil.which("bash") is not None
 
 
@@ -94,7 +96,10 @@ def test_bash_nested_python_has_no_visible_console(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(os.name != "nt" or not HAS_BASH, reason="requires Windows and Bash")
 def test_bash_keeps_windowless_host_windowless(tmp_path: Path) -> None:
-    host = """
+    script = tmp_path / "check_console.py"
+    script.write_text(_CHECK_CONSOLE, encoding="utf-8")
+    command = f'"{sys.executable}" "{script}"'
+    host = f"""
 import asyncio
 import os
 from types import SimpleNamespace
@@ -105,8 +110,9 @@ from workspace.tools.bash import BashTool
 
 assert console_window() == 0
 context = ToolContext(cwd=os.getcwd(), signal=SimpleNamespace(aborted=False))
-result = asyncio.run(BashTool().execute("test", {"command": "echo ok"}, context))
+result = asyncio.run(BashTool().execute("test", {{"command": {command!r}}}, context))
 assert not result.is_error, result.content
+assert "ok" in result.content[0].text, result.content
 assert console_window() == 0, "Bash opened a console for the host"
 """
     result = subprocess.run(
@@ -123,8 +129,7 @@ def test_posix_spawn_flags_stay_clear() -> None:
     if os.name == "nt":
         pytest.skip("POSIX flags")
     assert pipe_creationflags() == 0
-    assert shell_creationflags(console_window=True) == (0, False)
-    assert shell_creationflags(console_window=False) == (0, False)
+    assert shell_creationflags() == 0
     assert console_window() == 0
 
 
@@ -135,17 +140,93 @@ def test_windows_pipe_children_use_create_no_window() -> None:
     assert flags & _DETACHED_PROCESS == 0
 
 
-def test_windows_shell_inherits_or_hides_new_console() -> None:
+def test_windows_shell_preserves_console_without_creating_one() -> None:
     with patch("ai.process.os.name", "nt"):
-        inherited, hide_inherited = shell_creationflags(console_window=True)
-        created, hide_created = shell_creationflags(console_window=False)
-    assert inherited == _CREATE_NEW_PROCESS_GROUP
-    assert hide_inherited is False
-    assert created == _CREATE_NEW_PROCESS_GROUP | _CREATE_NEW_CONSOLE
-    assert hide_created is True
-    for flags in (inherited, created):
-        assert flags & _CREATE_NO_WINDOW == 0
-        assert flags & _DETACHED_PROCESS == 0
+        flags = shell_creationflags()
+    assert flags == _CREATE_NEW_PROCESS_GROUP
+    assert flags & _CREATE_NO_WINDOW == 0
+    assert flags & _CREATE_NEW_CONSOLE == 0
+    assert flags & _DETACHED_PROCESS == 0
+
+
+def test_windows_shell_always_starts_hidden(tmp_path: Path) -> None:
+    captured: dict[str, object] = {}
+    startup = SimpleNamespace(
+        dwFlags=0,
+        hStdInput=None,
+        hStdOutput=None,
+        hStdError=None,
+        wShowWindow=None,
+    )
+    process = MagicMock()
+    thread = MagicMock()
+    constants = SimpleNamespace(
+        STARTF_USESTDHANDLES=0x00000100,
+        STARTF_USESHOWWINDOW=_STARTF_USESHOWWINDOW,
+        SW_HIDE=0,
+        CREATE_SUSPENDED=0x00000004,
+    )
+    processes = MagicMock()
+    processes.STARTUPINFO.return_value = startup
+    processes.GetExitCodeProcess.return_value = 0
+
+    def create_process(*args: object) -> tuple[MagicMock, MagicMock, int, int]:
+        captured["flags"] = args[5]
+        captured["startup"] = args[8]
+        return process, thread, 0, 0
+
+    processes.CreateProcess.side_effect = create_process
+    jobs = SimpleNamespace(
+        CreateJobObject=MagicMock(return_value=MagicMock()),
+        QueryInformationJobObject=MagicMock(
+            side_effect=[
+                {"BasicLimitInformation": {"LimitFlags": 0}},
+                {"ActiveProcesses": 0},
+            ]
+        ),
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE=0x2000,
+        JobObjectExtendedLimitInformation=9,
+        JobObjectBasicAccountingInformation=1,
+        SetInformationJobObject=MagicMock(),
+        AssignProcessToJobObject=MagicMock(),
+        TerminateJobObject=MagicMock(),
+    )
+    crt = MagicMock()
+    crt.get_osfhandle.side_effect = [11, 12]
+    events = SimpleNamespace(WaitForSingleObject=MagicMock(return_value=0), WAIT_TIMEOUT=0x102)
+    modules = {
+        "win32job": jobs,
+        "win32process": processes,
+        "win32api": MagicMock(),
+        "win32con": constants,
+        "msvcrt": crt,
+        "win32event": events,
+    }
+
+    async def run_command() -> None:
+        async with spawn(
+            ["bash", "-c", "true"],
+            cwd=str(tmp_path),
+            env={},
+            log=tmp_path / "shell.log",
+            grace=0.1,
+        ) as poll:
+            assert poll() == 0
+
+    with (
+        patch("ai.process.os.name", "nt"),
+        patch("ai.process.import_module", side_effect=modules.__getitem__),
+    ):
+        asyncio.run(run_command())
+
+    flags = captured["flags"]
+    assert isinstance(flags, int)
+    assert flags & _CREATE_NEW_PROCESS_GROUP
+    assert flags & _CREATE_NEW_CONSOLE == 0
+    assert flags & _CREATE_NO_WINDOW == 0
+    assert flags & _DETACHED_PROCESS == 0
+    assert int(startup.dwFlags) & _STARTF_USESHOWWINDOW
+    assert startup.wShowWindow == 0
 
 
 def test_windows_pipe_spawn_passes_hide_flags() -> None:
