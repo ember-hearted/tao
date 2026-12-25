@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import io
 import os
+import textwrap
 import unittest
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -23,9 +24,18 @@ from ai.message import AssistantMessage, TextContent, ToolCall, UserMessage
 from ai.providers.config import ProviderError
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamFn, StreamRequest
+from app.agents import build_general_agent, resolve_agent_skills, resolve_profile
 from app.main import DEFAULT_MODEL, DEFAULT_PROVIDER, build_parser, main
 from app.print_mode import PrintOptions
-from app.repl import ReplOptions, _new_session_path, repl_banner, repl_prompt, run_repl
+from app.repl import (
+    ReplOptions,
+    _dispatch,
+    _new_session_path,
+    _Settings,
+    repl_banner,
+    repl_prompt,
+    run_repl,
+)
 
 
 def scripted_input(lines: list[str]) -> tuple[Callable[[str], str], list[str]]:
@@ -85,6 +95,7 @@ class ReplTest(unittest.TestCase):
         continue_latest: bool = False,
         new_session: bool = False,
         approval: ApprovalMode = "ask",
+        extensions: Sequence[str] = (),
     ) -> ReplOptions:
         return ReplOptions(
             provider=provider,
@@ -95,7 +106,32 @@ class ReplTest(unittest.TestCase):
             cwd=str(self.root),
             system="你是测试助手.",
             approval=approval,
+            extensions=tuple(extensions),
         )
+
+    def write_extension(self, name: str) -> Path:
+        directory = self.root / "ext"
+        directory.mkdir(exist_ok=True)
+        path = directory / "commands.py"
+        path.write_text(
+            textwrap.dedent(
+                f"""
+                from agent.extensions import RegisteredCommand
+
+
+                def handler(args: str) -> str:
+                    return "{name} " + args
+
+
+                def activate(api) -> None:
+                    api.register_command(
+                        RegisteredCommand(name="{name}", description="测试命令", handler=handler)
+                    )
+                """
+            ).lstrip(),
+            encoding="utf-8",
+        )
+        return path
 
     def session_files(self) -> list[Path]:
         """临时目录里落下的会话文件, 按文件名排序."""
@@ -181,6 +217,83 @@ class ReplTest(unittest.TestCase):
         self.assertIn("已压缩历史上下文", out)
         self.assertEqual(len(stream.requests), 2)
         self.assertIn("(previous conversation summary)", str(stream.requests[-1].messages))
+
+    def test_reload_rereads_extension_files_without_a_turn(self) -> None:
+        extension = self.write_extension("first")
+        pending = ["/commands", "/reload", "/commands", "/quit"]
+
+        def read(_prompt: str) -> str:
+            if not pending:
+                raise EOFError
+            line = pending.pop(0)
+            if line == "/reload":
+                self.write_extension("second")
+            return line
+
+        out, err = io.StringIO(), io.StringIO()
+        code = asyncio.run(
+            run_repl(
+                self.options(extensions=(str(extension.parent),)),
+                stream=FauxStream([]),
+                input_fn=read,
+                out=out,
+                err=err,
+            )
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(err.getvalue(), "")
+        before, _, after = out.getvalue().partition("已重新加载扩展与技能\n")
+        self.assertIn("first  测试命令", before)
+        self.assertIn("second  测试命令", after)
+        self.assertNotIn("first", after)
+
+    def test_reload_dispatch_returns_the_rebuilt_runtime(self) -> None:
+        extension = self.write_extension("first")
+        options = ReplOptions(
+            provider="faux",
+            model="faux-1",
+            cwd=str(self.root),
+            session_path=str(self.root / "session.jsonl"),
+            extensions=(str(extension.parent),),
+        )
+        stream = FauxStream([])
+        profile = resolve_profile(options.agent, options.cwd)
+        skills = resolve_agent_skills(profile, options.skills, cwd=options.cwd)
+        runtime = build_general_agent(
+            profile=profile,
+            stream=stream,
+            provider=options.provider,
+            model=options.model,
+            cwd=options.cwd,
+            extensions=options.extensions,
+            skills=skills,
+            session=SessionStore(options.session_path or "", cwd=options.cwd),
+        )
+        settings = _Settings(
+            provider=options.provider,
+            model=options.model,
+            options=options,
+            stream=stream,
+            session_path=options.session_path,
+            profile=profile,
+            skills=skills,
+        )
+        self.write_extension("second")
+        out, err = io.StringIO(), io.StringIO()
+        action, rebuilt = asyncio.run(_dispatch("/reload", runtime, settings, out, err))
+        self.assertEqual(action, "handled")
+        self.assertIsNot(rebuilt, runtime)
+        self.assertEqual(out.getvalue(), "已重新加载扩展与技能\n")
+        self.assertEqual(err.getvalue(), "")
+        commands = rebuilt.extensions.commands() if rebuilt.extensions else {}
+        self.assertIn("second", commands)
+        self.assertNotIn("first", commands)
+        out, err = io.StringIO(), io.StringIO()
+        action, same = asyncio.run(_dispatch("/reload", rebuilt, settings, out, err, running=True))
+        self.assertEqual(action, "handled")
+        self.assertIs(same, rebuilt)
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "请在本轮结束后重新加载\n")
 
     def test_help_lists_commands_without_running(self) -> None:
         code, out, err, prompts = self.execute(self.options(), ["/help", "/quit"], FauxStream([]))

@@ -772,7 +772,7 @@ def build_app(
             thinking=target.thinking,
             approval=target.approval,
             sandbox=target.sandbox,
-            skills=target.skills,
+            skills=target.skills if target.skills is not None else settings.skills,
             session_path=target.path,
         )
         new_stream = fallback_stream if factory is None else factory(target.provider, target.model)

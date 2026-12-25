@@ -33,7 +33,7 @@
 
 工具名、命令名和快捷动作 id 在整个扩展注册表里唯一. 后加载的扩展与已加载扩展重名时, 整个扩展被拒绝并记入 `errors`, 先加载的保持不变. 提示段同名时的规则相反, 后加载的覆盖先加载的. 扩展工具与 profile 或内置工具重名时, 构造 Runtime 会报 `工具名重复`.
 
-扩展在构造 Runtime 时加载一次, 没有热重载. 改完扩展文件后重启进程.
+扩展在构造 Runtime 时加载一次. 改完扩展文件或技能目录后, 在 Web、TUI 或 REPL 发 `/reload` 重载当前会话的 Runtime: 重新读取扩展文件与技能目录, 工具、命令、提示段与钩子随之更新. 运行中的轮次会拒绝重载, Web 返回 409, REPL 提示本轮结束后再试. `/reload` 不会重新导入 tao 自身的包模块 (`src/ai`、`src/agent`、`src/workspace`、`src/app`), 改了这些代码仍需重启进程.
 
 直接构造 `Runtime` 时只加载传入的 `extensions`. 直接构造 `GeneralAgent` 时, 传入 `extensions` 就用传入值, 没有传时加载 `profile.extensions`. 内置目录与 `~/.tao/extensions`、`<cwd>/.tao/extensions` 由 `app` 外壳的 `merge_extension_dirs` 追加, 内置目录排在最前.
 
@@ -456,7 +456,7 @@ def activate(api: ExtensionAPI) -> None:
 - **stderr 出现 `[extension] <路径>: <错误>`**: 读错误类型和消息. 常见原因有导入失败、`SyntaxError`、`activate` 抛异常和缺少 `activate(api)`. 修好后重启进程.
 - **工具或命令重名**: 后加载的扩展被整体拒绝并打印错误, 先加载的照常工作. 内置扩展排在最前, 同名时内置名优先. 扩展工具与 profile 或内置工具重名时, 构造 Runtime 报 `工具名重复: <名字>`.
 - **工具调用返回 `权限不足: 工具 <名字> 需要人工审批, 但当前外壳没有确认通道`**: 当前是 `ask` 模式且外壳没有确认通道, 或 `allow` 下碰到需确认的敏感 bash. 在外部 profile 的 `approvals` 里给这个工具写 `"allow"`, 或启动时加 `--approval allow` / `--approval bypass`. `read-only` 模式下写和执行工具按类别拒绝, 需要写或执行时换审批模式.
-- **修改扩展后行为没变**: 扩展只在构造 Runtime 时加载, 没有热重载. 重启进程再试.
+- **修改扩展后行为没变**: 扩展只在构造 Runtime 时加载. 改完扩展或技能文件后发 `/reload` 重载当前会话; 运行中的轮次结束后再试. 改了 tao 自身的包模块 (`src/ai`、`src/agent`、`src/workspace`、`src/app`) 不会随 `/reload` 重新导入, 需要重启进程.
 - **`/commands` 没有扩展命令或 `/cmd` 报 `未知命令`**: 命令没有注册, 或扩展加载失败. 检查扩展文件的 `activate` 与启动 stderr.
 - **提示段没有出现**: 空文本段不渲染; 同名段被后注册的覆盖; 有 complete 段时其它段都不渲染. 名为 `tools` 的段会被当前工具集重新生成覆盖.
 - **`send_message` 没有输出**: 这是预期行为. 外壳不显示这些消息, 嵌入方读 `runtime.extensions.messages`.

@@ -6765,7 +6765,10 @@ function bindEvents() {
     loadSessions();
   });
   onEvent("sessions_updated", loadSessions);
-  onEvent("settings_changed", loadSettingsSummary);
+  onEvent("settings_changed", () => {
+    commandsPromise = null;
+    loadSettingsSummary();
+  });
   onEvent("session_changed", (data) => {
     const next = typeof data.path === "string" ? data.path : "";
     if (next && next !== viewPath) {

@@ -125,6 +125,7 @@ def _write_banner(out: TextIO) -> None:
 _HELP = (
     "命令:\n"
     "  /compact            立即压缩历史上下文\n"
+    "  /reload             重新加载扩展与技能\n"
     "  /help               显示这段帮助\n"
     "  /settings           显示当前 provider/model/thinking/approval/sandbox\n"
     "  /settings thinking <off|low|medium|high>\n"
@@ -726,6 +727,23 @@ async def _dispatch(
         raise RuntimeError("REPL 需要 GeneralAgent")
     if text in _QUIT:
         return "quit", runtime
+    if text == "/reload":
+        if running:
+            err.write("请在本轮结束后重新加载\n")
+            err.flush()
+            return "handled", runtime
+        if settings.options is not None:
+            profile = settings.profile or resolve_profile(
+                settings.options.agent, settings.options.cwd
+            )
+            settings.skills = resolve_agent_skills(
+                profile, settings.options.skills, cwd=settings.options.cwd
+            )
+        rebuilt = await _rebuild_runtime(runtime, settings)
+        write_extension_errors(rebuilt, err)
+        out.write("已重新加载扩展与技能\n")
+        out.flush()
+        return "handled", rebuilt
     if text.split(maxsplit=1)[:1] == ["/compact"]:
         if text != "/compact":
             err.write("用法: /compact\n")
