@@ -86,6 +86,8 @@ def _cursor(row: Row) -> int:
 
 
 class Client:
+    include_skills = False
+
     def __init__(self, url: str = "http://127.0.0.1:8000", workspace: str = "main"):
         try:
             parts = urlsplit(url)
@@ -125,6 +127,8 @@ class Client:
     def _snapshot(
         self, method: str, previous: Snapshot | None = None, **params: JsonValue
     ) -> Snapshot:
+        if self.include_skills:
+            params["include_skills"] = True
         if previous is not None:
             params["revision"] = previous.revision
         row = self._call(method, **params)

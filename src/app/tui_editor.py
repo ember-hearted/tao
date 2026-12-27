@@ -113,12 +113,13 @@ class Editor:
         ]
 
     def key(self, key: str, commands: list[Row]) -> bool:
-        if key in ("up", "down", "\t", "\x1b") and self._selected is not None:
+        if key in ("up", "down", "\t", " ", "\x1b") and self._selected is not None:
             start, matches = _matches(self.text[: self.cursor], commands)
-            if matches:
+            # /cmd 后的首个空格分隔扩展名, 不自动选中第一个扩展。
+            if matches and not (key == " " and self.text[start : self.cursor] == "/cmd"):
                 if key == "\x1b":
                     self._selected = None
-                elif key == "\t":
+                elif key in ("\t", " "):
                     name = matches[self._selected % len(matches)][0]
                     tail = self.text[self.cursor :]
                     self.text = (

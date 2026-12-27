@@ -157,8 +157,14 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
     choices: list[Choice] = []
     current = ""
     if command == "/settings":
+        output = client.start(session, command).output or ""
+        values = {line.partition(":")[0]: line for line in output.splitlines() if ":" in line}
         choices = [
-            Choice(spec.key, spec.label if spec.key != "approval" else "会话审批模式", spec.key)
+            Choice(
+                spec.key,
+                spec.label if spec.key != "approval" else "会话审批模式",
+                values.get(spec.key, spec.key),
+            )
             for spec in UI_SETTINGS
             if "tui" in spec.surfaces and spec.key != "provider"
         ]

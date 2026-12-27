@@ -503,6 +503,7 @@ def _history_messages(
     *,
     entry_ids: Sequence[str | None] = (),
     attachments: dict[str, Attachment] | None = None,
+    include_skills: bool = False,
 ) -> list[JsonValue]:
     """投影消息序列转成按原顺序排列的线形状, 跳过系统消息."""
     rows: list[JsonValue] = []
@@ -515,6 +516,16 @@ def _history_messages(
                 text = row["text"]
                 if isinstance(text, str) and "\n\n" in text:
                     row["text"] = legacy_source(text)
+            if include_skills:
+                if isinstance(message, ToolResultMessage) and message.tool_name == "skill":
+                    row["text"] = _joined_text(message.content)
+                elif isinstance(message, UserMessage) and isinstance(source := row["text"], str):
+                    content = message.content
+                    body = content if isinstance(content, str) else _joined_text(content)
+                    if source and body != source and _SKILL_REFERENCE.search(source):
+                        prefix, sep, tail = body.rpartition("\n\n" + source)
+                        if sep and prefix and (not tail or tail.startswith("\n\n<attachments>")):
+                            row["skill_body"] = prefix
             rows.append(row)
     return rows
 
@@ -1409,12 +1420,16 @@ class WebApp:
     def client_request(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         return self._submit(self._client_request(payload))
 
-    def _client_snapshot(self, previous: JsonValue = None) -> dict[str, JsonValue]:
+    def _client_snapshot(
+        self, previous: JsonValue = None, *, include_skills: bool = False
+    ) -> dict[str, JsonValue]:
         run = self._active.latest
         revision = (
             f"{self._active.client_id}:{self.runtime.projection_leaf or ''}:"
             f"{self.runtime.context_window}:{self.runtime.approval_mode}:{int(self._sandbox)}"
         )
+        if include_skills:
+            revision += ":skills"
         messages = None
         stats = None
         commands: list[JsonValue] | None = None
@@ -1423,7 +1438,10 @@ class WebApp:
             stats = self._active.stats()
             commands = [entry.to_dict() for entry in self.commands()]
             messages = _history_messages(
-                view.messages, self._legacy_skill_source, entry_ids=view.message_ids
+                view.messages,
+                self._legacy_skill_source,
+                entry_ids=view.message_ids,
+                include_skills=include_skills,
             )
             for message in messages:
                 if isinstance(message, dict):
@@ -1468,8 +1486,9 @@ class WebApp:
     async def _client_request(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         method = payload.get("method")
         ident = payload.get("session_id")
+        include_skills = payload.get("include_skills") is True
         if method == "snapshot":
-            return self._client_snapshot(payload.get("revision"))
+            return self._client_snapshot(payload.get("revision"), include_skills=include_skills)
         if method == "sessions":
             return {
                 "sessions": [
@@ -1488,7 +1507,7 @@ class WebApp:
             }
         if method == "new" or method == "load":
             if method == "load" and ident == self._active.client_id:
-                return self._client_snapshot()
+                return self._client_snapshot(include_skills=include_skills)
             if method == "new":
                 await self._switch_session({}, new=True, keep_empty=True)
             else:
@@ -1496,7 +1515,7 @@ class WebApp:
                 if not row:
                     raise WebRequestError(404, "找不到此工作区的会话")
                 await self._switch_session({"path": row["path"]}, new=False, keep_empty=True)
-            return self._client_snapshot()
+            return self._client_snapshot(include_skills=include_skills)
         if method == "events":
             for owner, completed, buffer in reversed(self._completed):
                 if owner == ident and completed.id == payload.get("turn_id"):
@@ -1533,7 +1552,7 @@ class WebApp:
             if source is None:
                 raise WebRequestError(400, "未绑定会话文件")
             await self._fork_session({"path": str(source), "entry_id": payload.get("entry_id")})
-            return self._client_snapshot()
+            return self._client_snapshot(include_skills=include_skills)
         if method == "respond":
             await self._respond(
                 {

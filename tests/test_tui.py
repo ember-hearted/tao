@@ -300,15 +300,50 @@ def test_double_interrupt_and_editor_preservation() -> None:
     assert screen.editor.text == ""
 
 
+def test_mouse_wheel_scrolls_without_editing_or_selecting_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LINES", "16")
+    messages: list[Row] = [{"role": "assistant", "text": "行\n" * 40}]
+    service = Interactive(replace(IDLE, messages=messages))
+    output = run(
+        service,
+        "上一条\r草稿",
+        "\x1b[<64;1;",
+        "2M",
+        "\x1b[<65;1;2M\x1b[<0;1;2m\r",
+        "\x1b[A\r\x04",
+    )
+    assert service.requests == [("existing", "上一条"), ("existing", "草稿"), ("existing", "草稿")]
+    assert "回底" in output
+    for mode in (1000, 1006):
+        assert f"\x1b[?{mode}h" in output and f"\x1b[?{mode}l" in output
+
+
+def test_space_completes_highlighted_slash_without_sending() -> None:
+    service = Interactive()
+    screen = _Screen(IDLE)
+    for key in ("/", "down", " "):
+        screen.key(service, key, 16)
+    assert screen.editor.text == "/commands " and not service.requests
+    screen.editor.set_text("/setti")
+    screen.key(service, "\x1b", 16)
+    screen.key(service, " ", 16)
+    assert screen.editor.text == "/setti "
+
+
 def test_settings_choices_and_slash_navigation() -> None:
     service = Interactive()
     screen = _Screen(IDLE)
     for key in ("paste:/setti", "\r", "paste:sandbox"):
         screen.key(service, key, 16)
     assert "> 执行沙箱" in screen.frame(80, 16)
+    assert "完成" not in screen.frame(80, 16)
     for key in ("\r", "paste:on", "\r"):
         screen.key(service, key, 16)
     assert service.requests == [("existing", "/settings"), ("existing", "/settings sandbox on")]
+    rows, _ = screen.layout(80, 16)
+    assert "sandbox: on" in rows[-5] and "sandbox: on" not in "".join(rows[:-5])
 
 
 def test_viewport_scroll_tasks_and_terminal_escape_filter() -> None:
@@ -327,7 +362,7 @@ def test_viewport_scroll_tasks_and_terminal_escape_filter() -> None:
     )
     screen = _Screen(snapshot)
     frame = screen.frame(50, 10)
-    assert "开始" not in frame and "任务 1/2" in frame and "read · 完成" in frame
+    assert frame.count("开始") == 1 and "任务 1/2" in frame and "read · 完成" in frame
     screen.key(Service(), "page-up", 10)
     frame = screen.frame(50, 10)
     assert (
@@ -340,6 +375,74 @@ def test_viewport_scroll_tasks_and_terminal_escape_filter() -> None:
     screen.key(Service(), "你", 10)
     rows, cursor = screen.layout(50, 10)
     assert cursor == f"\x1b[{rows.index(' 你') + 1};4H"
+
+
+def test_sticky_prompt_tracks_turn_and_both_jump_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    service = Interactive(
+        replace(
+            IDLE,
+            messages=[
+                {"role": "user", "text": "第一问"},
+                {"role": "assistant", "text": "第一答\n" * 24},
+                {"role": "user", "text": "第二问\n还有要求"},
+                {"role": "user", "text": "source=subagent name=x status=done\n\n内部结果"},
+                {"role": "assistant", "text": "第二答\n" * 22 + "结束"},
+            ],
+        )
+    )
+    screen = _Screen(service.current)
+    screen.editor.set_text("保留输入")
+
+    def rows() -> list[str]:
+        return screen.layout(60, 15)[0]
+
+    assert "第二问" in rows()[0] and "Ctrl+Home" in rows()[0] and "结束" in rows()[-6]
+    for jump in ("click:3:1", "ctrl-home"):
+        screen.key(service, jump, 15)
+        assert rows()[0].startswith(" > 第二问") and "还有要求" in rows()[1]
+        assert "回底" in rows()[-5]
+        screen.key(service, "page-up", 15)
+        assert "第一问" in rows()[0]
+        screen.key(service, "click:5:11", 15)
+        assert "结束" in rows()[-6] and "回底" not in rows()[-5]
+    assert screen.editor.text == "保留输入" and not service.requests
+    monkeypatch.setenv("LINES", "15")
+    monkeypatch.setenv("COLUMNS", "61")
+    output = run(service, "\x1b[1;5H", "\x1b[<0;5;11M", "\x04")
+    assert "回底" in output and output.count("结束") == 2
+
+
+def test_injections_expand_independently_and_stay_in_view() -> None:
+    reminder = (
+        '<system-reminder kind="project-context">\n' + "内部说明\n" * 50 + "</system-reminder>"
+    )
+    service = Interactive(
+        replace(
+            IDLE,
+            messages=[
+                {"role": "user", "text": reminder},
+                {"role": "user", "text": "/demo 我的要求", "skill_body": "技能正文\n第二行"},
+                {"role": "tool", "name": "skill", "text": "工具正文\n详情"},
+            ],
+        )
+    )
+    screen = _Screen(service.current)
+    frame = screen.frame(70, 18)
+    assert "project-context" in frame and "/demo 我的要求" in frame
+    assert "内部说明" not in frame and "技能正文" not in frame and "工具正文" not in frame
+    screen.key(service, "click:4:1", 18)
+    assert "内部说明" in screen.frame(70, 18) and "project-context" in screen.layout(70, 18)[0][0]
+    screen.key(service, "click:4:1", 18)
+    assert "内部说明" not in screen.frame(70, 18)
+    rows = screen.layout(70, 18)[0]
+    skill_row = next(i for i, line in enumerate(rows, 1) if "技能" in line)
+    screen.key(service, f"click:4:{skill_row}", 18)
+    frame = screen.frame(70, 18)
+    assert "技能正文" in frame and "内部说明" not in frame and "工具正文" not in frame
+    screen.key(service, "\x0f", 18)
+    frame = screen.frame(70, 18)
+    assert "技能正文" in frame and "工具正文" in frame and "我的要求" in frame
 
 
 def test_stream_preview_is_pinned_and_scrollback_stays_put(monkeypatch: pytest.MonkeyPatch) -> None:
