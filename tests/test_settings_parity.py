@@ -260,7 +260,8 @@ class SettingsParityTest(unittest.TestCase):
         shown = cast(str, self.api(server, "POST", "/api/chat", {"text": "/settings"})[1]["output"])
         service = Interactive(IDLE)
         screen = _Screen(service.current)
-        self.assertEqual(screen._submit(service, "/settings"), "完成")
+        self.assertEqual(screen._submit(service, "/settings"), "")
+        self.assertIsNotNone(screen.menu)
         self.assertEqual(service.requests[-1], ("existing", "/settings"))
         current = self.api(server, "POST", "/api/settings", {})[1]
         commands = {

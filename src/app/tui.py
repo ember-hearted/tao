@@ -33,10 +33,11 @@ except PackageNotFoundError:
     _VERSION = ""
 
 _BORDER = {"low": "36", "medium": "34", "high": "35"}
-_HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史
+_HELP = """输入   / 命令   Tab 或空格补全   ↑↓ 选项、移动或历史
 编辑   Ctrl+A/E 行首/行尾   Ctrl+B/F 左右   Ctrl+U/K 删到行首/行尾   Ctrl+W 删前一个词
 发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
-浏览   PgUp/PgDn 翻页   Ctrl+End 回底   Ctrl+O 工具详情   Ctrl+T 思考内容
+浏览   滚轮或 PgUp/PgDn 翻页   Ctrl+Home 回到提问   Ctrl+End 回底
+详情   点击标题或 Ctrl+O 展开工具和注入   Ctrl+T 思考内容
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
 审批   /approval 选择模式   /settings approval <模式>   运行中审批和沙箱等本轮结束后生效
@@ -66,6 +67,8 @@ _NAV = {
     "F": "end",
     "1~": "home",
     "4~": "end",
+    "1;5H": "ctrl-home",
+    "1;5~": "ctrl-home",
     "1;5F": "ctrl-end",
     "4;5~": "ctrl-end",
     "Z": "backtab",
@@ -75,6 +78,8 @@ _NAV = {
     "27;5;13~": "\n",
 }
 _CSI = re.compile(r"\x1b(?:\[|O)([0-9;]*[~A-Za-z])")
+_MOUSE = re.compile(r"\x1b\[<([0-9]{1,3});([0-9]{1,6});([0-9]{1,6})([Mm])")
+_BACK_TO_END = "↓ 回底 Ctrl+End"
 # 运行中不当作插话发给模型, 由 _submit 直接走命令分派.
 _UNSTEERED_COMMANDS = frozenset({"/settings", "/compact", "/cmd", "/plan", "/commands", "/reload"})
 
@@ -187,6 +192,7 @@ class _Screen:
     snapshot: Snapshot
     scroll: int = 0
     notice: str = ""
+    setting_status: str = ""
     ids: list[str] = field(default_factory=list[str])
     drafts: dict[str, Editor] = field(default_factory=dict[str, Editor])
     reply: Editor = field(default_factory=Editor)
@@ -201,6 +207,9 @@ class _Screen:
     _width: int = 0
     _page_size: int = 0
     _history_size: int = 0
+    _pinned: int | None = None
+    _bottom_row: int = 0
+    _anchor: int | None = None
     _commands: list[Row] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -225,10 +234,13 @@ class _Screen:
             snapshot.pending or {}
         ).get("request_id"):
             self.scroll = 0
-            self.notice = ""
+            self.notice = self.setting_status = ""
             self.reply.clear()
             self.answers = reply_picker(snapshot.pending)
+            self._anchor = self._pinned = None
+            self._bottom_row = 0
             if old.session_id != snapshot.session_id:
+                self._transcript.reset_folds()
                 self._exit_until = 0
             self.editing = ""
             self.menu = None
@@ -267,9 +279,13 @@ class _Screen:
 
     def _configure(self, client: Client, key: str, value: str) -> str:
         result = client.start(self.snapshot.session_id, f"/settings {key} {value}")
-        if key == "approval":
-            return result.output or f"已提交审批模式 {value}"
-        return "已选择 " + value
+        prefix = key + ": "
+        current = next(
+            (line for line in (result.output or "").splitlines() if line.startswith(prefix)),
+            f"{key}: {value}",
+        )
+        self.setting_status = current
+        return ""
 
     def _submit(self, client: Client, text: str) -> str:
         s = self.snapshot
@@ -301,9 +317,10 @@ class _Screen:
         if text in ("/allow", "/deny", "/skip"):
             raise ClientError("当前没有待处理的请求")
         if text in _PICKERS:
-            output = client.start(s.session_id, text).output if text == "/settings" else None
             self.menu = picker(client, s, text)
-            return output or ""
+            return ""
+        elif command == "/settings" and len(parts := text.split(maxsplit=2)) == 3:
+            return self._configure(client, parts[1], parts[2])
         elif text == "/commands":
             return "\n".join(
                 ("/cmd " if item["kind"] == "extension" else "")
@@ -375,12 +392,34 @@ class _Screen:
 
     def _handle(self, client: Client, key: str, height: int) -> None:
         editor = self.editor
+        self.setting_status = ""
+        if key.startswith("click:"):
+            _, x, y = key.split(":")
+            row = int(y)
+            if row == 1 and self._pinned is not None:
+                key = "ctrl-home"
+            elif row == self._bottom_row and int(x) <= cells("─ " + _BACK_TO_END):
+                key = "ctrl-end"
+            else:
+                start = max(0, self._history_size - self.scroll - self._page_size)
+                if 1 <= row <= self._page_size and self._transcript.toggle(start + row - 1):
+                    self._width = 0
+                    self._anchor = start + int(row == self._page_size and row > 1)
+                return
+        if key == "ctrl-home":
+            if self._pinned is not None:
+                self._anchor = self._pinned
+            return
         if key == "ctrl-end":
+            self._anchor = None
             self.scroll = 0
             return
-        if key in ("page-up", "page-down"):
+        if key in ("page-up", "page-down", "wheel-up", "wheel-down"):
             step = self._page_size or height
-            self.scroll = max(0, self.scroll + (step if key == "page-up" else -step))
+            step = max(1, step - 1)
+            if key.startswith("wheel-"):
+                step = min(3, step)
+            self.scroll = max(0, self.scroll + (step if key.endswith("up") else -step))
             return
         if self.menu:
             if key in ("\x1b", "\x03"):
@@ -393,6 +432,7 @@ class _Screen:
             return
         if key == "\x0f":
             self.expand_tools = not self.expand_tools
+            self._transcript.reset_folds()
             self._width = 0
         elif key == "\x14":
             self.show_thinking = not self.show_thinking
@@ -492,6 +532,8 @@ class _Screen:
     def layout(self, width: int, height: int) -> tuple[list[str], str]:
         s = self.snapshot
         phase, hint = _status(s)
+        if self.setting_status:
+            hint = self.setting_status
         editor = self.menu.query if self.menu else self.editor
         footer = _footer(s, width) if height >= (9 if s.pending or self.menu else 6) else []
         budget = height - len(footer) - 2
@@ -512,7 +554,7 @@ class _Screen:
             if self.editing:
                 hint = "编辑排队消息   Enter 保存   Esc 放弃"
             elif options:
-                hint = "↑↓ 选择   Enter 确认   Tab 补全   Esc 收起"
+                hint = "↑↓ 选择   Enter 确认   Tab 或空格补全   Esc 收起"
         if not limit and (self.menu or self.answers):
             phase, hint = "请增高终端", ""
         editor_top = budget - len(lines) - len(options)
@@ -527,15 +569,27 @@ class _Screen:
         if live:
             available -= 1
         history = self._history(width)
-        if self.scroll and self._history_size:
+        if self._anchor is not None:
+            self.scroll = len(history) - available - self._anchor
+            self._anchor = None
+        elif self.scroll and self._history_size:
             self.scroll += len(history) - self._history_size + self._page_size - available
         self._history_size = len(history)
         self._page_size = max(1, available)
         self.scroll = max(0, min(self.scroll, len(history) - available))
         if self.scroll:
-            phase, hint = "↓ 回底 Ctrl+End", f"还有 {self.scroll} 行   {phase}"
+            phase, hint = _BACK_TO_END, f"还有 {self.scroll} 行   {phase}"
         end = len(history) - self.scroll
-        visible = history[max(0, end - available) : end]
+        start = max(0, end - available)
+        visible = history[start:end]
+        self._bottom_row = editor_top + 1 if self.scroll and not self._exit_until else 0
+        self._pinned = None
+        if available >= 2 and (prompt := self._transcript.prompt_before(start)):
+            self._pinned, text = prompt
+            hint_key = "  Ctrl+Home " if width >= 28 else ""
+            summary = clip(" ↑ " + text[:width], width - cells(hint_key))
+            gap = " " * (width - cells(summary) - cells(hint_key))
+            visible[0] = paint(summary + gap + hint_key, "1;97;48;5;24")
         if not history and not s.running:
             visible = _welcome(width, self.expand_tools)[:available]
         color = "33" if s.pending or self.editing else _BORDER.get(s.thinking, "90")
@@ -594,6 +648,7 @@ def _keyboard() -> Generator[Callable[[], str]]:
                     "Q": "6~",
                     "G": "H",
                     "O": "F",
+                    "w": "1;5H",
                     "u": "1;5F",
                     "S": "3~",
                 }
@@ -626,6 +681,12 @@ def _keyboard() -> Generator[Callable[[], str]]:
             termios.tcsetattr(fd, termios.TCSADRAIN, previous)
 
 
+def _mouse_key(button: int, x: int, y: int) -> str:
+    if button in (64, 65):
+        return "wheel-up" if button == 64 else "wheel-down"
+    return f"click:{x}:{y}" if button == 0 and x > 0 and y > 0 else ""
+
+
 def _keys(read: Callable[[], str]) -> Iterator[str]:
     buffer = ""
     while True:
@@ -646,10 +707,20 @@ def _keys(read: Callable[[], str]) -> Iterator[str]:
             elif buffer.startswith(("\x1b\r", "\x1b\n")):
                 buffer = buffer[2:]
                 yield "\n"
+            elif buffer.startswith("\x1b[M"):
+                if len(buffer) < 6:
+                    break
+                button, x, y = (ord(ch) - 32 for ch in buffer[3:6])
+                buffer = buffer[6:]
+                yield _mouse_key(button, x, y)
+            elif mouse := _MOUSE.match(buffer):
+                buffer = buffer[mouse.end() :]
+                if mouse[4] == "M":
+                    yield _mouse_key(int(mouse[1]), int(mouse[2]), int(mouse[3]))
             elif result := _CSI.match(buffer):
                 buffer = buffer[result.end() :]
                 yield _NAV.get(result[1], "")
-            elif buffer[0] == "\x1b" and chunk and len(buffer) < 16:
+            elif buffer[0] == "\x1b" and chunk and len(buffer) < 24:
                 break
             else:
                 yield buffer[0]
@@ -683,10 +754,12 @@ def run_tui(source: Client | ServeOptions) -> int:
 
 
 def _run_screen(client: Client) -> int:
+    previous_skills = client.include_skills
     try:
+        client.include_skills = True
         screen = _Screen(client.snapshot())
         with _keyboard() as read:
-            sys.stdout.write("\x1b[?1049h\x1b[?2004h")
+            sys.stdout.write("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h")
             try:
                 next_poll = time.monotonic() + 0.5
                 previous: list[str] = []
@@ -730,10 +803,12 @@ def _run_screen(client: Client) -> int:
                     if key in ("\r", "backtab", "\x03"):
                         next_poll = 0
             finally:
-                sys.stdout.write("\x1b[?2026l\x1b[?25h\x1b[?2004l\x1b[?1049l")
+                sys.stdout.write("\x1b[?2026l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l")
                 sys.stdout.flush()
     except (EOFError, KeyboardInterrupt):
         return 0
     except (OSError, ClientError) as error:
         print(clean(str(error)), file=sys.stderr)
         return 2
+    finally:
+        client.include_skills = previous_skills

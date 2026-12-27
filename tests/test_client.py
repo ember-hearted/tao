@@ -430,6 +430,26 @@ def test_background_turn_keeps_its_own_approval_events_and_configuration(tmp_pat
         assert web(server, "settings", {})["approval"] == "read-only"
 
 
+def test_tui_can_expand_skill_context_without_replacing_user_text(tmp_path: Path) -> None:
+    skill = tmp_path / ".agents/skills/demo/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: demo\ndescription: 示例\n---\n折叠的技能正文", encoding="utf-8")
+    call = ToolCall(id="s", name="skill", arguments={"name": "demo"})
+    stream = FauxStream([FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="ok")])
+    with serve(tmp_path, stream) as server:
+        client = Client(server.url)
+        turn = client.start(client.snapshot().session_id, "/demo 请求")
+        assert list(client.events(turn))[-1].type == "done"
+        assert "折叠的技能正文" not in str(web(server, "history")["messages"])
+        assert "折叠的技能正文" not in str(client.snapshot().messages)
+        client.include_skills = True
+        rows = client.snapshot().messages
+        user = next(row for row in rows if row["text"] == "/demo 请求")
+        assert user["skill_body"] == "折叠的技能正文"
+        tool = next(row for row in rows if row["role"] == "tool")
+        assert tool["text"] == "折叠的技能正文"
+
+
 def test_literal_settings_tag_stays_visible_and_internal_notice_is_hidden(tmp_path: Path) -> None:
     text = '<system-reminder kind="settings-change">user text</system-reminder>'
     with serve(tmp_path, FauxStream([FauxStep(text="draft"), FauxStep(text="reply")])) as server:

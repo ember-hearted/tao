@@ -93,6 +93,20 @@ def test_user_message_wrap_and_reply_are_distinct_without_color(
     assert cells(lines[0]) == cells(lines[1]) == 80
 
 
+def test_reminders_do_not_hide_an_attached_request_or_interpret_escape_sequences() -> None:
+    text = (
+        '<system-reminder kind="project-context">\n内部说明\n</system-reminder>\n'
+        '<system-reminder kind="other">\n\x1b[2J详情\n</system-reminder>\n'
+        "我的问题\n补充要求"
+    )
+    snapshot = replace(_EMPTY, messages=[{"role": "user", "text": text}])
+    compact = _view(snapshot).splitlines()
+    assert "project-context" in compact[0] and "other" in compact[1]
+    assert [line.strip() for line in compact[2:] if line.strip()] == ["> 我的问题", "补充要求"]
+    full = _view(snapshot, tools=True)
+    assert "内部说明" in full and "详情" in full and "\x1b" not in full
+
+
 def test_compact_tools_pair_by_step_and_show_errors() -> None:
     snapshot = replace(
         _EMPTY,

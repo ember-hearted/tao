@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 
 from .client import Row, Snapshot
 from .tui_cells import cells, clean, clip, paint, wrap
@@ -144,27 +146,88 @@ def _failure(message: Row) -> str:
     return str(message.get("error") or "")
 
 
+_REMINDER = re.compile(r"^<system-reminder\b([^>]*)>")
+_REMINDER_KIND = re.compile(r"""\bkind=["']([^"']+)["']""")
+_INJECTIONS = (
+    "source=subagent ",
+    "[Background task ",
+    "[后台任务 ",
+    "[SCHEDULE REMINDER]",
+    "[IM MESSAGE]",
+    "(previous conversation summary)",
+    "(branch summary)",
+    "(之前的对话摘要)",
+    "(分支摘要)",
+)
+
+
+@dataclass
+class _History:
+    rows: list[str] = field(default_factory=list[str])
+    prompts: dict[int, str] = field(default_factory=dict[int, str])
+    folds: dict[int, str] = field(default_factory=dict[int, str])
+
+
 def _history(
     messages: list[Row],
+    toggled: set[str],
     width: int,
     running: bool,
     show_thinking: bool,
     expand_tools: bool,
     color: bool,
-) -> list[str]:
-    lines: list[str] = []
+) -> _History:
+    history = _History()
+    lines = history.rows
+
+    def fold(key: str, title: str, body: str) -> None:
+        history.folds[len(lines)] = key
+        opened = expand_tools != (key in toggled)
+        marker = "▾ 收起" if opened else "▸ 展开"
+        count = body.count("\n") + 1
+        lines.append(paint(clip(f" {marker} · {title} · {count} 行", width), "36"))
+        if opened:
+            lines.extend(_plain(body, "90", width))
+
+    def tool(call: Row, result: Row | None, active: bool) -> None:
+        name = call.get("name") or (result or {}).get("name")
+        if name == "skill" and result and result.get("text") and not result.get("is_error"):
+            args = call.get("arguments")
+            skill = args.get("name") if isinstance(args, dict) else None
+            title = f"技能 · {skill}" if skill else "技能"
+            fold(f"{key}:skill:{result.get('tool_call_id')}", title, str(result["text"]))
+        else:
+            lines.extend(_tool(call, result, width, expand_tools, active))
+
     index = 0
     while index < len(messages):
         message = messages[index]
         index += 1
         text = str(message.get("text") or "")
-        if message.get("role") == "user":
-            if lines:
+        key = str(message.get("entry_id") or index)
+        if message.get("role") == "system":
+            fold(key, "系统提示", text)
+        elif message.get("role") == "user":
+            if text.lstrip().startswith(_INJECTIONS):
+                fold(key, text.lstrip().partition("\n")[0], text)
+                continue
+            while tag := _REMINDER.match(text.lstrip()):
+                kind = _REMINDER_KIND.search(tag[1])
+                body, close, text = text.partition("</system-reminder>")
+                fold(f"{key}:{len(text)}", kind[1] if kind else "系统提示", body + close)
+                text = text.lstrip()
+            if not text and message.get("text"):
+                continue
+            if lines and lines[-1]:
                 lines.append("")
-            lines.extend(_user(text or "[图片]", width))
+            text = text or "[图片]"
+            history.prompts[len(lines)] = text
+            lines.extend(_user(text, width))
+            if body := message.get("skill_body"):
+                fold(key, "技能", str(body))
             lines.append("")
         elif message.get("role") == "tool":
-            lines.extend(_tool({}, message, width, expand_tools, False))
+            tool({}, message, False)
         elif message.get("role") == "assistant":
             thinking = str(message.get("thinking") or "") if show_thinking else ""
             if lines and lines[-1] and (text or thinking):
@@ -186,11 +249,11 @@ def _history(
             for call in calls:
                 if isinstance(call, dict):
                     result = results.pop(str(call.get("id")), None)
-                    lines.extend(_tool(call, result, width, expand_tools, active))
+                    tool(call, result, active)
             for result in results.values():
-                lines.extend(_tool({}, result, width, expand_tools, False))
+                tool({}, result, False)
 
-    return lines
+    return history
 
 
 def preview(snapshot: Snapshot, width: int, *, show_thinking: bool) -> str:
@@ -245,7 +308,26 @@ class Transcript:
     def __init__(self) -> None:
         self._messages: list[Row] | None = None
         self._layout: tuple[int, bool, bool, bool, bool] | None = None
-        self._rows: list[str] = []
+        self._history = _History()
+        self._toggled: set[str] = set()
+
+    def prompt_before(self, start: int) -> tuple[int, str] | None:
+        for row in reversed(self._history.prompts):
+            if row <= start:
+                return (row, self._history.prompts[row]) if row < start else None
+        return None
+
+    def toggle(self, row: int) -> bool:
+        key = self._history.folds.get(row)
+        if key is None:
+            return False
+        self._toggled.symmetric_difference_update({key})
+        self._layout = None
+        return True
+
+    def reset_folds(self) -> None:
+        self._toggled.clear()
+        self._layout = None
 
     def render(
         self, snapshot: Snapshot, width: int, *, show_thinking: bool, expand_tools: bool
@@ -253,13 +335,13 @@ class Transcript:
         color = not os.environ.get("NO_COLOR")
         layout = (width, snapshot.running, show_thinking, expand_tools, color)
         if self._messages is not snapshot.messages or self._layout != layout:
-            self._rows = _history(snapshot.messages, *layout)
+            self._history = _history(snapshot.messages, self._toggled, *layout)
             self._messages = snapshot.messages
             self._layout = layout
 
         if not snapshot.error and not snapshot.pending:
-            return self._rows
-        lines = self._rows.copy()
+            return self._history.rows
+        lines = self._history.rows.copy()
         last = snapshot.messages[-1] if snapshot.messages else {}
         if snapshot.error and not last.get("stopped") and not _failure(last):
             lines.extend(_plain(snapshot.error, "31", width))
