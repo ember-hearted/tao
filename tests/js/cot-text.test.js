@@ -2,7 +2,19 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { normalizeCotText } = require("../../src/app/static/cot.js");
+const { normalizeCotText, createCotStream } = require("../../src/app/static/cot.js");
+
+test("streamed CoT matches full display at every prefix, including split CRLF and indentation", () => {
+  const raw = "\r\n  先看  \t文件 \r\n\t\n\n\u3000\r\n  下一步😀\t\u00a0 \r末尾\n\n";
+  for (let size = 1; size <= raw.length; size++) {
+    const push = createCotStream();
+    let shown = "";
+    for (let at = 0; at < raw.length; at += size) {
+      shown += push(raw.slice(at, at + size));
+      assert.equal(shown, normalizeCotText(raw.slice(0, at + size)));
+    }
+  }
+});
 
 test("normalizeCotText unifies newlines and collapses extra blank lines", () => {
   assert.equal(normalizeCotText("a\r\nb\rc"), "a\nb\nc");

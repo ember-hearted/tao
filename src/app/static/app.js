@@ -150,6 +150,7 @@ let menuEntries = [];
 let source = null;
 let streamCursor = 0;
 let lastFrameAt = 0;
+let streamWatchdog = null;
 let settingsProviders = [];
 let settingsTab = "general";
 let modelsDraft = [];
@@ -769,6 +770,7 @@ byId("child-close").addEventListener("click", () => childDialog.close());
 
 function setBusy(value) {
   busy = value;
+  syncActivityPoll();
   if (!value) renderInteraction(null);
   modeSwitch.disabled = modeSaving || !modeAvailable;
   prSwitch.disabled = prSaving || !prAvailable;
@@ -2193,10 +2195,19 @@ function showPhase(turn) {
   if (turn.phaseText.textContent !== text) turn.phaseText.textContent = text;
 }
 
+function syncPhaseClock(turn) {
+  if (document.hidden) {
+    window.clearInterval(turn.phaseTimer);
+    turn.phaseTimer = 0;
+  } else if (turn.phase && !turn.phaseTimer) {
+    turn.phaseTimer = window.setInterval(() => showPhase(turn), 1000);
+  }
+}
+
 function startPhase(turn, kind, last = null, since = null) {
   const start = since ?? (turn.phase?.kind === kind ? turn.phase.start : Date.now());
   turn.phase = { kind, start, last };
-  if (!turn.phaseTimer) turn.phaseTimer = window.setInterval(() => showPhase(turn), 1000);
+  syncPhaseClock(turn);
   if (turn.issue?.phase === "retrying") setRunIssue(turn, null);
   else showPhase(turn);
 }
@@ -2283,13 +2294,15 @@ function refreshProcessHead(turn) {
 
 const STEP_WINDOW = 3;
 
-function syncStepWindow(turn) {
-  const groups = [...turn.steps.children];
+function syncStepWindow(turn, toggled = false) {
+  const groups = turn.steps.children;
   const earlier = Math.max(0, groups.length - STEP_WINDOW);
-  const showAll = earlier === 0 || turn.earlierStepsOpen;
-  groups.forEach((group, index) => {
-    group.hidden = !showAll && index < earlier;
-  });
+  // 步骤只追加。除手动切换外，只有刚移出窗口的一步需要隐藏。
+  if (toggled) {
+    for (let i = 0; i < earlier; i++) groups[i].hidden = !turn.earlierStepsOpen;
+  } else if (earlier && !turn.earlierStepsOpen) {
+    groups[earlier - 1].hidden = true;
+  }
   let toggle = turn.earlierToggle;
   if (earlier === 0) {
     if (toggle) toggle.hidden = true;
@@ -2301,7 +2314,7 @@ function syncStepWindow(turn) {
     toggle.className = "thinking__earlier";
     toggle.addEventListener("click", () => {
       turn.earlierStepsOpen = !turn.earlierStepsOpen;
-      syncStepWindow(turn);
+      syncStepWindow(turn, true);
     });
     turn.steps.before(toggle);
     turn.earlierToggle = toggle;
@@ -2391,7 +2404,7 @@ function createReasoningSegment(turn) {
   pre.append(content);
   details.append(summary, pre);
   turn.body.append(details);
-  return { line, content, raw: "" };
+  return { line, content, preview: "", push: window.TaoCot?.createCotStream?.() };
 }
 
 function appendThinking(turn, value) {
@@ -2401,10 +2414,16 @@ function appendThinking(turn, value) {
     turn.reasoningSegment = null;
   }
   const segment = turn.reasoningSegment ??= createReasoningSegment(turn);
-  segment.raw += value;
-  const shown = normalizeCotText(segment.raw);
-  segment.content.data = shown;
-  segment.line.textContent = latestThinkingLine(shown.slice(-240)) || "思考中…";
+  if (segment.push) {
+    const added = segment.push(value);
+    if (added) segment.content.appendData(added);
+    segment.preview = (segment.preview + added).slice(-240);
+  } else {
+    segment.raw = (segment.raw || "") + value;
+    segment.content.data = normalizeCotText(segment.raw);
+    segment.preview = segment.content.data.slice(-240);
+  }
+  segment.line.textContent = latestThinkingLine(segment.preview) || "思考中…";
   refreshProcessHead(turn);
 }
 
@@ -2518,7 +2537,6 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
     wrap.hidden = open;
     thinkingHead.setAttribute("aria-expanded", String(!open));
     saveThinkingOpen(turn, !open);
-    if (!open) syncStepWindow(turn);
     refreshLiveStatus(turn);
     if (pinned) process.scrollIntoView({ block: "start" });
   });
@@ -2607,8 +2625,21 @@ function applyStreamFrame(turn, stream, frame) {
   // 最后一批不会再调度新帧，即使在降频窗口内也要展示完整尾部。
   if (stream.queue.length && !stream.throttle.due(started)) return;
   const tailEl = ensureTailEl(turn, stream);
-  tailEl.innerHTML = markdown.render(frame.tail);
-  setupFolds(tailEl);
+  const html = markdown.render(frame.tail);
+  const paragraph = tailEl.firstChild;
+  // 只追加纯文本段落的新增部分；行内标记闭合或转义时仍按完整 HTML 重建。
+  const plain = paragraph?.tagName === "P" && !paragraph.nextSibling && !paragraph.childElementCount;
+  const content = plain && /^<p>[^<&\0]*<\/p>$/.test(html) ? html.slice(3, -4) : null;
+  const previous = content && paragraph.textContent;
+  if (previous && content.startsWith(previous) && !/[\uD800-\uDBFF]$/.test(previous)) {
+    // 限制末节点的重排范围，也避免每个分片都新建节点。
+    const added = content.slice(previous.length);
+    if (added && paragraph.lastChild.length >= 512) paragraph.append(added);
+    else if (added) paragraph.lastChild.appendData(added);
+  } else {
+    tailEl.innerHTML = html;
+    setupFolds(tailEl);
+  }
   stream.throttle.record(started, performance.now() - started);
 }
 
@@ -3148,6 +3179,7 @@ function loadOlderHistory() {
       if (target) params.set("path", target);
       params.set("limit", String(HISTORY_PAGE_SIZE));
       params.set("before", cursor);
+      params.set("nav", "0"); // 首屏已有完整导航。
       const response = await fetch(apiUrl("/api/history?" + params.toString()));
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
@@ -6411,6 +6443,7 @@ let pendingInteraction = null;
 function renderInteraction(item, sessionId, workspace) {
   if (item?.request_id === pendingInteraction?.request_id) return;
   pendingInteraction = item ? { ...item, session_id: sessionId } : null;
+  syncActivityPoll();
   if (current && toolLines.size) toolPhase(current);
   interactionForm.hidden = !item;
   if (item) reviews.leave();
@@ -6600,6 +6633,7 @@ async function closeTasks() {
 }
 
 function scheduleActivityRefresh(delay = 250) {
+  if (document.hidden) return;
   if (activityRefreshTimer) window.clearTimeout(activityRefreshTimer);
   activityRefreshTimer = window.setTimeout(() => {
     activityRefreshTimer = null;
@@ -6628,17 +6662,16 @@ function selectActivityTab(name) {
   });
 }
 
-function startActivityPoll() {
-  if (activityPoll) return;
-  activityPoll = window.setInterval(() => {
-    if (!document.hidden && activityPanel.open) refreshActivity();
-  }, 1500);
-}
-
-function stopActivityPoll() {
-  if (!activityPoll) return;
-  window.clearInterval(activityPoll);
-  activityPoll = null;
+// 忙碌、待答和打开面板共用一次刷新。事件触发的刷新仍独立防抖。
+function syncActivityPoll() {
+  window.clearTimeout(activityPoll);
+  if (document.hidden) return;
+  const active = busy || pendingInteraction || activityPanel.open;
+  if (!active && !connected) return;
+  activityPoll = window.setTimeout(() => {
+    syncActivityPoll();
+    refreshActivity();
+  }, active ? 1500 : 12000);
 }
 
 function openActivity({ focus = true } = {}) {
@@ -6650,7 +6683,7 @@ function openActivity({ focus = true } = {}) {
   activityButton.setAttribute("aria-expanded", "true");
   if (focus) activityTabButton(activityTab).focus({ preventScroll: true });
   refreshActivity();
-  startActivityPoll();
+  syncActivityPoll();
 }
 
 function closeActivity(force = false) {
@@ -6664,9 +6697,16 @@ function closeActivity(force = false) {
 }
 
 function checkStream() {
-  if (document.hidden || !source || Date.now() - lastFrameAt < 30000) return;
+  window.clearTimeout(streamWatchdog);
+  if (document.hidden || !source) return;
+  const remaining = 30000 - (Date.now() - lastFrameAt);
+  if (remaining > 0) {
+    streamWatchdog = window.setTimeout(checkStream, Math.min(remaining, 30000));
+    return;
+  }
   source.close();
   connected = false;
+  syncActivityPoll();
   setConnection("offline");
   connectEvents(streamCursor);
 }
@@ -6688,14 +6728,17 @@ function connectEvents(since) {
   source.onopen = () => {
     lastFrameAt = Date.now();
     connected = true;
+    syncActivityPoll();
     scheduleActivityRefresh(0);
     setConnection(busy ? "busy" : "idle");
   };
   source.onerror = () => {
     connected = false;
+    syncActivityPoll();
     setConnection("offline");
   };
   bindEvents();
+  checkStream();
 }
 
 function bindEvents() {
@@ -6945,7 +6988,7 @@ activityRefresh.addEventListener("click", () => refreshActivity());
 activityPanel.addEventListener("close", () => {
   hideTaskDetail();
   activityButton.setAttribute("aria-expanded", "false");
-  stopActivityPoll();
+  syncActivityPoll();
   if (activityPinned) {
     activityPinned = false;
     saveActivityPinned();
@@ -7117,18 +7160,18 @@ async function start() {
   const cutoff = await loadHistory("", seq);
   initialised = true;
   connectEvents(cutoff);
-  window.setInterval(checkStream, 5000);
   loadSessions();
   refreshActivity();
   if (activityPinned) openActivity({ focus: false });
-  window.setInterval(() => {
-    if ((busy || pendingInteraction) && !document.hidden) refreshActivity();
-  }, 1500);
-  window.setInterval(() => {
-    if (connected && !document.hidden && !activityPanel.open) refreshActivity();
-  }, 12000);
   document.addEventListener("visibilitychange", () => {
+    window.clearTimeout(activityRefreshTimer);
+    activityRefreshTimer = null;
     checkStream();
+    syncActivityPoll();
+    if (current) {
+      syncPhaseClock(current);
+      if (!document.hidden) showPhase(current);
+    }
     if (!document.hidden) refreshActivity();
   });
 }

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import gc
 import http.client
 import io
 import json
@@ -19,6 +20,7 @@ import textwrap
 import threading
 import time
 import unittest
+import weakref
 import zipfile
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
@@ -57,6 +59,7 @@ from ai.message import (
 )
 from ai.providers.config import ProviderError, find_model, find_provider
 from ai.providers.faux import FauxStep, FauxStream
+from ai.sse import WireEvent
 from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest, ToolArgsProgress
 from ai.tool import (
     ConstrainedSampling,
@@ -1191,6 +1194,16 @@ class ChatTest(ServerTest):
         self.assertEqual(stats["context_tokens"], 3000)
         self.assertEqual(stats["context_window"], 10_000)
         self.assertEqual(stats["steps"], 1)
+        self.assertEqual(self.get_json(server, "/api/overview")[1]["stats"], stats)
+        cursor = server.app.events.latest_id
+        second = EventStream(server, f"/api/events?since={cursor}&format=tao/v1")
+        self.addCleanup(second.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "追问"})[0], 200)
+        second.wait("agent_end")
+        updated = self.get_json(server, "/api/overview")[1]["stats"]
+        assert isinstance(updated, dict)
+        self.assertEqual(updated["steps"], 2)
+        self.assertEqual(updated["total"], 6040)
 
     def test_thinking_deltas_are_marked(self) -> None:
         server = self.start(self.runtime(FauxStream([FauxStep(thinking="想一下", text="好")])))
@@ -3988,6 +4001,17 @@ class SessionsTest(SessionTestCase):
         leaf = parent.append_message(UserMessage(content="主会话", timestamp=0))
         child = parent.fork(leaf.id)
         branch = parent.fork(leaf.id)
+        server = self.start_with_sessions()
+
+        def names() -> set[str]:
+            status, payload = self.get_json(server, "/api/sessions")
+            self.assertEqual(status, 200)
+            rows = cast(list[dict[str, JsonValue]], payload["sessions"])
+            return {str(row["name"]) for row in rows}
+
+        self.assertEqual(names(), {child.path.name, branch.path.name, self.initial.name})
+        with mock.patch.object(Path, "open", side_effect=AssertionError("重读未变化的日志")):
+            self.assertEqual(names(), {child.path.name, branch.path.name, self.initial.name})
         parent.append_event(
             descriptor_event(
                 AgentDescriptor(
@@ -3997,16 +4021,17 @@ class SessionsTest(SessionTestCase):
                     model="faux-1",
                     cwd=str(self.root),
                     preset=None,
-                    session_path=str(child.path),
+                    session_path=str(child.path.resolve()),
                 ),
                 "fork",
             )
         )
-        server = self.start_with_sessions()
-        _, payload = self.get_json(server, "/api/sessions")
-        rows = cast(list[dict[str, JsonValue]], payload["sessions"])
-        self.assertEqual({str(row["name"]) for row in rows}, {branch.path.name, self.initial.name})
+        self.assertEqual(names(), {branch.path.name, self.initial.name})
         self.assertEqual(child.messages(), branch.messages())
+        parent.backend.set_archived(self.initial, True)
+        self.assertEqual(names(), {branch.path.name})
+        self.initial.unlink()
+        self.assertEqual(names(), {child.path.name, branch.path.name})
 
     def test_sessions_lists_the_current_file_and_others(self) -> None:
         self.write_session("20261211-110000.jsonl", "旧")
@@ -4370,6 +4395,11 @@ class SessionsTest(SessionTestCase):
             )
         )
         server = self.start_with_sessions(stream=FauxStream([FauxStep(text="新回答")]))
+        for _ in range(2):
+            status, original = self.get_json(server, "/api/history?limit=1")
+            self.assertEqual(status, 200)
+            self.assertEqual(original["nav"], [{"entry_id": first.id, "text": "第一问"}])
+            self.assertFalse(original["has_more"])
         events = EventStream(server)
         self.addCleanup(events.close)
         status, payload = self.post_json(
@@ -4385,9 +4415,11 @@ class SessionsTest(SessionTestCase):
         self.assertIn("改过的问题", request)
         self.assertNotIn("第一问", request)
         self.assertNotIn("旧回答", request)
-        rows = cast(
-            list[dict[str, JsonValue]], self.get_json(server, "/api/history")[1]["messages"]
-        )
+        status, edited = self.get_json(server, "/api/history?limit=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(edited["nav"], [{"entry_id": first.id, "text": "改过的问题"}])
+        self.assertEqual(edited["messages"], self.get_json(server, "/api/history")[1]["messages"])
+        rows = cast(list[dict[str, JsonValue]], edited["messages"])
         self.assertEqual([row["text"] for row in rows], ["改过的问题", "新回答"])
         self.assertEqual(rows[0]["entry_id"], first.id)
         reopened = self.start_with_sessions(stream=FauxStream([]))
@@ -4644,6 +4676,53 @@ class SessionsTest(SessionTestCase):
                 self.assertIsInstance(activity["idle_ms"], int)
             finally:
                 release.set()
+
+    def test_background_progress_releases_text_but_preserves_replay_and_session(self) -> None:
+        class Progress(str):
+            pass
+
+        other = self.write_session("20261211-110000.jsonl")
+        server = self.start_with_sessions()
+        app = server.app
+        runtime = app.runtime
+        assert isinstance(runtime, GeneralAgent)
+        release = threading.Event()
+        refs: list[weakref.ReferenceType[Progress]] = []
+
+        async def run(prompt: str) -> AsyncIterator[AgentEvent]:
+            yield AgentStart()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            progress = Progress("后台进度")
+            refs.append(weakref.ref(progress))
+            runtime.relay.publish(WireEvent(type="tool_update", data={"text": progress}))
+            runtime.relay.publish(WireEvent(type="tool_end", data={"text": "完整结果"}))
+
+        sid = app.client_request({"method": "snapshot"})["session_id"]
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        with mock.patch.object(runtime, "run", run):
+            start = app.client_request({"method": "start", "session_id": sid, "text": "问"})
+            try:
+                runtime.relay.publish(WireEvent(type="tool_update", data={"text": "前台进度"}))
+                self.assertEqual(event_data(events.wait("tool_update"))["text"], "前台进度")
+                app.open_session({"path": str(other)})
+            finally:
+                release.set()
+            events.wait("sessions_updated")
+        gc.collect()
+        request: dict[str, JsonValue] = {"method": "events", "session_id": sid, **start}
+        replay = app.client_request(request)
+        self.assertTrue(replay["done"])
+        self.assertEqual(
+            replay["events"],
+            [{"type": "tool_end", "data": {"text": "完整结果", "is_error": False}}],
+        )
+        self.assertEqual(replay["cursor"], cast(int, start["cursor"]) + 4)
+        app.open_session({"path": str(self.initial)})
+        self.assertIs(app.runtime, runtime)
+        self.assertEqual(app.client_request(request), replay)
+        self.assertIsNone(refs[0]())
 
     def test_open_and_new_leave_a_running_turn_in_the_background(self) -> None:
         server = self.start_with_sessions()
@@ -5973,6 +6052,11 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(older["cursor"], user_ids[1].id)
         self.assertEqual(older["nav"], expected_nav)
         self.assertEqual(older_rows[0]["entry_id"], user_ids[1].id)
+        status, compact = self.get_json(
+            server, f"/api/history?limit=4&before={user_ids[2].id}&nav=0"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(compact, {**older, "nav": []})
         status, oldest = self.get_json(
             server, f"/api/history?limit=4&before={quote(cast(str, older['cursor']))}"
         )

@@ -61,6 +61,107 @@ test("message head live slot is a single-line middle status", () => {
   assert.match(app, /refreshLiveStatus/);
 });
 
+test("overview pauses while hidden and polls once per active interval after resume", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source && !activityBusy" });
+    const counts = await evaluate(page.cdp, `(async () => {
+      let hidden = false;
+      Object.defineProperty(document, 'hidden', { get: () => hidden });
+      const visibility = value => {
+        hidden = value;
+        document.dispatchEvent(new Event('visibilitychange'));
+      };
+      let calls = 0;
+      let now = Date.now();
+      Date.now = () => now;
+      let nextId = 10000;
+      const timers = new Map();
+      window.setTimeout = (fn, delay) => {
+        const id = ++nextId;
+        timers.set(id, { fn, due: now + delay });
+        return id;
+      };
+      const clear = window.clearTimeout;
+      window.clearTimeout = id => { if (!timers.delete(id)) clear(id); };
+      const tick = async ms => {
+        const end = now + ms;
+        for (;;) {
+          await Promise.resolve();
+          const next = [...timers].sort((a,b) => a[1].due - b[1].due)[0];
+          if (!next || next[1].due > end) break;
+          timers.delete(next[0]);
+          now = next[1].due;
+          next[1].fn();
+        }
+        now = end;
+        return calls;
+      };
+      let question = null;
+      getJson = async () => { calls++; return { pending_interaction: question }; };
+      setBusy(true);
+      openActivity({focus:false});
+      await tick(0);
+      calls = 0;
+      scheduleActivityRefresh();
+      visibility(true);
+      scheduleActivityRefresh();
+      const paused = await tick(5000);
+      visibility(false);
+      const resumed = await tick(0);
+      const active = await tick(3000);
+      setBusy(false);
+      closeActivity(true);
+      question = {kind:'question', question:'继续吗', request_id:'q', options:[]};
+      renderInteraction(question, 'session');
+      const waiting = await tick(3000);
+      const old = source;
+      old.dispatchEvent(new MessageEvent('heartbeat', { lastEventId: '17' }));
+      visibility(true);
+      const stopped = await tick(31000);
+      visibility(false);
+      return [paused, resumed, active, waiting, stopped, old !== source, streamCursor];
+    })()`);
+    assert.deepEqual(counts, [0, 1, 3, 5, 5, true, 17]);
+  } finally {
+    await page?.dispose();
+    server.close();
+  }
+});
+
+test("streamed plain paragraph can turn into rich text without losing or duplicating a prefix", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source" });
+    const result = await evaluate(page.cdp, `(() => {
+      const turn = ensureTurn();
+      const prefix = '流式文字'.repeat(200);
+      const parts = [prefix, 'ab', 'c', '**重点', '**', ' <tag> & ', '[站点](https://example.org)'];
+      const seen = [];
+      for (const delta of parts) {
+        appendDelta({delta});
+        while (turn.stream.queue.length) {
+          cancelAnimationFrame(turn.stream.frame);
+          pumpStream(turn);
+        }
+        seen.push(turn.text.textContent.slice(prefix.length));
+      }
+      finishStream(turn);
+      return [seen, turn.text.textContent.startsWith(prefix), turn.text.querySelector('strong').textContent,
+        turn.text.querySelector('a').getAttribute('href'), !turn.text.querySelector('tag')];
+    })()`);
+    assert.deepEqual(result, [["", "ab", "abc", "abc**重点", "abc重点", "abc重点 <tag> & ",
+      "abc重点 <tag> & 站点"], true, "重点", "https://example.org", true]);
+  } finally {
+    await page?.dispose();
+    server.close();
+  }
+});
+
 test("process clock counts actual model activity, survives tool failure and resets on switch", async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();

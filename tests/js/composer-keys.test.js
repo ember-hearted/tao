@@ -115,6 +115,7 @@ test("Ctrl+Enter sends and promotes while Enter keeps queueing", { timeout: 6000
           ctrlCalls,
           ctrlQueue,
           metaCalls,
+          platform: navigator.platform,
           hint: composerHint.textContent,
         };
       } finally {
@@ -131,7 +132,8 @@ test("Ctrl+Enter sends and promotes while Enter keeps queueing", { timeout: 6000
     ]);
     assert.deepEqual(result.ctrlQueue, [["steer", "插队中 1 · 消息"]]);
     assert.deepEqual(result.metaCalls, ["/api/steer", "/api/queue"]);
-    assert.match(result.hint, /Ctrl\+Enter 插队/);
+    const shortcut = result.platform.startsWith("Mac") ? "⌘" : "Ctrl";
+    assert.ok(result.hint.includes(`${shortcut}+Enter 插队`), result.hint);
   } finally {
     if (page) await page.dispose();
     server.closeAllConnections();

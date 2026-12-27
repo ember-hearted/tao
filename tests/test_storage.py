@@ -30,6 +30,15 @@ def backend(request: pytest.FixtureRequest, tmp_path: Path) -> SessionBackend:
     return JsonlBackend(tmp_path)
 
 
+def test_jsonl_filtered_snapshot_keeps_line_boundaries(tmp_path: Path) -> None:
+    backend = JsonlBackend(tmp_path)
+    path = tmp_path / "mixed.jsonl"
+    text = "一\r\n\n二\r目标一\u2028三\n" + "长" * 60000 + "目标二"
+    path.write_bytes(text.encode())
+    assert backend.lines(path) == text.splitlines()
+    assert backend.lines(path, containing="目标") == ["目标一", "长" * 60000 + "目标二"]
+
+
 def test_session_backend(backend: SessionBackend) -> None:
     path = backend.directory / "a.jsonl"
     session = SessionStore(path, backend=backend, cwd="repo")

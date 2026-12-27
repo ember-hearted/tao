@@ -224,11 +224,14 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             before = _first(query, "before")
             before = before if before not in (None, "") else None
             session_path = _first(query, "path")
-            result = (
-                self.app.history(session_path, limit=limit, before=before)
-                if limit is not None or before is not None
-                else self.app.history(session_path)
-            )
+            if before is not None and _first(query, "nav") == "0":
+                result = self.app.history(
+                    session_path, limit=limit, before=before, include_nav=False
+                )
+            elif limit is not None or before is not None:
+                result = self.app.history(session_path, limit=limit, before=before)
+            else:
+                result = self.app.history(session_path)
             self._send_json(200, result)
             return
         if path == "/api/subagents/history":

@@ -182,10 +182,10 @@ test("message nav lists all history and clicking an older entry loads its page",
       ];
       const nav = [1, 2, 3, 4, 5, 6].map(n => ({ entry_id: "u" + n, text: "问题" + n }));
       const page = (messages, has_more, cursor) => ({
-        path: "/s.jsonl", messages, has_more, cursor, last_event_id: 10, tool_labels: {}, nav,
+        path: "/s.jsonl", messages, has_more, cursor, last_event_id: 10, tool_labels: {}, nav: [],
       });
       const pages = {
-        "": page([...turn(5), ...turn(6)], true, "u5"),
+        "": { ...page([...turn(5), ...turn(6)], true, "u5"), nav },
         u5: page([...turn(3), ...turn(4)], true, "u3"),
         u3: page([...turn(1), ...turn(2)], false, null),
       };
@@ -240,8 +240,10 @@ test("message nav lists all history and clicking an older entry loads its page",
     assert.deepEqual(result.after.users, ["问题1", "问题2", "问题3", "问题4", "问题5", "问题6"]);
     assert.ok(result.after.scrollTop > 0);
     assert.ok(Math.abs(result.after.scrollTop - (result.after.targetTop - 20)) < 3);
-    assert.equal(result.after.requests.some(url => url.includes("before=u5")), true);
-    assert.equal(result.after.requests.some(url => url.includes("before=u3")), true);
+    const queries = result.after.requests.map(url => new URL(url, "http://localhost").searchParams);
+    assert.deepEqual(queries.filter(q => q.has("before")).map(q => [q.get("before"), q.get("nav")]), [
+      ["u5", "0"], ["u3", "0"],
+    ]);
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));

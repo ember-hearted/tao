@@ -32,7 +32,9 @@
   // 代码跨度先取, 所以 **`read`** 会把 <code> 包进 <strong>,
   // 代码里的反斜杠按 CommonMark 原样保留.
   function inline(source) {
-    return inlineInto(String(source), { stash: [] }, true);
+    const text = String(source);
+    if (!/[\\`*_~\[\n\uE000\uE001]/.test(text)) return escapeHtml(text);
+    return inlineInto(text, { stash: [] }, true);
   }
 
   function stripMarkers(text) {

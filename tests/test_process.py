@@ -3,6 +3,7 @@
 import asyncio
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -123,6 +124,90 @@ assert console_window() == 0, "Bash opened a console for the host"
         timeout=15,
     )
     assert result.returncode == 0, result.stderr.decode(errors="replace")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+def test_spawn_preserves_timeout_when_group_probe_is_denied(tmp_path: Path) -> None:
+    async def run_command() -> None:
+        async with spawn(
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            cwd=str(tmp_path),
+            env={},
+            log=tmp_path / "command.log",
+            grace=1,
+        ):
+            raise TimeoutError("command timed out")
+
+    killpg = os.killpg
+    probes: list[int] = []
+
+    def transient_denial(pid: int, sig: int) -> None:
+        if sig:
+            killpg(pid, sig)
+            return
+        probes.append(pid)
+        if len(probes) == 1:
+            raise PermissionError
+        raise ProcessLookupError
+
+    with (
+        patch("os.killpg", transient_denial),
+        pytest.raises(TimeoutError, match="command timed out"),
+    ):
+        asyncio.run(run_command())
+    assert len(probes) == 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+@pytest.mark.parametrize("denied", ["SIGTERM", "SIGKILL"])
+def test_spawn_propagates_signal_denial(tmp_path: Path, denied: str) -> None:
+    def deny_signal(pid: int, sig: int) -> None:
+        if sig == getattr(signal, denied):
+            raise PermissionError(denied)
+
+    async def run_command() -> None:
+        async with spawn(
+            [sys.executable, "-c", "pass"],
+            cwd=str(tmp_path),
+            env={},
+            log=tmp_path / "command.log",
+            grace=0.05,
+        ) as poll:
+            while poll() is None:
+                await asyncio.sleep(0.01)
+
+    with patch("os.killpg", deny_signal), pytest.raises(PermissionError, match=denied):
+        asyncio.run(run_command())
+
+
+@pytest.mark.skipif(os.name == "nt" or not HAS_BASH, reason="requires POSIX Bash")
+def test_spawn_kills_remaining_group_when_probes_are_denied(tmp_path: Path) -> None:
+    log = tmp_path / "command.log"
+    killpg = os.killpg
+    sent: list[int] = []
+
+    def deny_probe(pid: int, sig: int) -> None:
+        if sig == 0:
+            raise PermissionError
+        killpg(pid, sig)
+        sent.append(sig)
+
+    async def run_command() -> None:
+        async with spawn(
+            ["bash", "-c", "(trap '' TERM; echo ready; exec sleep 2) &"],
+            cwd=str(tmp_path),
+            env={},
+            log=log,
+            grace=0.1,
+        ) as poll:
+            async with asyncio.timeout(5):
+                while poll() is None or b"ready" not in log.read_bytes():
+                    await asyncio.sleep(0.01)
+            assert poll() == 0
+
+    with patch("os.killpg", deny_probe):
+        asyncio.run(run_command())
+    assert sent == [signal.SIGTERM, signal.SIGKILL]
 
 
 def test_posix_spawn_flags_stay_clear() -> None:
