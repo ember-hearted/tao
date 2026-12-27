@@ -22,6 +22,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -649,14 +650,48 @@ def sessions_dir() -> Path:
     return Path.home() / ".tao" / "sessions"
 
 
+def workspace_path(path: Path | str, *, strict: bool = False) -> Path:
+    """macOS 的 resolve 保留输入大小写, 而终端的 getcwd 返回磁盘上的拼写."""
+    resolved = Path(path).resolve(strict=strict)
+    if sys.platform == "darwin":
+        import fcntl
+
+        with contextlib.suppress(OSError):
+            fd = os.open(resolved, os.O_DIRECTORY | os.O_EVTONLY)
+            try:
+                raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+                return Path(os.fsdecode(raw.partition(b"\0")[0]))
+            finally:
+                os.close(fd)
+    return resolved
+
+
 def workspace_key(path: Path | str) -> str:
-    """工作区目录标识. 同一目录无论从哪个入口启动都得到同一个键."""
+    """按存储时的路径拼写计算标识, 也用于校验旧版 Web 的 path.txt."""
     return hashlib.sha256(os.fsencode(os.path.normcase(Path(path)))).hexdigest()[:24]
 
 
 def workspace_sessions_dir(root: Path, workspace: Path | str) -> Path:
-    """工作区的会话目录. 会话属于工作目录, 不跟随进程启动目录或端口共享."""
-    return root / "workspaces" / workspace_key(Path(workspace).resolve())
+    """会话属于工作目录, 不跟随进程启动目录或端口共享."""
+    path = workspace_path(workspace)
+    directory = root / "workspaces" / workspace_key(path)
+    if sys.platform != "darwin" or (directory.is_dir() and any(directory.iterdir())):
+        return directory
+    # 旧版 Web 可能已按用户输入的大小写保存了会话, 复用原目录而不移动文件.
+    for marker in sorted(directory.parent.glob("*/path.txt")):
+        try:
+            if marker.parent.is_symlink() or marker.is_symlink():
+                continue
+            recorded = Path(marker.read_text(encoding="utf-8"))
+            if (
+                str(recorded).casefold() == str(path).casefold()
+                and workspace_key(recorded) == marker.parent.name
+                and recorded.samefile(path)
+            ):
+                return marker.parent
+        except (OSError, ValueError):
+            continue
+    return directory
 
 
 class SessionBackend(Protocol):
@@ -1432,5 +1467,6 @@ __all__ = (
     "session_id_from_path",
     "sessions_dir",
     "workspace_key",
+    "workspace_path",
     "workspace_sessions_dir",
 )

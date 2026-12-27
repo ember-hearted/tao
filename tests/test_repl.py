@@ -78,7 +78,7 @@ def assistant_texts(messages: Sequence[object]) -> list[str]:
 class ReplTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.enterContext(
             mock.patch("agent.session.sessions_dir", return_value=self.root / ".tao" / "sessions")
         )

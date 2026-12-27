@@ -258,7 +258,7 @@ class ServerTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.enterContext(
             mock.patch("agent.session.sessions_dir", return_value=self.root / ".tao" / "sessions")
         )
@@ -5866,6 +5866,30 @@ class WorkspaceSessionTest(SessionTestCase):
             self.assertEqual(Path(str(row["path"])).parent, self.sessions_dir)
         sessions_root = self.root / ".tao" / "sessions"
         self.assertEqual(list(sessions_root.glob("*.jsonl")), [])
+
+    def test_added_workspace_chats_reopen_in_standalone_tao(self) -> None:
+        from tests.test_tui import run
+
+        project = self.root / "Project B"
+        project.mkdir()
+        alias = self.root / "project b"
+        selected = alias if alias.exists() else project
+        server = self.start_with_sessions()
+        status, data = self.post_json(server, "/api/workspaces", {"path": str(selected)})
+        self.assertEqual(status, 200, data)
+        key = data["id"]
+        events = EventStream(server, f"/api/events?format=tao/v1&workspace={key}")
+        self.addCleanup(events.close)
+        status, _ = self.post(server, f"/api/chat?workspace={key}", {"text": "B 的问题"})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        session_id = self.get_json(server, f"/api/overview?workspace={key}")[1]["session_id"]
+        self.stop(server)
+        with mock.patch.dict(os.environ, COLUMNS="200"), contextlib.chdir(project):
+            self.assertIn(str(session_id), run([], "/sessions\r", "\x04"))
+            self.assertIn("B 的问题", run(["tui", "--continue"], "\x04"))
+        with contextlib.chdir(self.root):
+            self.assertNotIn(str(session_id), run([], "/sessions\r", "\x04"))
 
     def test_added_workspace_sees_only_its_own_sessions(self) -> None:
         other = self.root / "other project"
