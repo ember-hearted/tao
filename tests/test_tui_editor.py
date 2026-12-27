@@ -102,8 +102,34 @@ def test_multiline_navigation_uses_cell_columns_and_logical_line_edges() -> None
     for key in ("home", "\x7f", "\x05", "!", "\x01", "delete"):
         editor.key(key, [])
     assert editor.text == "呀abc!"
-    editor.key("\x15", [])
-    assert editor.viewport(5, 2) == ([""], 0, 0)
+    assert editor.key("\x15", [])
+    assert (editor.text, editor.cursor) == ("呀abc!", 0)
+
+
+@pytest.mark.parametrize(
+    ("key", "expected", "cursor"),
+    [("\x15", "上\n世界\n下", 2), ("\x0b", "上\n你好\n下", 4)],
+)
+def test_line_deletion_stops_at_newlines(key: str, expected: str, cursor: int) -> None:
+    editor = Editor("上\n你好世界\n下", 4)
+    for _ in range(2):
+        assert editor.key(key, [])
+        assert (editor.text, editor.cursor) == (expected, cursor)
+
+
+def test_ctrl_w_deletes_previous_word_and_spaces_without_crossing_lines() -> None:
+    editor = Editor("上\n中文 test  后", 11)
+    for text, cursor in [("上\n中文 后", 5), ("上\n后", 2), ("上\n后", 2)]:
+        assert editor.key("\x17", [])
+        assert (editor.text, editor.cursor) == (text, cursor)
+
+
+def test_control_navigation_uses_characters_and_logical_lines() -> None:
+    editor = Editor("上\n你好\n下", 3)
+    for key, cursor in [("\x01", 2), ("\x06", 3), ("\x05", 4), ("\x02", 3)]:
+        assert editor.key(key, [])
+        assert editor.cursor == cursor
+    assert editor.text == "上\n你好\n下"
 
 
 def test_viewport_wraps_wide_characters_and_keeps_cursor_visible() -> None:

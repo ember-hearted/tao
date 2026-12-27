@@ -42,6 +42,7 @@ class Snapshot:
     can_steer: bool = False
     commands: list[Row] = field(default_factory=list[Row])
     issue: Row | None = None
+    tool_progress: list[Row] = field(default_factory=list[Row])
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +151,7 @@ class Client:
             auto_review=row.get("auto_review") is True,
             stats=cached.stats if cached else _row(row.get("stats", {})),
             draft_thinking=_string(row, "draft_thinking", ""),
+            tool_progress=_rows(row.get("tool_progress", [])),
             queued=_rows(row.get("queued", [])),
             can_steer="queued" in row,
             commands=cached.commands if cached else _rows(row.get("commands", [])),

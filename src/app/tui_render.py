@@ -6,10 +6,6 @@ import json
 import os
 from collections.abc import Iterator
 
-from rich.color import ColorSystem
-from rich.console import Console
-from rich.markdown import Markdown
-
 from .client import Row, Snapshot
 from .tui_cells import cells, clean, clip, paint, wrap
 
@@ -39,6 +35,10 @@ _LANGUAGES = {
 
 
 def _markdown(text: str, width: int, color: bool) -> list[str]:
+    from rich.color import ColorSystem
+    from rich.console import Console
+    from rich.markdown import Markdown
+
     text = clean(text.expandtabs(4))
     try:
         document = Markdown(text, hyperlinks=False, code_theme="ansi_dark")
@@ -128,7 +128,7 @@ def _user(text: str, width: int) -> Iterator[str]:
 
 def _assistant(text: str, thinking: str, width: int, color: bool) -> Iterator[str]:
     if thinking:
-        for line in wrap(thinking, width - 3):
+        for line in wrap("思考 · " + thinking, width - 3):
             yield paint(" │ " + line, "3;90")
     if text:
         for line in _markdown(text, width - 2, color):
@@ -193,23 +193,54 @@ def _history(
     return lines
 
 
+def preview(snapshot: Snapshot, width: int, *, show_thinking: bool) -> str:
+    """只排版流式内容的末尾, 完整消息由历史区渲染。"""
+    if not snapshot.running or snapshot.pending or snapshot.issue:
+        return ""
+    if snapshot.tool_progress:
+        call = snapshot.tool_progress[-1]
+        label = f"工具 · {call.get('name')} · 生成参数 {call.get('bytes')} B"
+        return paint(clip(label, width), "36")
+    if snapshot.draft or snapshot.draft_thinking:
+        if snapshot.draft:
+            label, text, color = "回答 · ", snapshot.draft, "1;32"
+        elif show_thinking:
+            label, text, color = "思考 · ", snapshot.draft_thinking, "3;90"
+        else:
+            return paint(clip("思考中…  Ctrl+T 查看", width), "90")
+        tail = clean(text[-width:]).replace("\n", " ").rstrip()
+        room = width - cells(label)
+        if cells(tail) > room or len(text) > width:
+            tail = "…" + clip(tail[::-1], room - 1)[::-1]
+        return paint(clip(label + tail, width), color)
+    completed: set[str] = set()
+    for message in reversed(snapshot.messages):
+        if message.get("role") == "tool":
+            completed.add(str(message.get("tool_call_id")))
+            continue
+        calls = message.get("tool_calls")
+        if isinstance(calls, list):
+            names = [
+                str(call.get("name"))
+                for call in calls
+                if isinstance(call, dict) and str(call.get("id")) not in completed
+            ]
+            if names:
+                return paint(clip("工具 · 执行中 · " + ", ".join(names), width), "36")
+        break
+    return ""
+
+
 def _pending(request: Row, width: int) -> Iterator[str]:
     if request.get("kind") == "approval":
         args = json.dumps(request.get("arguments"), ensure_ascii=False, indent=2)
         yield from _plain(f"请求执行 {request.get('tool')}\n{args}", "33", width)
     else:
         yield from _plain(str(request.get("question")), "33", width)
-        options = request.get("options")
-        recommended = request.get("recommended")
-        if isinstance(options, list) and options:
-            for i, option in enumerate(options, 1):
-                marker = " [推荐]" if option == recommended else ""
-                yield from _plain(f"{i}. {option}{marker}", "33", width)
-            yield from _plain("直接输入其他内容作为自定义回答", "90", width)
 
 
 class Transcript:
-    """Client 只在历史修订号不变时复用消息列表。草稿和待答请求每次单独渲染。"""
+    """Client 只在历史修订号不变时复用消息列表。实时预览不进滚动区。"""
 
     def __init__(self) -> None:
         self._messages: list[Row] | None = None
@@ -226,13 +257,9 @@ class Transcript:
             self._messages = snapshot.messages
             self._layout = layout
 
+        if not snapshot.error and not snapshot.pending:
+            return self._rows
         lines = self._rows.copy()
-        thinking = snapshot.draft_thinking if show_thinking else ""
-        if lines and lines[-1] and (snapshot.draft or thinking):
-            lines.append("")
-        lines.extend(_assistant(snapshot.draft, thinking, width, color))
-        if snapshot.draft_thinking and not show_thinking and not snapshot.draft:
-            lines.extend(_plain("  思考中…", "90", width))
         last = snapshot.messages[-1] if snapshot.messages else {}
         if snapshot.error and not last.get("stopped") and not _failure(last):
             lines.extend(_plain(snapshot.error, "31", width))

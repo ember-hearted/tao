@@ -5,9 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from agent.permissions import PRIMARY_MODES
+from agent.prompt import OUTPUT_LANGUAGES
 
 from .client import Client, ClientError, Row, Snapshot
 from .repl import THINKING_LEVELS
+from .settings import AUTO_TITLE_ROUNDS_MAX, UI_SETTINGS, WORKTREE_MODES
 from .tui_cells import cells, clip, paint
 from .tui_editor import Editor
 
@@ -79,13 +81,14 @@ class Picker:
 
     def key(self, key: str) -> None:
         if key in ("down", "up", "\t"):
-            self.index = (self.index + (-1 if key == "up" else 1)) % max(1, len(self.matches()))
+            count = max(1, len(self.matches()))
+            self.index = (max(0, self.index) - 1 if key == "up" else self.index + 1) % count
         elif key != "\n" and self.query.key(key.replace("\n", " "), []):
             self.index = 0
 
     def selected(self) -> Choice:
         rows = self.matches()
-        if not rows:
+        if not rows or self.index < 0:
             raise ClientError("没有匹配项")
         return rows[self.index]
 
@@ -100,6 +103,25 @@ class Picker:
             option(i == self.index, item.label, item.detail, width)
             for i, item in enumerate(matches[start : start + limit], start)
         ]
+
+
+def reply_picker(request: Row | None) -> Picker | None:
+    if not request:
+        return None
+    if request.get("kind") == "approval":
+        choices = [Choice("/deny", "拒绝", "/deny"), Choice("/allow", "仅允许本次", "/allow")]
+    else:
+        options = request.get("options")
+        if not isinstance(options, list) or not options:
+            return None
+        choices = [
+            Choice(
+                str(value),
+                f"{i}. {value}" + (" [推荐]" if value == request.get("recommended") else ""),
+            )
+            for i, value in enumerate(options, 1)
+        ]
+    return Picker("reply", choices, index=-1)
 
 
 def option(selected: bool, name: str, description: str, width: int) -> str:
@@ -134,7 +156,24 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
     session = snapshot.session_id
     choices: list[Choice] = []
     current = ""
-    if command == "/resume":
+    if command == "/settings":
+        choices = [
+            Choice(spec.key, spec.label if spec.key != "approval" else "会话审批模式", spec.key)
+            for spec in UI_SETTINGS
+            if "tui" in spec.surfaces and spec.key != "provider"
+        ]
+    elif command == "/worktree":
+        choices = [Choice(mode, mode) for mode in WORKTREE_MODES]
+    elif command == "/output_language":
+        choices = [Choice(language, language) for language in OUTPUT_LANGUAGES]
+    elif command == "/auto_title_rounds":
+        choices = [Choice(str(i), str(i)) for i in range(1, AUTO_TITLE_ROUNDS_MAX + 1)]
+    elif any(
+        spec.kind == "toggle" and "tui" in spec.surfaces and command == "/" + spec.key
+        for spec in UI_SETTINGS
+    ):
+        choices = [Choice("off", "关闭", "off"), Choice("on", "开启", "on")]
+    elif command == "/resume":
         choices = [Choice(str(s["id"]), session_label(s), str(s["id"])) for s in client.sessions()]
         current = session
     elif command == "/fork":

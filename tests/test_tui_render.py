@@ -8,7 +8,7 @@ import pytest
 
 from app.client import Snapshot
 from app.tui_cells import cells
-from app.tui_render import Transcript
+from app.tui_render import Transcript, preview
 
 _EMPTY = Snapshot("s", ".", "demo", False, "", [], "", None, [], "")
 _SGR = re.compile(r"\x1b\[[0-9;]*m")
@@ -66,11 +66,12 @@ def test_markdown_and_streamed_thinking(monkeypatch: pytest.MonkeyPatch) -> None
     visible = _view(snapshot)
     assert "保留 **原文**" in visible
     assert "结果\n 下一行" in visible and "print(123)" in visible
-    assert "```" not in visible and "##" not in visible and "正在回答" in visible
+    assert "```" not in visible and "##" not in visible and "正在回答" not in visible
     assert "历史思考" not in visible and "当前思考" not in visible
-    assert "思考中" in _view(replace(snapshot, draft=""))
+    assert "正在回答" in preview(snapshot, 80, show_thinking=False)
+    assert "思考中" in preview(replace(snapshot, draft=""), 80, show_thinking=False)
     full = _view(snapshot, thinking=True)
-    assert full.index("历史思考") < full.index("检查") < full.index("当前思考")
+    assert full.index("历史思考") < full.index("检查") and "当前思考" not in full
     monkeypatch.setenv("NO_COLOR", "1")
     rows = Transcript().render(snapshot, 80, show_thinking=True, expand_tools=True)
     assert "\n".join(rows) == full
@@ -82,8 +83,10 @@ def test_user_message_wrap_and_reply_are_distinct_without_color(
     monkeypatch.setenv("NO_COLOR", "1")
     snapshot = replace(
         _EMPTY,
-        messages=[{"role": "user", "text": "查看目录\n列出文件"}],
-        draft="这是结果",
+        messages=[
+            {"role": "user", "text": "查看目录\n列出文件"},
+            {"role": "assistant", "text": "这是结果"},
+        ],
     )
     lines = _view(snapshot).splitlines()
     assert [line.rstrip() for line in lines] == [" > 查看目录", "   列出文件", "", " 这是结果"]
@@ -148,8 +151,8 @@ def test_untrusted_output_stays_in_cells(width: int, monkeypatch: pytest.MonkeyP
             {"role": "user", "text": payload},
             {"role": "assistant", "text": payload + "[内容](https://example.org) &#x202e;"},
             {"role": "tool", "name": payload, "text": payload},
+            {"role": "assistant", "text": "**回答**\n\n```other-unknown-language\n代码\n```"},
         ],
-        draft="**回答**\n\n```other-unknown-language\n代码\n```",
         pending={"kind": "approval", "tool": payload, "arguments": {"a": payload}},
         error=payload,
     )
@@ -187,7 +190,8 @@ def test_same_renderer_tracks_drafts_layout_and_active_session(
     assert "timeout" not in "".join(first) and "上一步思考" not in "".join(first)
     second = replace(original, draft="草稿 B", pending=None)
     live = "".join(view.render(second, 80, show_thinking=False, expand_tools=False))
-    assert "草稿 B" in live and "草稿 A" not in live and "确认吗" not in live
+    assert "草稿 B" not in live and "草稿 A" not in live and "确认吗" not in live
+    assert "草稿 B" in preview(second, 80, show_thinking=False)
     expanded = "".join(view.render(second, 80, show_thinking=True, expand_tools=True))
     assert "上一步思考" in expanded and "timeout" in expanded and "\x1b" in expanded
     monkeypatch.setenv("NO_COLOR", "1")

@@ -131,17 +131,31 @@ class Editor:
                 return True
         if key in ("up", "down"):
             return self._vertical(-1 if key == "up" else 1)
-        if key in ("home", "\x01"):
-            self.cursor = self.text.rfind("\n", 0, self.cursor) + 1
-        elif key in ("end", "\x05"):
+        if key in ("home", "\x01", "\x15"):
+            start = self.text.rfind("\n", 0, self.cursor) + 1
+            if key == "\x15":
+                self.text = self.text[:start] + self.text[self.cursor :]
+            self.cursor = start
+        elif key in ("end", "\x05", "\x0b"):
             end = self.text.find("\n", self.cursor)
-            self.cursor = end if end >= 0 else len(self.text)
-        elif key == "left":
+            if end < 0:
+                end = len(self.text)
+            if key == "\x0b":
+                self.text = self.text[: self.cursor] + self.text[end:]
+            else:
+                self.cursor = end
+        elif key in ("left", "\x02"):
             self.cursor = max(0, self.cursor - 1)
-        elif key == "right":
+        elif key in ("right", "\x06"):
             self.cursor = min(len(self.text), self.cursor + 1)
-        elif key == "\x15":
-            self.clear()
+        elif key == "\x17":
+            start = self.cursor
+            while start and self.text[start - 1] != "\n" and self.text[start - 1].isspace():
+                start -= 1
+            while start and not self.text[start - 1].isspace():
+                start -= 1
+            self.text = self.text[:start] + self.text[self.cursor :]
+            self.cursor = start
         elif key in ("\x08", "\x7f") and self.cursor:
             self.text = self.text[: self.cursor - 1] + self.text[self.cursor :]
             self.cursor -= 1
