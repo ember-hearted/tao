@@ -22,8 +22,8 @@ from .client import Client, ClientError, Row, Snapshot
 from .repl import THINKING_LEVELS
 from .tui_cells import cells, clean, clip, paint, wrap
 from .tui_editor import Editor
-from .tui_menu import Picker, catalog, option, picker, queue_actions, session_label
-from .tui_render import Transcript
+from .tui_menu import Picker, catalog, option, picker, queue_actions, reply_picker, session_label
+from .tui_render import Transcript, preview
 from .web import ServeOptions, WebApp, WebRequestError
 from .web.server import build_app
 
@@ -33,16 +33,27 @@ except PackageNotFoundError:
     _VERSION = ""
 
 _BORDER = {"low": "36", "medium": "34", "high": "35"}
-_HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史   Ctrl+U 清空
+_HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史
+编辑   Ctrl+A/E 行首/行尾   Ctrl+B/F 左右   Ctrl+U/K 删到行首/行尾   Ctrl+W 删前一个词
 发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
-浏览   PgUp/PgDn 翻页   Esc 返回   Ctrl+O 工具详情   Ctrl+T 思考内容
+浏览   PgUp/PgDn 翻页   Ctrl+End 回底   Ctrl+O 工具详情   Ctrl+T 思考内容
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
 审批   /approval 选择模式   /settings approval <模式>   运行中审批和沙箱等本轮结束后生效
 扩展   /actions 快捷动作   /cmd 名字   /skill:名字   /commands 查看目录
 重载   /reload 重新加载扩展与技能
 执行   /tasks 任务   /allow 仅允许本次   /deny 拒绝   /skip 跳过问题
-离开   Ctrl+C 中止当前轮次   Ctrl+D 或 /quit 退出终端"""
+离开   Ctrl+C 中止当前轮次   连按两次 Ctrl+C、Ctrl+D 或 /quit 退出终端"""
+_PICKERS = {
+    "/resume",
+    "/model",
+    "/thinking",
+    "/approval",
+    "/fork",
+    "/queue",
+    "/actions",
+    "/settings",
+}
 _NAV = {
     "A": "up",
     "B": "down",
@@ -55,6 +66,8 @@ _NAV = {
     "F": "end",
     "1~": "home",
     "4~": "end",
+    "1;5F": "ctrl-end",
+    "4;5~": "ctrl-end",
     "Z": "backtab",
     "13;2u": "\n",
     "13;5u": "\n",
@@ -149,9 +162,14 @@ def _status(s: Snapshot) -> tuple[str, str]:
     hint = "Enter 排队   /queue 队列   Ctrl+C 中止" if s.running and s.can_steer else ""
     if s.pending:
         if s.pending["kind"] == "approval":
-            phase, hint = "待审批", "/allow 仅允许本次   /deny 拒绝   PgUp 查看参数"
+            phase, hint = "待审批", "↑↓ 选择   Enter 确认   PgUp 查看参数"
         else:
-            phase, hint = "待回答", "输入序号或自定义回答   /skip 跳过"
+            phase, hint = (
+                "待回答",
+                "↑↓ 选择或输入序号   直接输入其他内容作为自定义回答   /skip 跳过"
+                if s.pending.get("options")
+                else "输入回答   /skip 跳过",
+            )
     elif s.running and s.issue and s.issue.get("phase") == "retrying":
         phase = str(s.issue.get("description") or s.issue.get("message") or "重试中")
     parents = {str(t["parent_id"]) for t in s.tasks if t.get("parent_id")}
@@ -173,6 +191,8 @@ class _Screen:
     drafts: dict[str, Editor] = field(default_factory=dict[str, Editor])
     reply: Editor = field(default_factory=Editor)
     menu: Picker | None = None
+    answers: Picker | None = field(init=False)
+    _exit_until: float = 0
     editing: str = ""
     show_thinking: bool = False
     expand_tools: bool = False
@@ -180,10 +200,12 @@ class _Screen:
     _rows: list[str] = field(default_factory=list[str])
     _width: int = 0
     _page_size: int = 0
+    _history_size: int = 0
     _commands: list[Row] = field(init=False)
 
     def __post_init__(self) -> None:
         self._commands = catalog(self.snapshot.commands)
+        self.answers = reply_picker(self.snapshot.pending)
 
     @property
     def editor(self) -> Editor:
@@ -205,6 +227,9 @@ class _Screen:
             self.scroll = 0
             self.notice = ""
             self.reply.clear()
+            self.answers = reply_picker(snapshot.pending)
+            if old.session_id != snapshot.session_id:
+                self._exit_until = 0
             self.editing = ""
             self.menu = None
         elif old.turn_id != snapshot.turn_id and self.menu and self.menu.command == "/queue":
@@ -214,7 +239,9 @@ class _Screen:
         s = self.snapshot
         item = menu.selected()
         self.menu = None
-        if menu.command == "/resume":
+        if menu.command == "/settings":
+            self.menu = picker(client, s, "/" + item.value)
+        elif menu.command == "/resume":
             self.update(client.load(item.value))
         elif menu.command == "/fork":
             self.update(client.fork(s.session_id, item.value))
@@ -273,8 +300,10 @@ class _Screen:
             return ""
         if text in ("/allow", "/deny", "/skip"):
             raise ClientError("当前没有待处理的请求")
-        if text in ("/resume", "/model", "/thinking", "/approval", "/fork", "/queue", "/actions"):
+        if text in _PICKERS:
+            output = client.start(s.session_id, text).output if text == "/settings" else None
             self.menu = picker(client, s, text)
+            return output or ""
         elif text == "/commands":
             return "\n".join(
                 ("/cmd " if item["kind"] == "extension" else "")
@@ -324,6 +353,13 @@ class _Screen:
             return False
         if not key:
             return True
+        if key == "\x03":
+            now = time.monotonic()
+            if now < self._exit_until:
+                return False
+            self._exit_until = now + 1.5
+        else:
+            self._exit_until = 0
         if (
             key == "\r"
             and not self.menu
@@ -339,11 +375,18 @@ class _Screen:
 
     def _handle(self, client: Client, key: str, height: int) -> None:
         editor = self.editor
+        if key == "ctrl-end":
+            self.scroll = 0
+            return
+        if key in ("page-up", "page-down"):
+            step = self._page_size or height
+            self.scroll = max(0, self.scroll + (step if key == "page-up" else -step))
+            return
         if self.menu:
             if key in ("\x1b", "\x03"):
                 self.menu = None
                 self.notice = ""
-            elif key == "\r":
+            elif key == "\r" and height >= 5:
                 self.notice = self._select(client, self.menu)
             else:
                 self.menu.key(key)
@@ -366,22 +409,65 @@ class _Screen:
             self.editing = ""
             self.reply.clear()
             self.notice = ""
-        elif key in ("\r", "\x03"):
-            text = "/cancel" if key == "\x03" else editor.text.strip()
+        elif key == "\x03":
+            self.scroll = 0
+            self.notice = self._submit(client, "/cancel") if self.snapshot.running else ""
+            if editor is not self.reply:
+                editor.remember(editor.text)
+            editor.clear()
+            if self.answers:
+                self.answers.index = -1
+        elif key == "\r":
+            text = editor.text.strip()
+            pending = self.snapshot.pending
+            if not text and pending and self.answers and self.answers.index >= 0:
+                if height < 5:
+                    return
+                value = self.answers.selected().value
+                if pending["kind"] == "approval":
+                    _reply(client, self.snapshot.session_id, pending, value)
+                else:
+                    client.respond(
+                        self.snapshot.session_id, str(pending["request_id"]), "answer", value
+                    )
+                self.answers.index = -1
+                self.notice = ""
+                return
+            if (
+                editor is not self.reply
+                and editor.cursor == len(editor.text)
+                and text.startswith("/")
+                and (not any(ch.isspace() for ch in text) or text.startswith("/cmd "))
+            ):
+                suggestions = editor.suggestions(self._commands, 1)
+                if suggestions and (selected := suggestions[0][1]) != text:
+                    if selected not in _PICKERS:
+                        editor.key("\t", self._commands)
+                        return
+                    text = selected
             if text:
                 self.scroll = 0
-                remember = editor is not self.reply and key == "\r"
+                remember = editor is not self.reply
                 self.notice = self._submit(client, text)
                 if remember:
                     editor.remember(text)
                 editor.clear()
+        elif self.answers and not editor.text and key in ("up", "down", "\t", "\x1b"):
+            if key == "\x1b":
+                self.answers.index = -1
+            else:
+                self.answers.key(key)
+            self.scroll = 0
+            self.notice = ""
         elif key.startswith("paste:") and (self.snapshot.pending or {}).get("kind") == "approval":
+            if self.answers:
+                self.answers.index = -1
             self.notice = "请手动输入 /allow 或 /deny"
         elif editor.key(key, [] if self.snapshot.pending else self._commands):
-            return
-        elif key in ("up", "down", "page-up", "page-down"):
-            step = (self._page_size or height) if key.startswith("page") else 1
-            self.scroll = max(0, self.scroll + (step if key.endswith("up") else -step))
+            if self.answers:
+                self.answers.index = -1
+        elif key in ("up", "down"):
+            self.scroll = max(0, self.scroll + (1 if key == "up" else -1))
         elif key == "\x1b":
             self.scroll = 0
             self.notice = ""
@@ -397,13 +483,17 @@ class _Screen:
             self._width = width
         if self.notice:
             return self._rows + [paint(line, "33") for line in wrap(self.notice, width)]
+        if not self.menu and self.answers and self.answers.index >= 0:
+            label = self.answers.selected().label
+            if cells(label) + 2 > width or "\n" in label:
+                return self._rows + [paint(line, "36") for line in wrap(label, width)]
         return self._rows
 
     def layout(self, width: int, height: int) -> tuple[list[str], str]:
         s = self.snapshot
         phase, hint = _status(s)
         editor = self.menu.query if self.menu else self.editor
-        footer = _footer(s, width) if height >= 6 else []
+        footer = _footer(s, width) if height >= (9 if s.pending or self.menu else 6) else []
         budget = height - len(footer) - 2
         lines, row, col = editor.viewport(width - 1, min(8, max(1, budget // 2)))
         limit = min(5, max(0, budget - len(lines) - 1))
@@ -412,6 +502,8 @@ class _Screen:
             title = self.menu.target.label if self.menu.target else self.menu.command
             hint = f"{title}   ↑↓ 选择   Enter 确认   Esc 返回"
             options = self.menu.lines(width, limit)
+        elif self.answers:
+            options = self.answers.lines(width, limit)
         elif not s.pending:
             options = [
                 option(active, name, desc, width)
@@ -420,29 +512,41 @@ class _Screen:
             if self.editing:
                 hint = "编辑排队消息   Enter 保存   Esc 放弃"
             elif options:
-                hint = "↑↓ 选择   Tab 补全   Esc 收起"
-        available = budget - len(lines) - len(options)
+                hint = "↑↓ 选择   Enter 确认   Tab 补全   Esc 收起"
+        if not limit and (self.menu or self.answers):
+            phase, hint = "请增高终端", ""
+        editor_top = budget - len(lines) - len(options)
+        available = editor_top
         status: list[str] = []
         if s.running and s.issue and not s.pending and cells(phase) + 3 > width:
             status = wrap(phase, width)[: max(0, available - 1)]
             if status:
                 phase = ""
                 available -= len(status)
-        self._page_size = max(1, available)
+        live = preview(s, width, show_thinking=self.show_thinking) if available >= 2 else ""
+        if live:
+            available -= 1
         history = self._history(width)
-        self.scroll = min(self.scroll, max(0, len(history) - available))
-        if self.scroll and not self.menu:
-            hint = f"↑ {self.scroll} 行   Esc 回到底部"
+        if self.scroll and self._history_size:
+            self.scroll += len(history) - self._history_size + self._page_size - available
+        self._history_size = len(history)
+        self._page_size = max(1, available)
+        self.scroll = max(0, min(self.scroll, len(history) - available))
+        if self.scroll:
+            phase, hint = "↓ 回底 Ctrl+End", f"还有 {self.scroll} 行   {phase}"
         end = len(history) - self.scroll
         visible = history[max(0, end - available) : end]
         if not history and not s.running:
             visible = _welcome(width, self.expand_tools)[:available]
         color = "33" if s.pending or self.editing else _BORDER.get(s.thinking, "90")
+        if self._exit_until:
+            phase, hint = "再按 Ctrl+C 退出", ""
         label = "   ".join(filter(None, (phase, hint)))
         top = clip(f"─ {label} " if label else "", width)
         layout = [
             *visible,
             *([""] * (available - len(visible))),
+            *([live] if live else []),
             *(paint(line, "33") for line in status),
             paint(top + "─" * (width - cells(top)), color),
             *(" " + line for line in lines),
@@ -450,7 +554,7 @@ class _Screen:
             *options,
             *footer,
         ]
-        return layout, f"\x1b[{available + len(status) + row + 2};{col + 2}H"
+        return layout, f"\x1b[{editor_top + row + 2};{col + 2}H"
 
     def frame(self, width: int, height: int) -> str:
         rows, cursor = self.layout(width, height)
@@ -490,6 +594,7 @@ def _keyboard() -> Generator[Callable[[], str]]:
                     "Q": "6~",
                     "G": "H",
                     "O": "F",
+                    "u": "1;5F",
                     "S": "3~",
                 }
                 return "\x1b[" + code.get(crt.getwch(), "~")
@@ -591,6 +696,9 @@ def _run_screen(client: Client) -> int:
                 dirty = True
                 keys = _keys(read)
                 while True:
+                    if screen._exit_until and time.monotonic() >= screen._exit_until:
+                        screen._exit_until = 0
+                        dirty = True
                     if time.monotonic() >= next_poll:
                         try:
                             snapshot = client.snapshot(screen.snapshot)
@@ -603,7 +711,7 @@ def _run_screen(client: Client) -> int:
                         except ClientError as error:
                             disconnected = screen.notice = str(error)
                             dirty = True
-                        next_poll = time.monotonic() + (0.35 if screen.snapshot.running else 1)
+                        next_poll = time.monotonic() + (0.15 if screen.snapshot.running else 1)
                     dimensions = shutil.get_terminal_size()
                     height = max(3, dimensions.lines)
                     if dirty or size != dimensions:

@@ -1418,6 +1418,7 @@ class WebApp:
             "issue": self._active.events.issue,
             "draft": draft.get("text", ""),
             "draft_thinking": draft.get("thinking", ""),
+            "tool_progress": list(self._active.events.generating.values()) if self.running else [],
             "pending": self._active.pending(),
         }
 

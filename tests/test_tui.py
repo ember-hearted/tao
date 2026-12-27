@@ -140,6 +140,17 @@ def test_standalone_tui_uses_launch_directory(
     assert session_id in run(["tui", "--continue"], "/session\r", "\x04")
 
 
+def test_standalone_tui_starts_separately_from_existing_empty_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("COLUMNS", "160")
+    original = run(["tui"], "/new\r", "/session\r", "\x04")
+    session_id = re.findall(r"[0-9a-f]{32}", original)[-1]
+    assert session_id not in run([], "/session\r", "\x04")
+    assert session_id in run(["tui", "--continue"], "/session\r", "\x04")
+
+
 def test_edit_chinese_paste_and_detach_leaves_turn_running() -> None:
     service = Service()
     output = run(
@@ -214,6 +225,92 @@ def test_answer_by_number_custom_text_and_skip() -> None:
     assert service.actions[-1] == ("skip", "existing", "q", "")
 
 
+def test_pending_choices_below_editor_and_explicit_approval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    pending: Row = {"kind": "approval", "request_id": "a", "tool": "read", "arguments": {}}
+    service = Service(replace(IDLE, running=True, pending=pending))
+    screen = _Screen(service.current)
+    rows, _ = screen.layout(72, 14)
+    assert rows.index(" ") < next(i for i, row in enumerate(rows) if "/allow" in row)
+    screen.key(service, "\r", 14)
+    assert not service.actions
+    screen.key(service, "down", 14)
+    screen.key(service, "down", 14)
+    assert "> 仅允许本次" in screen.frame(72, 14)
+    screen.key(service, "\r", 14)
+    assert service.actions == [("allow_once", "existing", "a", "")]
+
+    question: Row = {
+        "kind": "question",
+        "request_id": "q",
+        "question": "选哪项?",
+        "options": ["/skip", "乙"],
+    }
+    screen.update(replace(IDLE, pending=question))
+    rows, _ = screen.layout(72, 14)
+    assert rows.index(" ") < next(i for i, row in enumerate(rows) if "2. 乙" in row)
+    screen.key(service, "down", 14)
+    screen.key(service, "\r", 14)
+    assert service.actions[-1] == ("answer", "existing", "q", "/skip")
+
+
+def test_hidden_approval_never_confirms_and_long_answers_are_readable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    pending: Row = {"kind": "approval", "request_id": "a", "tool": "read", "arguments": {}}
+    service = Service(replace(IDLE, running=True, pending=pending))
+    screen = _Screen(service.current)
+    for key in ("up", "\r"):
+        screen.layout(8, 4)
+        screen.key(service, key, 4)
+    assert not service.actions
+    question: Row = {
+        "kind": "question",
+        "request_id": "q",
+        "question": "选哪项?",
+        "options": ["这是一个很长的选项, 结尾是甲", "这是一个很长的选项, 结尾是乙"],
+    }
+    screen.update(replace(IDLE, pending=question))
+    screen.key(service, "down", 14)
+    rows, _ = screen.layout(18, 14)
+    assert "甲" in "".join(rows) and len(rows) == 14
+    screen.key(service, "down", 14)
+    rows, _ = screen.layout(18, 14)
+    assert "乙" in "".join(rows) and len(rows) == 14
+
+
+def test_double_interrupt_and_editor_preservation() -> None:
+    service = Service(replace(IDLE, running=True, turn_id="t"))
+    screen = _Screen(service.current)
+    screen.editor.set_text("草稿")
+    with patch("app.tui.time.monotonic", return_value=10):
+        assert screen.key(service, "\x03", 12)
+        assert service.actions == [("cancel", "existing", "t")]
+        assert screen.editor.text == "" and "再按" in screen.frame(80, 12)
+        assert screen.key(service, "", 12)
+        assert not screen.key(service, "\x03", 12)
+    assert screen.key(service, "up", 12) and screen.editor.text == "草稿"
+    screen = _Screen(IDLE)
+    for now, key in [(1, "\x03"), (4, "\x03"), (4.1, "字"), (4.2, "\x03")]:
+        with patch("app.tui.time.monotonic", return_value=now):
+            assert screen.key(service, key, 12)
+    assert screen.editor.text == ""
+
+
+def test_settings_choices_and_slash_navigation() -> None:
+    service = Interactive()
+    screen = _Screen(IDLE)
+    for key in ("paste:/setti", "\r", "paste:sandbox"):
+        screen.key(service, key, 16)
+    assert "> 执行沙箱" in screen.frame(80, 16)
+    for key in ("\r", "paste:on", "\r"):
+        screen.key(service, key, 16)
+    assert service.requests == [("existing", "/settings"), ("existing", "/settings sandbox on")]
+
+
 def test_viewport_scroll_tasks_and_terminal_escape_filter() -> None:
     snapshot = replace(
         IDLE,
@@ -243,6 +340,59 @@ def test_viewport_scroll_tasks_and_terminal_escape_filter() -> None:
     screen.key(Service(), "你", 10)
     rows, cursor = screen.layout(50, 10)
     assert cursor == f"\x1b[{rows.index(' 你') + 1};4H"
+
+
+def test_stream_preview_is_pinned_and_scrollback_stays_put(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    messages: list[Row] = [{"role": "assistant", "text": f"历史{i}"} for i in range(20)]
+    s = replace(IDLE, messages=messages, running=True, draft_thinking="推理")
+    screen = _Screen(s)
+    service = Service(s)
+    rows, _ = screen.layout(50, 14)
+    assert "思考中" in rows[-6] and "推理" not in "".join(rows)
+    screen.key(service, "\x14", 14)
+    assert "推理" in screen.layout(50, 14)[0][-6]
+    screen.key(service, "page-up", 14)
+    earlier = screen.layout(50, 14)[0]
+    screen.update(replace(s, draft="前文\n" * 200 + "最新内容"))
+    live, _ = screen.layout(50, 14)
+    assert live[:8] == earlier[:8] and "最新内容" in live[-6] and "回答" in live[-6]
+    assert "回底" in live[-5]
+    screen.update(
+        replace(IDLE, messages=[*messages, {"role": "assistant", "text": "最终正文\n" * 20}])
+    )
+    assert screen.layout(50, 14)[0][:8] == earlier[:8]
+    screen.key(service, "ctrl-end", 14)
+    final, _ = screen.layout(50, 14)
+    assert "最终正文" in final[-6] and "最新内容" not in "".join(final) and "回底" not in final[-5]
+
+
+def test_live_tool_preview_follows_outstanding_calls() -> None:
+    s = replace(
+        IDLE,
+        running=True,
+        messages=[
+            {
+                "role": "assistant",
+                "tool_calls": [{"id": "x", "name": "ls"}, {"id": "y", "name": "read"}],
+            },
+            {"role": "tool", "tool_call_id": "y", "name": "read"},
+        ],
+    )
+    screen = _Screen(s)
+    assert "ls" in screen.layout(60, 13)[0][-6]
+    screen.update(replace(s, tool_progress=[{"name": "\x1b[2Jread", "bytes": 32}]))
+    progress = screen.layout(60, 13)[0][-6]
+    assert "read" in progress and "32 B" in progress and "\x1b[2J" not in progress
+    screen.update(
+        replace(s, messages=[*s.messages, {"role": "tool", "tool_call_id": "x", "name": "ls"}])
+    )
+    assert "执行中" not in screen.layout(60, 13)[0][-6]
+    for height in range(3, 13):
+        screen.update(replace(s, draft="\x1b[2J中文" * 1000))
+        rows, _ = screen.layout(8, height)
+        assert len(rows) == height
+        assert all(cells(re.sub(r"\x1b\[[0-9;]*m", "", row)) <= 8 for row in rows)
 
 
 def test_noninteractive_rejected_before_network() -> None:

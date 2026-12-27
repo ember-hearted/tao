@@ -347,6 +347,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "tui":
             from .tui import run_tui
 
+            # 独立终端不扫描历史来复用空会话, 也不与其他进程共用空草稿。
+            args.new = args.session is None and not args.continue_latest
             return run_tui(_serve_options(args))
         if args.command == "serve":
             return run_web(

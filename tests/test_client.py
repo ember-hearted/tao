@@ -27,7 +27,15 @@ from agent.runtime import Runtime
 from agent.session import JsonlBackend
 from ai.message import JsonObject, ToolCall, Usage
 from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest, TextDelta, ThinkingDelta
+from ai.stream import (
+    StreamChunk,
+    StreamDone,
+    StreamFn,
+    StreamRequest,
+    TextDelta,
+    ThinkingDelta,
+    ToolArgsProgress,
+)
 from app.client import Client, ClientError, Turn
 from app.web import ServeOptions, WebRequestError, WebServer
 from app.web.server import build_app
@@ -212,6 +220,31 @@ def test_terminal_draft_and_queue_are_bound_to_one_turn(tmp_path: Path) -> None:
             ]
         finally:
             hold.set()
+
+
+def test_terminal_tool_progress_clears_on_completion(tmp_path: Path) -> None:
+    hold = Signal()
+
+    def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+        yield ToolArgsProgress(index=0, name="read", bytes=32)
+        hold.wait(5)
+        yield StreamDone(content="ok", stop_reason="stop", tool_calls=[], usage=Usage())
+
+    with serve(tmp_path, slow) as server:
+        client = Client(server.url)
+        turn = client.start(client.snapshot().session_id, "one")
+        try:
+            deadline = monotonic() + 3
+            live = client.snapshot()
+            while not live.tool_progress and monotonic() < deadline:
+                sleep(0.02)
+                live = client.snapshot(live)
+            assert live.tool_progress[0]["name"] == "read"
+            assert live.tool_progress[0]["bytes"] == 32
+        finally:
+            hold.set()
+        assert list(client.events(turn))[-1].type == "done"
+        assert not client.snapshot(live).tool_progress
 
 
 def test_terminal_extension_commands_and_quick_actions(tmp_path: Path) -> None:
