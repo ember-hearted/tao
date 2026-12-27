@@ -6,7 +6,7 @@ import threading
 from collections.abc import Callable
 from pathlib import Path
 
-from agent.session import workspace_key
+from agent.session import workspace_key, workspace_path, workspace_sessions_dir
 from ai.message import JsonValue
 
 from .folder_dialog import FolderDialogError, pick_folder
@@ -33,17 +33,18 @@ class Workspaces:
 
     def listing(self) -> dict[str, JsonValue]:
         apps = self._apps
-        paths = {key: Path(app.cwd).resolve() for key, app in apps.items()}
+        paths = {key: workspace_path(app.cwd) for key, app in apps.items()}
         if self.build:
+            seen = set(paths.values())
             for marker in sorted(self.directory.glob("*/path.txt")):
                 try:
                     path = Path(marker.read_text(encoding="utf-8"))
-                    if (
-                        path.is_absolute()
-                        and path != paths["main"]
-                        and workspace_key(path) == marker.parent.name
-                    ):
-                        paths.setdefault(marker.parent.name, path)
+                    if not path.is_absolute() or workspace_key(path) != marker.parent.name:
+                        continue
+                    resolved = workspace_path(path)
+                    if resolved not in seen:
+                        paths[marker.parent.name] = resolved
+                        seen.add(resolved)
                 except (OSError, ValueError):
                     continue
         rows: list[JsonValue] = [
@@ -65,15 +66,17 @@ class Workspaces:
             path = Path(raw.strip()).expanduser()
             if not path.is_absolute() or not path.is_dir():
                 raise ValueError
-            path = path.resolve(strict=True)
+            path = workspace_path(path, strict=True)
         except (OSError, ValueError, RuntimeError) as error:
             raise WebRequestError(400, "需要服务器上已存在的目录绝对路径") from error
-        key = "main" if path == Path(self.main.cwd).resolve() else workspace_key(path)
         with self._creation:
             if self._closed or self.build is None:
                 raise WebRequestError(409, "此服务未启用多工作区")
+            if path == workspace_path(self.main.cwd):
+                return {"id": "main"}
+            directory = workspace_sessions_dir(self.main.sessions_root, path)
+            key = directory.name
             if key not in self._apps:
-                directory = self.directory / key
                 try:
                     directory.mkdir(parents=True, exist_ok=True)
                     if directory.resolve() != directory:

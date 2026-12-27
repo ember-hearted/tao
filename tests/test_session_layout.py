@@ -7,7 +7,7 @@ import io
 from pathlib import Path
 from typing import cast
 
-from agent.session import JsonlBackend, SessionStore, workspace_sessions_dir
+from agent.session import JsonlBackend, SessionStore, workspace_key, workspace_sessions_dir
 from ai.message import JsonValue, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from app.print_mode import PrintOptions, run_print
@@ -25,6 +25,32 @@ def test_scope_backend_points_at_the_workspace_directory(tmp_path: Path) -> None
     assert sessions_root == root
     assert scoped.directory == workspace_sessions_dir(root, repo)
     assert backend.directory == root
+
+
+def test_legacy_web_session_follows_workspace_case_alias(tmp_path: Path) -> None:
+    root = tmp_path / "sessions"
+    repo = tmp_path.resolve() / "ProjectB"
+    repo.mkdir()
+    web_path = repo.with_name("projectb")
+    web_path.mkdir(exist_ok=True)
+    directory = root / "workspaces" / workspace_key(web_path)
+    directory.mkdir(parents=True)
+    (directory / "path.txt").write_text(str(web_path), encoding="utf-8")
+    legacy = directory / "20260101-050000.jsonl"
+    SessionStore(legacy, cwd=str(web_path)).append_message(
+        UserMessage(content="旧 Web", timestamp=0)
+    )
+    (root / "workspaces" / workspace_key(repo)).mkdir(exist_ok=True)
+
+    backend = JsonlBackend(root)
+    direct, _ = scope_session_backend(backend, repo)
+    names = [name for _, name, _, _ in direct.files()]
+    if repo.samefile(web_path):
+        assert names == [legacy.name]
+    else:
+        assert names == []
+        original, _ = scope_session_backend(backend, web_path)
+        assert [name for _, name, _, _ in original.files()] == [legacy.name]
 
 
 def test_legacy_flat_session_moves_to_its_cwd_workspace(tmp_path: Path) -> None:
