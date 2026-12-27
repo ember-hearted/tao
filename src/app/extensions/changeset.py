@@ -62,12 +62,25 @@ _RECORD_PROPERTIES: dict[str, JsonValue] = {
     },
     "outcomes": {
         "type": "array",
+        "description": "One observable user outcome per explicit requirement",
         "items": {
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
                 "expected": {"type": "string"},
-                "actual": {"type": "string"},
+                "actual": {
+                    "type": "string",
+                    "description": "Observed workflow result, or what remains unverified",
+                },
+                "try_steps": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Manual user actions and inputs; plain text, never executed",
+                },
+                "comparison": {
+                    "type": "string",
+                    "description": "Exact unique comparisons.title for the same input before/after",
+                },
                 "status": {"type": "string", "enum": ["pass", "fail", "unknown"]},
                 "evidence": {"type": "array", "items": {"type": "string"}},
             },
@@ -258,8 +271,9 @@ class RecordTool:
         "cite only returned evidence ids."
     )
 
-    def __init__(self, api: ExtensionAPI) -> None:
+    def __init__(self, api: ExtensionAPI, *, language: str | None = None) -> None:
         self._api = api
+        self._language = language
 
     def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
         return args if isinstance(args, dict) else {}
@@ -307,6 +321,8 @@ class RecordTool:
             "requirement_source": requirement.source,
             "evidence": cast("JsonValue", [known[ident] for ident in referenced]),
         }
+        if self._language:
+            data["review_language"] = self._language
         for key in _RECORD_FIELDS:
             if key in params:
                 data[key] = params[key]
@@ -573,6 +589,10 @@ def activate(api: ExtensionAPI) -> None:
     api.register_tool(EvidenceTool(api))
     api.register_tool(RecordTool(api))
     api.register_tool(ReviewRecordTool(api))
+    register_commands(api)
+
+
+def register_commands(api: ExtensionAPI) -> None:
     api.register_command(
         RegisteredCommand(
             name="changeset",

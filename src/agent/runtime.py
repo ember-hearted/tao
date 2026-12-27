@@ -612,6 +612,10 @@ class Runtime:
         """当前会话身份; 新会话在首条事件落盘生成 header id 后才有值."""
         return self._session_id
 
+    def session_host(self) -> SessionHost:
+        """为独立工具绑定当前会话, 不附带交互、派生或补全能力。"""
+        return SessionHost(cwd=self._cwd, session=self._session)
+
     @property
     def extensions(self) -> ExtensionRegistry | None:
         """本次构造加载的扩展注册表; 没有扩展时为 None. 只读, 不重复加载."""

@@ -95,19 +95,35 @@
 .rv-section-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .rv-section-head h2 { margin: 0; }
 .rv-section-head > span { color: var(--muted); font-size: 14px; }
-.rv-section-head > .rv-score-good { color: var(--ok); font-weight: 600; }
-.rv-section-head > .rv-score-warn { color: var(--accent-text); font-weight: 600; }
-.rv-section-head > .rv-score-bad { color: var(--error); font-weight: 600; }
-.rv-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; align-items: stretch; }
-.rv-split .rv-section { height: 100%; }
-.rv-score-pie .rv-score-tone-good { stroke: var(--ok); }
-.rv-score-pie .rv-score-tone-warn { stroke: var(--accent); }
-.rv-score-pie .rv-score-tone-bad { stroke: var(--error); }
-.rv-score-pie .rv-score-lost { stroke: var(--accent); stroke-opacity: .35; }
-.rv-pie-divider { stroke: var(--surface); stroke-width: 2; }
-.rv-tag.rv-score-tag-good { color: var(--ok); border-color: var(--ok); }
-.rv-tag.rv-score-tag-warn { color: var(--accent-text); border-color: var(--accent); }
-.rv-tag.rv-score-tag-bad { color: var(--error); border-color: var(--error); }
+.rv-ticker { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; margin: 16px 0 8px; background: var(--line); }
+#review-board .rv-ticker button { display: grid; gap: 5px; border: none; border-radius: 0; text-align: left; padding: 9px 14px; background: var(--surface-2); }
+.rv-ticker strong { font: 600 20px var(--font-mono); }
+#review-board .rv-ticker button:hover { background: var(--accent-soft); }
+.rv-pathway { display: flex; padding: 0; margin: 14px 0 0; list-style: none; counter-reset: step; overflow-x: auto; }
+.rv-pathway li { flex: 1 0 120px; position: relative; counter-increment: step; text-align: center; padding: 0 8px; line-height: 1.55; font-size: 14px; }
+.rv-pathway li::before { content: counter(step, decimal-leading-zero); position: relative; display: grid; place-items: center; z-index: 1; margin: 0 auto 8px; width: 30px; height: 30px; border-radius: 50%; background: var(--surface); color: var(--accent-text); border: 2px solid var(--accent); font: 600 13px var(--font-mono); }
+.rv-pathway li:not(:last-child)::after { content: ''; position: absolute; top: 15px; left: 50%; width: 100%; border-top: 2px dotted var(--line-strong); }
+.rv-case { display: grid; gap: 12px; min-width: 0; }
+.rv-case .rv-section { padding: 0; border: 0; }
+.rv-case .rv-section-head { margin: 0; }
+.rv-trial { display: grid; gap: 6px; margin: 0; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+.rv-trial legend { font-size: 13px; color: var(--muted); }
+.rv-trial label { display: flex; gap: 9px; align-items: baseline; cursor: pointer; }
+.rv-trial input { flex: none; accent-color: var(--accent); }
+.rv-trial label:has(:checked) { text-decoration: line-through; color: var(--muted); }
+.rv-results, .rv-decision, .rv-cost + .rv-cost, .rv-finding + .rv-finding { margin-top: 12px; }
+.rv-heatmap { display: flex; flex-wrap: wrap; gap: 4px; margin: 10px 0; }
+#review-board .rv-heatmap button { min-width: min(138px, 100%); display: flex; flex-wrap: wrap; align-content: center; gap: 4px 10px; min-height: 105px; text-align: left; border-color: transparent; background: var(--surface-2); }
+.rv-heatmap :is(small, b) { width: 100%; }
+#review-board .rv-heatmap .rv-related { background: var(--ok-soft); }
+#review-board .rv-heatmap .rv-extra { background: var(--accent-soft); }
+#review-board .rv-heatmap button[aria-pressed=true] { border-color: var(--ink); }
+.rv-heat-detail { padding: 12px; border-left: 2px solid var(--line-strong); }
+.rv-heat-detail ul { max-height: 12em; overflow: auto; }
+@container (width >= 720px) {
+  .rv-checks { display: grid; grid-template-columns: minmax(0, 31%) minmax(0, 1fr); align-items: start; gap: 18px; }
+  .rv-checks .rv-switches { margin: 0; max-height: 50vh; overflow: auto; padding: 3px; }
+}
 .rv-index {
   flex: none;
   font: 600 12px var(--font-mono);
@@ -242,7 +258,7 @@
 .rv-check-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-block: 1px solid var(--line); }
 .rv-check-pair > div { padding: 12px; background: var(--bg); }
 .rv-check-pair > div + div { border-left: 1px solid var(--line); }
-.rv-check-pair p { line-height: 1.6; margin-top: 4px; }
+.rv-check-pair p { line-height: 1.6; margin: 4px 0 0; white-space: pre-wrap; }
 .rv-metric { width: 100%; display: grid; align-items: center; gap: 10px; grid-template-columns: auto 1fr minmax(5em, 30%); }
 .rv-metric span { text-align: right; }
 .rv-panel {
@@ -442,7 +458,10 @@
 .rv-cta .rv-banner { justify-self: stretch; margin: 0; text-align: left; }
 .rv-cta h2 { margin: 0; }
 .rv-cta .rv-generate { padding: 10px 22px; min-height: 44px; font-size: 15px; }
-.rv-run { display: grid; gap: 14px; }
+.rv-run { display: grid; gap: 14px; margin-bottom: 14px; }
+@container (width >= 640px) {
+  .rv-run .rv-run-steps { display: flex; justify-content: space-between; }
+}
 .rv-run-steps { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .rv-run-step { display: flex; align-items: center; gap: 10px; color: var(--muted); }
 .rv-run-dot { flex: none; width: 10px; height: 10px; border-radius: 999px; border: 2px solid var(--line-strong); }
@@ -473,7 +492,7 @@
 #review-dialog input { margin-right: 10px; }
 #review-dialog .rv-bar { margin-top: 12px; justify-content: end; }
 @container (width < 820px) {
-  .rv-split { grid-template-columns: minmax(0, 1fr); }
+  .rv-section { padding: 14px; }
   .rv-panel { padding: 12px; }
   .rv-workbench-head { flex-wrap: wrap; }
   .rv-versions { margin-left: 0; }
@@ -485,6 +504,11 @@
 }
 @container (width < 640px) {
   .rv-steps { min-width: 620px; }
+  .rv-ticker { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rv-pathway { display: grid; gap: 0; }
+  .rv-pathway li { display: flex; align-items: center; gap: 12px; text-align: left; padding: 6px 0; }
+  .rv-pathway li::before { margin: 0; flex: none; }
+  .rv-pathway li:not(:last-child)::after { left: 15px; top: 50%; height: 100%; width: 0; border-top: none; border-left: 2px dotted var(--line-strong); }
 }
 @container (width < 460px) {
   #review-board h1 { font-size: 20px; }

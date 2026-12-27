@@ -957,6 +957,7 @@ def _build_runtime(
     profile: AgentProfile | None = None,
     resolved_skills: SkillCatalog | None = None,
     default_thinking: str | None = None,
+    manual_review: bool = False,
     session: SessionStore | None = None,
 ) -> GeneralAgent:
     """组装领域 agent 与默认会话; 通用能力由 GeneralAgent 统一接管."""
@@ -984,6 +985,7 @@ def _build_runtime(
         approval=options.approval,
         sandbox=options.sandbox,
         extensions=options.extensions,
+        manual_review=manual_review,
         skills=skills,
         thinking=thinking,
         session=session,
