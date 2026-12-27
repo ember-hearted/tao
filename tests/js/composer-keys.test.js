@@ -49,6 +49,60 @@ function listen(server) {
   return `http://127.0.0.1:${address.port}/`;
 }
 
+test("@file preserves the draft on cancel and sends selected bytes only on explicit send", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      readyExpression: "typeof source !== 'undefined' && source !== null",
+    });
+    const result = await evaluate(page.cdp, `(async () => {
+      const calls = [];
+      submitMessage = async (...args) => { calls.push(args); return true; };
+      let opens = 0;
+      attachmentInput.click = () => opens++;
+      inputEl.focus();
+      inputEl.value = '前文@file后文';
+      inputEl.setSelectionRange(7, 7);
+      inputEl.dispatchEvent(new Event('input'));
+      const key = (key, options = {}) => inputEl.dispatchEvent(new KeyboardEvent('keydown', {
+        key, bubbles: true, cancelable: true, ...options,
+      }));
+      key('Enter', { ctrlKey: true });
+      attachmentInput.dispatchEvent(new Event('cancel'));
+      const cancelled = [inputEl.value, inputEl.selectionStart, opens, attachments.length];
+      key('Tab');
+      const choose = async content => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([content], 'note.txt', { type: 'text/plain' }));
+        attachmentInput.files = transfer.files;
+        attachmentInput.dispatchEvent(new Event('change'));
+        while (readingAttachments) await new Promise(resolve => setTimeout(resolve, 5));
+      };
+      await choose('');
+      const invalid = [inputEl.value, attachments.length];
+      key('Enter');
+      await choose('abc');
+      key('Enter', { repeat: true });
+      const selected = [inputEl.value, inputEl.selectionStart, opens, calls.length];
+      key('Enter');
+      return { cancelled, invalid, selected, calls: calls.map(args => args.slice(0, 3)) };
+    })()`);
+    assert.deepEqual(result.cancelled, ['前文@file后文', 7, 1, 0]);
+    assert.deepEqual(result.invalid, ['前文@file后文', 0]);
+    assert.deepEqual(result.selected, ['前文后文', 2, 3, 0]);
+    assert.deepEqual(result.calls, [['前文后文', [], [
+      { name: 'note.txt', mime_type: 'text/plain', data: 'YWJj' },
+    ]]]);
+  } finally {
+    if (page) await page.dispose();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("Ctrl+Enter sends and promotes while Enter keeps queueing", { timeout: 60000 }, async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();

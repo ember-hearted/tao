@@ -47,7 +47,8 @@ class Service(Client):
         ]
         return Snapshot(session_id, self.cwd, "demo", False, "", history, "", None, [], "")
 
-    def start(self, session_id: str, text: str) -> Turn:
+    def start(self, session_id: str, text: str, **attachments: object) -> Turn:
+        assert not attachments
         self.turns.append((session_id, text))
         return Turn(session_id, "turn", 1, None)
 

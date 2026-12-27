@@ -123,6 +123,9 @@ from ..settings import (
 from ..worktrees import branch_status, create_worktree, rollback_worktree
 from .attachments import Attachment, manifest, restore, store
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
+from .inputs import FileUpload as FileUpload
+from .inputs import WebRequestError as WebRequestError
+from .inputs import chat_request
 from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
 from .models_config import save as save_models_config
@@ -392,14 +395,6 @@ def _session_fields(path: Path, backend: SessionBackend) -> dict[str, JsonValue]
     return fields
 
 
-class WebRequestError(Exception):
-    """处理器能给前端一个明确状态码的请求错误."""
-
-    def __init__(self, status: int, message: str) -> None:
-        super().__init__(message)
-        self.status = status
-
-
 _T = TypeVar("_T")
 
 
@@ -567,18 +562,6 @@ _SKILL_REFERENCE = re.compile(
     rf"(?:(?:^|(?<=[{_SKILL_BOUNDARY}\uff08]))/(?P<explicit>skill:)?|^(?P<legacy>skill:))"
     rf"(?P<name>[a-z0-9]+(?:-[a-z0-9]+)*)?(?=$|[{_SKILL_BOUNDARY}\uff09])"
 )
-
-
-@dataclass(frozen=True, slots=True)
-class FileUpload:
-    """已在 HTTP 边界解码并校验大小的非图片附件。"""
-
-    name: str
-    data: bytes
-
-    def __post_init__(self) -> None:
-        if self.name in ("", ".", "..") or re.search(r'[\x00-\x1f<>:"/\\|?*]', self.name):
-            raise WebRequestError(400, "附件文件名无效, 请重命名后重试")
 
 
 def attachments_dir() -> Path:
@@ -1441,11 +1424,14 @@ class WebApp:
                 view.messages,
                 self._legacy_skill_source,
                 entry_ids=view.message_ids,
+                attachments=self._active.attachments,
                 include_skills=include_skills,
             )
             for message in messages:
                 if isinstance(message, dict):
-                    message.pop("images", None)
+                    images = message.pop("images", None)
+                    if isinstance(images, list):
+                        message["image_count"] = len(images)
         tasks: list[JsonValue] = []
         if isinstance(self.runtime, GeneralAgent):
             tasks.extend(t.to_payload() for t in self.runtime.team_board.list())
@@ -1563,12 +1549,10 @@ class WebApp:
             )
             return {"ok": True}
         if method == "start":
-            text = payload.get("text")
-            if not isinstance(text, str) or not text.strip():
-                raise WebRequestError(400, "需要消息文本")
-            if self.running and text.split(maxsplit=1)[0] != "/settings":
+            text, images, files = chat_request(payload)
+            if self.running and text.split(maxsplit=1)[:1] != ["/settings"]:
                 raise WebRequestError(409, "已有运行中的轮次")
-            result = await self._chat(text, (), True)
+            result = await self._chat(text, images, True, files=files)
             if "output" in result:
                 return {"turn_id": "", "cursor": self.events.latest_id, "output": result["output"]}
             self._active.events.publish(

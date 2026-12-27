@@ -7,6 +7,9 @@ from dataclasses import dataclass, field
 
 from .client import Row
 from .tui_cells import cells, clean, wrap
+from .tui_media import Attachment
+
+_FILE = re.compile(r"(?:^|(?<=[\s\u3400-\u9fff、。，！？；：（(\[{]))@file(?![a-zA-Z0-9_./@\\-])")  # noqa: RUF001
 
 _FRAGMENT = re.compile(
     r"(?:^|(?<=[\s\u3400-\u9fff、。，！？；：（]))/(?:cmd [^\s/]*|[^\s/]*)\Z"  # noqa: RUF001
@@ -52,6 +55,7 @@ def _matches(text: str, commands: list[Row]) -> tuple[int, list[tuple[str, str]]
 class Editor:
     text: str = ""
     cursor: int = 0
+    attachments: list[Attachment] = field(default_factory=list[Attachment])
     _selected: int | None = 0
     _history: list[str] = field(default_factory=list[str])
     _index: int = 0
@@ -64,8 +68,22 @@ class Editor:
         self._index = 0
         self._draft = ("", 0)
 
+    @property
+    def file_target(self) -> bool:
+        return (
+            self._selected is not None
+            and self.cursor >= 5
+            and bool(_FILE.match(self.text, self.cursor - 5))
+        )
+
+    def remove_file_target(self) -> None:
+        self.text = self.text[: self.cursor - 5] + self.text[self.cursor :]
+        self.cursor -= 5
+        self._selected = None
+
     def clear(self) -> None:
         self.set_text("")
+        self.attachments.clear()
 
     def remember(self, text: str) -> None:
         if text and self._history[-1:] != [text]:
@@ -113,6 +131,9 @@ class Editor:
         ]
 
     def key(self, key: str, commands: list[Row]) -> bool:
+        if key == "\x1b" and self.file_target:
+            self._selected = None
+            return True
         if key in ("up", "down", "\t", " ", "\x1b") and self._selected is not None:
             start, matches = _matches(self.text[: self.cursor], commands)
             # /cmd 后的首个空格分隔扩展名, 不自动选中第一个扩展。

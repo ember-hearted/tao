@@ -8,7 +8,7 @@ import pytest
 
 from app.client import Snapshot
 from app.tui_cells import cells
-from app.tui_render import Transcript, preview
+from app.tui_render import Transcript, logo, preview_rows
 
 _EMPTY = Snapshot("s", ".", "demo", False, "", [], "", None, [], "")
 _SGR = re.compile(r"\x1b\[[0-9;]*m")
@@ -68,8 +68,8 @@ def test_markdown_and_streamed_thinking(monkeypatch: pytest.MonkeyPatch) -> None
     assert "结果\n 下一行" in visible and "print(123)" in visible
     assert "```" not in visible and "##" not in visible and "正在回答" not in visible
     assert "历史思考" not in visible and "当前思考" not in visible
-    assert "正在回答" in preview(snapshot, 80, show_thinking=False)
-    assert "思考中" in preview(replace(snapshot, draft=""), 80, show_thinking=False)
+    assert "正在回答" in preview_rows(snapshot, 80, show_thinking=False)[-1]
+    assert "思考中" in preview_rows(replace(snapshot, draft=""), 80, show_thinking=False)[0]
     full = _view(snapshot, thinking=True)
     assert full.index("历史思考") < full.index("检查") and "当前思考" not in full
     monkeypatch.setenv("NO_COLOR", "1")
@@ -134,11 +134,12 @@ def test_compact_tools_pair_by_step_and_show_errors() -> None:
         ],
     )
     compact = _view(snapshot)
-    assert compact.count("read") == 1 and "read · 完成 · 61 ms · a.md" in compact
-    assert "grep · 失败 · test" in compact and "出错" in compact
-    assert "后台任务 job42 · 等待输出 · 执行中" in compact
+    summary, hint = compact.splitlines()
+    assert "3 次工具" in summary and "失败" in summary and "执行中" in summary
+    assert "job42" in summary and "Ctrl+O" in hint and "Ctrl+T" not in hint
     assert "文件内容" not in compact and "limit" not in compact
     expanded = _view(snapshot, tools=True)
+    assert "read · 完成 · 61 ms · a.md" in expanded and "grep · 失败 · test" in expanded
     assert "文件内容" in expanded and '"limit": 24' in expanded
     assert expanded.index("文件内容") < expanded.index("出错") < expanded.index("job42")
 
@@ -151,8 +152,59 @@ def test_stopped_and_unpaired_tools() -> None:
             {"role": "assistant", "tool_calls": [{"id": "x", "name": "job_list"}]},
         ],
     )
-    visible = _view(snapshot)
+    assert "已中止" in _view(snapshot)
+    visible = _view(snapshot, tools=True)
     assert "read · 已中止" in visible and "后台任务列表 · 无结果" in visible
+
+
+def test_process_folds_stop_at_prose_and_cache_by_layout() -> None:
+    snapshot = replace(
+        _EMPTY,
+        messages=[
+            {"role": "assistant", "thinking": "第一段", "tool_calls": [{"name": "ls", "id": "x"}]},
+            {"role": "tool", "tool_call_id": "x", "text": "目录内容"},
+            {"role": "assistant", "thinking": "第二段", "text": "中间正文"},
+            {"role": "assistant", "thinking": "第三段", "text": "最终正文"},
+        ],
+    )
+    view = Transcript()
+    rows = view.render(snapshot, 80, show_thinking=False, expand_tools=False)
+    assert (
+        view.render(replace(snapshot, draft="更新"), 80, show_thinking=False, expand_tools=False)
+        is rows
+    )
+    assert rows[0].startswith(logo()) and "Ctrl+T" in rows[1] and "Ctrl+O" in rows[1]
+    text = "\n".join(rows)
+    assert text.count(logo()) == 2 and text.index("中间正文") < text.rindex(logo()) < text.index(
+        "最终正文"
+    )
+    assert "第一段" not in text and "目录内容" not in text
+    thinking = "".join(view.render(snapshot, 80, show_thinking=True, expand_tools=False))
+    assert thinking.index("第一段") < thinking.index("ls") < thinking.index("第二段")
+    assert "目录内容" not in thinking
+    tools = "".join(view.render(snapshot, 80, show_thinking=False, expand_tools=True))
+    assert "目录内容" in tools and "第二段" not in tools
+
+
+def test_live_rows_and_logo(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    colored = logo()
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert colored != logo() == _SGR.sub("", colored) and cells(logo()) == 5
+    live = replace(_EMPTY, running=True, draft_thinking="思考内容\n下一行")
+    summary, hint = preview_rows(live, 40, show_thinking=False)
+    assert summary.startswith(logo()) and "思考内容" not in summary and "Ctrl+T" in hint
+    assert "下一行" in "".join(preview_rows(live, 40, show_thinking=True))
+    progress = replace(
+        live, tool_progress=[{"name": "read", "bytes": 12}, {"name": "ls", "bytes": 8}]
+    )
+    summary, hint = preview_rows(progress, 60, show_thinking=False)
+    assert "ls" in summary and "Ctrl+O" in hint and "Ctrl+T" in hint
+    opened = preview_rows(progress, 60, show_thinking=True, expand_tools=True)
+    assert "read" in "".join(opened) and "ls" in "".join(opened)
+    assert "正文" in "".join(preview_rows(replace(progress, draft="正文"), 60, show_thinking=False))
+    assert preview_rows(replace(live, pending={"question": "?"}), 40, show_thinking=False) == []
+    assert all(cells(row) <= 4 for row in preview_rows(progress, 4, show_thinking=False))
 
 
 @pytest.mark.parametrize("width", [8, 13, 44, 120])
@@ -205,7 +257,7 @@ def test_same_renderer_tracks_drafts_layout_and_active_session(
     second = replace(original, draft="草稿 B", pending=None)
     live = "".join(view.render(second, 80, show_thinking=False, expand_tools=False))
     assert "草稿 B" not in live and "草稿 A" not in live and "确认吗" not in live
-    assert "草稿 B" in preview(second, 80, show_thinking=False)
+    assert "草稿 B" in preview_rows(second, 80, show_thinking=False)[-1]
     expanded = "".join(view.render(second, 80, show_thinking=True, expand_tools=True))
     assert "上一步思考" in expanded and "timeout" in expanded and "\x1b" in expanded
     monkeypatch.setenv("NO_COLOR", "1")

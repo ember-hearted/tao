@@ -75,7 +75,8 @@ class Service(Client):
         self.current = IDLE
         return self.current
 
-    def start(self, session_id: str, text: str) -> Turn:
+    def start(self, session_id: str, text: str, **attachments: object) -> Turn:
+        assert not attachments
         if self.current.running:
             raise ClientError("正在运行")
         self.actions.append(("send", session_id, text))
@@ -308,7 +309,7 @@ def test_mouse_wheel_scrolls_without_editing_or_selecting_history(
     service = Interactive(replace(IDLE, messages=messages))
     output = run(
         service,
-        "上一条\r草稿",
+        "上一条\r草稿\x1b[12~",
         "\x1b[<64;1;",
         "2M",
         "\x1b[<65;1;2M\x1b[<0;1;2m\r",
@@ -318,6 +319,125 @@ def test_mouse_wheel_scrolls_without_editing_or_selecting_history(
     assert "回底" in output
     for mode in (1000, 1006):
         assert f"\x1b[?{mode}h" in output and f"\x1b[?{mode}l" in output
+
+
+def test_file_picker_and_paste_keep_attachments_scoped_to_draft(tmp_path: Path) -> None:
+    from app.tui_media import image_attachment
+
+    service = Service()
+    screen = _Screen(IDLE)
+    file = tmp_path / "示例 文本.txt"
+    file.write_bytes(b"abc")
+    screen.editor.set_text("前文@file后文")
+    screen.editor.cursor = 7
+    assert "选择本地文件" in screen.frame(80, 16)
+    with patch("app.tui.pick_file", side_effect=[None, file]) as pick:
+        screen.key(service, "\r", 16)
+        assert screen.editor.text == "前文@file后文" and not service.actions
+        screen.key(service, "\t", 16)
+        pick.assert_called_with(Path(IDLE.cwd))
+    assert screen.editor.text == "前文后文" and screen.editor.cursor == 2
+    image = image_attachment(b"GIF89a")
+    with patch("app.tui.clipboard_image", return_value=image) as clipboard:
+        screen.key(service, "\x16", 16)
+        screen.update(replace(IDLE, session_id="other"))
+        assert not screen.editor.attachments
+        screen.update(replace(IDLE, pending={"kind": "approval", "request_id": "a"}))
+        screen.key(service, "\x16", 16)
+        clipboard.assert_called_once()
+        assert not screen.editor.attachments
+        screen.update(IDLE)
+    assert "附件 2" in screen.frame(80, 16) and file.name in screen.frame(80, 16)
+    with patch.object(
+        service, "start", side_effect=[ClientError("拒绝"), Turn("existing", "turn", 1, None)]
+    ) as send:
+        screen.key(service, "\r", 16)
+        assert "拒绝" in screen.frame(80, 16) and len(screen.editor.attachments) == 2
+        screen.key(service, "\r", 16)
+        send.assert_called_with(
+            "existing",
+            "前文后文",
+            images=[image.payload()],
+            files=[{"name": file.name, "data": "YWJj"}],
+        )
+        assert not screen.editor.attachments and not screen.editor.text
+
+
+def test_clipboard_only_and_remove() -> None:
+    from app.tui_media import image_attachment
+
+    screen = _Screen(IDLE)
+    service = Service()
+    with patch("app.tui.clipboard_image", return_value=image_attachment(b"GIF89a")):
+        for _ in range(5):
+            screen.key(service, "\x16", 16)
+    assert "最多 4" in screen.frame(80, 16)
+    screen.key(service, "\x18", 16)
+    with patch.object(service, "start", return_value=Turn("existing", "turn", 1, None)) as send:
+        screen.key(service, "\r", 16)
+        assert send.call_args.args == ("existing", "") and len(send.call_args.kwargs["images"]) == 3
+
+
+def test_footer_branch_and_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    screen = _Screen(
+        replace(IDLE, stats={"context_tokens": 1500, "context_window": 6000}), branch="topic/中文"
+    )
+    rows, _ = screen.layout(100, 20)
+    assert "/project  ▸ ⎇ topic/中文" in rows[-2]
+    assert rows[-1].startswith("上下文 25%") and "1,500" not in rows[-1]
+    screen.editor.set_text("/session")
+    screen.key(Service(), "\r", 20)
+    assert "1,500/6,000" in screen.frame(100, 20)
+
+
+def test_native_selection_and_help_toggle() -> None:
+    output = run(Service(), "草稿\x1f", "\x1f\x04")
+    assert "\x1b[?1000h" not in output and "\x1b[?1006h" not in output
+    assert "/resume" in output and "Ctrl+/" in output
+
+
+@pytest.mark.parametrize(
+    "command", ["/help", "/hotkeys", "/commands", "/session", "/sessions", "/tasks"]
+)
+def test_info_below_editor(command: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    screen = _Screen(replace(IDLE, messages=[{"role": "assistant", "text": "历史"}]))
+    service = Service()
+    screen.editor.set_text(command)
+    screen.key(service, "\r", 18)
+    rows, _ = screen.layout(72, 18)
+    top = rows.index(" ")
+    assert [r.strip() for r in rows[: top - 1] if r.strip()] == ["历史"]
+    assert 1 <= len(rows[top + 2 : -2]) <= 5
+    if command in ("/commands", "/help"):
+        screen.key(service, "page-down", 18)
+        assert screen.layout(72, 18)[0][top + 2 : -2] != rows[top + 2 : -2]
+    screen.key(service, "\x1b", 18)
+    assert screen.layout(72, 18)[0][-4] == " "
+    assert not service.actions
+
+
+def test_settings_switch_value_in_place() -> None:
+    service = Interactive()
+    screen = _Screen(IDLE)
+    with patch.object(
+        service,
+        "start",
+        side_effect=[
+            Turn("existing", "", 0, "sandbox: 关"),
+            Turn("existing", "", 0, "sandbox: 开"),
+            Turn("existing", "", 0, "sandbox: 关"),
+        ],
+    ) as start:
+        for key in ("paste:/settings", "\r", "paste:sandbox", "right", "left"):
+            screen.key(service, key, 16)
+        assert [call.args[1] for call in start.call_args_list] == [
+            "/settings",
+            "/settings sandbox on",
+            "/settings sandbox off",
+        ]
+        assert "> 执行沙箱" in screen.frame(80, 16) and "sandbox: 关" in screen.frame(80, 16)
 
 
 def test_space_completes_highlighted_slash_without_sending() -> None:
@@ -452,7 +572,7 @@ def test_stream_preview_is_pinned_and_scrollback_stays_put(monkeypatch: pytest.M
     screen = _Screen(s)
     service = Service(s)
     rows, _ = screen.layout(50, 14)
-    assert "思考中" in rows[-6] and "推理" not in "".join(rows)
+    assert "思考中" in rows[-7] and "Ctrl+T" in rows[-6] and "推理" not in "".join(rows)
     screen.key(service, "\x14", 14)
     assert "推理" in screen.layout(50, 14)[0][-6]
     screen.key(service, "page-up", 14)
@@ -483,9 +603,10 @@ def test_live_tool_preview_follows_outstanding_calls() -> None:
         ],
     )
     screen = _Screen(s)
-    assert "ls" in screen.layout(60, 13)[0][-6]
+    assert "ls" in screen.layout(60, 13)[0][-7]
+    assert screen.frame(60, 13).count("Ctrl+O") == 1
     screen.update(replace(s, tool_progress=[{"name": "\x1b[2Jread", "bytes": 32}]))
-    progress = screen.layout(60, 13)[0][-6]
+    progress = screen.layout(60, 13)[0][-7]
     assert "read" in progress and "32 B" in progress and "\x1b[2J" not in progress
     screen.update(
         replace(s, messages=[*s.messages, {"role": "tool", "tool_call_id": "x", "name": "ls"}])
@@ -509,7 +630,8 @@ class Interactive(Service):
         super().__init__(current)
         self.requests: list[tuple[str, ...]] = []
 
-    def start(self, session_id: str, text: str) -> Turn:
+    def start(self, session_id: str, text: str, **attachments: object) -> Turn:
+        assert not attachments
         self.requests.append((session_id, text))
         return Turn(session_id, "", 0, "完成")
 
@@ -750,15 +872,16 @@ def test_editor_between_rules_and_completion_above_footer(monkeypatch: pytest.Mo
     monkeypatch.setenv("NO_COLOR", "1")
     screen = _Screen(replace(IDLE, approval="ask", thinking="high", provider="local"))
     rows, cursor = screen.layout(80, 24)
-    assert "tao" in rows[1] and "/help" in "".join(rows)
+    assert "τ tao" not in rows[1] and "/help" not in "".join(rows)
+    assert "/project" in "".join(rows[:4]) and re.search(r"\d\d:\d\d", rows[1])
     assert IDLE.session_id not in "".join(rows)
-    assert rows[-5:-2] == ["─" * 80, " ", "─" * 80]
+    assert rows[-5].startswith("─ Ctrl+/ ") and rows[-4:-2] == [" ", "─" * 80]
     assert cursor == "\x1b[21;2H"
     assert "/project" in rows[-2] and "ask" in rows[-2]
     assert rows[-1].endswith("(local) demo • high")
-    screen.key(Service(), "\x0f", 24)
-    assert "Ctrl+T 思考内容" in screen.frame(80, 24)
-    screen.key(Service(), "\x0f", 24)
+    screen.key(Service(), "\x1f", 24)
+    assert "/resume" in screen.frame(80, 24)
+    screen.key(Service(), "\x1f", 24)
     screen.editor.set_text("你好\n世界")
     rows, cursor = screen.layout(80, 24)
     assert rows[-5:-3] == [" 你好", " 世界"] and cursor == "\x1b[21;6H"
@@ -804,7 +927,7 @@ def test_incremental_redraw_toggles_and_narrow_footer() -> None:
     for key in ("\x14", "\x0f"):
         screen.key(service, key, 10)
     frame = screen.frame(80, 10)
-    assert "思考段落" in frame and "文件详情" in frame and "1,500/6,000" in frame
+    assert "思考段落" in frame and "文件详情" in frame and "1,500/6,000" not in frame
     output = run(service, "增量输入", "\x04")
     assert output.count("正文") == 1
     assert output.count("\x1b[?2026h") >= 2
