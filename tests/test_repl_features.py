@@ -171,7 +171,7 @@ def headers(store: SessionStore) -> list[RequestHeader]:
 class ReplFeaturesTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.extensions = self.root / "extensions"
         self.extensions.mkdir()
         (self.extensions / "features.py").write_text(
