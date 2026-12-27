@@ -146,6 +146,7 @@ let collapsed = readCollapsed();
 let commandsPromise = null;
 let menuVisible = false;
 let menuTarget = null;
+let filePick = null;
 let menuIndex = 0;
 let menuEntries = [];
 let source = null;
@@ -3674,6 +3675,7 @@ function clearAttachments() {
 async function addAttachments(files) {
   if (readingAttachments) return showToast("附件读取中，请稍后再添加", true);
   const draft = attachments;
+  let added = false;
   readingAttachments = true;
   attachButton.disabled = true;
   attachButton.setAttribute("aria-busy", "true");
@@ -3707,6 +3709,7 @@ async function addAttachments(files) {
           mime_type: file.type || "application/octet-stream",
           name: file.name || (image ? "图片" : "附件"),
         });
+        added = true;
         renderAttachments();
       } catch {
         showToast(`读取 ${file.name} 失败，请重新选择`, true);
@@ -3717,6 +3720,7 @@ async function addAttachments(files) {
     attachButton.disabled = false;
     attachButton.removeAttribute("aria-busy");
   }
+  return added;
 }
 
 async function loadCommands() {
@@ -3736,6 +3740,7 @@ async function loadCommands() {
 }
 
 function kindLabel(kind) {
+  if (kind === "file") return "附件";
   if (kind === "skill") return "技能";
   if (kind === "extension") return "扩展";
   return "内置";
@@ -3785,10 +3790,13 @@ function menuTargetCurrent() {
 
 async function updateMenu(manual = false) {
   const { value, selectionStart: caret, selectionEnd: end } = inputEl;
-  const target = slashTarget(value, caret, end, manual);
+  const target = (!manual && fileTarget(value, caret, end)) || slashTarget(value, caret, end, manual);
   hideMenu();
   if (!target) return;
   menuTarget = { ...target, value, caret };
+  if (target.token === "@file") {
+    return renderMenu([{ kind: "file", name: "@file", description: "选择本地文件 · Enter 或 Tab" }]);
+  }
   const pending = menuTarget;
   const entries = await loadCommands();
   if (pending !== menuTarget || !menuTargetCurrent()) return;
@@ -3823,6 +3831,14 @@ function hideMenu() {
 
 function applyEntry(entry) {
   if (!menuTargetCurrent()) return hideMenu();
+  if (entry.kind === "file") {
+    const target = menuTarget;
+    hideMenu();
+    if (readingAttachments) return showToast("附件读取中，请稍后再添加", true);
+    filePick = { ...target, draft: attachments };
+    attachmentInput.click();
+    return;
+  }
   const { start, end, value } = menuTarget;
   let insert = slashInsert(entry);
   if (start && !/\s/.test(value[start - 1])) insert = " " + insert;
@@ -6902,6 +6918,16 @@ inputEl.addEventListener("keydown", (event) => {
     moveMenu(event.key === "ArrowDown" ? 1 : -1);
     return;
   }
+  if (event.key === "Enter" && event.repeat && !event.shiftKey) {
+    event.preventDefault();
+    return;
+  }
+  if (menuTarget?.token === "@file" && !event.shiftKey &&
+      (event.key === "Enter" || event.key === "Tab")) {
+    event.preventDefault();
+    applyEntry(menuEntries[menuIndex]);
+    return;
+  }
   if (event.key === "Enter" && !event.shiftKey && (event.ctrlKey || event.metaKey)) {
     event.preventDefault();
     sendCurrent({ promote: true });
@@ -6935,12 +6961,29 @@ slashButton.addEventListener("click", async () => {
   inputEl.focus();
 });
 attachButton.addEventListener("click", () => {
+  filePick = null;
   attachmentInput.click();
 });
-attachmentInput.addEventListener("change", () => {
-  addAttachments(attachmentInput.files);
+attachmentInput.addEventListener("cancel", finishFilePick);
+attachmentInput.addEventListener("change", finishFilePick);
+async function finishFilePick() {
+  const pick = filePick;
+  filePick = null;
+  const files = Array.from(attachmentInput.files);
   attachmentInput.value = "";
-});
+  if (pick && (pick.draft !== attachments || inputEl.value !== pick.value)) return;
+  const added = files.length && await addAttachments(files);
+  if (!pick || pick.draft !== attachments || inputEl.value !== pick.value) return;
+  inputEl.focus();
+  if (added) {
+    inputEl.setRangeText("", pick.start, pick.end, "end");
+    autoGrow();
+    hideMenu();
+  } else {
+    inputEl.setSelectionRange(pick.end, pick.end);
+    updateMenu();
+  }
+}
 inputEl.addEventListener("paste", (event) => {
   const data = event.clipboardData;
   const files = Array.from((data && data.files) || []);

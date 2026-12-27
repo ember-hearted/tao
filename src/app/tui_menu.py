@@ -10,12 +10,13 @@ from agent.prompt import OUTPUT_LANGUAGES
 from .client import Client, ClientError, Row, Snapshot
 from .repl import THINKING_LEVELS
 from .settings import AUTO_TITLE_ROUNDS_MAX, UI_SETTINGS, WORKTREE_MODES
-from .tui_cells import cells, clip, paint
+from .tui_cells import cells, clip, paint, wrap
 from .tui_editor import Editor
 
 _LOCAL = {
-    "/help": "快捷键与命令",
+    "/help": "快捷键与命令  Ctrl+/",
     "/commands": "全部命令与技能",
+    "/hotkeys": "查看快捷键  Ctrl+/",
     "/resume": "搜索并切换会话",
     "/new": "新建会话",
     "/model": "选择模型  Ctrl+L",
@@ -56,11 +57,33 @@ def catalog(entries: list[Row]) -> list[Row]:
     return commands
 
 
+@dataclass
+class Panel:
+    title: str
+    text: str
+    offset: int = 0
+    page_size: int = 1
+
+    def lines(self, width: int, limit: int) -> list[str]:
+        rows = wrap(self.text, width - 2)
+        self.page_size = max(1, limit)
+        self.offset = min(max(0, self.offset), max(0, len(rows) - limit))
+        return [paint("  " + row, "90") for row in rows[self.offset : self.offset + limit]]
+
+    def scroll(self, key: str) -> bool:
+        if key not in ("up", "down", "page-up", "page-down", "wheel-up", "wheel-down"):
+            return False
+        step = self.page_size if key.startswith("page-") else 1
+        self.offset += -step if key.endswith("up") else step
+        return True
+
+
 @dataclass(frozen=True)
 class Choice:
     value: str
     label: str
     detail: str = ""
+    current: str = ""
 
 
 @dataclass
@@ -152,22 +175,34 @@ def session_label(row: Row) -> str:
     return title
 
 
+def settings_choices(output: str) -> list[Choice]:
+    values = {
+        line.partition(":")[0]: line.partition(":")[2].strip()
+        for line in output.splitlines()
+        if ":" in line
+    }
+    choices: list[Choice] = []
+    for spec in UI_SETTINGS:
+        key = spec.key
+        if "tui" not in spec.surfaces or key == "provider":
+            continue
+        value = values.get(key, "")
+        if key == "model" and values.get("provider"):
+            value = f"{values['provider']}/{value}"
+        current = value.partition(" (待生效: ")[2].removesuffix(")") or value
+        if spec.kind == "toggle":
+            current = {"开": "on", "关": "off"}.get(current, current)
+        label = spec.label if key != "approval" else "会话审批模式"
+        choices.append(Choice(key, label, f"{key}: {value}", current))
+    return choices
+
+
 def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
     session = snapshot.session_id
     choices: list[Choice] = []
     current = ""
     if command == "/settings":
-        output = client.start(session, command).output or ""
-        values = {line.partition(":")[0]: line for line in output.splitlines() if ":" in line}
-        choices = [
-            Choice(
-                spec.key,
-                spec.label if spec.key != "approval" else "会话审批模式",
-                values.get(spec.key, spec.key),
-            )
-            for spec in UI_SETTINGS
-            if "tui" in spec.surfaces and spec.key != "provider"
-        ]
+        choices = settings_choices(client.start(session, command).output or "")
     elif command == "/worktree":
         choices = [Choice(mode, mode) for mode in WORKTREE_MODES]
     elif command == "/output_language":

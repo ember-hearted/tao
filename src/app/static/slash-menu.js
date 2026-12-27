@@ -18,6 +18,14 @@ function slashTarget(value, start, end, manual = false) {
   return { start, end, token: "/", inline: Boolean(before.trim()) };
 }
 
+function fileTarget(value, start, end) {
+  const i = start - 5;
+  if (start !== end || i < 0 || value.slice(i, start) !== "@file") return null;
+  if (i && !/[\s\u3400-\u9fff，。！？；：（、([{]/u.test(value[i - 1])) return null;
+  if (/[\w./@\\-]/.test(value[end] || "")) return null;
+  return { start: i, end, token: "@file" };
+}
+
 function slashMatches(entries, token, inline = false) {
   const explicit = token.startsWith("/skill:");
   const query = token.slice(explicit ? 7 : 1).toLowerCase();
@@ -47,5 +55,5 @@ function slashInsert(entry) {
 }
 
 if (typeof module !== "undefined") {
-  module.exports = { slashTypedName, slashTarget, slashMatches, slashInsert };
+  module.exports = { slashTypedName, slashTarget, slashMatches, slashInsert, fileTarget };
 }

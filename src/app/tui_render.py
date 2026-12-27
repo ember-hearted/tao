@@ -6,7 +6,7 @@ import json
 import os
 import re
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .client import Row, Snapshot
 from .tui_cells import cells, clean, clip, paint, wrap
@@ -84,7 +84,59 @@ def _tool_title(name: str, args: Row, state: str) -> str:
     return f"{name} · {state}" + (" · " + target if target else "")
 
 
-def _tool(call: Row, result: Row | None, width: int, expanded: bool, active: bool) -> Iterator[str]:
+_PIXELS = "▄▀█▀▟"
+_ORANGE = "38;2;229;121;68"
+
+
+def logo() -> str:
+    """单色过程标志。"""
+    return paint(_PIXELS, _ORANGE)
+
+
+def brand() -> list[str]:
+    return [
+        "  " + paint("▄▄▄▄", _ORANGE),
+        " " + paint("▀▀", _ORANGE) + paint("█", "38;2;190;73;54"),
+        "   " + paint("█", "38;2;190;73;54") + paint("▄█", "38;2;236;165;45"),
+    ]
+
+
+@dataclass
+class _Process:
+    thoughts: int = 0
+    tools: int = 0
+    latest: str = ""
+    failed: int = 0
+    stopped: int = 0
+    active: int = 0
+
+    def rows(self, width: int, *, live: bool = False) -> list[str]:
+        if not self.thoughts and not self.tools:
+            return []
+        labels: list[str] = []
+        hints: list[str] = []
+        if self.thoughts:
+            labels.append("思考中" if live else f"{self.thoughts} 段思考")
+            hints.append("Ctrl+T 展开思考")
+        if self.tools:
+            if self.tools > 1:
+                labels.append(f"{self.tools} 次工具")
+                if self.active:
+                    labels.append(f"{self.active} 执行中")
+                if self.failed:
+                    labels.append(f"{self.failed} 失败")
+                if self.stopped:
+                    labels.append(f"{self.stopped} 已中止")
+            labels.append(self.latest)
+            hints.append("Ctrl+O 展开工具")
+        prefix = logo() if width >= cells(_PIXELS) else paint(clip(_PIXELS, width), _ORANGE)
+        summary = clip(" " + " · ".join(labels), max(0, width - cells(_PIXELS)))
+        return [prefix + paint(summary, "90"), paint(clip("  " + "  ".join(hints), width), "90")]
+
+
+def _tool(
+    call: Row, result: Row | None, width: int, process: _Process | None, active: bool
+) -> Iterator[str]:
     name = str(call.get("name") or (result or {}).get("name") or "工具")
     args = call.get("arguments")
     if not isinstance(args, dict):
@@ -102,19 +154,27 @@ def _tool(call: Row, result: Row | None, width: int, expanded: bool, active: boo
     if result and (elapsed := result.get("duration_ms")) is not None:
         state += f" · {elapsed} ms"
     title = _tool_title(name, args, state)
+    if process is not None:
+        process.tools += 1
+        if result is None:
+            process.active += int(active)
+        elif result.get("stopped"):
+            process.stopped += 1
+        elif result.get("is_error"):
+            process.failed += 1
+        if not process.active or (result is None and active):
+            process.latest = title
+        return
     yield paint(" ● ", color) + paint(clip(title, width - 3), "1" if result is None else "90")
 
     output = str((result or {}).get("text") or "")
-    if expanded:
-        if args:
-            data = json.dumps(args, ensure_ascii=False, indent=2)
-            for line in wrap("输入 " + data, width - 4):
-                yield paint("    " + line, "90")
-        if output:
-            for line in wrap("输出 " + output, width - 4):
-                yield paint("    " + line, "31" if result and result.get("is_error") else "90")
-    elif output and result and result.get("is_error"):
-        yield paint(clip("    " + output, width), color)
+    if args:
+        data = json.dumps(args, ensure_ascii=False, indent=2)
+        for line in wrap("输入 " + data, width - 4):
+            yield paint("    " + line, "90")
+    if output:
+        for line in wrap("输出 " + output, width - 4):
+            yield paint("    " + line, "31" if result and result.get("is_error") else "90")
 
 
 def _plain(text: str, style: str, width: int) -> Iterator[str]:
@@ -166,6 +226,7 @@ class _History:
     rows: list[str] = field(default_factory=list[str])
     prompts: dict[int, str] = field(default_factory=dict[int, str])
     folds: dict[int, str] = field(default_factory=dict[int, str])
+    trailing: _Process | None = None
 
 
 def _history(
@@ -179,6 +240,13 @@ def _history(
 ) -> _History:
     history = _History()
     lines = history.rows
+    process = _Process()
+
+    def flush() -> None:
+        nonlocal process
+        if process.thoughts or process.tools:
+            lines.extend(process.rows(width))
+            process = _Process()
 
     def fold(key: str, title: str, body: str) -> None:
         history.folds[len(lines)] = key
@@ -195,9 +263,12 @@ def _history(
             args = call.get("arguments")
             skill = args.get("name") if isinstance(args, dict) else None
             title = f"技能 · {skill}" if skill else "技能"
+            flush()
             fold(f"{key}:skill:{result.get('tool_call_id')}", title, str(result["text"]))
         else:
-            lines.extend(_tool(call, result, width, expand_tools, active))
+            if expand_tools:
+                flush()
+            lines.extend(_tool(call, result, width, None if expand_tools else process, active))
 
     index = 0
     while index < len(messages):
@@ -205,6 +276,8 @@ def _history(
         index += 1
         text = str(message.get("text") or "")
         key = str(message.get("entry_id") or index)
+        if message.get("role") not in {"assistant", "tool"}:
+            flush()
         if message.get("role") == "system":
             fold(key, "系统提示", text)
         elif message.get("role") == "user":
@@ -220,6 +293,16 @@ def _history(
                 continue
             if lines and lines[-1]:
                 lines.append("")
+            if count := message.get("image_count"):
+                text = f"{text} [图片 {count} 张]".strip()
+            files = message.get("files")
+            if isinstance(files, list):
+                labels = [
+                    f"[{item['name']}]"
+                    for item in files
+                    if isinstance(item, dict) and item.get("name")
+                ]
+                text = " ".join([text, *labels]).strip()
             text = text or "[图片]"
             history.prompts[len(lines)] = text
             lines.extend(_user(text, width))
@@ -229,7 +312,12 @@ def _history(
         elif message.get("role") == "tool":
             tool({}, message, False)
         elif message.get("role") == "assistant":
-            thinking = str(message.get("thinking") or "") if show_thinking else ""
+            thinking = str(message.get("thinking") or "")
+            if thinking and not show_thinking:
+                process.thoughts += 1
+                thinking = ""
+            if text or thinking or message.get("stopped") or _failure(message):
+                flush()
             if lines and lines[-1] and (text or thinking):
                 lines.append("")
             lines.extend(_assistant(text, thinking, width, color))
@@ -253,45 +341,52 @@ def _history(
             for result in results.values():
                 tool({}, result, False)
 
+    if running and (process.tools or process.thoughts):
+        history.trailing = process
+    else:
+        flush()
     return history
 
 
-def preview(snapshot: Snapshot, width: int, *, show_thinking: bool) -> str:
-    """只排版流式内容的末尾, 完整消息由历史区渲染。"""
+def _tail(label: str, text: str, width: int, color: str) -> str:
+    tail = clean(text[-width:]).replace("\n", " ").rstrip()
+    room = width - cells(label)
+    if cells(tail) > room or len(text) > width:
+        tail = "…" + clip(tail[::-1], room - 1)[::-1]
+    return paint(clip(label + tail, width), color)
+
+
+def preview_rows(
+    snapshot: Snapshot,
+    width: int,
+    *,
+    show_thinking: bool,
+    expand_tools: bool = False,
+    trailing: _Process | None = None,
+) -> list[str]:
+    """实时行不进入历史缓存, 长草稿只排版末尾。"""
     if not snapshot.running or snapshot.pending or snapshot.issue:
-        return ""
-    if snapshot.tool_progress:
-        call = snapshot.tool_progress[-1]
-        label = f"工具 · {call.get('name')} · 生成参数 {call.get('bytes')} B"
-        return paint(clip(label, width), "36")
-    if snapshot.draft or snapshot.draft_thinking:
-        if snapshot.draft:
-            label, text, color = "回答 · ", snapshot.draft, "1;32"
-        elif show_thinking:
-            label, text, color = "思考 · ", snapshot.draft_thinking, "3;90"
-        else:
-            return paint(clip("思考中…  Ctrl+T 查看", width), "90")
-        tail = clean(text[-width:]).replace("\n", " ").rstrip()
-        room = width - cells(label)
-        if cells(tail) > room or len(text) > width:
-            tail = "…" + clip(tail[::-1], room - 1)[::-1]
-        return paint(clip(label + tail, width), color)
-    completed: set[str] = set()
-    for message in reversed(snapshot.messages):
-        if message.get("role") == "tool":
-            completed.add(str(message.get("tool_call_id")))
-            continue
-        calls = message.get("tool_calls")
-        if isinstance(calls, list):
-            names = [
-                str(call.get("name"))
-                for call in calls
-                if isinstance(call, dict) and str(call.get("id")) not in completed
-            ]
-            if names:
-                return paint(clip("工具 · 执行中 · " + ", ".join(names), width), "36")
-        break
-    return ""
+        return []
+    rows: list[str] = []
+    process = replace(trailing) if trailing else _Process()
+    if snapshot.draft_thinking:
+        if show_thinking and not snapshot.draft:
+            rows.extend(_plain("思考 · " + snapshot.draft_thinking[-8 * width :], "3;90", width))
+        elif not show_thinking:
+            process.thoughts += 1
+    tools = [
+        f"工具 · {call.get('name')} · 生成参数 {call.get('bytes')} B"
+        for call in snapshot.tool_progress
+    ]
+    if tools and not expand_tools:
+        process.tools += len(tools)
+        process.latest = tools[-1]
+    rows.extend(process.rows(width, live=bool(snapshot.draft_thinking and not snapshot.draft)))
+    if expand_tools:
+        rows.extend(paint(clip(title, width), "36") for title in tools)
+    if snapshot.draft:
+        rows.append(_tail("回答 · ", snapshot.draft, width, "1;32"))
+    return rows
 
 
 def _pending(request: Row, width: int) -> Iterator[str]:
@@ -310,6 +405,17 @@ class Transcript:
         self._layout: tuple[int, bool, bool, bool, bool] | None = None
         self._history = _History()
         self._toggled: set[str] = set()
+
+    def live_rows(
+        self, snapshot: Snapshot, width: int, *, show_thinking: bool, expand_tools: bool
+    ) -> list[str]:
+        return preview_rows(
+            snapshot,
+            width,
+            show_thinking=show_thinking,
+            expand_tools=expand_tools,
+            trailing=self._history.trailing,
+        )
 
     def prompt_before(self, start: int) -> tuple[int, str] | None:
         for row in reversed(self._history.prompts):
@@ -330,7 +436,13 @@ class Transcript:
         self._layout = None
 
     def render(
-        self, snapshot: Snapshot, width: int, *, show_thinking: bool, expand_tools: bool
+        self,
+        snapshot: Snapshot,
+        width: int,
+        *,
+        show_thinking: bool,
+        expand_tools: bool,
+        pin_live: bool = False,
     ) -> list[str]:
         color = not os.environ.get("NO_COLOR")
         layout = (width, snapshot.running, show_thinking, expand_tools, color)
@@ -339,9 +451,12 @@ class Transcript:
             self._messages = snapshot.messages
             self._layout = layout
 
-        if not snapshot.error and not snapshot.pending:
+        trailing = self._history.trailing
+        if not snapshot.error and not snapshot.pending and (pin_live or not trailing):
             return self._history.rows
         lines = self._history.rows.copy()
+        if trailing and not pin_live:
+            lines.extend(trailing.rows(width))
         last = snapshot.messages[-1] if snapshot.messages else {}
         if snapshot.error and not last.get("stopped") and not _failure(last):
             lines.extend(_plain(snapshot.error, "31", width))

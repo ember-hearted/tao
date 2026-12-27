@@ -12,6 +12,8 @@ from urllib.parse import urlencode, urlsplit
 
 from ai.message import JsonValue
 
+from .web.inputs import MAX_REQUEST_BYTES
+
 type Row = dict[str, JsonValue]
 
 
@@ -188,8 +190,22 @@ class Client:
     def action(self, session_id: str, ident: str, enabled: bool | None = None) -> Row:
         return self._call("action", session_id=session_id, id=ident, enabled=enabled)
 
-    def start(self, session_id: str, text: str) -> Turn:
-        row = self._call("start", session_id=session_id, text=text)
+    def start(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        images: list[Row] | None = None,
+        files: list[Row] | None = None,
+    ) -> Turn:
+        params: Row = {"session_id": session_id, "text": text}
+        if images:
+            params["images"] = list(images)
+        if files:
+            params["files"] = list(files)
+        if (images or files) and len(json.dumps({"method": "start", **params})) > MAX_REQUEST_BYTES:
+            raise ClientError("消息和附件编码后超过 32MB, 请移除部分附件")
+        row = self._call("start", **params)
         return Turn(
             session_id,
             _string(row, "turn_id"),

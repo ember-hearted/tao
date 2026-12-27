@@ -1667,7 +1667,7 @@ class ChatImagesTest(ServerTest):
 
     def test_oversized_image_is_a_400(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
-        with mock.patch("app.web.server.MAX_IMAGE_BYTES", 2):
+        with mock.patch("app.web.inputs.MAX_IMAGE_BYTES", 2):
             status, payload = self.post_json(
                 server, "/api/chat", {"text": "问", "images": [self.image()]}
             )
@@ -1790,6 +1790,27 @@ class AttachmentsTest(ServerTest):
         message = stream.requests[-1].messages[-1]
         self.assertIsInstance(message, UserMessage)
         return cast(UserMessage, message)
+
+    def test_tui_attachments_reach_model_without_text(self) -> None:
+        from app.client import Client, ClientError
+
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream))
+        client = Client(server.url)
+        sid = client.snapshot().session_id
+        with self.assertRaisesRegex(ClientError, "base64"):
+            client.start(sid, "", images=[{"mime_type": "image/png", "data": "!"}])
+        turn = client.start(
+            sid, "", files=[self.file()], images=[{"mime_type": "image/png", "data": PNG_ABC}]
+        )
+        list(client.events(turn))
+        blocks = cast(list[TextContent | ImageContent], self.last_user(stream).content)
+        self.assertIn("notes.txt", cast(TextContent, blocks[0]).text)
+        self.assertEqual(blocks[1], ImageContent(data=PNG_ABC, mime_type="image/png"))
+        self.assertEqual(next(self.attachments.iterdir()).read_bytes(), b"hello")
+        message = client.snapshot().messages[0]
+        self.assertNotIn("images", message)
+        self.assertIn("notes.txt", str(message["files"]))
 
     def test_file_is_stored_and_referenced_in_text(self) -> None:
         stream = FauxStream([FauxStep(text="好")])
@@ -1926,7 +1947,7 @@ class AttachmentsTest(ServerTest):
         self.assertEqual(
             self.post_json(server, "/api/chat", {"text": "问", "files": too_many})[0], 400
         )
-        with mock.patch("app.web.server.MAX_FILE_BYTES", 2):
+        with mock.patch("app.web.inputs.MAX_FILE_BYTES", 2):
             status, payload = self.post_json(
                 server, "/api/chat", {"text": "问", "files": [self.file(data=b"abc")]}
             )

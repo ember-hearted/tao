@@ -13,7 +13,7 @@ from collections.abc import Callable, Generator, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from importlib import import_module
-from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
 from ai.message import JsonValue
 from ai.providers.config import ProviderError
@@ -22,22 +22,33 @@ from .client import Client, ClientError, Row, Snapshot
 from .repl import THINKING_LEVELS
 from .tui_cells import cells, clean, clip, paint, wrap
 from .tui_editor import Editor
-from .tui_menu import Picker, catalog, option, picker, queue_actions, reply_picker, session_label
-from .tui_render import Transcript, preview
+from .tui_media import add_attachment, clipboard_image, pick_file, selected_file
+from .tui_menu import (
+    Panel,
+    Picker,
+    catalog,
+    option,
+    picker,
+    queue_actions,
+    reply_picker,
+    session_label,
+    settings_choices,
+)
+from .tui_render import Transcript, brand
 from .web import ServeOptions, WebApp, WebRequestError
 from .web.server import build_app
-
-try:
-    _VERSION = "  v" + version("tao")
-except PackageNotFoundError:
-    _VERSION = ""
+from .worktrees import branch_status
 
 _BORDER = {"low": "36", "medium": "34", "high": "35"}
-_HELP = """输入   / 命令   Tab 或空格补全   ↑↓ 选项、移动或历史
+_HELP = """/resume 继续会话 · /model 选择模型 · /help 查看快捷键
+输入   / 命令   Tab 或空格补全   ↑↓ 选项、移动或历史
+附件   Ctrl+V 粘贴图片   @file 选择文件   Ctrl+X 移除最后一个附件
+详情   Ctrl+T 思考内容   Ctrl+O 工具与注入   Ctrl+/ 帮助
+设置   /settings  ↑↓ 选择   ←→ 切换值   Enter 查看选项
 编辑   Ctrl+A/E 行首/行尾   Ctrl+B/F 左右   Ctrl+U/K 删到行首/行尾   Ctrl+W 删前一个词
 发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
-浏览   滚轮或 PgUp/PgDn 翻页   Ctrl+Home 回到提问   Ctrl+End 回底
-详情   点击标题或 Ctrl+O 展开工具和注入   Ctrl+T 思考内容
+浏览   PgUp/PgDn 翻页   Ctrl+Home 回到提问   Ctrl+End 回底
+鼠标   默认拖选文本   F2 切换滚轮与点击模式
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
 审批   /approval 选择模式   /settings approval <模式>   运行中审批和沙箱等本轮结束后生效
@@ -72,6 +83,10 @@ _NAV = {
     "1;5F": "ctrl-end",
     "4;5~": "ctrl-end",
     "Z": "backtab",
+    "Q": "mouse-mode",
+    "12~": "mouse-mode",
+    "47;5u": "\x1f",
+    "27;5;47~": "\x1f",
     "13;2u": "\n",
     "13;5u": "\n",
     "27;2;13~": "\n",
@@ -112,8 +127,12 @@ def _usage(stats: Row, *, compact: bool = False, footer: bool = False) -> str:
     if isinstance(used, int):
         percent = f" {used / window:.0%}" if isinstance(window, int) and window > 0 else ""
         if compact:
-            return f"上下文{percent}" if percent else f"上下文 {used:,}"
-        parts.append(f"上下文{percent} {used:,}" + (f"/{window:,}" if percent else ""))
+            return f"上下文{percent}" if percent else ""
+        if footer:
+            if percent:
+                parts.append(f"上下文{percent}")
+        else:
+            parts.append(f"上下文{percent} {used:,}" + (f"/{window:,}" if percent else ""))
     if footer and (stats.get("input") or stats.get("output")):
         parts.append(f"↑{stats.get('input', 0)} ↓{stats.get('output', 0)}")
     elif stats.get("total"):
@@ -123,35 +142,30 @@ def _usage(stats: Row, *, compact: bool = False, footer: bool = False) -> str:
     return "  ".join(parts)
 
 
-def _welcome(width: int, expanded: bool) -> list[str]:
-    brand = paint(clip(" τ tao", width), "1;36")
-    release = paint(clip(_VERSION, width - 6), "90")
-    hints = "Enter 发送 · Ctrl+J 换行 · / 命令 · Ctrl+O 更多 · Ctrl+D 退出"
-    shortcuts = "/resume 继续会话 · /model 选择模型 · /help 查看快捷键"
-    if width < 64:
-        hints = "Enter 发送 · Ctrl+J 换行\n/ 命令 · Ctrl+O 更多"
-        shortcuts = "/resume · /model · /help"
+def _welcome(width: int, cwd: str, started: str) -> list[str]:
+    top, middle, bottom = brand()
     return [
-        "",
-        brand + release,
-        *(paint(" " + line, "90") for line in wrap(_HELP if expanded else hints, width - 2)),
-        "",
-        paint(clip(" " + shortcuts, width), "90"),
+        top,
+        middle + paint(clip("    " + started, width - 4), "90"),
+        bottom + paint(clip("  " + cwd, width - 6), "90"),
     ]
 
 
-def _footer(s: Snapshot, width: int) -> list[str]:
+def _footer(s: Snapshot, width: int, branch: str = "") -> list[str]:
     mode = clip(s.approval, width)
     path_width = max(0, width - cells(mode) - (2 if mode else 0))
+    suffix = clip(f"  ▸ ⎇ {branch}", path_width - 8) if branch and path_width >= 18 else ""
+    path_width -= cells(suffix)
     path = clean(s.cwd).replace("\n", " ")
     if cells(path) > path_width:
         path = clip("…" + clip(path[::-1], path_width - 1)[::-1], path_width)
+    path += suffix
     directory = path + " " * (width - cells(path) - cells(mode)) + mode
     model = " • ".join(filter(None, (s.model, s.thinking)))
     usage = _usage(s.stats, footer=True)
     window = s.stats.get("context_window")
-    if not usage and isinstance(window, int) and window > 0:
-        usage = f"上下文 0% / {window:,}" if not s.messages else f"窗口 {window:,}"
+    if not usage and isinstance(window, int) and window > 0 and not s.messages:
+        usage = "上下文 0%"
     if cells(usage + model) + 2 > width:
         usage = _usage(s.stats, compact=True) or usage
     if s.provider and cells(usage + model + s.provider) + 5 <= width:
@@ -197,14 +211,16 @@ class _Screen:
     drafts: dict[str, Editor] = field(default_factory=dict[str, Editor])
     reply: Editor = field(default_factory=Editor)
     menu: Picker | None = None
+    panel: Panel | None = None
+    mouse: bool = False
+    branch: str = ""
+    started: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M"))
     answers: Picker | None = field(init=False)
     _exit_until: float = 0
     editing: str = ""
     show_thinking: bool = False
     expand_tools: bool = False
     _transcript: Transcript = field(default_factory=Transcript)
-    _rows: list[str] = field(default_factory=list[str])
-    _width: int = 0
     _page_size: int = 0
     _history_size: int = 0
     _pinned: int | None = None
@@ -227,7 +243,6 @@ class _Screen:
         if old == snapshot:
             return
         self.snapshot = snapshot
-        self._width = 0
         if old.commands is not snapshot.commands:
             self._commands = catalog(snapshot.commands)
         if old.session_id != snapshot.session_id or (old.pending or {}).get("request_id") != (
@@ -240,10 +255,12 @@ class _Screen:
             self._anchor = self._pinned = None
             self._bottom_row = 0
             if old.session_id != snapshot.session_id:
+                self.show_thinking = self.expand_tools = False
                 self._transcript.reset_folds()
                 self._exit_until = 0
             self.editing = ""
             self.menu = None
+            self.panel = None
         elif old.turn_id != snapshot.turn_id and self.menu and self.menu.command == "/queue":
             self.menu = None
 
@@ -252,7 +269,7 @@ class _Screen:
         item = menu.selected()
         self.menu = None
         if menu.command == "/settings":
-            self.menu = picker(client, s, "/" + item.value)
+            self.menu = self._values(client, item.value, item.current)
         elif menu.command == "/resume":
             self.update(client.load(item.value))
         elif menu.command == "/fork":
@@ -263,7 +280,11 @@ class _Screen:
             if isinstance(send, list) and send:
                 texts = [str(part.get("text") or "") for part in send if isinstance(part, dict)]
                 self.editor.set_text("\n".join(text for text in texts if text))
-            return str(result.get("output") or "已执行快捷动作")
+            output = str(result.get("output") or "已执行快捷动作")
+            if "\n" in output:
+                self.panel = Panel(menu.command, output)
+            else:
+                return output
         elif menu.command == "/queue":
             if not menu.target:
                 self.menu = queue_actions(item)
@@ -277,8 +298,20 @@ class _Screen:
             return self._configure(client, menu.command[1:], item.value)
         return ""
 
+    def _values(self, client: Client, key: str, current: str) -> Picker:
+        values = picker(client, self.snapshot, "/" + key)
+        for index, choice in enumerate(values.choices):
+            if choice.value == current:
+                values.index = index
+                break
+        return values
+
     def _configure(self, client: Client, key: str, value: str) -> str:
         result = client.start(self.snapshot.session_id, f"/settings {key} {value}")
+        if self.menu and self.menu.command == "/settings":
+            menu = self.menu
+            menu.choices = settings_choices(result.output or f"{key}: {value}")
+            menu.index = min(menu.index, max(0, len(menu.matches()) - 1))
         prefix = key + ": "
         current = next(
             (line for line in (result.output or "").splitlines() if line.startswith(prefix)),
@@ -289,19 +322,23 @@ class _Screen:
 
     def _submit(self, client: Client, text: str) -> str:
         s = self.snapshot
-        command = text.split(maxsplit=1)[0]
+        command = text.split(maxsplit=1)[0] if text else ""
         if self.editing:
             client.queue(s.session_id, s.turn_id, self.editing, "edit", text)
             self.editing = ""
             return "已修改排队消息"
         if text in ("/help", "/hotkeys"):
-            return _HELP
+            self.panel = Panel(text, _HELP)
+            return ""
         if text == "/cancel":
             if not s.running:
                 return "当前没有正在运行的轮次"
             client.cancel(s.session_id, s.turn_id)
             return "已请求中止"
         if s.pending and command not in (
+            "/commands",
+            "/tasks",
+            "/session",
             "/sessions",
             "/new",
             "/load",
@@ -322,32 +359,38 @@ class _Screen:
         elif command == "/settings" and len(parts := text.split(maxsplit=2)) == 3:
             return self._configure(client, parts[1], parts[2])
         elif text == "/commands":
-            return "\n".join(
-                ("/cmd " if item["kind"] == "extension" else "")
-                + f"{item['name']}   {item.get('description') or ''}"
-                for item in self._commands
+            self.panel = Panel(
+                text,
+                "\n".join(
+                    ("/cmd " if item["kind"] == "extension" else "")
+                    + f"{item['name']}   {item.get('description') or ''}"
+                    for item in self._commands
+                ),
             )
         elif text == "/session":
             stats = s.stats
-            return (
+            self.panel = Panel(
+                text,
                 f"{s.session_id}\n{s.cwd}\n{s.provider}/{s.model}  {s.thinking}  {s.approval}\n"
                 f"{_usage(stats)}\n输入 {stats.get('input', 0)}   输出 {stats.get('output', 0)}"
-                f"   缓存读取 {stats.get('cache_read', 0)}   写入 {stats.get('cache_write', 0)}"
+                f"   缓存读取 {stats.get('cache_read', 0)}   写入 {stats.get('cache_write', 0)}",
             )
         elif text == "/tasks":
-            return (
+            self.panel = Panel(
+                text,
                 "\n".join(f"{t.get('status')} · {t.get('subject') or t.get('id')}" for t in s.tasks)
-                or "暂无任务"
+                or "暂无任务",
             )
         elif text == "/sessions":
             sessions = client.sessions()
             self.ids = [str(row["id"]) for row in sessions]
-            return (
+            self.panel = Panel(
+                text,
                 "\n".join(
                     f"{index}. {session_label(row)}  {row['id']}"
                     for index, row in enumerate(sessions, 1)
                 )
-                + "\n输入 /load 编号或ID 切换"
+                + "\n输入 /load 编号或ID 切换",
             )
         elif text == "/new":
             self.update(client.new())
@@ -358,11 +401,25 @@ class _Screen:
             if not target:
                 raise ClientError("用法 /load 编号或ID")
             self.update(client.load(target))
+        elif self.editor.attachments:
+            draft = self.editor.attachments
+            result = client.start(
+                s.session_id,
+                text,
+                images=[a.payload() for a in draft if a.image_type],
+                files=[a.payload() for a in draft if not a.image_type],
+            )
+            draft.clear()
+            return result.output or ""
         elif s.running and s.can_steer and command not in _UNSTEERED_COMMANDS:
             client.steer(s.session_id, s.turn_id, text)
             return "已加入队列"
         else:
-            return client.start(s.session_id, text).output or ""
+            output = client.start(s.session_id, text).output or ""
+            if output and (command == "/cmd" or "\n" in output):
+                self.panel = Panel(command, output)
+            else:
+                return output
         return ""
 
     def key(self, client: Client, key: str, height: int) -> bool:
@@ -393,6 +450,25 @@ class _Screen:
     def _handle(self, client: Client, key: str, height: int) -> None:
         editor = self.editor
         self.setting_status = ""
+        if key == "mouse-mode":
+            self.mouse = not self.mouse
+            self.setting_status = (
+                "鼠标滚轮与点击已开启 · F2 恢复拖选" if self.mouse else "已恢复拖选文本"
+            )
+            return
+        if key == "\x1f":
+            self.panel = (
+                None
+                if self.panel and self.panel.title in ("/help", "/hotkeys")
+                else Panel("/help", _HELP)
+            )
+            return
+        if self.panel:
+            if self.panel.scroll(key):
+                return
+            self.panel = None
+            if key in ("\x1b", "\r"):
+                return
         if key.startswith("click:"):
             _, x, y = key.split(":")
             row = int(y)
@@ -403,7 +479,6 @@ class _Screen:
             else:
                 start = max(0, self._history_size - self.scroll - self._page_size)
                 if 1 <= row <= self._page_size and self._transcript.toggle(start + row - 1):
-                    self._width = 0
                     self._anchor = start + int(row == self._page_size and row > 1)
                 return
         if key == "ctrl-home":
@@ -425,18 +500,42 @@ class _Screen:
             if key in ("\x1b", "\x03"):
                 self.menu = None
                 self.notice = ""
+            elif self.menu.command == "/settings" and key in ("left", "right") and height >= 5:
+                item = self.menu.selected()
+                values = self._values(client, item.value, item.current)
+                values.key("down" if key == "right" else "up")
+                self.notice = self._configure(client, item.value, values.selected().value)
             elif key == "\r" and height >= 5:
                 self.notice = self._select(client, self.menu)
             else:
                 self.menu.key(key)
             return
-        if key == "\x0f":
+        if editor is not self.reply and key in ("\r", "\t") and editor.file_target:
+            try:
+                if path := pick_file(Path(self.snapshot.cwd)):
+                    add_attachment(editor.attachments, selected_file(path))
+                    editor.remove_file_target()
+                    self.notice = ""
+            except (ValueError, OSError) as error:
+                raise ClientError(str(error)) from error
+            return
+        if editor is not self.reply and key == "\x16":
+            try:
+                image = clipboard_image()
+                if image is not None:
+                    add_attachment(editor.attachments, image)
+                self.notice = "" if image else "剪贴板没有图片"
+            except ValueError as error:
+                raise ClientError(str(error)) from error
+            return
+        if key == "\x18" and editor.attachments:
+            editor.attachments.pop()
+            self.notice = ""
+        elif key == "\x0f":
             self.expand_tools = not self.expand_tools
             self._transcript.reset_folds()
-            self._width = 0
         elif key == "\x14":
             self.show_thinking = not self.show_thinking
-            self._width = 0
         elif key == "\x0c":
             self.menu = picker(client, self.snapshot, "/model")
         elif key == "backtab":
@@ -485,13 +584,14 @@ class _Screen:
                         editor.key("\t", self._commands)
                         return
                     text = selected
-            if text:
-                self.scroll = 0
+            if text or editor.attachments:
                 remember = editor is not self.reply
                 self.notice = self._submit(client, text)
+                if not self.panel:
+                    self.scroll = 0
                 if remember:
                     editor.remember(text)
-                editor.clear()
+                editor.set_text("")
         elif self.answers and not editor.text and key in ("up", "down", "\t", "\x1b"):
             if key == "\x1b":
                 self.answers.index = -1
@@ -512,22 +612,21 @@ class _Screen:
             self.scroll = 0
             self.notice = ""
 
-    def _history(self, width: int) -> list[str]:
-        if self._width != width:
-            self._rows = self._transcript.render(
-                self.snapshot,
-                width,
-                show_thinking=self.show_thinking,
-                expand_tools=self.expand_tools,
-            )
-            self._width = width
+    def _history(self, width: int, pin_live: bool) -> list[str]:
+        rows = self._transcript.render(
+            self.snapshot,
+            width,
+            show_thinking=self.show_thinking,
+            expand_tools=self.expand_tools,
+            pin_live=pin_live,
+        )
         if self.notice:
-            return self._rows + [paint(line, "33") for line in wrap(self.notice, width)]
+            return rows + [paint(line, "33") for line in wrap(self.notice, width)]
         if not self.menu and self.answers and self.answers.index >= 0:
             label = self.answers.selected().label
             if cells(label) + 2 > width or "\n" in label:
-                return self._rows + [paint(line, "36") for line in wrap(label, width)]
-        return self._rows
+                return rows + [paint(line, "36") for line in wrap(label, width)]
+        return rows
 
     def layout(self, width: int, height: int) -> tuple[list[str], str]:
         s = self.snapshot
@@ -535,17 +634,27 @@ class _Screen:
         if self.setting_status:
             hint = self.setting_status
         editor = self.menu.query if self.menu else self.editor
-        footer = _footer(s, width) if height >= (9 if s.pending or self.menu else 6) else []
+        footer = (
+            _footer(s, width, self.branch)
+            if height >= (9 if s.pending or self.menu or self.panel else 6)
+            else []
+        )
         budget = height - len(footer) - 2
         lines, row, col = editor.viewport(width - 1, min(8, max(1, budget // 2)))
         limit = min(5, max(0, budget - len(lines) - 1))
         options: list[str] = []
-        if self.menu:
+        if self.panel:
+            hint = f"{self.panel.title}   ↑↓ 浏览   PgUp/PgDn 翻页   Esc 收起"
+            options = self.panel.lines(width, limit)
+        elif self.menu:
             title = self.menu.target.label if self.menu.target else self.menu.command
-            hint = f"{title}   ↑↓ 选择   Enter 确认   Esc 返回"
+            switch = "   ←→ 切换值" if self.menu.command == "/settings" else ""
+            hint = f"{title}   ↑↓ 选择{switch}   Enter 确认   Esc 返回"
             options = self.menu.lines(width, limit)
         elif self.answers:
             options = self.answers.lines(width, limit)
+        elif editor is not self.reply and editor.file_target:
+            options = [option(True, "@file", "选择本地文件 · Enter 或 Tab", width)] if limit else []
         elif not s.pending:
             options = [
                 option(active, name, desc, width)
@@ -555,7 +664,12 @@ class _Screen:
                 hint = "编辑排队消息   Enter 保存   Esc 放弃"
             elif options:
                 hint = "↑↓ 选择   Enter 确认   Tab 或空格补全   Esc 收起"
-        if not limit and (self.menu or self.answers):
+        if editor.attachments and not self.panel:
+            names = "  ".join(a.name for a in reversed(editor.attachments))
+            hint = f"附件 {len(editor.attachments)} · Ctrl+X 移除  {names}"
+        if not hint and not phase:
+            hint = "Ctrl+/"
+        if not limit and (self.menu or self.answers or self.panel):
             phase, hint = "请增高终端", ""
         editor_top = budget - len(lines) - len(options)
         available = editor_top
@@ -565,10 +679,21 @@ class _Screen:
             if status:
                 phase = ""
                 available -= len(status)
-        live = preview(s, width, show_thinking=self.show_thinking) if available >= 2 else ""
-        if live:
-            available -= 1
-        history = self._history(width)
+        pin_live = available >= 2 and s.running and not (s.pending or s.issue or s.error)
+        history = self._history(width, pin_live)
+        live: list[str] = []
+        if pin_live:
+            live = self._transcript.live_rows(
+                s,
+                width,
+                show_thinking=self.show_thinking,
+                expand_tools=self.expand_tools,
+            )
+            if available == 2 and len(live) > 1 and not s.draft:
+                live = live[:1]
+            else:
+                live = live[-min(8, available - 1) :]
+            available -= len(live)
         if self._anchor is not None:
             self.scroll = len(history) - available - self._anchor
             self._anchor = None
@@ -591,7 +716,7 @@ class _Screen:
             gap = " " * (width - cells(summary) - cells(hint_key))
             visible[0] = paint(summary + gap + hint_key, "1;97;48;5;24")
         if not history and not s.running:
-            visible = _welcome(width, self.expand_tools)[:available]
+            visible = _welcome(width, s.cwd, self.started)[:available]
         color = "33" if s.pending or self.editing else _BORDER.get(s.thinking, "90")
         if self._exit_until:
             phase, hint = "再按 Ctrl+C 退出", ""
@@ -600,7 +725,7 @@ class _Screen:
         layout = [
             *visible,
             *([""] * (available - len(visible))),
-            *([live] if live else []),
+            *live,
             *(paint(line, "33") for line in status),
             paint(top + "─" * (width - cells(top)), color),
             *(" " + line for line in lines),
@@ -640,6 +765,7 @@ def _keyboard() -> Generator[Callable[[], str]]:
             char = crt.getwch()
             if char in ("\0", "\xe0"):
                 code = {
+                    "<": "12~",
                     "H": "A",
                     "P": "B",
                     "K": "D",
@@ -759,7 +885,7 @@ def _run_screen(client: Client) -> int:
         client.include_skills = True
         screen = _Screen(client.snapshot())
         with _keyboard() as read:
-            sys.stdout.write("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h")
+            sys.stdout.write("\x1b[?1049h\x1b[?2004h")
             try:
                 next_poll = time.monotonic() + 0.5
                 previous: list[str] = []
@@ -768,6 +894,8 @@ def _run_screen(client: Client) -> int:
                 size = None
                 dirty = True
                 keys = _keys(read)
+                branch_cwd = ""
+                next_branch = 0.0
                 while True:
                     if screen._exit_until and time.monotonic() >= screen._exit_until:
                         screen._exit_until = 0
@@ -785,6 +913,12 @@ def _run_screen(client: Client) -> int:
                             disconnected = screen.notice = str(error)
                             dirty = True
                         next_poll = time.monotonic() + (0.15 if screen.snapshot.running else 1)
+                    if branch_cwd != screen.snapshot.cwd or time.monotonic() >= next_branch:
+                        branch_cwd = screen.snapshot.cwd
+                        branch = branch_status(Path(branch_cwd))[0] or ""
+                        dirty |= branch != screen.branch
+                        screen.branch = branch
+                        next_branch = time.monotonic() + 5
                     dimensions = shutil.get_terminal_size()
                     height = max(3, dimensions.lines)
                     if dirty or size != dimensions:
@@ -800,7 +934,11 @@ def _run_screen(client: Client) -> int:
                     dirty = bool(key)
                     if not screen.key(client, key, height):
                         return 0
-                    if key in ("\r", "backtab", "\x03"):
+                    if key == "mouse-mode":
+                        code = "h" if screen.mouse else "l"
+                        sys.stdout.write(f"\x1b[?1000{code}\x1b[?1006{code}")
+                        sys.stdout.flush()
+                    if key in ("\r", "backtab", "\x03") or screen.setting_status:
                         next_poll = 0
             finally:
                 sys.stdout.write("\x1b[?2026l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l")
