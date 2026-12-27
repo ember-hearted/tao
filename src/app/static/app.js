@@ -4067,6 +4067,7 @@ async function loadSettingsSummary() {
     updateModelChip(data);
     syncMode(data);
     syncApproval(data);
+    reviews.setLanguage(data.output_language);
     notifyExtensionErrors(data);
   } catch {
     modelName.textContent = "未连接";
@@ -5051,6 +5052,7 @@ async function saveSettings() {
     const data = await postJson("/api/settings", payload);
     updateModelChip(data);
     syncApproval(data);
+    reviews.setLanguage(data.output_language);
     detailedStats = byId("stats-view").value === "detailed";
     try {
       localStorage.setItem("tao.statsView", byId("stats-view").value);

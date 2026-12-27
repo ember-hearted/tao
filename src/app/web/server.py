@@ -248,7 +248,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.app.review(_first(query, "base") or "worktree"))
             return
         if path == "/api/changeset":
-            self._send_json(200, self.app.changeset(_first(query, "base") or "worktree"))
+            data = self.app.changeset(
+                _first(query, "base") or "worktree", progress=_first(query, "progress") == "1"
+            )
+            self._send_json(200, data)
             return
         if path == "/api/overview":
             self._send_json(200, self.app.overview())
@@ -718,6 +721,7 @@ def build_app(
     stream: StreamFn | None = None,
     env: Mapping[str, str] | None = None,
     err: TextIO = sys.stderr,
+    manual_review: bool = True,
 ) -> WebApp:
     factory: StreamFactory | None = None
     if stream is None:
@@ -758,6 +762,7 @@ def build_app(
         profile=profile,
         resolved_skills=skills,
         default_thinking="high",
+        manual_review=manual_review,
     )
     write_extension_errors(runtime, err)
     fallback_stream = stream
@@ -780,6 +785,7 @@ def build_app(
             new_stream,
             interaction=target.interaction,
             session=target.store,
+            manual_review=manual_review,
             stream_factory=factory,
             schedule=host.schedule,
             im=host.im,

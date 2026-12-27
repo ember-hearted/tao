@@ -14,7 +14,7 @@ from ai.providers.faux import FauxStep, FauxStream
 from app.agents import build_general_agent, builtin_extensions_dir
 from app.changeset import CHANGESET_KIND, REVIEW_KIND, change_version
 from app.profiles.default import build_profile
-from app.reviewer import Stage, next_stage, run_review, verify_records
+from app.reviewer import Stage, next_stage, review_language, run_review, verify_records
 
 needs_git = pytest.mark.skipif(not shutil.which("git"), reason="Git not installed")
 
@@ -33,12 +33,26 @@ def make_repo(root: Path) -> Path:
     return root
 
 
+def test_review_language_follows_the_latest_real_user_turn(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "session.jsonl", cwd=str(tmp_path))
+    store.append_message(UserMessage(content="Add pagination", timestamp=0))
+    assert review_language("auto", store.branch()) == "en"
+    assert review_language("zh", store.branch()) == "zh"
+    store.append_message(UserMessage(content="也要支持跳到末页", timestamp=1))
+    store.append_message(UserMessage(content="source=subagent done", timestamp=2))
+    assert review_language("auto", store.branch()) == "zh"
+    assert review_language("en", store.branch()) == "en"
+
+
 def test_stages_follow_the_tool_that_finishes() -> None:
     assert next_stage("changeset_evidence", review_only=False) == "changeset"
     assert next_stage("changeset_evidence", review_only=True) == "review"
     assert next_stage("changeset_record", review_only=False) == "review"
     assert next_stage("review_record", review_only=False) == "done"
     assert next_stage("bash", review_only=False) is None
+    assert next_stage("review_record", review_only=False, stage="changeset") is None
+    assert next_stage("changeset_evidence", review_only=True, stage="done") is None
+    assert next_stage("changeset_record", review_only=True, stage="review") is None
 
 
 def test_verify_records_requires_fresh_changeset_and_review(tmp_path: Path) -> None:
@@ -119,7 +133,15 @@ def _review_stream() -> FauxStream:
     return FauxStream(
         [
             FauxStep(tool_calls=(evidence,), stop_reason="toolUse"),
+            FauxStep(
+                tool_calls=(ToolCall(id="bad", name="changeset_record", arguments={}),),
+                stop_reason="toolUse",
+            ),
             FauxStep(tool_calls=(record,), stop_reason="toolUse"),
+            FauxStep(
+                tool_calls=(ToolCall(id="repeat", name="changeset_evidence", arguments={}),),
+                stop_reason="toolUse",
+            ),
             FauxStep(tool_calls=(review,), stop_reason="toolUse"),
             FauxStep(text="评审完成。"),
         ]
@@ -143,6 +165,12 @@ def test_run_review_reports_stages_and_writes_records(tmp_path: Path) -> None:
         session=store,
     )
     stages: list[Stage] = []
+    stage_requests: list[int] = []
+
+    def report(stage: Stage) -> None:
+        stages.append(stage)
+        stage_requests.append(len(stream.requests))
+
     asyncio.run(
         run_review(
             agent,
@@ -150,15 +178,18 @@ def test_run_review_reports_stages_and_writes_records(tmp_path: Path) -> None:
             model="faux-1",
             base="worktree",
             review_only=False,
-            on_stage=stages.append,
+            on_stage=report,
         )
     )
     assert stages == ["evidence", "changeset", "review", "done"]
+    assert stage_requests == [0, 1, 3, 5]
     assert verify_records(store.branch(), repo, "worktree", review_only=False) is None
     system = stream.requests[0].messages[0]
     assert isinstance(system, SystemMessage)
     preamble = (system.sections or {}).get("preamble") or ""
     assert "built-in changeset reviewer" in preamble
+    assert "Chinese" in ((system.sections or {}).get("output_language") or "")
+    assert "Chinese" in preamble
     tool_names = {tool.name for tool in stream.requests[0].tools or []}
     assert {"changeset_evidence", "changeset_record", "review_record", "bash", "read"} <= tool_names
     assert "write" not in tool_names and "edit" not in tool_names

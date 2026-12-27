@@ -95,7 +95,7 @@ from ..repl import (
     _run_extension_command,
     _session_is_empty,
 )
-from ..reviewer import Stage, run_review, verify_records
+from ..reviewer import Stage, review_language, run_review, verify_records
 from ..settings import (
     OUTPUT_LANGUAGE_USAGE,
     WORKTREE_USAGE,
@@ -992,6 +992,9 @@ class WebApp:
         cwd = Path(self._session_cwd).resolve()
         if base == "pr":
             result = await asyncio.to_thread(self._review_pr, cwd)
+            result["review_language"] = review_language(
+                self._output_language, session.runtime.session_host().session_entries()
+            )
         else:
             result = await asyncio.to_thread(review_scope, cwd, base)
         if session is not self._active or cwd != Path(self._session_cwd).resolve():
@@ -1010,13 +1013,29 @@ class WebApp:
         except (OSError, ValueError) as error:
             return {"error": f"无法读取 PR · {error}"}
 
-    def changeset(self, base: str) -> dict[str, JsonValue]:
+    def _review_only(self, record: JsonValue, language: str) -> bool:
+        if not isinstance(record, dict) or not is_fresh_record(record):
+            return False
+        if "review_language" not in record:
+            return self._output_language == "auto"
+        return record["review_language"] == language
+
+    def changeset(self, base: str, *, progress: bool = False) -> dict[str, JsonValue]:
         if base not in {"worktree", "branch"}:
             raise WebRequestError(400, "无效的评审范围")
-        return self._submit(self._changeset(base))
+        return self._submit(self._changeset(base, progress=progress))
 
-    async def _changeset(self, base: str) -> dict[str, JsonValue]:
+    async def _changeset(self, base: str, *, progress: bool = False) -> dict[str, JsonValue]:
         session = self._active
+        # 进度按整份字典替换。先取快照, 避免把旧记录和读取期间完成的状态一起返回。
+        run = session.review_run
+        if progress:
+            file = self._session_file()
+            return {
+                "session_id": session.client_id,
+                "path": str(file) if file is not None else session.path,
+                "run": run,
+            }
         cwd = Path(self._session_cwd).resolve()
         entries = await asyncio.to_thread(self._session_entries)
         version: ChangeVersion | None = None
@@ -1034,14 +1053,17 @@ class WebApp:
             requirement.source if requirement is not None else "",
         )
         file = self._session_file()
+        language = review_language(self._output_language, entries)
         return {
             "session_id": session.client_id,
             "path": str(file) if file is not None else session.path,
             "version": version.to_dict() if version is not None else None,
+            "review_language": language,
+            "review_only": self._review_only(records["changeset"], language),
             "requirement": requirement.to_dict() if requirement is not None else None,
             "changeset": records["changeset"],
             "review": records["review"],
-            "run": session.review_run,
+            "run": run,
             "error": error,
         }
 
@@ -1083,7 +1105,8 @@ class WebApp:
         running = session.review_run
         if isinstance(running, dict) and running.get("status") == "running":
             raise WebRequestError(409, "评审正在生成, 请稍候")
-        review_only = is_fresh_record(records["changeset"])
+        language = review_language(self._output_language, entries)
+        review_only = self._review_only(records["changeset"], language)
         session.review_run = {
             "status": "running",
             "stage": "evidence",

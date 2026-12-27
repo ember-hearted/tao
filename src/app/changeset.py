@@ -16,7 +16,7 @@ import json
 import os
 import re
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,13 +40,22 @@ from .worktrees import _git, _git_raw, branch_status
 CHANGESET_KIND = "tao.changeset"
 REVIEW_KIND = "tao.review"
 
-METHOD_TEXT = """Changeset writing rules:
+_ACCEPTANCE = (
+    "Check each explicit user requirement separately against the real user workflow, not "
+    "code quality. Describe the user's action and expected versus observed result. "
+    "Use try_steps for manual trial instructions (plain text only, never execute them). "
+    "Compare observable behavior before and after with the same input; link comparison "
+    "by exact comparisons.title when available. Mark unverified results unknown and say "
+    "what remains untested. File writes do not prove runtime behavior."
+)
+
+METHOD_TEXT = f"""Changeset writing rules:
 - Restate the user's requirement in your own words in goal: what the user wants and why, \
 not a copy of their message.
 - State user-visible outcomes first, then the implementation mechanism.
 - Write implementation.steps as 3 to 6 macro-level milestones in plain words: no function \
 names, file paths, or code snippets.
-- Keep comparisons and findings short; the review board condenses them into a single score bar.
+- Write one outcome per explicit requirement. {_ACCEPTANCE}
 - Bind every claim to session evidence: first call changeset_evidence to get evidence ids, then \
 record with changeset_record; evidence in results may cite only those ids.
 - Write unknown for anything not verified; do not invent numbers.
@@ -292,7 +301,12 @@ def _message_text(message: UserMessage) -> str:
 
 
 def requirement_from(entries: Sequence[SessionEntry]) -> Requirement | None:
-    """取会话分支里第一条真实用户消息, 跳过注入、设置提示与子代理回报。"""
+    """首条真实用户消息始终是记录的需求锚点。"""
+    return next(requirement_turns(entries), None)
+
+
+def requirement_turns(entries: Iterable[SessionEntry]) -> Iterator[Requirement]:
+    """按顺序读取需求及补充, 跳过注入、设置提示与子代理回报。"""
     for entry in entries:
         if not isinstance(entry, MessageEntry):
             continue
@@ -302,8 +316,7 @@ def requirement_from(entries: Sequence[SessionEntry]) -> Requirement | None:
         text = _message_text(message)
         if not text.strip():
             continue
-        return Requirement(text=text, source=entry.id, at=entry.at)
-    return None
+        yield Requirement(text=text, source=entry.id, at=entry.at)
 
 
 def _tool_text(message: ToolResultMessage) -> str:
@@ -411,6 +424,10 @@ def render_changeset(
                     refs=refs,
                 )
             )
+            for index, step in enumerate(_record_strings(row.get("try_steps")), 1):
+                lines.append(f"  试用 {index}. {step}")
+            if comparison := _record_text(row.get("comparison")):
+                lines.append(f"  对比: {comparison}")
         blocks.append("结果\n" + "\n".join(lines))
     else:
         blocks.append("结果\n未记录")
@@ -947,13 +964,18 @@ def _outcome(row: dict[str, JsonValue], known: set[str]) -> dict[str, JsonValue]
     refs = _evidence_ids(row, known)
     if status == "pass" and (not actual or not refs):
         status = "unknown"
-    return {
+    result: dict[str, JsonValue] = {
         "name": name,
         "expected": expected,
         "actual": actual,
         "status": status,
         "evidence": refs,
     }
+    if steps := _strings(row, "try_steps"):
+        result["try_steps"] = cast("list[JsonValue]", steps)
+    if comparison := _text(row, "comparison"):
+        result["comparison"] = comparison
+    return result
 
 
 def _implementation(value: JsonValue) -> dict[str, JsonValue]:
@@ -1016,10 +1038,19 @@ def parse_changeset(data: JsonValue) -> dict[str, JsonValue]:
         if ident in known:
             raise ChangesetError(f"evidence id 重复: {ident}")
         known.add(ident)
+    comparisons = [
+        _comparison(row) for row in _rows(raw.get("comparisons"), "comparisons", _MAX_COMPARISONS)
+    ]
+    titles = [row["title"] for row in comparisons]
     outcomes = [
         _outcome(row, known) for row in _rows(raw.get("outcomes"), "outcomes", _MAX_OUTCOMES)
     ]
+    for outcome in outcomes:
+        if "comparison" in outcome and titles.count(outcome["comparison"]) != 1:
+            raise ChangesetError("字段 comparison 必须对应唯一的 comparisons.title")
+    language = raw.get("review_language")
     return {
+        **({"review_language": language} if language in ("zh", "en") else {}),
         "version": version,
         "requirement_source": requirement_source,
         "title": title,
@@ -1027,13 +1058,7 @@ def parse_changeset(data: JsonValue) -> dict[str, JsonValue]:
         "commit": _commit(raw.get("commit"), title),
         "outcomes": cast("list[JsonValue]", outcomes),
         "implementation": _implementation(raw.get("implementation")),
-        "comparisons": cast(
-            "list[JsonValue]",
-            [
-                _comparison(row)
-                for row in _rows(raw.get("comparisons"), "comparisons", _MAX_COMPARISONS)
-            ],
-        ),
+        "comparisons": cast("list[JsonValue]", comparisons),
         "costs": cast(
             "list[JsonValue]",
             [_cost(row) for row in _rows(raw.get("costs"), "costs", _MAX_COSTS)],
@@ -1194,6 +1219,7 @@ def changeset_task_prompt(base: str, *, review_only: bool, prefix: str = "") -> 
     if review_only:
         return (
             f"{prefix}Independently review the current changes for scope base={base}. "
+            f"{_ACCEPTANCE} Check for missing outcomes and unsupported passes. "
             "Do not trust the conclusions of the recorded development changeset; verify "
             "the git changes, original requirement, and session evidence yourself. "
             "First call changeset_evidence to get evidence ids, then record the verdict "
@@ -1206,10 +1232,12 @@ def changeset_task_prompt(base: str, *, review_only: bool, prefix: str = "") -> 
         )
     return (
         f"{prefix}Produce the changeset and independent review for scope base={base}. "
+        f"Write one outcome per explicit requirement. {_ACCEPTANCE} "
         "First call changeset_evidence to get session evidence ids, then call "
         "changeset_record to record the changeset, "
         f'base: "{base}", citing only evidence ids returned by changeset_evidence. '
-        "Then do an independent review: do not reuse the development changeset's "
+        "Then do an independent review for missing outcomes and unsupported passes. "
+        "Do not reuse the development changeset's "
         "conclusions; verify the git diff, original requirement, and evidence yourself, "
         f'then call review_record, base: "{base}", citing only ids returned by '
         "changeset_evidence. Do not modify project files in this turn. When done, "
@@ -1250,4 +1278,5 @@ __all__ = (
     "render_pr_body",
     "render_review",
     "requirement_from",
+    "requirement_turns",
 )

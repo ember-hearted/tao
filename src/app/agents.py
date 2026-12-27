@@ -133,6 +133,7 @@ def build_general_agent(
     system: str = "",
     approval: ApprovalMode = "ask",
     extensions: Sequence[str] = (),
+    manual_review: bool = False,
     skills: SkillCatalog | Sequence[str | Path] | None = None,
     thinking: str | None = None,
     session: SessionStore | None = None,
@@ -150,6 +151,9 @@ def build_general_agent(
 
     if session is not None:
         cwd = session.cwd = session_cwd(cwd, session)
+    directories = merge_extension_dirs(extensions, profile, cwd=cwd)
+    if manual_review:
+        directories = (str(builtin_extensions_dir() / "web"), *directories[1:])
     return GeneralAgent(
         profile=profile,
         stream=stream,
@@ -161,7 +165,7 @@ def build_general_agent(
         sandbox=sandbox_from_flag(sandbox, cwd=cwd),
         thinking_level=thinking,
         system=system,
-        extensions=merge_extension_dirs(extensions, profile, cwd=cwd),
+        extensions=directories,
         skills=skills,
         confirm=confirm,
         interaction=interaction,

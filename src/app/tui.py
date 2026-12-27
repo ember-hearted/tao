@@ -570,7 +570,7 @@ def run_tui(source: Client | ServeOptions) -> int:
     if isinstance(source, Client):
         return _run_screen(source)
     try:
-        with closing(build_app(source)) as app:
+        with closing(build_app(source, manual_review=False)) as app:
             return _run_screen(_LocalClient(app))
     except ProviderError as error:
         print(error, file=sys.stderr)

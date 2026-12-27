@@ -9,8 +9,7 @@ const {
   parseVerificationItems,
   parseVerificationRows,
   outcomeCounts,
-  scoreTone,
-  reviewScores,
+  reviewSummary,
   resolveEvidence,
   resolveOutcomes,
   outcomeStatus,
@@ -179,44 +178,29 @@ test('verification rows fall back to bullet heuristics when tokens are absent', 
   assert.deepEqual(parseVerificationRows('- [pass] 分页'), [{ name: '分页', status: 'pass' }]);
 });
 
-test('review scores condense outcomes, scope, findings and verdict into one bar', () => {
-  const rough = {
-    outcomes: [
-      { name: 'a', status: 'pass' },
-      { name: 'b', status: 'fail' },
-      { name: 'c', status: 'unknown' },
-    ],
-    impact: [{ scope: 'related' }, { scope: 'extra' }, { scope: 'unknown' }],
-  };
-  const roughReview = { verdict: 'revise', findings: [{ severity: 'high' }, { severity: 'critical' }] };
-  const scored = reviewScores(rough, roughReview);
-  assert.deepEqual(scored.dimensions.map(row => [row.label, row.share, row.score]), [
-    ['验收', 20, 10], ['范围', 20, 7], ['风险', 20, 12], ['评审', 20, 11], ['就绪', 20, 7],
-  ]);
-  assert.equal(scored.dimensions.reduce((sum, row) => sum + row.score, 0), scored.overall);
-  assert.equal(scored.label, '先修改再提');
-  assert.equal(scored.overall, 47);
-  assert.equal(scored.tone, 'warn');
+test('PR verification keeps mixed rows and does not infer success from negations or skips', () => {
+  const body = '- [pass] 翻页\n- 测试未通过\n- 0 passed, 5 skipped\n- 10 errors\n- 1 passed, 2 failed';
+  assert.deepEqual(parseVerificationRows(body).map(row => row.status), ['pass', 'fail', 'unknown', 'fail', 'fail']);
+});
 
-  const clean = { outcomes: [{ status: 'pass' }], impact: [{ scope: 'related' }] };
-  const cleanReview = { verdict: 'accept', findings: [{ severity: 'low' }] };
-  const good = reviewScores(clean, cleanReview);
-  assert.deepEqual(good.dimensions.map(row => row.score), [20, 20, 19, 20, 19]);
-  assert.equal(good.label, '可提出 PR');
-  assert.equal(good.overall, 98);
-  assert.equal(good.tone, 'good');
-
-  const full = reviewScores(clean, { verdict: 'accept', findings: [] });
-  assert.deepEqual(full.dimensions.map(row => row.score), [20, 20, 20, 20, 20]);
-  assert.equal(full.overall, 100);
-  assert.equal(full.label, '可提出 PR');
-
-  const stale = reviewScores({ ...clean, stale: true }, cleanReview);
-  assert.equal(stale.label, '需重新评审');
-  assert.equal(stale.overall, 67);
-  assert.equal(reviewScores(clean, null).label, '待评审');
-  assert.equal(reviewScores(clean, { verdict: 'reject', findings: [] }).label, '不建议提出');
-  assert.equal(scoreTone(80), 'good');
-  assert.equal(scoreTone(60), 'warn');
-  assert.equal(scoreTone(59), 'bad');
+test('review distinguishes reported outcomes from linked command evidence and stale results', () => {
+  const accept = { verdict: 'accept' };
+  const clean = { outcomes: record.outcomes.slice(0, 1), evidence: record.evidence };
+  const summary = reviewSummary(clean, accept);
+  assert.equal(summary.label, '符合预期');
+  assert.equal(summary.covered, 1);
+  for (const evidence of [[], ['ev-2'], ['missing']]) {
+    const result = reviewSummary({ ...clean, outcomes: [{ ...clean.outcomes[0], evidence }] }, accept);
+    assert.equal(result.counts.pass, 1);
+    assert.equal(result.covered, 0);
+    assert.equal(result.label, '验证不足');
+  }
+  assert.equal(reviewSummary({ ...clean, evidence: [{ ...record.evidence[0], outcome: 'failed' }] }, accept).label, '验证不足');
+  assert.equal(reviewSummary({}, accept).label, '验证不足');
+  assert.equal(reviewSummary(record, accept).label, '建议修改');
+  assert.equal(reviewSummary(clean, { verdict: 'reject' }).label, '不建议提交');
+  assert.equal(reviewSummary(clean, { verdict: 'revise' }).label, '建议修改');
+  assert.equal(reviewSummary(clean, { ...accept, stale: true }).label, '需重新评审');
+  assert.equal(reviewSummary({ ...clean, stale: true }, accept).label, '需重新评审');
+  assert.equal(reviewSummary(clean, null).label, '待评审');
 });

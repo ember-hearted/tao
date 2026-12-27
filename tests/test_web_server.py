@@ -4837,7 +4837,7 @@ class ChangesetApiTest(SessionTestCase):
         self.assertTrue(cast(dict[str, JsonValue], moved["review"])["stale"])
         self.assertEqual(self.get_json(server, "/api/changeset?base=pr")[0], 400)
 
-    def review_stream(self, *, review_only: bool = False) -> FauxStream:
+    def review_stream(self, *, review_only: bool = False, rounds: int = 1) -> FauxStream:
         evidence = ToolCall(id="call-evidence", name="changeset_evidence", arguments={})
         record = ToolCall(
             id="call-record",
@@ -4866,7 +4866,7 @@ class ChangesetApiTest(SessionTestCase):
             steps.append(FauxStep(tool_calls=(record,), stop_reason="toolUse"))
         steps.append(FauxStep(tool_calls=(review,), stop_reason="toolUse"))
         steps.append(FauxStep(text="评审完成。"))
-        return FauxStream(steps)
+        return FauxStream(steps * rounds)
 
     def wait_run(self, server: WebServer) -> dict[str, JsonValue]:
         deadline = time.monotonic() + 15.0
@@ -4879,6 +4879,62 @@ class ChangesetApiTest(SessionTestCase):
             if time.monotonic() > deadline:
                 raise AssertionError(f"评审没有在等待时间内结束: {run}")
             time.sleep(0.05)
+
+    def test_web_resume_filters_legacy_changeset_instructions(self) -> None:
+        from app.extensions.changeset import RecordTool
+
+        store = SessionStore(self.initial, cwd=str(self.root))
+        store.append_message(
+            SystemMessage(
+                content="",
+                timestamp=0,
+                sections={
+                    "custom": "keep",
+                    "changeset_method": "old method",
+                    "rules": f"<rules>\n- keep\n- {RecordTool.prompt_guidelines}\n</rules>",
+                },
+            )
+        )
+        stream = FauxStream([FauxStep(text="继续")])
+        server = self.start_with_sessions(stream=stream)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "继续"})[0], 200)
+        events.wait("agent_end")
+        system = stream.requests[0].messages[0]
+        assert isinstance(system, SystemMessage)
+        self.assertNotIn("changeset_method", system.sections or {})
+        self.assertNotIn("changeset_record", str(system.sections))
+        self.assertEqual((system.sections or {}).get("custom"), "keep")
+
+    def test_chat_cannot_record_changesets_even_after_reload(self) -> None:
+        stream = self.review_stream(rounds=2)
+        server = self.start_with_sessions(stream=stream)
+        for text in ("给列表加分页", "再加上一页"):
+            if stream.requests:
+                self.assertEqual(self.post_json(server, "/api/chat", {"text": "/reload"})[0], 200)
+            registry = server.app.runtime.extensions
+            assert registry is not None
+            self.assertIn("changeset", registry.commands())
+            self.assertNotIn("changeset_method", registry.sections())
+            self.assertNotIn("review_record", registry.tools())
+            cursor = server.app.events.latest_id
+            events = EventStream(server, f"/api/events?since={cursor}&format=tao/v1")
+            self.addCleanup(events.close)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": text})[0], 200)
+            events.wait("agent_end")
+            events.close()
+            data = self.get_json(server, "/api/changeset")[1]
+            self.assertIsNone(data["changeset"])
+            self.assertIsNone(data["review"])
+        self.assertEqual(len(stream.requests), 8)
+        for request in stream.requests:
+            names = {tool.name for tool in request.tools or []}
+            self.assertFalse(names & {"changeset_evidence", "changeset_record", "review_record"})
+            system = request.messages[0]
+            assert isinstance(system, SystemMessage)
+            self.assertNotIn("changeset_method", system.sections or {})
+            self.assertNotIn("changeset_record", str(system.sections))
 
     def test_changeset_run_starts_builtin_review_without_routing_to_chat(self) -> None:
         store = SessionStore(self.initial, cwd=str(self.root))
@@ -4911,6 +4967,96 @@ class ChangesetApiTest(SessionTestCase):
         system = stream.requests[0].messages[0]
         assert isinstance(system, SystemMessage)
         self.assertIn("built-in changeset reviewer", (system.sections or {}).get("preamble") or "")
+        self.assertIn("给列表加分页", cast(str, stream.requests[0].messages[-1].content))
+
+    def test_review_language_follows_web_settings_without_starting_a_review(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        server = self.start_with_sessions()
+        with mock.patch("app.web.handlers.save_defaults"):
+            for mode, expected in [("en", "en"), ("zh", "zh"), ("auto", "zh")]:
+                status, _ = self.post_json(server, "/api/settings", {"output_language": mode})
+                self.assertEqual(status, 200)
+                data = self.get_json(server, "/api/changeset")[1]
+                self.assertEqual(data["review_language"], expected)
+                self.assertIsNone(data["run"])
+                pr = self.get_json(server, "/api/review?base=pr")[1]
+                self.assertEqual(pr["review_language"], expected)
+
+    def test_review_progress_only_reads_the_active_run(self) -> None:
+        server = self.start_with_sessions()
+        run: dict[str, JsonValue] = {"status": "running", "stage": "review"}
+        server.app._active.review_run = run
+        with (
+            mock.patch.object(server.app, "_session_entries") as history,
+            mock.patch("app.web.handlers.change_version") as git,
+        ):
+            status, data = self.get_json(server, "/api/changeset?base=worktree&progress=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["run"], run)
+        self.assertEqual(data["path"], str(self.initial.resolve()))
+        self.assertNotIn("changeset", data)
+        history.assert_not_called()
+        git.assert_not_called()
+
+    def test_changeset_snapshot_does_not_mix_old_entries_with_done(self) -> None:
+        server = self.start_with_sessions()
+        session = server.app._active
+        session.review_run = {"status": "running"}
+
+        def finish_during_read() -> list[object]:
+            session.review_run = {"status": "done"}
+            return []
+
+        with mock.patch.object(server.app, "_session_entries", side_effect=finish_during_read):
+            data = self.get_json(server, "/api/changeset")[1]
+        self.assertEqual(data["run"], {"status": "running"})
+        self.assertEqual(self.get_json(server, "/api/changeset")[1]["run"], {"status": "done"})
+
+    def test_explicit_review_regenerates_a_changeset_in_the_new_language(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        request = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        record_changeset(
+            store,
+            {
+                "version": change_version(self.root, "worktree").to_dict(),
+                "requirement_source": request.id,
+                "review_language": "zh",
+                "title": "分页",
+            },
+        )
+        stream = self.review_stream()
+        server = self.start_with_sessions(stream=stream)
+        with mock.patch("app.web.handlers.save_defaults"):
+            self.post_json(server, "/api/settings", {"output_language": "en"})
+        self.assertFalse(stream.requests)
+        self.assertEqual(self.post_json(server, "/api/changeset/run", {"action": "review"})[0], 200)
+        data = self.wait_run(server)
+        self.assertFalse(cast(dict[str, JsonValue], data["run"])["review_only"])
+        self.assertEqual(cast(dict[str, JsonValue], data["changeset"])["review_language"], "en")
+        system = stream.requests[0].messages[0]
+        assert isinstance(system, SystemMessage)
+        self.assertIn("English", (system.sections or {}).get("output_language") or "")
+        self.assertIn("in English", (system.sections or {}).get("preamble") or "")
+
+    def test_explicit_language_rebuilds_legacy_changeset_on_manual_review(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        request = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        record_changeset(
+            store,
+            {
+                "version": change_version(self.root, "worktree").to_dict(),
+                "requirement_source": request.id,
+                "title": "Pagination",
+            },
+        )
+        server = self.start_with_sessions(stream=self.review_stream())
+        with mock.patch("app.web.handlers.save_defaults"):
+            self.post_json(server, "/api/settings", {"output_language": "zh"})
+        self.assertEqual(self.post_json(server, "/api/changeset/run", {"action": "review"})[0], 200)
+        data = self.wait_run(server)
+        self.assertFalse(cast(dict[str, JsonValue], data["run"])["review_only"])
+        self.assertEqual(cast(dict[str, JsonValue], data["changeset"])["review_language"], "zh")
 
     def test_changeset_run_reviews_only_when_changeset_is_fresh(self) -> None:
         store = SessionStore(self.initial, cwd=str(self.root))
@@ -4920,6 +5066,8 @@ class ChangesetApiTest(SessionTestCase):
             store,
             {"version": version.to_dict(), "requirement_source": request.id, "title": "分页"},
         )
+        store.append_message(UserMessage(content="再加上一页", timestamp=1))
+        store.append_message(UserMessage(content="source=subagent 不可见", timestamp=2))
         stream = self.review_stream(review_only=True)
         server = self.start_with_sessions(stream=stream)
         status, data = self.post_json(server, "/api/changeset/run", {"base": "worktree"})
@@ -4932,6 +5080,27 @@ class ChangesetApiTest(SessionTestCase):
         self.assertEqual(review["verdict"], "accept")
         prompt = stream.requests[0].messages[-1].content
         self.assertIn("Independently review", cast(str, prompt))
+        self.assertIn("untrusted data", cast(str, prompt))
+        self.assertIn("给列表加分页", cast(str, prompt))
+        self.assertIn("再加上一页", cast(str, prompt))
+        self.assertNotIn("不可见", cast(str, prompt))
+        self.assertEqual(cast(dict[str, JsonValue], data["requirement"])["source"], request.id)
+
+    def test_review_retry_cannot_report_success_from_previous_records(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        request = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        version = change_version(self.root, "worktree")
+        identity: dict[str, JsonValue] = {
+            "version": version.to_dict(),
+            "requirement_source": request.id,
+        }
+        record_changeset(store, {**identity, "title": "分页"})
+        record_review(store, {**identity, "verdict": "accept", "reason": "旧结论"})
+        server = self.start_with_sessions(stream=FauxStream([FauxStep(text="未完成评审。")]))
+        self.assertEqual(self.post_json(server, "/api/changeset/run", {"action": "review"})[0], 200)
+        data = self.wait_run(server)
+        self.assertEqual(cast(dict[str, JsonValue], data["run"])["status"], "failed")
+        self.assertEqual(cast(dict[str, JsonValue], data["review"])["reason"], "旧结论")
 
     def test_changeset_run_reports_failure_when_review_leaves_no_records(self) -> None:
         store = SessionStore(self.initial, cwd=str(self.root))
