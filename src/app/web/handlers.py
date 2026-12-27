@@ -85,11 +85,13 @@ from ..files.reader import PreviewError, RawFile, containing_directory, read_raw
 from ..files.service import FileSource, choices, locate
 from ..pr import created_prs, is_main_branch
 from ..repl import (
+    _COMPACT_HELP,
     _STAMP_FORMAT,
     _STAMP_NAME,
     THINKING_LEVELS,
     ReplOptions,
     StreamFactory,
+    _compact_output,
     _find_empty_session,
     _new_session_path,
     _run_extension_command,
@@ -185,7 +187,7 @@ type CommandKind = Literal["builtin", "extension", "skill"]
 HELP_TEXT = (
     "命令:\n"
     "  /plan <目标>         只规划或调整任务树, 本轮不执行\n"
-    "  /compact            立即压缩历史上下文\n"
+    f"  /compact            {_COMPACT_HELP}\n"
     "  /reload             重新加载扩展、技能与命令\n"
     "  /help               显示这段帮助\n"
     "  /settings           打开设置面板; 改 provider/model/thinking/approval/sandbox/\n"
@@ -220,7 +222,7 @@ class CommandEntry:
 
 
 BUILTIN_COMMANDS: tuple[CommandEntry, ...] = (
-    CommandEntry(name="/compact", description="立即压缩历史上下文", kind="builtin"),
+    CommandEntry(name="/compact", description=_COMPACT_HELP, kind="builtin"),
     CommandEntry(name="/reload", description="重新加载扩展、技能与命令", kind="builtin"),
     CommandEntry(name="/help", description="显示帮助", kind="builtin"),
     CommandEntry(
@@ -643,6 +645,7 @@ class _Session:
     interaction: WebInteraction
     events: _SessionEvents
     client_id: str = field(init=False)
+    unselected: bool = False  # 与可聊天的纯内存会话区分, 两者都没有文件路径。
     attachments: dict[str, Attachment] = field(default_factory=dict[str, Attachment])
     recent_files: deque[str] = field(default_factory=lambda: deque[str](maxlen=256))
     history_snapshot: tuple[str, ContextView] | None = None
@@ -672,6 +675,7 @@ class _Session:
     def executing(self) -> bool:
         return (
             self.turn is not None
+            or self.runtime.compacting
             or self.wake_pending
             or (
                 isinstance(self.runtime, GeneralAgent)
@@ -887,6 +891,8 @@ class WebApp:
         for session in (self._active, *self._background.values()):
             session.events.foreground = None
             session.interaction.stop()
+            if session.runtime.compacting:
+                await session.runtime.abort()
             if session.turn:
                 session.turn.cancel()
                 await asyncio.gather(session.turn, return_exceptions=True)
@@ -1848,38 +1854,63 @@ class WebApp:
         if archived and _session_is_empty(source, backend, self.cwd):
             raise WebRequestError(400, "空会话无需归档; 切换到其他会话时会自动关闭")
         replacement = None
+        cached = None
         if archived and is_current:
-            reused = _find_empty_session(self._session_index, exclude=source)
-            if reused is not None and not self._busy_path(reused):
-                with contextlib.suppress(OSError):
-                    backend.discard(reused)
-                target = str(reused)
+            rows = cast(list[dict[str, JsonValue]], self.sessions()["sessions"])
+            target = next((str(row["path"]) for row in rows if not row["current"]), None)
+            if target is None:
+                replacement = self._unselected_session()
             else:
-                target = _new_session_path(
-                    self._sessions_dir,
-                    datetime.now().strftime(_STAMP_FORMAT),
-                    avoid=source,
-                    backend=backend,
+                cached = self._background.get(Path(target))
+                replacement = cached or self._build_session(
+                    target, failure="切换会话失败", resume=True
                 )
-            replacement = (target, self._build_session(target, failure="切换会话失败"))
         try:
             if not backend.exists(source):
                 backend.touch(source)
             backend.set_archived(source, archived)
         except OSError as error:
-            if replacement:
-                await self._retire(replacement[1])
+            if replacement is not None and cached is None:
+                await self._retire(replacement)
             raise WebRequestError(400, f"更新归档状态失败: {error}") from error
         if replacement is not None:
-            target, runtime = replacement
-            with contextlib.suppress(OSError):
-                backend.touch(Path(target))
-            await self._activate(runtime)
-            self._discard_empty_sessions(keep=Path(target))
-            self._publish(
-                WireEvent(type="session_changed", data={"path": target, "name": Path(target).name})
-            )
+            if replacement.path is not None:
+                self._background.pop(Path(replacement.path), None)
+            await self._activate(replacement)
+            self._discard_empty_sessions(keep=self._session_file())
+            self._publish_session_changed()
+        else:
+            self._publish(WireEvent(type="sessions_updated", data={}))
         return self.sessions()
+
+    def _unselected_session(self) -> _Session:
+        # 只保留下次打开所需的工作区设置, 不绑定归档文件或分配新会话路径。
+        runtime = Runtime(
+            stream=self.runtime.stream,
+            provider=self.provider,
+            model=self.model,
+            thinking_level=self.runtime.thinking_level,
+            skills=self.runtime.skills,
+            cwd=self.cwd,
+        )
+        return _Session(
+            runtime,
+            None,
+            self.provider,
+            self.model,
+            WebInteraction(),
+            _SessionEvents(self._buffer_size),
+            unselected=True,
+        )
+
+    def _publish_session_changed(self) -> None:
+        path = self.session_path
+        self._publish(
+            WireEvent(
+                type="session_changed",
+                data={"path": path, "name": Path(path).name if path else None},
+            )
+        )
 
     def _discard_empty_sessions(self, *, keep: Path | None = None) -> None:
         """关闭未归档空会话; 空会话是临时草稿, 切换会话时自动丢弃."""
@@ -2049,9 +2080,7 @@ class WebApp:
             self.session_backend.touch(Path(target))
         if not keep_empty:
             self._discard_empty_sessions(keep=Path(target))
-        self._publish(
-            WireEvent(type="session_changed", data={"path": target, "name": Path(target).name})
-        )
+        self._publish_session_changed()
         return self.sessions()
 
     def _session_path_from(
@@ -2118,7 +2147,7 @@ class WebApp:
                     "path": None,
                     "messages": [],
                     "last_event_id": self.events.latest_id,
-                    "file_session": self._active.client_id,
+                    "file_session": None if self._active.unselected else self._active.client_id,
                     "has_more": False,
                     "cursor": None,
                     "nav": [],
@@ -2323,10 +2352,14 @@ class WebApp:
         display: str | None = None,
     ) -> dict[str, JsonValue]:
         """本地命令不提交模型。技能和规划与普通消息共用附件组装路径。"""
+        if self._active.unselected:
+            raise WebRequestError(409, "请先选择会话或新建对话")
         if self._switching or (
             worktree_session is not None and worktree_session != self._active.client_id
         ):
             raise WebRequestError(409, "会话已切换或正在切换, 请刷新后重试")
+        if self.runtime.compacting:
+            raise WebRequestError(409, "正在压缩上下文, 请稍后再试")
         message = text.strip()
         command = message.split(maxsplit=1)[0] if message else ""
         attached = bool(images or files)
@@ -2353,8 +2386,12 @@ class WebApp:
                 raise WebRequestError(400, "用法: /compact, 不带参数")
             if self._active.busy:
                 raise WebRequestError(409, "请在本轮结束后压缩上下文")
-            compressed = self.runtime.compact()
-            return {"ok": True, "output": "已压缩历史上下文" if compressed else "暂无可压缩的历史"}
+            session = self._active
+            self._publish(WireEvent(type="sessions_updated", data={}))
+            try:
+                return {"ok": True, "output": await _compact_output(session.runtime)}
+            finally:
+                self._publish(WireEvent(type="sessions_updated", data={}))
         if command == "/reload":
             if message != "/reload":
                 raise WebRequestError(400, "用法: /reload, 不带参数")
@@ -2791,6 +2828,9 @@ class WebApp:
 
     async def _abort(self, session: _Session | None = None) -> None:
         session = session or self._active
+        if session.runtime.compacting:
+            await session.runtime.abort()
+            return
         if (
             not session.turn
             and isinstance(session.runtime, GeneralAgent)

@@ -128,6 +128,7 @@ const activityRefresh = byId("activity-refresh");
 const mobileQuery = window.matchMedia("(max-width: 900px)");
 
 let busy = false;
+let compacting = false;
 let connected = false;
 let current = null;
 let follow = true;
@@ -1457,8 +1458,9 @@ async function setArchived(row, archived) {
   const verb = archived ? "归档" : "恢复";
   try {
     const data = await postJson("/api/sessions/" + action, { path: row.path });
+    sessionsRequest += 1;
     applySessions(data);
-    if (currentPath && currentPath !== viewPath) showSession(currentPath);
+    if (currentPath !== viewPath) showSession(currentPath);
     if (viewingArchive) await loadArchive();
     showToast("已" + verb + "会话：" + sessionTitleText(row));
   } catch (error) {
@@ -1593,6 +1595,7 @@ function showSession(path, { reloadCurrent = false } = {}) {
   closeModelMenu();
   scheduleActivityRefresh(0);
   const next = typeof path === "string" ? path : "";
+  compacting = false;
   setBusy(false);
   if (next !== viewPath) clearAttachments();
   viewPath = next;
@@ -1612,7 +1615,12 @@ function showSession(path, { reloadCurrent = false } = {}) {
   renderPlanDock(null);
   renderQueue([]);
   loadingEvents = null;
-  if (!next && !reloadCurrent) return;
+  composerEl.hidden = !next;
+  if (!next && !reloadCurrent) {
+    rebuildMessageNav();
+    syncScrollButton();
+    return;
+  }
   const pending = [];
   loadingEvents = pending;
   loadHistory(next, historySeq).then(cutoff => {
@@ -3226,6 +3234,7 @@ async function loadHistory(path, seq) {
     viewPath = resolved;
     currentPath = resolved;
     fileSession = data.file_session || null;
+    composerEl.hidden = Boolean(agentView) || (!resolved && data.file_session === null);
     toolLabels = data.tool_labels || {};
     historyTarget = target;
     historyHasMore = Boolean(data.has_more);
@@ -3827,6 +3836,7 @@ function applyEntry(entry) {
 }
 
 async function sendCurrent({ promote = false } = {}) {
+  if (compacting) return showToast("正在生成历史摘要，请稍后发送");
   if (creatingWorktree || agentView || modeSaving || prSaving || briefSaving || approvalSaving) return;
   if (readingAttachments) return showToast("附件读取中，请稍后发送", true);
   const text = inputEl.value.trim();
@@ -3852,6 +3862,9 @@ async function sendCurrent({ promote = false } = {}) {
       return;
     }
     const seq = historySeq;
+    compacting = true;
+    setBusy(true);
+    composerHint.textContent = "正在用当前模型生成历史摘要… 点击停止可取消";
     try {
       const data = await postJson("/api/chat", { text });
       if (seq !== historySeq) return;
@@ -3862,6 +3875,11 @@ async function sendCurrent({ promote = false } = {}) {
       showToast(data.output);
     } catch (error) {
       if (seq === historySeq) showToast(error.message, true);
+    } finally {
+      if (seq === historySeq) {
+        compacting = false;
+        setBusy(false);
+      }
     }
     return;
   }
@@ -6846,14 +6864,14 @@ function bindEvents() {
   });
   onEvent("session_changed", (data) => {
     const next = typeof data.path === "string" ? data.path : "";
-    if (next && next !== viewPath) {
+    if (next !== viewPath) {
       showSession(next);
     } else {
       gitVersion++;
       reviews.reset();
       renderGit(null);
       fileViewer.close();
-      currentPath = next || currentPath;
+      currentPath = next;
     }
     commandsPromise = null;
     closeDrawer(false);

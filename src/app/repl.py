@@ -120,9 +120,10 @@ def _write_banner(out: TextIO) -> None:
     out.flush()
 
 
+_COMPACT_HELP = "用当前模型生成历史摘要, 保留原始记录"
 _HELP = (
     "命令:\n"
-    "  /compact            立即压缩历史上下文\n"
+    f"  /compact            {_COMPACT_HELP}\n"
     "  /reload             重新加载扩展与技能\n"
     "  /help               显示这段帮助\n"
     "  /settings           显示当前 provider/model/thinking/approval/sandbox\n"
@@ -366,6 +367,24 @@ def _describe_commands(runtime: Runtime, out: TextIO) -> None:
         else:
             out.write(f"{name}\n")
     out.flush()
+
+
+async def _compact_output(runtime: Runtime) -> str:
+    result = await runtime.compact_context()
+    if not result.applied:
+        return {
+            "empty": "暂无可压缩的历史",
+            "unchanged": "摘要未减少上下文, 已保留原文",
+            "changed": "压缩期间上下文已变化, 未应用摘要",
+            "aborted": "已取消压缩, 已保留原文",
+            "busy": "会话正在运行, 请稍后再压缩",
+        }[result.status]
+    label = {
+        "model": "已生成模型摘要",
+        "fallback": "模型摘要失败, 已回退到本地摘要",
+        "custom": "已生成自定义摘要",
+    }[result.status]
+    return f"{label}, 折叠 {result.count} 条历史, 估算 {result.before} → {result.after} tokens"
 
 
 async def _run_extension_command(runtime: Runtime, text: str, out: TextIO, err: TextIO) -> None:
@@ -725,8 +744,13 @@ async def _dispatch(
         if text != "/compact":
             err.write("用法: /compact\n")
             err.flush()
+        elif running:
+            err.write("请在本轮结束后压缩上下文\n")
+            err.flush()
         else:
-            out.write("已压缩历史上下文\n" if runtime.compact() else "暂无可压缩的历史\n")
+            err.write("正在生成历史摘要…\n")
+            err.flush()
+            out.write(await _compact_output(runtime) + "\n")
             out.flush()
         return "handled", runtime
     if text == "/help":
