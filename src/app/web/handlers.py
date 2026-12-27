@@ -16,7 +16,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar, cast
@@ -39,6 +39,7 @@ from agent.projection import RequestHeader
 from agent.runtime import Runtime
 from agent.schedule import ScheduleTarget
 from agent.session import (
+    ContextView,
     HistoryPage,
     JsonlBackend,
     SessionBackend,
@@ -91,11 +92,11 @@ from ..repl import (
     StreamFactory,
     _find_empty_session,
     _new_session_path,
-    _primary_sessions,
     _run_extension_command,
     _session_is_empty,
 )
 from ..reviewer import Stage, review_language, run_review, verify_records
+from ..session_layout import SessionIndex
 from ..settings import (
     OUTPUT_LANGUAGE_USAGE,
     WORKTREE_USAGE,
@@ -625,10 +626,12 @@ class _SessionEvents(EventBuffer):
         if phase != self.phase:
             self.phase = phase
             self.phase_start = time.monotonic()
-        assigned = super().publish(event)
+        # 客户端回放只用 tool_update 推进游标, 不保留每次刷新的输出尾部。SSE 仍收原事件。
+        replay = replace(event, data={}) if event.type == "tool_update" else event
+        assigned = super().publish(replay)
         if self.foreground is not None:
             self.foreground.publish(event)
-        return assigned
+        return assigned if replay is event else replace(event, id=assigned.id)
 
 
 @dataclass(slots=True)
@@ -642,6 +645,8 @@ class _Session:
     client_id: str = field(init=False)
     attachments: dict[str, Attachment] = field(default_factory=dict[str, Attachment])
     recent_files: deque[str] = field(default_factory=lambda: deque[str](maxlen=256))
+    history_snapshot: tuple[str, ContextView] | None = None
+    stats_snapshot: tuple[str, dict[str, JsonValue]] | None = None
     latest: _Run | None = None
     turn: asyncio.Task[None] | None = None
     wake_pending: bool = False
@@ -673,6 +678,27 @@ class _Session:
                 and bool(self.runtime.subagent_manager.running or self.runtime.jobs.running)
             )
         )
+
+    def stats(self) -> dict[str, JsonValue]:
+        # 用量取自原始分支而非可见历史。模型切换也可能改变窗口大小。
+        leaf = self.runtime.projection_leaf
+        window = self.runtime.context_window
+        if self.stats_snapshot is not None:
+            previous, stats = self.stats_snapshot
+            if previous == leaf and stats["context_window"] == window:
+                return stats.copy()
+        stats = session_stats(self.runtime.branch_messages(), window)
+        self.stats_snapshot = (leaf, stats) if leaf is not None else None
+        return stats.copy()
+
+    def paged_history(self) -> ContextView:
+        # 只在事件循环内复用同一叶子的投影。追加、编辑和隐藏都会产生新叶子。
+        leaf = self.runtime.projection_leaf
+        if self.history_snapshot is not None and self.history_snapshot[0] == leaf:
+            return self.history_snapshot[1]
+        view = self.runtime.history()
+        self.history_snapshot = (leaf, view) if leaf is not None else None
+        return view
 
     def restore_file_history(self, messages: Sequence[Message]) -> None:
         successful: set[str] = set()
@@ -736,6 +762,7 @@ class WebApp:
         self.workspace_builder: Callable[[Path], WebApp] | None = None
         self.cwd = cwd
         self.session_backend = session_backend or JsonlBackend()
+        self._session_index = SessionIndex(self.session_backend)
         self.sessions_root = sessions_root or self.session_backend.directory
         self.events: EventRelay = relay if relay is not None else EventBuffer(buffer_size)
         self._buffer_size = buffer_size
@@ -803,6 +830,8 @@ class WebApp:
         return self._active.turn is not None
 
     def _bind(self, session: _Session) -> None:
+        session.history_snapshot = None
+        session.stats_snapshot = None
         if isinstance(session.runtime, GeneralAgent):
             session.runtime.relay = session.events
             session.runtime.set_idle_results_hook(lambda: self._request_wake(session))
@@ -913,7 +942,7 @@ class WebApp:
         """
         current_path = self._session_file()
         current = str(current_path) if current_path is not None else None
-        files = _primary_sessions(self.session_backend, archived=archived)
+        files = self._session_index.primary(archived=archived)
         rows: list[JsonValue] = []
         if (
             not archived
@@ -1385,7 +1414,7 @@ class WebApp:
         commands: list[JsonValue] | None = None
         if previous != revision:
             view = self.runtime.history()
-            stats = session_stats(self.runtime.branch_messages(), self.runtime.context_window)
+            stats = self._active.stats()
             commands = [entry.to_dict() for entry in self.commands()]
             messages = _history_messages(
                 view.messages, self._legacy_skill_source, entry_ids=view.message_ids
@@ -1656,7 +1685,7 @@ class WebApp:
             history.extend(board.history())
         workspace = Path(self.cwd).resolve()
         return {
-            "stats": session_stats(self.runtime.branch_messages(), self.runtime.context_window),
+            "stats": self._active.stats(),
             "pending_interaction": self._active.pending(),
             "issue": self._active.events.issue,
             "workspace": {
@@ -1820,7 +1849,7 @@ class WebApp:
             raise WebRequestError(400, "空会话无需归档; 切换到其他会话时会自动关闭")
         replacement = None
         if archived and is_current:
-            reused = _find_empty_session(backend, exclude=source)
+            reused = _find_empty_session(self._session_index, exclude=source)
             if reused is not None and not self._busy_path(reused):
                 with contextlib.suppress(OSError):
                     backend.discard(reused)
@@ -1856,7 +1885,7 @@ class WebApp:
         """关闭未归档空会话; 空会话是临时草稿, 切换会话时自动丢弃."""
         keep_path = None if keep is None else keep.resolve()
         backend = self.session_backend
-        for mtime, _name, path, size in _primary_sessions(backend):
+        for mtime, _name, path, size in self._session_index.primary():
             resolved = path.resolve()
             if resolved == keep_path or self._busy_path(resolved):
                 continue
@@ -1869,6 +1898,7 @@ class WebApp:
         previous = self._active
         current = self._session_file()
         previous.events.foreground = None
+        previous.history_snapshot = None
         self._active = target
         target.events.foreground = self.events
         retired = [state for state in self._background.values() if not state.busy]
@@ -1990,7 +2020,7 @@ class WebApp:
                 ):
                     reused = current
                 else:
-                    reused = _find_empty_session(self.session_backend, exclude=current)
+                    reused = _find_empty_session(self._session_index, exclude=current)
             target = (
                 str(reused)
                 if reused and not self._busy_path(reused)
@@ -2063,16 +2093,24 @@ class WebApp:
         *,
         limit: int | None = None,
         before: str | None = None,
+        include_nav: bool = True,
     ) -> dict[str, JsonValue]:
         """回放当前或指定会话文件的消息. 当前会话尚未落盘时返回空历史.
 
         limit 只取最近若干条消息并补齐到完整轮次; before 是上一页的 cursor.
         两个都不传时保持旧行为, 返回完整历史.
         """
-        return self._submit(self._history(raw_path, limit=limit, before=before))
+        return self._submit(
+            self._history(raw_path, limit=limit, before=before, include_nav=include_nav)
+        )
 
     async def _history(
-        self, raw_path: str | None, *, limit: int | None = None, before: str | None = None
+        self,
+        raw_path: str | None,
+        *,
+        limit: int | None = None,
+        before: str | None = None,
+        include_nav: bool = True,
     ) -> dict[str, JsonValue]:
         if raw_path is None:
             if self.session_path is None:
@@ -2094,21 +2132,21 @@ class WebApp:
         has_more = False
         cursor: str | None = None
         if self.session_backend.exists(target):
+            paged = limit is not None or before is not None
             if current:
-                # Runtime 已经持有本次会话的 SessionStore; 分页直接从内存切,
-                # 不再为每次 /api/history 重读整个 JSONL 或重查数据库.
-                view = self.runtime.history()
+                view = self._active.paged_history() if paged else self.runtime.history()
             else:
                 view = SessionStore(target, cwd=self.cwd, backend=self.session_backend).history()
             try:
                 page = (
                     page_history(view, limit=limit, before=before)
-                    if limit is not None or before is not None
+                    if paged
                     else HistoryPage(view=view)
                 )
             except SessionError as error:
                 raise WebRequestError(400, str(error)) from error
-            nav = _history_nav(view.messages, view.message_ids, self._legacy_skill_source)
+            if include_nav:
+                nav = _history_nav(view.messages, view.message_ids, self._legacy_skill_source)
             has_more = page.has_more
             cursor = page.cursor
             if current:
@@ -2541,6 +2579,7 @@ class WebApp:
         edit_entry_id: str | None = None,
     ) -> None:
         session.interaction.enabled = interactive
+        session.history_snapshot = None
         session.latest = _Run(session.events.latest_id)
         session.turn = asyncio.create_task(
             self._drive(session, prompt, edit_entry_id=edit_entry_id)

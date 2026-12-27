@@ -444,6 +444,65 @@ test("viewer resolves choices, routes canonical refs and suppresses stale or rep
   }
 });
 
+test("large diff preview keeps line alignment, search, selection, copy and paging", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: READY });
+    const result = await evaluate(page.cdp, `(async () => {
+      const data = '@@ -1 +1 @@\\n-old\\n+new\\n' + '+x\\n'.repeat(18000) + '+needle';
+      const size = data.length + 10;
+      let copied, cursor;
+      const viewer = createFileViewer({
+        container: document.createElement('div'),
+        request: async ref => {
+          cursor = ref;
+          return { kind: 'text', path: ref.path, data, size, line: ref.line, next_offset: data.length };
+        },
+        copyText: async text => { copied = text; return true; },
+      });
+      viewer.open({ path: 'sample.diff', line: 9, column: 4 });
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      await frame();
+      const view = document.querySelector('.fv-page');
+      const [gutter, source] = view.querySelectorAll('pre');
+      const out = {
+        focus: source.querySelector('mark b').textContent,
+        full: source.textContent === data,
+        numbers: gutter.textContent === data.split('\\n').map((_, i) => 9 + i).join('\\n'),
+      };
+      getSelection().removeAllRanges();
+      out.found = window.find('+needle');
+      view.scrollTop = view.scrollHeight;
+      await frame();
+      await frame();
+      const range = document.createRange();
+      range.selectNodeContents(gutter.lastChild);
+      const last = [...range.getClientRects()].at(-1);
+      out.aligned = Math.abs(last.top - getSelection().getRangeAt(0).getBoundingClientRect().top) < 2;
+      out.scrolled = view.scrollTop > 0 && last.bottom <= view.getBoundingClientRect().bottom;
+      range.selectNodeContents(source);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      out.selected = getSelection().toString() === data;
+      document.querySelector('.file-viewer [data-content]').click();
+      out.copied = copied === data;
+      document.querySelector('.file-viewer [data-next]').click();
+      await frame();
+      out.next = cursor.line === 18012 && cursor.offset === data.length && view.scrollTop === 0;
+      return out;
+    })()`);
+    assert.deepEqual(result, {
+      focus: "-", full: true, numbers: true, found: true,
+      aligned: true, scrolled: true, selected: true, copied: true, next: true,
+    });
+  } finally {
+    await page?.dispose();
+    server.close();
+  }
+});
+
 test("file viewer renders every preview kind and guards text selection", { timeout: 90000 }, async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();

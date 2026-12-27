@@ -387,7 +387,20 @@ function createFileViewer({ container, request, rawUrl, markdown, copyText, open
       const gutter = document.createElement("pre");
       gutter.setAttribute("aria-hidden", "true");
       const rows = String(page.data ?? "").split("\n");
-      gutter.textContent = rows.map((_, index) => page.line + index).join("\n");
+      const numbers = rows.map((_, index) => page.line + index);
+      const group = 256;
+      if (numbers.length <= group) {
+        gutter.textContent = numbers.join("\n");
+      } else {
+        gutter.style.setProperty("--digits", String(numbers.at(-1)).length);
+        for (let i = 0; i < numbers.length; i += group) {
+          const block = document.createElement("span");
+          const lines = numbers.slice(i, i + group);
+          block.style.height = `${lines.length}lh`;
+          block.textContent = lines.join("\n") + (i + group < numbers.length ? "\n" : "");
+          gutter.append(block);
+        }
+      }
       if (page.line === target && (target > 1 || column > 1) && !position.offset) {
         const mark = document.createElement("mark");
         const first = rows[0].replace(/\r$/, "");

@@ -37,7 +37,6 @@ from agent.session import (
     JsonlBackend,
     SessionBackend,
     SessionError,
-    SessionFile,
     SessionStore,
     new_session_id,
 )
@@ -57,7 +56,7 @@ from .agents import (
 from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _TurnStderr, _write_event
-from .session_layout import scope_session_backend
+from .session_layout import SessionIndex, scope_session_backend
 from .settings import (
     APPROVAL_USAGE,
     APPROVAL_WARNING,
@@ -875,32 +874,9 @@ def _new_session_path(
             return str(candidate)
 
 
-def _primary_sessions(backend: SessionBackend, *, archived: bool = False) -> list[SessionFile]:
-    """旧版子会话和用户分支曾共用 .fork-<id> 文件名, 以父日志里的身份为准。"""
-    files = backend.files(archived=archived)
-    if not any(re.search(r"\.[^.]+-[0-9a-f]{32}$", path.stem) for _, _, path, _ in files):
-        return files
-    children: set[Path] = set()
-    for _, _, parent, _ in backend.files(archived=None):
-        try:
-            for line in backend.lines(parent):
-                if "subagent/descriptor" not in line:
-                    continue
-                event: JsonValue = json.loads(line)
-                if not isinstance(event, dict) or event.get("type") != "subagent/descriptor":
-                    continue
-                payload = event.get("payload")
-                child = payload.get("session_path") if isinstance(payload, dict) else None
-                if isinstance(child, str):
-                    children.add(Path(child))
-        except (OSError, ValueError):
-            continue
-    return [row for row in files if row[2] not in children]
-
-
 def _latest_session_path(backend: SessionBackend) -> Path | None:
     candidates: list[tuple[str, float, Path]] = []
-    for mtime, name, path, _ in _primary_sessions(backend):
+    for mtime, name, path, _ in SessionIndex(backend).primary():
         match = _STAMP_NAME.fullmatch(name)
         stamp = match.group(1) if match else datetime.fromtimestamp(mtime).strftime(_STAMP_FORMAT)
         candidates.append((stamp, mtime, path))
@@ -917,14 +893,14 @@ def _session_is_empty(path: Path, backend: SessionBackend, cwd: str = "") -> boo
         return False
 
 
-def _find_empty_session(backend: SessionBackend, *, exclude: Path | None = None) -> Path | None:
+def _find_empty_session(index: SessionIndex, *, exclude: Path | None = None) -> Path | None:
     """最近的一个未归档空会话; exclude 通常是当前会话."""
     excluded = None if exclude is None else exclude.resolve()
-    files = sorted(_primary_sessions(backend), key=lambda item: (item[0], item[1]), reverse=True)
+    files = sorted(index.primary(), key=lambda item: (item[0], item[1]), reverse=True)
     for _mtime, _name, path, size in files:
         if excluded is not None and path.resolve() == excluded:
             continue
-        if size == 0 or _session_is_empty(path, backend):
+        if size == 0 or _session_is_empty(path, index.backend):
             return path
     return None
 
@@ -938,9 +914,10 @@ def _session_path(options: ReplOptions) -> str:
         latest = _latest_session_path(options.session_backend)
         if latest is not None:
             return str(latest)
-    empty = None if options.new_session else _find_empty_session(options.session_backend)
-    if empty is not None:
-        return str(empty)
+    if not options.new_session:
+        empty = _find_empty_session(SessionIndex(options.session_backend))
+        if empty is not None:
+            return str(empty)
     return _new_session_path(
         directory, datetime.now().strftime(_STAMP_FORMAT), backend=options.session_backend
     )

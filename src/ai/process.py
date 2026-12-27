@@ -135,7 +135,9 @@ async def _command_tree(
             os.killpg(process.pid, signal.SIGTERM)
             deadline = time.monotonic() + grace
             while time.monotonic() < deadline:
-                os.killpg(process.pid, 0)
+                # macOS 上进程组退出时探测可能短暂返回 EPERM, 不能据此判断组已退出。
+                with contextlib.suppress(PermissionError):
+                    os.killpg(process.pid, 0)
                 await asyncio.sleep(0.03)
             os.killpg(process.pid, signal.SIGKILL)
         await asyncio.wait_for(process.wait(), timeout=grace)

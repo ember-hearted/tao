@@ -14,12 +14,60 @@ from copy import copy
 from pathlib import Path
 from typing import cast
 
-from agent.session import JsonlBackend, SessionBackend, workspace_sessions_dir
+from agent.session import JsonlBackend, SessionBackend, SessionFile, workspace_sessions_dir
+from ai.message import JsonValue
 
 _WORKTREE = re.compile(r"^(?P<base>.+)[\\/]\.worktree[\\/][^\\/]+$")
 _PROJECT_PATH = 'project_instructions path="'
 _HEAD_LINES = 8
 _HEAD_BYTES = 512 * 1024
+
+
+class SessionIndex:
+    """旧版子会话和用户分支曾共用 .fork-<id> 文件名, 以父日志里的身份为准。"""
+
+    def __init__(self, backend: SessionBackend) -> None:
+        self.backend = backend
+        self._children: dict[SessionFile, frozenset[Path]] = {}
+
+    def primary(self, *, archived: bool = False) -> list[SessionFile]:
+        files = self.backend.files(archived=archived)
+        if not any(re.search(r"\.[^.]+-[0-9a-f]{32}$", path.stem) for _, _, path, _ in files):
+            self._children = {}
+            return files
+        # 每次只发布完整快照, 并发请求不共享可变集合。键包含修改时间和大小。
+        previous = self._children
+        current: dict[SessionFile, frozenset[Path]] = {}
+        children: set[Path] = set()
+        for row in self.backend.files(archived=None):
+            found = previous.get(row)
+            if found is None:
+                try:
+                    found = frozenset(self._child_paths(row[2]))
+                except (OSError, ValueError):
+                    continue
+            current[row] = found
+            children.update(found)
+        self._children = current
+        return [row for row in files if row[2] not in children]
+
+    def _child_paths(self, parent: Path) -> Iterator[Path]:
+        marker = "subagent/descriptor"
+        if isinstance(self.backend, JsonlBackend):
+            lines = self.backend.lines(parent, containing=marker)
+        else:
+            lines = (line for line in self.backend.lines(parent) if marker in line)
+        for line in lines:
+            try:
+                event: JsonValue = json.loads(line)
+            except ValueError:
+                return
+            if not isinstance(event, dict) or event.get("type") != marker:
+                continue
+            payload = event.get("payload")
+            child = payload.get("session_path") if isinstance(payload, dict) else None
+            if isinstance(child, str):
+                yield Path(child)
 
 
 def scope_session_backend(backend: SessionBackend, cwd: str | Path) -> tuple[SessionBackend, Path]:
@@ -145,4 +193,4 @@ def _move_session(source: Path, destination: Path) -> None:
             marker.rename(target)
 
 
-__all__ = ("adopt_legacy_sessions", "scope_session_backend")
+__all__ = ("SessionIndex", "adopt_legacy_sessions", "scope_session_backend")

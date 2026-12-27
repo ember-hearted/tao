@@ -28,6 +28,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_ISREG
 from typing import Protocol, cast
 
 from ai.message import (
@@ -715,11 +716,20 @@ class JsonlBackend:
     def __init__(self, directory: Path | None = None) -> None:
         self.directory = (directory or sessions_dir()).expanduser().resolve()
 
-    def lines(self, path: Path) -> list[str]:
+    def lines(self, path: Path, *, containing: str = "") -> list[str]:
+        """锁内按行读取快照。只查标记时跳过无关长行的解码。"""
+        marker = containing.encode()
         with _lock_for(path):
             if not path.exists():
                 return []
-            return path.read_text(encoding="utf-8").splitlines()
+            with path.open("rb", buffering=128 * 1024) as source:
+                return [
+                    line
+                    for raw in source
+                    if not marker or marker in raw
+                    for line in raw.decode().splitlines()
+                    if not containing or containing in line
+                ]
 
     def ensure_header(self, path: Path, header: SessionHeader) -> SessionHeader:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -741,11 +751,11 @@ class JsonlBackend:
         files: list[SessionFile] = []
         for path in self.directory.glob("*.jsonl"):
             try:
-                if path.is_symlink() or not path.is_file():
+                stat = path.lstat()
+                if not S_ISREG(stat.st_mode):
                     continue
                 if archived is not None and self.is_archived(path) != archived:
                     continue
-                stat = path.stat()
             except OSError:
                 continue
             files.append((stat.st_mtime, path.name, path, stat.st_size))
@@ -1378,38 +1388,24 @@ def _history_visible(message: Message) -> bool:
 
 def _history_recent_start(messages: Sequence[Message], end: int, limit: int) -> int:
     """从 end 往前取不超过 limit 条可见消息, 但只从用户轮次的起点切开."""
-    starts = [
-        index
-        for index in range(end)
-        if _history_visible(messages[index]) and isinstance(messages[index], UserMessage)
-    ]
-    if not starts:
-        start = end
-        remaining = limit
-        for index in range(end - 1, -1, -1):
-            if _history_visible(messages[index]):
-                start = index
-                remaining -= 1
-                if remaining == 0:
-                    break
-        return start
-    start = starts[-1]
-    total = sum(1 for index in range(start, end) if _history_visible(messages[index]))
-    for position in range(len(starts) - 2, -1, -1):
-        segment_start = starts[position]
-        segment_end = starts[position + 1]
-        segment = sum(
-            1 for index in range(segment_start, segment_end) if _history_visible(messages[index])
-        )
-        if total >= limit or total + segment > limit:
+    start: int | None = None
+    fallback = end
+    total = 0
+    for index in range(end - 1, -1, -1):
+        message = messages[index]
+        if not _history_visible(message):
+            continue
+        total += 1
+        if start is not None and total > limit:
             return start
-        start = segment_start
-        total += segment
-    if starts[0] > 0 and total < limit:
-        leading = sum(1 for index in range(starts[0]) if _history_visible(messages[index]))
-        if total + leading <= limit:
-            start = 0
-    return start
+        # 未遇到用户前即使超限也要继续找轮首。全程无用户才按条数切。
+        if start is None and total <= limit:
+            fallback = index
+        if isinstance(message, UserMessage):
+            start = index
+            if total >= limit:
+                return start
+    return fallback if start is None else 0
 
 
 def page_history(
@@ -1422,12 +1418,13 @@ def page_history(
     整轮保留, 不把工具调用和它的结果拆开。
     """
     messages = view.messages
-    ids = list(view.message_ids)
+    ids = view.message_ids
     end = len(messages)
     if before is not None:
-        if before not in ids:
-            raise SessionError(f"没有这条历史游标: {before}")
-        end = ids.index(before)
+        try:
+            end = ids.index(before)
+        except ValueError:
+            raise SessionError(f"没有这条历史游标: {before}") from None
     if limit is None:
         start = 0
     else:
