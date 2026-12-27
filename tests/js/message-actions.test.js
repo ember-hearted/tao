@@ -69,6 +69,40 @@ function actionSnapshot(selector) {
   })()`;
 }
 
+test("manual compaction shows progress, prevents duplicate sends and allows cancellation", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source && !activityBusy" });
+    const result = await evaluate(page.cdp, `(async () => {
+      const calls = [];
+      let finish;
+      postJson = async url => {
+        calls.push(url);
+        if (url === '/api/chat') return new Promise(resolve => { finish = resolve; });
+        if (url === '/api/abort') finish({ output: '已取消压缩' });
+      };
+      inputEl.value = '/compact';
+      const pending = sendCurrent();
+      const hint = composerHint.textContent;
+      await sendCurrent();
+      inputEl.value = '下一条草稿';
+      sendEl.click();
+      await pending;
+      return { calls, hint, busy, draft: inputEl.value, text: chatEl.textContent };
+    })()`);
+    assert.deepEqual(result.calls, ['/api/chat', '/api/abort']);
+    assert.match(result.hint, /生成历史摘要/);
+    assert.equal(result.busy, false);
+    assert.equal(result.draft, '下一条草稿');
+    assert.equal(result.text, '');
+  } finally {
+    if (page) await page.dispose();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("Worktree follows the session, survives commands and failures, and sends only once", async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
@@ -492,6 +526,29 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
       [api, { path:'src/app.js', line:2, offset:0, session_id:'local' }],
       [api, { path:'src/app.js', line:1, offset:0, session_id:'local' }],
     ] });
+
+    const archived = await evaluate(page.cdp, `(async () => {
+      const row = { path: 'only.jsonl', title: '唯一会话', bytes: 200 };
+      const snapshot = () => [chatEl.textContent, composerEl.hidden, sessionList.childElementCount];
+      const calls = [];
+      postJson = async url => {
+        if (url.startsWith('/api/sessions/')) calls.push(url);
+        return { current: null, sessions: [] };
+      };
+      viewPath = row.path;
+      applySessions({ current: row.path, sessions: [row] });
+      chatEl.textContent = '旧消息';
+      await setArchived(row, true);
+      const local = snapshot();
+      afterSwitch({ current: row.path, sessions: [row] });
+      const visibleAgain = !composerEl.hidden;
+      chatEl.textContent = '恢复的消息';
+      source.dispatchEvent(new MessageEvent('session_changed', { data: '{"path":null}' }));
+      return { calls, local, visibleAgain, remote: [chatEl.textContent, composerEl.hidden] };
+    })()`);
+    assert.deepEqual(archived, {
+      calls: ['/api/sessions/archive'], local: ['', true, 0], visibleAgain: true, remote: ['', true],
+    });
 
     const nativeTitles = await evaluate(page.cdp, `document.body.querySelectorAll("[title]").length`);
     assert.equal(nativeTitles, 0);

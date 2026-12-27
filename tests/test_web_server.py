@@ -4034,6 +4034,8 @@ class SessionsTest(SessionTestCase):
         self.assertEqual(names(), {child.path.name, branch.path.name})
 
     def test_sessions_lists_the_current_file_and_others(self) -> None:
+        # 空文件按 mtime 排序, 不让亚毫秒精度盖过同一毫秒写入的用户消息。
+        os.utime(self.initial, (1_600_000_000, 1_600_000_000))
         self.write_session("20261211-110000.jsonl", "旧")
         self.write_session("20261211-120000.jsonl", "新")
         server = self.start_with_sessions()
@@ -5491,6 +5493,7 @@ class SessionActionsTest(SessionTestCase):
 
     def test_archive_current_keeps_the_file_when_the_builder_fails(self) -> None:
         self.fill_initial()
+        self.write_session("20261211-110000.jsonl")
 
         def broken(target: SessionSwitch) -> Runtime:
             del target
@@ -5530,7 +5533,7 @@ class SessionActionsTest(SessionTestCase):
         for action in ("delete", "archive"):
             status, payload = self.post_json(server, f"/api/sessions/{action}", path)
             self.assertEqual(status, 200)
-            self.assertEqual(payload["current"], str(self.initial))
+            self.assertEqual(payload["current"], str(self.initial.resolve()))
             self.assertEqual(other.read_bytes(), before)
             self.assertNotIn(other.name, self.session_names(server))
             self.assertEqual(self.session_names(server, archived=True), [other.name])
@@ -5548,18 +5551,60 @@ class SessionActionsTest(SessionTestCase):
         self.assertEqual(self.post_json(server, "/api/sessions/open", path)[0], 200)
         self.assertEqual(other.read_bytes(), before)
 
-    def test_archive_current_switches_to_a_new_session(self) -> None:
+    def test_archive_current_switches_to_first_remaining_session(self) -> None:
+        self.fill_initial()
+        self.write_session("20261211-110000.jsonl", "第一份")
+        self.write_session("20261211-120000.jsonl", "第二份")
+        server = self.start_with_sessions()
+        remaining = [name for name in self.session_names(server) if name != self.initial.name]
+        status, payload = self.post_json(
+            server, "/api/sessions/archive", {"path": str(self.initial)}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["current"], str((self.sessions_dir / remaining[0]).resolve()))
+        self.assertEqual(self.session_names(server), remaining)
+        history = self.get_json(server, "/api/history")[1]
+        self.assertEqual(history["path"], payload["current"])
+        self.assertTrue(history["messages"])
+
+    def test_archive_last_session_leaves_no_current(self) -> None:
         self.fill_initial()
         server = self.start_with_sessions()
+        events = EventStream(server)
+        self.addCleanup(events.close)
         status, payload = self.post_json(
             server, "/api/sessions/archive", {"path": str(self.initial)}
         )
         self.assertEqual(status, 200)
         self.assertTrue(self.initial.exists())
         self.assertEqual(self.session_names(server, archived=True), [self.initial.name])
-        current = cast(str, payload["current"])
-        self.assertNotEqual(current, str(self.initial.resolve()))
-        self.assertTrue(Path(current).is_file())
+        self.assertIsNone(payload["current"])
+        self.assertEqual(self.session_names(server), [])
+        self.assertIsNone(event_data(events.wait("session_changed"))["path"])
+        history = self.get_json(server, "/api/history")[1]
+        self.assertIsNone(history["path"])
+        self.assertIsNone(history["file_session"])
+        self.assertEqual(history["messages"], [])
+        self.assertIsNone(self.get_json(server, "/api/overview")[1]["session_id"])
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "误发"})[0], 409)
+        self.assertEqual(list(self.sessions_dir.glob("*.jsonl")), [self.initial])
+        status, created = self.post_json(server, "/api/sessions/new", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(created["current"])
+        self.assertEqual(len(self.session_names(server)), 1)
+        self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], [])
+
+    def test_restore_after_last_archive_waits_for_explicit_open(self) -> None:
+        self.fill_initial()
+        server = self.start_with_sessions()
+        path = {"path": str(self.initial)}
+        self.assertEqual(self.post_json(server, "/api/sessions/archive", path)[0], 200)
+        status, restored = self.post_json(server, "/api/sessions/restore", path)
+        self.assertEqual(status, 200)
+        self.assertIsNone(restored["current"])
+        self.assertEqual(self.session_names(server), [self.initial.name])
+        self.assertEqual(self.post_json(server, "/api/sessions/open", path)[0], 200)
+        self.assertIn("旧问题", str(self.get_json(server, "/api/history")[1]["messages"]))
 
     def test_archive_empty_sessions_is_rejected(self) -> None:
         server = self.start_with_sessions()
@@ -5898,7 +5943,7 @@ class HistoryTest(SessionTestCase):
         self.assertIs(rows[2]["stopped"], True)
         self.assertNotIn("details", rows[2])
 
-    def test_compact_preserves_web_history_and_does_not_run_model(self) -> None:
+    def test_compact_preserves_web_history_if_summary_would_grow(self) -> None:
         self.write_session(self.initial.name, "首问")
         store = SessionStore(self.initial, cwd=str(self.root))
         store.append_message(UserMessage(content="次问", timestamp=1))
@@ -5906,13 +5951,83 @@ class HistoryTest(SessionTestCase):
         before = self.get_json(server, "/api/history")[1]["messages"]
         status, response = self.post_json(server, "/api/chat", {"text": "/compact"})
         self.assertEqual(status, 200)
-        self.assertEqual(response["output"], "已压缩历史上下文")
-        self.assertEqual(self.stream.requests, [])
-        self.assertIn(
-            "(previous conversation summary)",
-            str(SessionStore(self.initial, cwd=str(self.root)).messages()),
-        )
+        self.assertIn("未减少", str(response["output"]))
+        self.assertIsNone(SessionStore(self.initial, cwd=str(self.root)).context().summary)
         self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], before)
+
+    def test_compact_reports_savings_and_uses_summary_on_next_turn(self) -> None:
+        original = "x" * 4000
+        self.write_session(self.initial.name, original)
+        store = SessionStore(self.initial, cwd=str(self.root))
+        store.append_message(UserMessage(content="次问", timestamp=1))
+        server = self.start_with_sessions(
+            stream=FauxStream([FauxStep(text="关键结论"), FauxStep(text="继续答复")])
+        )
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        command = {"text": "/compact"}
+        status, result = self.post_json(server, "/api/chat", command)
+        self.assertEqual(status, 200)
+        self.assertIn("模型摘要", str(result["output"]))
+        self.assertIn("估算", str(result["output"]))
+        self.assertIn("1001 → 10", str(result["output"]))
+        self.assertEqual(
+            self.post_json(server, "/api/chat", command)[1]["output"], "暂无可压缩的历史"
+        )
+        self.assertEqual(len(self.stream.requests), 1)
+        self.assertEqual(self.stream.requests[0].tools, [])
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "继续"})[0], 200)
+        events.wait("agent_end")
+        messages = str(self.stream.requests[1].messages)
+        self.assertIn("关键结论", messages)
+        self.assertIn("(previous conversation summary)", messages)
+        self.assertNotIn(original, messages)
+        self.assertIn("次问", messages)
+        self.assertIn("继续", messages)
+        self.assertIn(original, str(self.get_json(server, "/api/history")[1]["messages"]))
+
+    def test_empty_model_reply_reports_local_compact_fallback(self) -> None:
+        self.write_session(self.initial.name, "旧消息" * 500)
+        self.write_session(self.initial.name, "近期")
+        server = self.start_with_sessions(stream=FauxStream([FauxStep(text="")]))
+        status, data = self.post_json(server, "/api/chat", {"text": "/compact"})
+        self.assertEqual(status, 200)
+        self.assertIn("回退到本地摘要", str(data["output"]))
+        self.assertIn(
+            "旧消息", str(SessionStore(self.initial, cwd=str(self.root)).context().summary)
+        )
+
+    def test_compact_can_stop_without_blocking_the_web_loop(self) -> None:
+        self.write_session(self.initial.name, "首问" * 400)
+        self.write_session(self.initial.name, "次问")
+        server = self.start_with_sessions()
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+            started.set()
+            release.wait(4)
+            yield from FauxStream([FauxStep(text="过期")])(request)
+
+        server.app.runtime.set_stream(slow)
+        results: list[tuple[int, dict[str, JsonValue]]] = []
+        command = {"text": "/compact"}
+        worker = threading.Thread(
+            target=lambda: results.append(self.post_json(server, "/api/chat", command))
+        )
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+            self.assertEqual(self.post_json(server, "/api/chat", command)[0], 409)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": "并发"})[0], 409)
+            self.assertEqual(self.post_json(server, "/api/abort", {})[0], 200)
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertIn("取消", str(results[0][1]["output"]))
+            self.assertIsNone(server.app.runtime.context().summary)
+        finally:
+            release.set()
+            worker.join(3)
 
     def test_history_without_path_uses_the_current_file(self) -> None:
         self.write_session(self.initial.name, "当前问题")

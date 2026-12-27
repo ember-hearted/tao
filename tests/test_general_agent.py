@@ -368,7 +368,13 @@ def test_sliding_profile_preserves_tool_batch_and_full_history(tmp_path: Path) -
 
 
 def test_general_agent_enables_compaction_from_model_config(tmp_path: Path) -> None:
-    stream = FauxStream([FauxStep(text="a" * 1000) for _ in range(6)])
+    stream = FauxStream(
+        [
+            FauxStep(text="a" * 1000),
+            FauxStep(text="语义摘要"),
+            FauxStep(text="第二轮答复"),
+        ]
+    )
     agent = GeneralAgent(
         profile=_profile(),
         stream=stream,
@@ -378,12 +384,17 @@ def test_general_agent_enables_compaction_from_model_config(tmp_path: Path) -> N
         permissions=Permissions(mode="allow"),
         context_window=1000,
     )
-    for index in range(1, 7):
-        _run(agent, f"问题{index}" + "x" * 1000)
-    head = agent.messages[0]
-    assert isinstance(head, UserMessage)
-    assert isinstance(head.content, str)
-    assert head.content.startswith("(previous conversation summary)")
+    _run(agent, "问题1\n关键细节" + "x" * 1200)
+    _run(agent, "问题2" + "y" * 1200)
+    assert len(stream.requests) == 3
+    summary, resumed = stream.requests[1:]
+    assert not summary.tools
+    assert "关键细节" in str(summary.messages[-1].content)
+    assert "问题2" not in str(summary.messages[-1].content)
+    assert isinstance(resumed.messages[0], SystemMessage)
+    assert resumed.messages[1].content == "(previous conversation summary)\n语义摘要"
+    assert "问题2" in str(resumed.messages[-1].content)
+    assert "第二轮答复" in _all_text(agent.messages)
     configured = GeneralAgent(
         profile=_profile(),
         stream=FauxStream([]),

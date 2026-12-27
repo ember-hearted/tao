@@ -43,6 +43,12 @@ profile = AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_
 
 `--system` 覆盖业务提示。GeneralAgent 和应用默认 `ask`，未声明的工具需要确认。内置 default 显式允许 read、ls、grep、find 和 skill。REPL 和内置 Web 页面可以逐次确认。外部 API 客户端按[交互协议](internals/ask-user.md)显式启用。print、后台任务和未启用交互的请求会拒绝需确认的调用。按名 deny 始终生效。read-only 禁止写入和执行。不要把未加鉴权的 Web 服务直接暴露到公网。
 
+### 历史压缩
+
+`/compact` 不受自动阈值限制。它和每轮开始时的自动压缩都用当前模型整理较早的对话，保留近期原文。每次生成摘要会额外请求一次模型，可能产生费用。请求不带工具，包含先前摘要、对话正文和限长的工具记录，不包含思考块和图片数据。超长输入会截取首尾，因此摘要可能遗漏细节。滑窗模式的临时摘要仍在本地生成。
+
+Web 可以在生成摘要期间点停止。取消或上下文发生变化时，不会写入过期摘要。模型超时、出错或返回无效内容时改用本地摘录。只有历史 token 估算下降才替换旧段，否则保留原文。命令显示的是历史部分的估算值，不含系统提示和工具声明，不等于提供方计费。原始消息仍可在会话历史中查看。
+
 ## 审批模式
 
 按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。支持 `read-only`、`workspace-write`、`bypass`、`auto-review`，旧值 `full-access`、`danger-full-access` 并入 `bypass`。显式指定 `--approval` 会锁定审批模式。服务器部署可用 `--approval read-only` 固定只读。
