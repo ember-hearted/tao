@@ -653,7 +653,7 @@ def test_recall_search_jump_and_insert_without_sending() -> None:
         screen.key(service, "paste:第一", 18)
         assert "隐藏内容" not in screen.frame(72, 18)
         screen.key(service, action, 18)
-        assert screen.layout(72, 18)[0][0].strip() == "> 第一问"
+        assert re.sub(r"\x1b\[[0-9;]*m", "", screen.layout(72, 18)[0][0]).strip() == "> 第一问"
     assert screen.editor.text == "原草稿\n第一问\n> 第一答\n> 第二行\n"
     assert not service.requests
     screen.update(replace(s, pending={"kind": "approval", "request_id": "a"}))
