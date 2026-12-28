@@ -65,8 +65,8 @@ def test_markdown_and_streamed_thinking(monkeypatch: pytest.MonkeyPatch) -> None
     )
     visible = _view(snapshot)
     assert "保留 **原文**" in visible
-    assert "检查" not in visible and "正在回答" in visible
-    assert "历史思考" not in visible and "当前思考" not in visible
+    assert "检查" in visible and "正在回答" in visible
+    assert "历史思考" in visible and "当前思考" in visible
     assert "思考中" in _view(replace(snapshot, draft=""))
     full = _view(snapshot, thinking=True)
     assert full.index("历史思考") < full.index("检查") < full.index("当前思考")
@@ -111,8 +111,8 @@ def test_assistant_tau_is_colored_once_per_message(monkeypatch: pytest.MonkeyPat
     view = Transcript()
     for thinking in (False, True):
         preview = view.render(live, 40, show_thinking=thinking, expand_tools=False)
-        assert _SGR.sub("", preview[-1]) == "τ 新草稿" and "".join(preview).count("τ") == 3
-    draft_color = preview[-1].partition("τ")[0]
+        assert _SGR.sub("", preview[-1]) == "  新草稿" and "".join(preview).count("τ") == 3
+    draft_color = next(line.partition("τ")[0] for line in preview if "进行中" in line)
     done = replace(
         snapshot, messages=[*snapshot.messages, {"role": "assistant", "text": live.draft}]
     )
@@ -195,7 +195,8 @@ def test_nested_folds_keep_failures_visible_and_details_independent() -> None:
         assert view.toggle(next(i for i, row in enumerate(lines()) if title in row))
 
     assert "1.3s" in lines()[2] and "1 失败" in lines()[2]
-    assert "查找中" not in "".join(lines()) and "read · 失败" in "".join(lines())
+    assert "查找中" not in "".join(lines()) and "read · 失败" in lines()[2]
+    assert not any("Step" in line for line in lines())
     toggle("已完成")
     assert "查找中" in "".join(lines()) and "目录列表" not in "".join(lines())
     toggle("ls · 完成")
@@ -204,6 +205,91 @@ def test_nested_folds_keep_failures_visible_and_details_independent() -> None:
     assert "目录列表" in body and "缺文件" not in body and "思路" in body
     toggle("已完成")
     assert "思路" not in "".join(lines()) and "结论" in lines()[-1]
+
+
+def test_live_step_folds_as_one_and_updates_without_reopening(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setattr("app.tui_render.time.time", lambda: 4.0)
+    s = replace(
+        _EMPTY,
+        running=True,
+        messages=[
+            {"role": "user", "text": "检查", "timestamp": 1000},
+            {
+                "role": "assistant",
+                "thinking": "旧内容\n检查目录",
+                "tool_calls": [{"id": "a", "name": "ls"}, {"id": "b", "name": "read"}],
+            },
+            {"role": "tool", "tool_call_id": "a", "text": "列表"},
+            {"role": "tool", "tool_call_id": "b", "text": "文件内容"},
+        ],
+        draft_thinking="第一行\n准备核对。再试一次",
+        tool_progress=[{"name": "grep", "bytes": 17}],
+    )
+    view = Transcript()
+
+    def lines() -> list[str]:
+        return view.render(s, 88, show_thinking=False, expand_tools=False)
+
+    rows = lines()
+    assert rows[2].startswith("τ ▾ 进行中 · 2 步 · 3 次工具 · 3s")
+    assert "Step 1" in rows[3] and "▸ 思考 · 检查目录" in rows[3]
+    assert "│" in rows[4] and "│" in rows[5]
+    assert "Step 2" in rows[6] and "思考中 · 再试一次" in rows[6]
+    assert "生成参数" in rows[7] and "第一行" not in "".join(rows)
+    assert view.toggle(6)
+    assert "第一行" in "".join(lines())
+    assert view.toggle(2)
+    s = replace(s, draft_thinking="更新", tool_progress=[], draft="正在回答")
+    assert lines()[2].startswith("τ ▸") and "更新" in lines()[2]
+    assert len(lines()) == 5 and "正在回答" in lines()[-1]
+    assert view.toggle(2) and "Step 2" in "".join(lines())
+    s = replace(
+        s,
+        running=False,
+        messages=[*s.messages, {"role": "assistant", "text": "结论", "timestamp": 5000}],
+    )
+    assert "已完成" in lines()[2] and "结论" in lines()[-1]
+
+
+def test_open_live_thought_stays_with_its_step() -> None:
+    view = Transcript()
+    first = replace(_EMPTY, running=True, draft_thinking="旧详情\n旧预览")
+    view.render(first, 80, show_thinking=False, expand_tools=False)
+    assert view.toggle(1)
+    second = replace(
+        first,
+        messages=[{"role": "assistant", "thinking": first.draft_thinking}],
+        draft_thinking="新详情\n新预览",
+    )
+    rows = view.render(second, 80, show_thinking=False, expand_tools=False)
+    text = "".join(rows)
+    assert "旧详情" in text and "新预览" in text and "新详情" not in text
+
+
+def test_untouched_process_closes_when_finished() -> None:
+    s = replace(
+        _EMPTY,
+        running=True,
+        messages=[
+            {"role": "user", "text": "查看"},
+            {
+                "role": "assistant",
+                "thinking": "先看文件",
+                "tool_calls": [{"id": "a", "name": "ls"}],
+            },
+            {"role": "tool", "tool_call_id": "a", "text": "隐藏输出"},
+        ],
+    )
+    view = Transcript()
+    rows = view.render(s, 80, show_thinking=False, expand_tools=False)
+    assert "Step 1" in rows[3] and "隐藏输出" not in "".join(rows)
+    done = replace(s, running=False, messages=[*s.messages, {"role": "assistant", "text": "答案"}])
+    rows = view.render(done, 80, show_thinking=False, expand_tools=False)
+    assert len(rows) == 5 and "▸ 已完成" in rows[2] and "ls" in rows[2]
+    assert "答案" in rows[-1]
 
 
 def test_stream_markdown_reuses_completed_blocks_and_prior_turns() -> None:
@@ -291,14 +377,14 @@ def test_process_folds_intermediate_prose_and_keeps_answer_visible() -> None:
     assert thinking.index("第一段") < thinking.index("ls") < thinking.index("第二段")
     assert "目录内容" not in thinking
     tools = "".join(view.render(snapshot, 80, show_thinking=False, expand_tools=True))
-    assert "目录内容" in tools and "第二段" not in tools
+    assert "目录内容" in tools and "思考 · 第二段" in tools
 
 
 def test_live_rows_and_logo(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NO_COLOR", "1")
     live = replace(_EMPTY, running=True, draft_thinking="思考内容\n下一行")
     summary = _view(live)
-    assert "思考中" in summary and "思考内容" not in summary
+    assert "思考中 · 下一行" in summary and "思考内容" not in summary
     assert "下一行" in _view(live, thinking=True)
     progress = replace(
         live, tool_progress=[{"name": "read", "bytes": 12}, {"name": "ls", "bytes": 8}]
@@ -357,7 +443,7 @@ def test_same_renderer_tracks_drafts_layout_and_active_session(
     )
     first = view.render(original, 80, show_thinking=False, expand_tools=False)
     assert "执行中" in "".join(first) and "确认吗" in "".join(first)
-    assert "timeout" not in "".join(first) and "上一步思考" not in "".join(first)
+    assert "timeout" not in "".join(first) and "思考 · 上一步思考" in "".join(first)
     second = replace(original, draft="草稿 B", pending=None)
     live = "".join(view.render(second, 80, show_thinking=False, expand_tools=False))
     assert "草稿 B" in live and "草稿 A" not in live and "确认吗" not in live

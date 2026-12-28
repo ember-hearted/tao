@@ -50,7 +50,7 @@ _HELP = """/resume 继续会话 · /model 选择模型 · /help 查看快捷键
 编辑   Ctrl+A/E 行首/行尾   Ctrl+B/F 左右   Ctrl+U/K 删到行首/行尾   Ctrl+W 删前一个词
 发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
 浏览   PgUp/PgDn 翻页   Ctrl+Home 回到提问   Ctrl+End 回底
-鼠标   默认拖选文本   F2 切换滚轮与点击模式
+鼠标   滚轮翻阅对话   点击预览展开或收起   F2 切换文本拖选
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
 审批   /approval 选择模式   /settings approval <模式>   运行中审批和沙箱等本轮结束后生效
@@ -96,7 +96,9 @@ _NAV = {
 }
 _CSI = re.compile(r"\x1b(?:\[|O)([0-9;]*[~A-Za-z])")
 _MOUSE = re.compile(r"\x1b\[<([0-9]{1,3});([0-9]{1,6});([0-9]{1,6})([Mm])")
-_BACK_TO_END = "↓ 回底 Ctrl+End"
+_BACK_TO_END = "[↓ 回底 Ctrl+End]"
+_MOUSE_ON = "\x1b[?1000h\x1b[?1006h"
+_MOUSE_OFF = "\x1b[?1006l\x1b[?1000l"
 # 运行中不当作插话发给模型, 由 _submit 直接走命令分派.
 _UNSTEERED_COMMANDS = frozenset({"/settings", "/compact", "/cmd", "/plan", "/commands", "/reload"})
 
@@ -214,7 +216,7 @@ class _Screen:
     reply: Editor = field(default_factory=Editor)
     menu: Picker | None = None
     panel: Panel | None = None
-    mouse: bool = False
+    mouse: bool = True
     branch: str = ""
     started: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M"))
     answers: Picker | None = field(init=False)
@@ -226,6 +228,7 @@ class _Screen:
     _page_size: int = 0
     _history_size: int = 0
     _pinned: int | None = None
+    _process_pin: int | None = None
     _bottom_row: int = 0
     _anchor: int | None = None
     _details: list[Anchor] = field(default_factory=list[Anchor])
@@ -255,7 +258,7 @@ class _Screen:
             self.notice = self.setting_status = ""
             self.reply.clear()
             self.answers = reply_picker(snapshot.pending)
-            self._anchor = self._pinned = None
+            self._anchor = self._pinned = self._process_pin = None
             self._bottom_row = 0
             if old.session_id != snapshot.session_id:
                 self.show_thinking = self.expand_tools = False
@@ -467,7 +470,7 @@ class _Screen:
         if key == "mouse-mode":
             self.mouse = not self.mouse
             self.setting_status = (
-                "鼠标滚轮与点击已开启 · F2 恢复拖选" if self.mouse else "已恢复拖选文本"
+                "滚轮与点击已开启 · F2 拖选文本" if self.mouse else "拖选文本 · F2 恢复滚轮与点击"
             )
             return
         if key == "\x1f":
@@ -488,6 +491,10 @@ class _Screen:
             row = int(y)
             if row == 1 and self._pinned is not None:
                 key = "ctrl-home"
+            elif row == 1 + int(self._pinned is not None) and self._process_pin is not None:
+                self._transcript.toggle(self._process_pin)
+                self._anchor = max(0, self._process_pin - int(self._pinned is not None))
+                return
             elif row == self._bottom_row and int(x) <= cells("─ " + _BACK_TO_END):
                 key = "ctrl-end"
             else:
@@ -505,7 +512,7 @@ class _Screen:
             return
         if key in ("page-up", "page-down", "wheel-up", "wheel-down"):
             step = self._page_size or height
-            step = max(1, step - 1)
+            step = max(1, step - 1 - int(self._process_pin is not None))
             if key.startswith("wheel-"):
                 step = min(3, step)
             self.scroll = max(0, self.scroll + (step if key.endswith("up") else -step))
@@ -744,10 +751,18 @@ class _Screen:
         self._pinned = None
         if available >= 2 and (prompt := self._transcript.prompt_before(start)):
             self._pinned, text = prompt
-            hint_key = "  Ctrl+Home " if width >= 28 else ""
+            hint_key = "  [Ctrl+Home] " if width >= 28 else ""
             summary = clip(" ↑ " + text[:width], width - cells(hint_key))
             gap = " " * (width - cells(summary) - cells(hint_key))
             visible[0] = paint(summary + gap + hint_key, "1;97;48;5;236")
+        self._process_pin = None
+        slot = int(self._pinned is not None)
+        if len(visible) >= 6 and (start or slot):
+            first = self._transcript.anchor(start + slot)
+            if first and first.section.startswith("process/"):
+                self._process_pin = self._transcript.locate(Anchor(first.turn, "process"))
+                if self._process_pin is not None:
+                    visible[slot] = history[self._process_pin]
         if not history and not s.running:
             visible = _welcome(width, s.cwd, self.started)[:available]
         color = "33" if s.pending or self.editing else _BORDER.get(s.thinking, "90")
@@ -917,9 +932,10 @@ def _run_screen(client: Client) -> int:
         client.include_skills = True
         screen = _Screen(client.snapshot())
         with _keyboard() as read:
-            sys.stdout.write("\x1b[?1049h\x1b[?2004h")
+            sys.stdout.write("\x1b[?1049h\x1b[?2004h" + _MOUSE_ON)
             try:
                 next_poll = time.monotonic() + 0.5
+                last_second = int(time.time())
                 previous: list[str] = []
                 position = ""
                 disconnected = ""
@@ -939,7 +955,11 @@ def _run_screen(client: Client) -> int:
                                 screen.notice = ""
                                 dirty = True
                             disconnected = ""
-                            dirty |= screen.snapshot != snapshot
+                            second = int(time.time())
+                            dirty |= screen.snapshot != snapshot or (
+                                snapshot.running and second != last_second
+                            )
+                            last_second = second
                             screen.update(snapshot)
                         except ClientError as error:
                             disconnected = screen.notice = str(error)
@@ -967,13 +987,12 @@ def _run_screen(client: Client) -> int:
                     if not screen.key(client, key, height):
                         return 0
                     if key == "mouse-mode":
-                        code = "h" if screen.mouse else "l"
-                        sys.stdout.write(f"\x1b[?1000{code}\x1b[?1006{code}")
+                        sys.stdout.write(_MOUSE_ON if screen.mouse else _MOUSE_OFF)
                         sys.stdout.flush()
                     if key in ("\r", "backtab", "\x03") or screen.setting_status:
                         next_poll = 0
             finally:
-                sys.stdout.write("\x1b[?2026l\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?1049l")
+                sys.stdout.write("\x1b[?2026l\x1b[?25h" + _MOUSE_OFF + "\x1b[?2004l\x1b[?1049l")
                 sys.stdout.flush()
     except (EOFError, KeyboardInterrupt):
         return 0
