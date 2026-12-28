@@ -24,6 +24,7 @@ from .tui_cells import cells, clean, clip, paint, wrap
 from .tui_editor import Editor
 from .tui_media import add_attachment, clipboard_image, pick_file, selected_file
 from .tui_menu import (
+    Choice,
     Panel,
     Picker,
     catalog,
@@ -34,7 +35,7 @@ from .tui_menu import (
     session_label,
     settings_choices,
 )
-from .tui_render import Transcript, brand
+from .tui_render import Anchor, Transcript, brand
 from .web import ServeOptions, WebApp, WebRequestError
 from .web.server import build_app
 from .worktrees import branch_status
@@ -43,7 +44,8 @@ _BORDER = {"low": "36", "medium": "34", "high": "35"}
 _HELP = """/resume 继续会话 · /model 选择模型 · /help 查看快捷键
 输入   / 命令   Tab 或空格补全   ↑↓ 选项、移动或历史
 附件   Ctrl+V 粘贴图片   @file 选择文件   Ctrl+X 移除最后一个附件
-详情   Ctrl+T 思考内容   Ctrl+O 工具与注入   Ctrl+/ 帮助
+详情   Ctrl+G 选择折叠项   Ctrl+T 全部思考   Ctrl+O 全部工具与注入   Ctrl+/ 帮助
+回顾   Ctrl+R 搜索提问   Enter 跳转   Ctrl+Y 复用提问   Ctrl+Q 引用回答
 设置   /settings  ↑↓ 选择   ←→ 切换值   Enter 查看选项
 编辑   Ctrl+A/E 行首/行尾   Ctrl+B/F 左右   Ctrl+U/K 删到行首/行尾   Ctrl+W 删前一个词
 发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
@@ -226,6 +228,7 @@ class _Screen:
     _pinned: int | None = None
     _bottom_row: int = 0
     _anchor: int | None = None
+    _details: list[Anchor] = field(default_factory=list[Anchor])
     _commands: list[Row] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -256,7 +259,7 @@ class _Screen:
             self._bottom_row = 0
             if old.session_id != snapshot.session_id:
                 self.show_thinking = self.expand_tools = False
-                self._transcript.reset_folds()
+                self._details.clear()
                 self._exit_until = 0
             self.editing = ""
             self.menu = None
@@ -268,7 +271,18 @@ class _Screen:
         s = self.snapshot
         item = menu.selected()
         self.menu = None
-        if menu.command == "/settings":
+        if menu.command in ("回顾", "详情"):
+            detail = menu.command == "详情"
+            anchor = self._details[int(item.value)] if detail else Anchor(item.value, "prompt")
+            row = self._transcript.locate(anchor)
+            current = self._transcript.anchor(row) if row is not None else None
+            if row is None or not current or current.section != anchor.section:
+                return "会话已更新, 请重新选择"
+            if detail:
+                self._transcript.toggle(row)
+                row = max(0, row - 1)
+            self._anchor = row
+        elif menu.command == "/settings":
             self.menu = self._values(client, item.value, item.current)
         elif menu.command == "/resume":
             self.update(client.load(item.value))
@@ -496,10 +510,33 @@ class _Screen:
                 step = min(3, step)
             self.scroll = max(0, self.scroll + (step if key.endswith("up") else -step))
             return
+        if not self.menu and editor is not self.reply and key in ("\x12", "\x07"):
+            self.notice = ""
+            if key == "\x12":
+                choices = [Choice(k, text) for k, text in self._transcript.prompts()]
+                self.menu = Picker("回顾", choices)
+            else:
+                details = list(self._transcript.details())
+                self._details = [anchor for anchor, _ in details]
+                choices = [Choice(str(i), label) for i, (_, label) in enumerate(details)]
+                self.menu = Picker("详情", choices)
+            return
         if self.menu:
             if key in ("\x1b", "\x03"):
                 self.menu = None
                 self.notice = ""
+            elif self.menu.command == "回顾" and key in ("\x19", "\x11") and height >= 5:
+                answer = key == "\x11"
+                text = self._transcript.message(self.menu.selected().value, answer=answer)
+                if not text:
+                    self.setting_status = "没有可复用的文字"
+                    return
+                if answer:
+                    text = "\n".join("> " + line for line in text.splitlines()) + "\n"
+                separator = "\n" if editor.cursor and editor.text[editor.cursor - 1] != "\n" else ""
+                editor.key("paste:" + separator + text, [])
+                self.menu = None
+                self.setting_status = "已插入草稿, 未发送"
             elif self.menu.command == "/settings" and key in ("left", "right") and height >= 5:
                 item = self.menu.selected()
                 values = self._values(client, item.value, item.current)
@@ -533,7 +570,6 @@ class _Screen:
             self.notice = ""
         elif key == "\x0f":
             self.expand_tools = not self.expand_tools
-            self._transcript.reset_folds()
         elif key == "\x14":
             self.show_thinking = not self.show_thinking
         elif key == "\x0c":
@@ -612,13 +648,12 @@ class _Screen:
             self.scroll = 0
             self.notice = ""
 
-    def _history(self, width: int, pin_live: bool) -> list[str]:
+    def _history(self, width: int) -> list[str]:
         rows = self._transcript.render(
             self.snapshot,
             width,
             show_thinking=self.show_thinking,
             expand_tools=self.expand_tools,
-            pin_live=pin_live,
         )
         if self.notice:
             return rows + [paint(line, "33") for line in wrap(self.notice, width)]
@@ -650,6 +685,13 @@ class _Screen:
             title = self.menu.target.label if self.menu.target else self.menu.command
             switch = "   ←→ 切换值" if self.menu.command == "/settings" else ""
             hint = f"{title}   ↑↓ 选择{switch}   Enter 确认   Esc 返回"
+            if self.menu.command == "回顾":
+                hint = (
+                    self.setting_status
+                    or "回顾  Enter 跳转  Ctrl+Y 复用提问  Ctrl+Q 引用回答  Esc 返回"
+                )
+            elif self.menu.command == "详情":
+                hint = "详情  ↑↓ 选择  Enter 展开或收起  Esc 返回"
             options = self.menu.lines(width, limit)
         elif self.answers:
             options = self.answers.lines(width, limit)
@@ -668,7 +710,7 @@ class _Screen:
             names = "  ".join(a.name for a in reversed(editor.attachments))
             hint = f"附件 {len(editor.attachments)} · Ctrl+X 移除  {names}"
         if not hint and not phase:
-            hint = "Ctrl+/"
+            hint = "Ctrl+/ 帮助   Ctrl+R 回顾   Ctrl+G 详情" if s.messages else "Ctrl+/"
         if not limit and (self.menu or self.answers or self.panel):
             phase, hint = "请增高终端", ""
         editor_top = budget - len(lines) - len(options)
@@ -679,42 +721,33 @@ class _Screen:
             if status:
                 phase = ""
                 available -= len(status)
-        pin_live = available >= 2 and s.running and not (s.pending or s.issue or s.error)
-        history = self._history(width, pin_live)
-        live: list[str] = []
-        if pin_live:
-            live = self._transcript.live_rows(
-                s,
-                width,
-                show_thinking=self.show_thinking,
-                expand_tools=self.expand_tools,
-            )
-            if available == 2 and len(live) > 1 and not s.draft:
-                live = live[:1]
-            else:
-                live = live[-min(8, available - 1) :]
-            available -= len(live)
-        if self._anchor is not None:
-            self.scroll = len(history) - available - self._anchor
-            self._anchor = None
-        elif self.scroll and self._history_size:
-            self.scroll += len(history) - self._history_size + self._page_size - available
+        start = self._anchor
+        self._anchor = None
+        if start is None and self.scroll and self._history_size:
+            start = max(0, self._history_size - self.scroll - self._page_size)
+        skip = int(start is not None and self._pinned is not None and start > self._pinned)
+        anchor = self._transcript.anchor(start + skip) if start is not None else None
+        history = self._history(width)
+        if anchor and (target := self._transcript.locate(anchor)) is not None:
+            start = target - skip
+        if start is not None:
+            self.scroll = len(history) - available - start
         self._history_size = len(history)
         self._page_size = max(1, available)
         self.scroll = max(0, min(self.scroll, len(history) - available))
-        if self.scroll:
+        if self.scroll and not (self.menu or self.panel):
             phase, hint = _BACK_TO_END, f"还有 {self.scroll} 行   {phase}"
         end = len(history) - self.scroll
         start = max(0, end - available)
         visible = history[start:end]
-        self._bottom_row = editor_top + 1 if self.scroll and not self._exit_until else 0
+        self._bottom_row = editor_top + 1 if phase == _BACK_TO_END and not self._exit_until else 0
         self._pinned = None
         if available >= 2 and (prompt := self._transcript.prompt_before(start)):
             self._pinned, text = prompt
             hint_key = "  Ctrl+Home " if width >= 28 else ""
             summary = clip(" ↑ " + text[:width], width - cells(hint_key))
             gap = " " * (width - cells(summary) - cells(hint_key))
-            visible[0] = paint(summary + gap + hint_key, "1;97;48;5;24")
+            visible[0] = paint(summary + gap + hint_key, "1;97;48;5;236")
         if not history and not s.running:
             visible = _welcome(width, s.cwd, self.started)[:available]
         color = "33" if s.pending or self.editing else _BORDER.get(s.thinking, "90")
@@ -725,7 +758,6 @@ class _Screen:
         layout = [
             *visible,
             *([""] * (available - len(visible))),
-            *live,
             *(paint(line, "33") for line in status),
             paint(top + "─" * (width - cells(top)), color),
             *(" " + line for line in lines),

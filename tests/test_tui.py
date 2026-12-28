@@ -408,7 +408,7 @@ def test_info_below_editor(command: str, monkeypatch: pytest.MonkeyPatch) -> Non
     screen.key(service, "\r", 18)
     rows, _ = screen.layout(72, 18)
     top = rows.index(" ")
-    assert [r.strip() for r in rows[: top - 1] if r.strip()] == ["历史"]
+    assert [r.strip() for r in rows[: top - 1] if r.strip()] == ["τ 历史"]
     assert 1 <= len(rows[top + 2 : -2]) <= 5
     if command in ("/commands", "/help"):
         screen.key(service, "page-down", 18)
@@ -482,7 +482,10 @@ def test_viewport_scroll_tasks_and_terminal_escape_filter() -> None:
     )
     screen = _Screen(snapshot)
     frame = screen.frame(50, 10)
-    assert frame.count("开始") == 1 and "任务 1/2" in frame and "read · 完成" in frame
+    assert frame.count("开始") == 1 and "任务 1/2" in frame
+    assert "1 次工具" in screen.frame(60, 20)
+    screen.key(Service(), "\x0f", 10)
+    assert "read · 完成" in screen.frame(60, 20)
     screen.key(Service(), "page-up", 10)
     frame = screen.frame(50, 10)
     assert (
@@ -565,22 +568,30 @@ def test_injections_expand_independently_and_stay_in_view() -> None:
     assert "技能正文" in frame and "工具正文" in frame and "我的要求" in frame
 
 
-def test_stream_preview_is_pinned_and_scrollback_stays_put(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stream_body_scrolls_and_scrollback_stays_put(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("NO_COLOR", "1")
     messages: list[Row] = [{"role": "assistant", "text": f"历史{i}"} for i in range(20)]
     s = replace(IDLE, messages=messages, running=True, draft_thinking="推理")
     screen = _Screen(s)
     service = Service(s)
     rows, _ = screen.layout(50, 14)
-    assert "思考中" in rows[-7] and "Ctrl+T" in rows[-6] and "推理" not in "".join(rows)
+    assert "思考中" in rows[-6] and "推理" not in "".join(rows)
     screen.key(service, "\x14", 14)
     assert "推理" in screen.layout(50, 14)[0][-6]
     screen.key(service, "page-up", 14)
     earlier = screen.layout(50, 14)[0]
     screen.update(replace(s, draft="前文\n" * 200 + "最新内容"))
     live, _ = screen.layout(50, 14)
-    assert live[:8] == earlier[:8] and "最新内容" in live[-6] and "回答" in live[-6]
+    assert live[:9] == earlier[:9] and "最新内容" not in "".join(live)
     assert "回底" in live[-5]
+    screen.key(service, "ctrl-end", 14)
+    assert "最新内容" in screen.layout(50, 14)[0][-6]
+    screen.key(service, "page-up", 14)
+    assert "前文" in screen.frame(50, 14) and "最新内容" not in screen.frame(50, 14)
+    for _ in range(25):
+        screen.key(service, "page-up", 14)
+    earlier = screen.layout(50, 14)[0]
+    assert "历史" in "".join(earlier)
     screen.update(
         replace(IDLE, messages=[*messages, {"role": "assistant", "text": "最终正文\n" * 20}])
     )
@@ -588,6 +599,118 @@ def test_stream_preview_is_pinned_and_scrollback_stays_put(monkeypatch: pytest.M
     screen.key(service, "ctrl-end", 14)
     final, _ = screen.layout(50, 14)
     assert "最终正文" in final[-6] and "最新内容" not in "".join(final) and "回底" not in final[-5]
+
+
+def test_reflow_keeps_reading_position_in_second_turn() -> None:
+    s = replace(
+        IDLE,
+        messages=[
+            {"role": "user", "text": "第一问"},
+            {"role": "assistant", "tool_calls": [{"id": "a", "name": "read"}]},
+            {"role": "tool", "tool_call_id": "a", "text": "日志\n" * 80},
+            {"role": "assistant", "text": "第一答"},
+            {"role": "user", "text": "第二问"},
+            {
+                "role": "assistant",
+                "thinking": "过程\n" * 30,
+                "text": "\n".join(f"第二答{i} 后续内容很长很长" for i in range(36)),
+            },
+        ],
+    )
+    screen = _Screen(s)
+    service = Service(s)
+    screen.layout(60, 16)
+    screen.key(service, "page-up", 16)
+    before = screen.layout(60, 16)[0]
+    assert "第二问" in before[0] and "第二答" in before[1]
+    for key in ("\x0f", "\x14", "\x0f", "\x14"):
+        screen.key(service, key, 16)
+        assert screen.layout(60, 16)[0][:11] == before[:11]
+    assert before[1].split()[0] in screen.layout(20, 16)[0][1]
+
+
+def test_recall_search_jump_and_insert_without_sending() -> None:
+    s = replace(
+        IDLE,
+        messages=[
+            {
+                "role": "user",
+                "text": '<system-reminder kind="test">隐藏内容</system-reminder>第一问',
+            },
+            {"role": "assistant", "text": "第一答\n第二行"},
+            {"role": "user", "text": "source=subagent name=x\n内部结果"},
+            {"role": "user", "text": "第二问"},
+            {"role": "assistant", "text": "尾部\n" * 30},
+        ],
+    )
+    service = Interactive(s)
+    screen = _Screen(s)
+    screen.editor.set_text("原草稿")
+    screen.layout(72, 18)
+    for action in ("\r", "\x19", "\x11"):
+        screen.key(service, "\x12", 18)
+        assert screen.menu and len(screen.menu.choices) == 2
+        screen.key(service, "paste:第一", 18)
+        assert "隐藏内容" not in screen.frame(72, 18)
+        screen.key(service, action, 18)
+        assert screen.layout(72, 18)[0][0].strip() == "> 第一问"
+    assert screen.editor.text == "原草稿\n第一问\n> 第一答\n> 第二行\n"
+    assert not service.requests
+    screen.update(replace(s, pending={"kind": "approval", "request_id": "a"}))
+    screen.key(service, "\x12", 18)
+    assert screen.menu is None and not screen.editor.text
+
+
+def test_keyboard_can_expand_one_tool_without_mouse() -> None:
+    s = replace(
+        IDLE,
+        messages=[
+            {"role": "user", "text": "查看"},
+            {
+                "role": "assistant",
+                "tool_calls": [{"id": "a", "name": "read"}, {"id": "b", "name": "ls"}],
+            },
+            {"role": "tool", "tool_call_id": "a", "text": "文件内容"},
+            {"role": "tool", "tool_call_id": "b", "text": "目录内容"},
+            {"role": "assistant", "text": "完成了"},
+        ],
+    )
+    screen = _Screen(s)
+    service = Interactive(s)
+    screen.layout(70, 16)
+    for key in ("\x07", "\r", "\x07", "paste:read", "\r"):
+        screen.key(service, key, 16)
+        screen.layout(70, 16)
+    frame = screen.frame(70, 16)
+    assert "文件内容" in frame and "目录内容" not in frame and "完成了" in frame
+    assert not service.requests
+
+
+def test_thinking_toggle_preserves_individually_opened_tool() -> None:
+    s = replace(
+        IDLE,
+        messages=[
+            {"role": "user", "text": "检查"},
+            {
+                "role": "assistant",
+                "thinking": "分析过程",
+                "tool_calls": [{"id": "r", "name": "read"}],
+            },
+            {"role": "tool", "tool_call_id": "r", "text": "文件内容"},
+            {"role": "assistant", "text": "结论"},
+        ],
+    )
+    screen = _Screen(s)
+    service = Service(s)
+    for label in ("已完成", "read · 完成"):
+        rows = screen.layout(70, 18)[0]
+        row = next(i for i, line in enumerate(rows, 1) if label in line)
+        screen.key(service, f"click:3:{row}", 18)
+    assert "文件内容" in screen.frame(70, 18)
+    for show in (True, False):
+        screen.key(service, "\x14", 18)
+        frame = screen.frame(70, 18)
+        assert "文件内容" in frame and ("分析过程" in frame) == show
 
 
 def test_live_tool_preview_follows_outstanding_calls() -> None:
@@ -603,15 +726,15 @@ def test_live_tool_preview_follows_outstanding_calls() -> None:
         ],
     )
     screen = _Screen(s)
-    assert "ls" in screen.layout(60, 13)[0][-7]
-    assert screen.frame(60, 13).count("Ctrl+O") == 1
+    assert "ls · 执行中" in screen.frame(60, 13)
+    assert screen.frame(60, 13).count("Ctrl+O") <= 1
     screen.update(replace(s, tool_progress=[{"name": "\x1b[2Jread", "bytes": 32}]))
-    progress = screen.layout(60, 13)[0][-7]
+    progress = next(row for row in screen.layout(60, 13)[0] if "生成参数" in row)
     assert "read" in progress and "32 B" in progress and "\x1b[2J" not in progress
     screen.update(
         replace(s, messages=[*s.messages, {"role": "tool", "tool_call_id": "x", "name": "ls"}])
     )
-    assert "执行中" not in screen.layout(60, 13)[0][-6]
+    assert "ls · 执行中" not in screen.frame(60, 13)
     for height in range(3, 13):
         screen.update(replace(s, draft="\x1b[2J中文" * 1000))
         rows, _ = screen.layout(8, height)
