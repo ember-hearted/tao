@@ -577,7 +577,7 @@ def test_selection_keeps_explicit_pair_and_completes_half_pair(
         resolve_model_selection("nope", None)
 
 
-def test_startup_with_no_available_models_returns_two(
+def test_startup_with_no_available_models_returns_two_for_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -585,17 +585,35 @@ def test_startup_with_no_available_models_returns_two(
     builtin = _write_models(tmp_path / "builtin.json", {})
     monkeypatch.setattr(provider_config, "BUILTIN_MODELS_FILE", builtin)
 
-    code = main(["serve"])
+    code = main(["print", "你好"])
 
     assert code == 2
     assert "models.json 里没有可用的模型" in capsys.readouterr().err
+
+
+def test_serve_without_models_starts_with_empty_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builtin = _write_models(tmp_path / "builtin.json", {})
+    monkeypatch.setattr(provider_config, "BUILTIN_MODELS_FILE", builtin)
+    captured: list[ServeOptions] = []
+
+    def fake_serve(options: ServeOptions) -> int:
+        captured.append(options)
+        return 0
+
+    with mock.patch("app.main.run_web", fake_serve):
+        code = main(["serve"])
+
+    assert code == 0
+    assert (captured[0].provider, captured[0].model) == ("", "")
 
 
 def test_tai_replay_default_is_scoped_to_the_existing_model_and_respects_overrides(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     model_id = "deepseek-v4.1-flash-1017"
-    monkeypatch.setattr(provider_config, "BUILTIN_MODELS_FILE", BUILTIN_MODELS_FILE)
     path = tmp_path / "models.json"
     models = [{"id": model_id}]
     _write_models(
@@ -769,21 +787,33 @@ def test_merge_extra_body_deep_copies_and_overrides() -> None:
     assert merge_extra_body({"model": "m"}, None) == {"model": "m"}
 
 
-def test_repository_models_json_default_startup_resolves(
+def test_repository_models_json_ships_without_providers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     builtin = Path(provider_config.__file__).with_name("models.json")
     monkeypatch.setattr(provider_config, "BUILTIN_MODELS_FILE", builtin)
-    captured: list[ServeOptions] = []
 
-    def fake_serve(options: ServeOptions) -> int:
-        captured.append(options)
-        return 0
+    assert provider_config.builtin_providers() == {}
+    assert load_providers() == {}
 
-    with mock.patch("app.main.run_web", fake_serve):
-        code = main(["serve"])
 
-    assert code == 0
-    options = captured[0]
-    config = find_provider(options.provider, load_providers())
-    assert options.model in [model.id for model in config.models]
+def test_provider_disabled_marker_hides_builtin_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _write_models(tmp_path / "models.json", {"tai-test": {"disabled": True}})
+
+    providers = load_providers(path)
+
+    assert "tai-test" not in providers
+    assert "deepseek" in providers
+
+
+def test_provider_disabled_must_be_bool(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _write_models(tmp_path / "models.json", {"tai-test": {"disabled": "yes"}})
+
+    with pytest.raises(ProviderError, match="disabled"):
+        load_providers(path)

@@ -146,8 +146,6 @@ def save(
     if overlap:
         raise ProviderError(f"供应商 {overlap[0]} 不能同时出现在 providers 和 removed_providers 中")
     for provider_id in parsed.removed_providers:
-        if provider_id in builtins:
-            raise ProviderError(f"内置供应商 {provider_id} 不能删除")
         if provider_id not in merged:
             raise ProviderError(f"没有名为 {provider_id} 的供应商")
         if provider_id == current_provider:
@@ -158,7 +156,10 @@ def save(
         if raw_entry is not None and not isinstance(raw_entry, dict):
             raise ProviderError(f"{target}: providers.{provider_id} 必须是对象")
     for provider_id in parsed.removed_providers:
-        provider_entries.pop(provider_id, None)
+        if provider_id in builtins:
+            provider_entries[provider_id] = {"disabled": True}
+        else:
+            provider_entries.pop(provider_id, None)
 
     for provider_id, edit in parsed.providers.items():
         config = merged.get(provider_id)
@@ -176,6 +177,8 @@ def save(
                 "baseUrl": edit.base_url,
                 "api": "openai-completions",
             }
+            if provider_id in builtins:
+                entry["disabled"] = False
             if edit.api_key_given and edit.api_key is not None:
                 entry["apiKey"] = edit.api_key
         else:
