@@ -33,32 +33,33 @@
 
 ## 快速开始
 
-### 安装
+### 远程安装（全局命令）
 
-需要 [uv](https://docs.astral.sh/uv/), 它会自动装 Python 3.13。
+需要 [uv](https://docs.astral.sh/uv/), 它会自动装 Python 3.13。安装为全局命令：
 
 ```bash
 uv tool install "tao-agent[server]"
 ```
 
-只用 CLI 和网页时去掉 `[server]`, 它只加 MCP、Redis 中继与 Postgres 会话后端。
-
-工具装在 `~/.local/bin`, `PATH` 里没有它时跑 `uv tool update-shell`。`tao` 命令在任何目录都能用, 会话按目录分开存。
-
-在仓库目录开发时：
-
-```bash
-uv sync
-uv tool install --python 3.13 --editable ".[server]"
-```
-
-从远程仓库装（需要 `git`）：
+只用 CLI 和网页时去掉 `[server]`, 它只加 MCP、Redis 中继与 Postgres 会话后端。也可以直接从远程 Git 仓库安装（需要 `git`）：
 
 ```bash
 uv tool install --python 3.13 "tao-agent[server] @ git+https://github.com/ember-hearted/tao.git"
 ```
 
-未安装时可用仓库里的 `tao.cmd`。
+工具装在 `~/.local/bin`, `PATH` 里没有它时跑 `uv tool update-shell`。`tao` 命令在任何目录都能用, 会话按目录分开存。升级用 `uv tool upgrade tao-agent`。
+
+### 本地开发（源码仓库）
+
+在仓库里开发时，`uv sync` 只在仓库下创建 `.venv` 供测试和本地运行，**不会**安装或覆盖全局 `tao`：
+
+```bash
+uv sync --extra server
+uv run pytest
+uv run tao web --port 8001
+```
+
+源码版用 `uv run tao ...` 或 `uv run python -m app.main ...` 启动；验证 Web 时换一个端口，避免和日常全局 `tao web` 占用的 8000 冲突。不要在仓库里执行 `uv tool install --editable ".[server]"`，它会把全局 `tao` 改成指向当前源码；需要切回发行版时执行 `uv tool install --reinstall --prerelease allow "tao-agent[server]"`。Windows 未安装全局命令时，可在仓库内用 `tao.cmd` 临时运行源码。
 
 ### 配置模型
 
@@ -66,7 +67,7 @@ uv tool install --python 3.13 "tao-agent[server] @ git+https://github.com/ember-
 
 ### 启动
 
-在项目目录运行 `tao run` 进入行式对话；用 `/resume` 查看这个目录的会话。要用网页，运行 `tao serve` 后打开 <http://127.0.0.1:8000>。
+日常使用已安装的 `tao`：在项目目录运行 `tao run` 进入行式对话；用 `/resume` 查看这个目录的会话。要用网页，运行 `tao serve`（别名 `tao web`）后打开 <http://127.0.0.1:8000>。
 
 ## 使用
 
@@ -107,12 +108,12 @@ uv tool install --python 3.13 "tao-agent[server] @ git+https://github.com/ember-
 | 项 | 位置 |
 | --- | --- |
 | 会话 | `~/.tao/sessions/workspaces/<目录标识>`（按工作区目录） |
-| 模型覆盖 | `~/.tao/models.json`（可用 `TAO_MODELS_FILE` 改路径） |
+| 模型配置 | `~/.tao/models.json`（可用 `TAO_MODELS_FILE` 改路径） |
 | 设置 | `~/.tao/settings.json` |
 | 用户扩展 | `~/.tao/extensions` |
 | 项目任务 / 扩展 | `<cwd>/.tao/schedule.json`、`<cwd>/.tao/extensions` |
 
-内置模型表在 `src/ai/providers/models.json`。凭据也可放在 `~/.dsh/.credentials.yaml`。
+默认不含供应商，在 `~/.tao/models.json` 或网页「设置 → 模型」里配置。凭据也可放在 `~/.dsh/.credentials.yaml`。
 
 ## 开发
 

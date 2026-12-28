@@ -174,13 +174,19 @@ def _skills_option(args: _ShellArgs) -> tuple[str, ...] | None:
     return tuple(args.skills) if args.skills else None
 
 
-def resolve_model_selection(provider: str | None, model: str | None) -> tuple[str, str]:
+def resolve_model_selection(
+    provider: str | None,
+    model: str | None,
+    *,
+    allow_empty: bool = False,
+) -> tuple[str, str]:
     """把缺省的 --provider/--model 解析成 models.json 里存在的组合.
 
     两个都显式给出时原样返回, 由 create_stream 校验, 这样测试替身与自定义
     供应商不会被 main 提前拦住. 只缺一半时补齐那一半; 两个都缺时优先
     DEFAULT_PROVIDER/DEFAULT_MODEL, 默认模型被改名或删除后退回该供应商的
-    第一个模型, 再退回按 id 排序的第一个有模型的供应商.
+    第一个模型, 再退回按 id 排序的第一个有模型的供应商. allow_empty 时没有
+    任何可用模型返回空组合, 供 Web 启动后到设置页配置.
     """
     if provider is not None and model is not None:
         return provider, model
@@ -194,6 +200,8 @@ def resolve_model_selection(provider: str | None, model: str | None) -> tuple[st
             config = configs[provider_id]
             if config.models:
                 return config.id, config.models[0].id
+        if allow_empty:
+            return "", ""
         raise ProviderError("models.json 里没有可用的模型")
     if provider is not None:
         config = configs.get(provider)
@@ -295,7 +303,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "web":
         args.command = "serve"
     try:
-        args.provider, args.model = resolve_model_selection(args.provider, args.model)
+        args.provider, args.model = resolve_model_selection(
+            args.provider, args.model, allow_empty=args.command == "serve"
+        )
     except ProviderError as error:
         sys.stderr.write(f"{error}\n")
         return 2

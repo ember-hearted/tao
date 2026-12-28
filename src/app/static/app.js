@@ -5553,21 +5553,19 @@ function renderProviderCard(provider, index) {
     addModel.append(icon("plus"), addLabel);
     addModel.addEventListener("click", () => addModelDraft(provider.key));
     foot.append(addModel);
-    if (!provider.builtin) {
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "provider-delete";
-      remove.textContent = "删除供应商";
-      const inUse = !provider.is_new && provider.id === modelsCurrent.provider;
-      if (inUse) {
-        remove.disabled = true;
-        remove.dataset.tip = "当前正在使用的供应商不能删除，请先切换当前模型";
-      } else {
-        remove.dataset.tip = provider.is_new ? "从草稿中移除" : "保存后删除该供应商";
-      }
-      remove.addEventListener("click", () => removeProviderDraft(provider.key));
-      foot.append(remove);
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "provider-delete";
+    remove.textContent = "删除供应商";
+    const inUse = !provider.is_new && provider.id === modelsCurrent.provider;
+    if (inUse) {
+      remove.disabled = true;
+      remove.dataset.tip = "当前正在使用的供应商不能删除，请先切换当前模型";
+    } else {
+      remove.dataset.tip = provider.is_new ? "从草稿中移除" : "保存后删除该供应商";
     }
+    remove.addEventListener("click", () => removeProviderDraft(provider.key));
+    foot.append(remove);
     body.append(foot);
     card.append(body);
   }
@@ -5666,7 +5664,6 @@ function addProviderDraft() {
 function removeProviderDraft(key) {
   const provider = modelsDraft.find((item) => item.key === key);
   if (!provider) return;
-  if (provider.builtin) return;
   if (!provider.is_new && provider.id === modelsCurrent.provider) return;
   modelsDraft = modelsDraft.filter((item) => item.key !== key);
   if (!provider.is_new && provider.id) {

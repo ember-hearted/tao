@@ -2487,6 +2487,8 @@ class WebApp:
                 f"当前模型 {self.provider}/{self.model} 不支持图片输入; "
                 "换一个支持图片输入的模型, 或去掉图片",
             )
+        if not self.provider or not self.model:
+            raise WebRequestError(400, "尚未配置模型, 请在「设置 → 模型」中添加供应商和模型")
         self._check_turn(self._active)
         if worktree_session is not None and not self._can_create_worktree():
             raise WebRequestError(409, "只能在可写的新会话中创建 Worktree")
@@ -3218,9 +3220,9 @@ class WebApp:
             if not isinstance(raw_provider, str) or not isinstance(raw_model, str):
                 raise WebRequestError(400, "provider 与 model 必须一起给")
             provider, model = raw_provider.strip(), raw_model.strip()
-            if not provider or not model:
-                raise WebRequestError(400, "provider 与 model 必须是非空字符串")
-            target = (provider, model)
+            if (provider or model) and not (provider and model):
+                raise WebRequestError(400, "provider 与 model 必须一起给")
+            target = (provider, model) if provider and model else None
         change_format = wire != self.default_format.name
         change_approval = default != self._default_approval
         change_auto = (auto_title, auto_title_rounds) != (self._auto_title, self._auto_title_rounds)

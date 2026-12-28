@@ -14,7 +14,7 @@ import json
 import os
 import stat
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,7 +26,7 @@ from agent.loop import ThreadedStream
 from agent.runtime import Runtime
 from ai.message import JsonValue
 from ai.providers.config import ProviderError
-from ai.stream import StreamFn
+from ai.stream import StreamChunk, StreamFn, StreamRequest
 
 from ..agents import resolve_agent_skills, resolve_profile, write_extension_errors
 from ..files.reader import RawFile
@@ -627,6 +627,12 @@ def run_web(
     return 0
 
 
+def _unconfigured_stream(request: StreamRequest) -> Iterator[StreamChunk]:
+    """尚未配置模型时的占位流; 到设置页添加供应商和模型后会被替换."""
+    del request
+    raise ProviderError("尚未配置模型, 请在「设置 → 模型」中添加供应商和模型")
+
+
 def build_app(
     options: ServeOptions,
     *,
@@ -638,7 +644,11 @@ def build_app(
     factory: StreamFactory | None = None
     if stream is None:
         factory = live_stream_factory(env, options.timeout)
-        stream = factory(options.provider, options.model)
+        stream = (
+            factory(options.provider, options.model)
+            if options.provider and options.model
+            else _unconfigured_stream
+        )
     else:
         stream = ThreadedStream(stream)
     settings = options.repl_options()
