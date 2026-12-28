@@ -32,6 +32,7 @@ from .tui_menu import (
     picker,
     queue_actions,
     reply_picker,
+    rewind_prompt,
     session_label,
     settings_choices,
 )
@@ -46,6 +47,7 @@ _HELP = """/resume 继续会话 · /model 选择模型 · /help 查看快捷键
 附件   Ctrl+V 粘贴图片   @file 选择文件   Ctrl+X 移除最后一个附件
 详情   Ctrl+G 选择折叠项   Ctrl+T 全部思考   Ctrl+O 全部工具与注入   Ctrl+/ 帮助
 回顾   Ctrl+R 搜索提问   Enter 跳转   Ctrl+Y 复用提问   Ctrl+Q 引用回答
+回退   Esc Esc 或 /rewind 选择提问   回退到该提问之前
 设置   /settings  ↑↓ 选择   ←→ 切换值   Enter 查看选项
 编辑   Ctrl+A/E 行首/行尾   Ctrl+B/F 左右   Ctrl+U/K 删到行首/行尾   Ctrl+W 删前一个词
 发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
@@ -64,6 +66,7 @@ _PICKERS = {
     "/thinking",
     "/approval",
     "/fork",
+    "/rewind",
     "/queue",
     "/actions",
     "/settings",
@@ -221,6 +224,7 @@ class _Screen:
     started: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M"))
     answers: Picker | None = field(init=False)
     _exit_until: float = 0
+    _esc_until: float = 0
     editing: str = ""
     show_thinking: bool = False
     expand_tools: bool = False
@@ -264,6 +268,7 @@ class _Screen:
                 self.show_thinking = self.expand_tools = False
                 self._details.clear()
                 self._exit_until = 0
+            self._esc_until = 0
             self.editing = ""
             self.menu = None
             self.panel = None
@@ -291,6 +296,13 @@ class _Screen:
             self.update(client.load(item.value))
         elif menu.command == "/fork":
             self.update(client.fork(s.session_id, item.value))
+        elif menu.command == "/rewind":
+            prompt = rewind_prompt(s.messages, item.value)
+            self.update(client.rewind(s.session_id, item.value))
+            editor = self.editor
+            editor.set_text(prompt)
+            editor.cursor = len(editor.text)
+            return "已回退, 可修改后重发"
         elif menu.command == "/actions":
             result = client.action(s.session_id, item.value)
             send = result.get("send")
@@ -360,6 +372,7 @@ class _Screen:
             "/new",
             "/load",
             "/resume",
+            "/rewind",
             "/settings",
             "/approval",
             "/model",
@@ -370,6 +383,9 @@ class _Screen:
             return ""
         if text in ("/allow", "/deny", "/skip"):
             raise ClientError("当前没有待处理的请求")
+        if text == "/rewind":
+            self._open_rewind(client)
+            return ""
         if text in _PICKERS:
             self.menu = picker(client, s, text)
             return ""
@@ -439,6 +455,21 @@ class _Screen:
                 return output
         return ""
 
+    def _open_rewind(self, client: Client) -> None:
+        menu = picker(client, self.snapshot, "/rewind")
+        self.notice = ""
+        self.menu = menu
+
+    def _can_double_escape(self) -> bool:
+        return (
+            not self.snapshot.running
+            and not self.snapshot.pending
+            and not self.editing
+            and not self.menu
+            and not self.panel
+            and self.editor is not self.reply
+        )
+
     def key(self, client: Client, key: str, height: int) -> bool:
         if key == "\x04":
             return False
@@ -451,6 +482,8 @@ class _Screen:
             self._exit_until = now + 1.5
         else:
             self._exit_until = 0
+        if key != "\x1b":
+            self._esc_until = 0
         if (
             key == "\r"
             and not self.menu
@@ -466,6 +499,9 @@ class _Screen:
 
     def _handle(self, client: Client, key: str, height: int) -> None:
         editor = self.editor
+        esc_until = self._esc_until if key == "\x1b" else 0
+        if key == "\x1b":
+            self._esc_until = 0
         self.setting_status = ""
         if key == "mouse-mode":
             self.mouse = not self.mouse
@@ -654,6 +690,13 @@ class _Screen:
         elif key == "\x1b":
             self.scroll = 0
             self.notice = ""
+            if not self._can_double_escape():
+                return
+            now = time.monotonic()
+            if esc_until and now < esc_until:
+                self._open_rewind(client)
+            else:
+                self._esc_until = now + 1.5
 
     def _history(self, width: int) -> list[str]:
         rows = self._transcript.render(
@@ -699,6 +742,8 @@ class _Screen:
                 )
             elif self.menu.command == "详情":
                 hint = "详情  ↑↓ 选择  Enter 展开或收起  Esc 返回"
+            elif self.menu.command == "/rewind":
+                hint = "回退到之前的提问  ↑↓ 选择  Enter 回退到该提问之前  Esc 返回"
             options = self.menu.lines(width, limit)
         elif self.answers:
             options = self.answers.lines(width, limit)
@@ -747,7 +792,11 @@ class _Screen:
         end = len(history) - self.scroll
         start = max(0, end - available)
         visible = history[start:end]
-        self._bottom_row = editor_top + 1 if phase == _BACK_TO_END and not self._exit_until else 0
+        self._bottom_row = (
+            editor_top + 1
+            if phase == _BACK_TO_END and not (self._exit_until or self._esc_until)
+            else 0
+        )
         self._pinned = None
         if available >= 2 and (prompt := self._transcript.prompt_before(start)):
             self._pinned, text = prompt
@@ -768,6 +817,8 @@ class _Screen:
         color = "33" if s.pending or self.editing else _BORDER.get(s.thinking, "90")
         if self._exit_until:
             phase, hint = "再按 Ctrl+C 退出", ""
+        elif self._esc_until:
+            phase, hint = "再按 Esc 回退", ""
         label = "   ".join(filter(None, (phase, hint)))
         top = clip(f"─ {label} " if label else "", width)
         layout = [
@@ -947,6 +998,9 @@ def _run_screen(client: Client) -> int:
                 while True:
                     if screen._exit_until and time.monotonic() >= screen._exit_until:
                         screen._exit_until = 0
+                        dirty = True
+                    if screen._esc_until and time.monotonic() >= screen._esc_until:
+                        screen._esc_until = 0
                         dirty = True
                     if time.monotonic() >= next_poll:
                         try:

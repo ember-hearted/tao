@@ -4484,6 +4484,103 @@ class SessionsTest(SessionTestCase):
         self.assertEqual(rows[-2]["entry_id"], entry)
         self.assertNotEqual(entry, user.id)
 
+    def test_client_rewind_truncates_snapshot_and_persists(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        first = store.append_message(UserMessage(content="第一问", timestamp=1))
+        store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="第一答")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=2,
+            )
+        )
+        second = store.append_message(UserMessage(content="第二问", timestamp=3))
+        store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="第二答")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=4,
+            )
+        )
+        server = self.start_with_sessions()
+        session_id = cast(str, server.app.client_request({"method": "snapshot"})["session_id"])
+
+        status, snapshot = self.post_json(
+            server,
+            "/api/client",
+            {"method": "rewind", "session_id": session_id, "entry_id": second.id},
+        )
+        self.assertEqual(status, 200, snapshot)
+        rows = cast(list[dict[str, JsonValue]], snapshot["messages"])
+        self.assertEqual([row["text"] for row in rows], ["第一问", "第一答"])
+
+        rewound = server.app.client_request(
+            {"method": "rewind", "session_id": session_id, "entry_id": first.id}
+        )
+        self.assertEqual(rewound["messages"], [])
+        history = SessionStore(self.initial, cwd=str(self.root)).history()
+        self.assertEqual(history.message_ids, [])
+
+    def test_client_rewind_rejects_bad_targets_and_busy_session(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        first = store.append_message(UserMessage(content="问题", timestamp=1))
+        reply = store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="回答")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=2,
+            )
+        )
+        call = ToolCall(id="w", name="write", arguments={"path": "out.txt", "content": "ok"})
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="完成")]
+        )
+        server = self.start_with_sessions(stream=stream)
+        status, snapshot = self.post_json(server, "/api/client", {"method": "snapshot"})
+        self.assertEqual(status, 200)
+        session_id = cast(str, snapshot["session_id"])
+        bad: list[dict[str, JsonValue]] = [
+            {"method": "rewind", "session_id": session_id},
+            {"method": "rewind", "session_id": session_id, "entry_id": 3},
+            {"method": "rewind", "session_id": session_id, "entry_id": ""},
+            {"method": "rewind", "session_id": session_id, "entry_id": "missing"},
+            {"method": "rewind", "session_id": session_id, "entry_id": reply.id},
+            {"method": "rewind", "session_id": "other", "entry_id": first.id},
+        ]
+        for payload in bad:
+            status, _ = self.post_json(server, "/api/client", payload)
+            expected = 409 if payload["session_id"] == "other" else 400
+            self.assertEqual(status, expected, payload)
+
+        self.assertEqual(
+            self.post_json(server, "/api/chat", {"text": "第三问", "interactive": True})[0], 200
+        )
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            status, overview = self.get_json(server, "/api/overview")
+            self.assertEqual(status, 200)
+            if isinstance(overview.get("pending_interaction"), dict):
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("没有收到审批请求")
+        status, _ = self.post_json(
+            server,
+            "/api/client",
+            {"method": "rewind", "session_id": session_id, "entry_id": first.id},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(self.post_json(server, "/api/abort", {})[0], 200)
+
     def test_open_switches_history_and_emits_session_changed(self) -> None:
         other = self.write_session("20261211-110000.jsonl", "旧问题")
         server = self.start_with_sessions()
