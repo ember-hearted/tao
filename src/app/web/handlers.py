@@ -602,7 +602,9 @@ class _SessionEvents(EventBuffer):
         phase = self.phase
         if event.type == "run_issue":
             self.issue = data if data.get("phase") == "retrying" else None
-        elif event.type == "message_start" and data.get("role") == "assistant":
+        elif event.type == "message_reset" or (
+            event.type == "message_start" and data.get("role") == "assistant"
+        ):
             phase = "waiting"
         elif event.type == "message_update" and (data.get("delta") or data.get("thinking")):
             phase = "answer" if data.get("delta") else "thinking"

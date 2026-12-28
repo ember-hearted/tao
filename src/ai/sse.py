@@ -85,6 +85,7 @@ def draft_change(event: WireEvent) -> dict[str, str] | None:
     if event.type in {
         "agent_start",
         "message_start",
+        "message_reset",
         "message_end",
         "agent_end",
         "session_changed",

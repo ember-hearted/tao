@@ -15,6 +15,7 @@ from ai.event import (
     AgentEvent,
     AgentStart,
     MessageEnd,
+    MessageReset,
     MessageStart,
     MessageUpdate,
     ToolExecutionEnd,
@@ -122,6 +123,10 @@ class TranslatorTest(unittest.TestCase):
             MessageUpdate(message=assistant(), delta="", thinking_delta="想")
         )
         self.assertEqual(thinking.data, {"delta": "", "thinking": "想"})
+
+    def test_message_reset_translates_to_empty_wire_event(self) -> None:
+        wire = self.translator.translate(MessageReset())
+        self.assertEqual((wire.type, wire.data), ("message_reset", {}))
 
     def test_message_end_keeps_the_final_message(self) -> None:
         message = assistant("定稿")
@@ -273,6 +278,14 @@ class BufferTest(unittest.TestCase):
         buffer.close()
         with self.assertRaises(RuntimeError):
             buffer.publish(WireEvent(type="agent_end", data={}))
+
+    def test_draft_is_cleared_on_message_reset(self) -> None:
+        buffer = EventBuffer()
+        buffer.publish(WireEvent(type="message_start", data={"role": "assistant"}))
+        buffer.publish(WireEvent(type="message_update", data={"delta": "旧", "thinking": "想"}))
+        self.assertEqual(buffer.draft(), {"text": "旧", "thinking": "想"})
+        buffer.publish(WireEvent(type="message_reset", data={}))
+        self.assertEqual(buffer.draft(), {})
 
     def test_buffer_keeps_only_the_latest_events(self) -> None:
         buffer = EventBuffer(2)

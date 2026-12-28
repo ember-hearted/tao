@@ -45,6 +45,7 @@ from ai.event import (
     AgentEvent,
     AgentStart,
     MessageEnd,
+    MessageReset,
     MessageStart,
     MessageUpdate,
     RunIssue,
@@ -155,6 +156,7 @@ def sample_events(messages: list[Message]) -> list[AgentEvent]:
         MessageStart(message=assistant),
         RunIssue(phase="retrying", code="TIMEOUT", message="读取超时", attempt=1, max_retries=2),
         MessageUpdate(message=assistant, delta="我读", thinking_delta="先想"),
+        MessageReset(),
         ToolArgsProgress(index=0, name="read", bytes=12),
         MessageEnd(message=assistant),
         ToolExecutionStart(tool_call_id=call.id, tool_name=call.name, args=call.arguments),
@@ -289,6 +291,8 @@ def describe_event(event: AgentEvent) -> str:
             return f"消息开始 {event.message.role}"
         case MessageUpdate():
             return f"增量 {event.delta or event.thinking_delta}"
+        case MessageReset():
+            return "消息重置"
         case RunIssue():
             return event.description
         case ToolArgsProgress():
@@ -349,6 +353,7 @@ EVENT_HANDLERS: dict[str, Callable[[AgentEvent], str]] = {
     "message_start": describe_event,
     "run_issue": describe_event,
     "message_update": describe_event,
+    "message_reset": describe_event,
     "tool_args_progress": describe_event,
     "message_end": describe_event,
     "tool_execution_start": describe_event,

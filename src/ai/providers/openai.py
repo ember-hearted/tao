@@ -51,7 +51,14 @@ from ..stream import (
     with_input_rule,
 )
 from ..tool import ToolDeclaration
-from .config import ImageResizeOptions, ModelInfo, ProviderConfig, ProviderError, merge_extra_body
+from .config import (
+    ImageResizeOptions,
+    ModelInfo,
+    ProviderConfig,
+    ProviderError,
+    _error_detail,
+    merge_extra_body,
+)
 
 # 上游的结束原因 -> 我们的结束原因. 表里没有的一律当正常停.
 _FINISH_REASONS: dict[str, StopReason] = {
@@ -67,11 +74,6 @@ _TRANSIENT = {"TIMEOUT", "TRANSPORT", "RATE_LIMIT", "SERVER", "EMPTY_RESPONSE"}
 
 PayloadHook = Callable[[dict[str, object], ModelInfo], dict[str, object] | None]
 ResponseHook = Callable[[int, Mapping[str, str]], None]
-
-
-@dataclass(slots=True)
-class _Progress:
-    started: bool = False
 
 
 def _failure(code: str, message: str) -> ProviderError:
@@ -122,14 +124,13 @@ class OpenAIChatStream:
         api_key = request.api_key or self._api_key
         attempt = 0
         while not request.cancelled():
-            progress = _Progress()
             try:
                 http_request = Request(
                     self._url, data=body, headers=self._headers(api_key), method="POST"
                 )
                 with urlopen(http_request, timeout=self._timeout) as response:
                     self._notify(response.status, _response_headers(response.headers))
-                    yield from _parse_sse(response, self._model, api_key, progress)
+                    yield from _parse_sse(response, self._model, api_key)
                 return
             except HTTPError as error:
                 status = error.code
@@ -163,11 +164,7 @@ class OpenAIChatStream:
             if request.cancelled():
                 return
             failure.issue = replace(failure.issue, attempt=attempt, max_retries=self._max_retries)
-            if (
-                progress.started
-                or failure.issue.code not in _TRANSIENT
-                or attempt >= self._max_retries
-            ):
+            if failure.issue.code not in _TRANSIENT or attempt >= self._max_retries:
                 raise failure
             delay = _retry_delay(failure.retry_after, attempt, self._jitter)
             if delay > self._max_retry_delay:
@@ -541,9 +538,7 @@ class _PendingCall:
             yield update
 
 
-def _parse_sse(
-    lines: Iterable[bytes], model: ModelInfo, api_key: str, progress: _Progress
-) -> Iterator[StreamChunk]:
+def _parse_sse(lines: Iterable[bytes], model: ModelInfo, api_key: str) -> Iterator[StreamChunk]:
     """把 SSE 行流翻译成我们的片段. 工具调用参数与思考增量都在这里拼完整."""
     body_filter = _CredentialFilter(api_key)
     thought_filter = _CredentialFilter(api_key)
@@ -566,7 +561,11 @@ def _parse_sse(
             raise _failure("PROTOCOL", "模型响应不是合法 JSON") from None
         chunk = _as_dict(parsed)
         if chunk.get("error") is not None:
-            raise _failure("PROTOCOL", "模型返回流式错误")
+            detail = _error_detail(data)
+            if api_key:
+                detail = detail.replace(api_key, "[REDACTED]")
+            message = f"模型服务暂时不可用: {detail}" if detail else "模型服务暂时不可用"
+            raise _failure("SERVER", message)
         usage = _usage(chunk, usage, model)
         choices = _as_list(chunk.get("choices"))
         if not choices:
@@ -579,15 +578,6 @@ def _parse_sse(
         delta = _as_dict(choice.get("delta") or {})
         thinking = _reasoning_delta(delta, model)
         text = delta.get("content")
-        # 以收到的原始分片为准, 凭据过滤器可能尚未放行任何增量。
-        if (
-            thinking
-            or text
-            or delta.get("tool_calls")
-            or delta.get("reasoning_content")
-            or delta.get("reasoning")
-        ):
-            progress.started = True
         if thinking and (thinking := thought_filter.feed(thinking)):
             thinking_parts.append(thinking)
             yield ThinkingDelta(text=thinking)
