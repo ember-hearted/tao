@@ -1,0 +1,27 @@
+name: Publish
+
+# 打 v* 标签时构建并发布到 PyPI.
+# 首次发布前在 PyPI 配好 Trusted Publisher: 项目名 tao-agent,
+# 仓库 ember-hearted/tao, 工作流文件名 publish.yml, 不需要 environment.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+      - name: Build
+        run: uv build
+      - name: Publish
+        run: uv publish --trusted-publishing always
