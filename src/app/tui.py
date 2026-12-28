@@ -850,39 +850,64 @@ def _redraw(previous: list[str], rows: list[str], cursor: str) -> str:
 @contextmanager
 def _keyboard() -> Generator[Callable[[], str]]:
     if os.name == "nt":
-        crt = import_module("msvcrt")
         win = import_module("win32console")
+        vk = import_module("win32con")
+        stdin = win.GetStdHandle(win.STD_INPUT_HANDLE)
         console = win.GetStdHandle(win.STD_OUTPUT_HANDLE)
+        input_mode = stdin.GetConsoleMode()
         mode = console.GetConsoleMode()
-        console.SetConsoleMode(mode | 4)
+        nav = {
+            vk.VK_F2: "12~",
+            vk.VK_UP: "A",
+            vk.VK_DOWN: "B",
+            vk.VK_RIGHT: "C",
+            vk.VK_LEFT: "D",
+            vk.VK_PRIOR: "5~",
+            vk.VK_NEXT: "6~",
+            vk.VK_HOME: "H",
+            vk.VK_END: "F",
+            vk.VK_DELETE: "3~",
+        }
+        utf16 = codecs.getincrementaldecoder("utf-16-le")("replace")
 
         def read_windows() -> str:
-            if not crt.kbhit():
+            # kbhit() 的窄字符探测会漏掉中文按键之后的事件。直接消费宽字符记录。
+            if not stdin.GetNumberOfConsoleInputEvents():
                 time.sleep(0.05)
                 return ""
-            char = crt.getwch()
-            if char in ("\0", "\xe0"):
-                code = {
-                    "<": "12~",
-                    "H": "A",
-                    "P": "B",
-                    "K": "D",
-                    "M": "C",
-                    "I": "5~",
-                    "Q": "6~",
-                    "G": "H",
-                    "O": "F",
-                    "w": "1;5H",
-                    "u": "1;5F",
-                    "S": "3~",
-                }
-                return "\x1b[" + code.get(crt.getwch(), "~")
-            return char
+            chars: list[str] = []
+            for event in stdin.ReadConsoleInput(128):
+                if event.EventType != win.KEY_EVENT or not event.KeyDown:
+                    continue
+                key, state, char = event.VirtualKeyCode, event.ControlKeyState, event.Char
+                ctrl = state & (vk.LEFT_CTRL_PRESSED | vk.RIGHT_CTRL_PRESSED)
+                alt = state & (vk.LEFT_ALT_PRESSED | vk.RIGHT_ALT_PRESSED)
+                shift = state & vk.SHIFT_PRESSED
+                if key in nav:
+                    prefix = "1;5" if ctrl and key in (vk.VK_HOME, vk.VK_END) else ""
+                    char = "\x1b[" + prefix + nav[key]
+                elif key == vk.VK_TAB and shift:
+                    char = "\x1b[Z"
+                elif key == vk.VK_RETURN:
+                    char = "\n" if shift or ctrl else "\r"
+                elif ctrl and not alt and key == 0xBF:
+                    char = "\x1f"  # VK_OEM_2 (Ctrl+/)
+                elif char == "\0":
+                    continue
+                chars.append(char * event.RepeatCount)
+            return utf16.decode("".join(chars).encode("utf-16-le", "surrogatepass"))
 
+        vt_input = 0x0200  # ENABLE_VIRTUAL_TERMINAL_INPUT
+        cooked = win.ENABLE_LINE_INPUT | win.ENABLE_ECHO_INPUT | win.ENABLE_PROCESSED_INPUT
+        stdin.SetConsoleMode(input_mode & ~(cooked | vt_input))
         try:
-            yield read_windows
+            console.SetConsoleMode(mode | 4)
+            try:
+                yield read_windows
+            finally:
+                console.SetConsoleMode(mode)
         finally:
-            console.SetConsoleMode(mode)
+            stdin.SetConsoleMode(input_mode)
     else:
         import termios
         import tty
