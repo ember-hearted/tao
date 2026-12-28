@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -50,6 +51,11 @@ def _pending(request: Row, width: int) -> Iterator[str]:
         yield from _plain(str(request.get("question")), "33", width)
 
 
+def _preview(text: str) -> str:
+    parts = re.split(r"\n|(?<=[。\uff01\uff1f])|(?<=[.!?])\s+", text[-240:])
+    return next((part.strip() for part in reversed(parts) if part.strip()), "")
+
+
 def _tool_title(tool: Tool, active: bool) -> tuple[str, str]:
     name, args, result = tool.name, tool.args, tool.result
     if result is None:
@@ -90,6 +96,13 @@ class _Layout:
     tools: bool
 
 
+@dataclass(frozen=True)
+class _Stream:
+    running: bool = False
+    drafting: bool = False
+    has_step: bool = False
+
+
 @dataclass
 class _Page:
     turn: Turn
@@ -98,19 +111,37 @@ class _Page:
     overrides: dict[str, bool]
     rows: list[str] = field(default_factory=list[str])
     sections: dict[str, int] = field(default_factory=dict[str, int])
-    folds: dict[int, str] = field(default_factory=dict[int, str])
+    folds: dict[int, tuple[str, bool]] = field(default_factory=dict[int, tuple[str, bool]])
     answer_rows: list[str] = field(default_factory=list[str])
+    step_count: int = 0
+    tool_count: int = 0
+    stats: list[str] = field(default_factory=list[str])
+    activity: str = ""
+    gutter: str = "  "
+    state: str = "已完成"
 
     def add(self, key: str, rows: Iterable[str]) -> None:
         self.sections[key] = len(self.rows)
         self.rows.extend(rows)
 
-    def fold(self, key: str, title: str, default: bool, style: str, prefix: str = "  ") -> bool:
+    def step(self, number: int) -> None:
+        self.gutter = f"  ├ Step {number}  " if self.layout.width >= 28 else "├ "
+
+    def prefix(self) -> str:
+        prefix = self.gutter
+        if "├" in prefix:
+            self.gutter = ("  │" if prefix.startswith("  ") else "│").ljust(len(prefix))
+        return paint(prefix, "1;36")
+
+    def fold(self, key: str, title: str, default: bool, style: str) -> bool:
         opened = self.overrides.get(key, default)
         marker = "▾ " if opened else "▸ "
-        self.folds[len(self.rows)] = key
-        label = clip(marker + title, self.layout.width - 2)
-        self.add(key, [prefix + paint(label, style)])
+        self.folds[len(self.rows)] = key, opened
+        width = self.layout.width - len(self.gutter)
+        label = clip(marker + title, width)
+        if len(label) < len(marker + title):
+            label = clip(label, width - 1) + "…"
+        self.add(key, [self.prefix() + paint(label, style + ";48;5;235")])
         return opened
 
     def note(self, note: Note) -> None:
@@ -131,74 +162,101 @@ class _Page:
             self.detail(key + "/out", "输出 " + output, "31" if tool.failed else "90")
 
     def detail(self, key: str, text: str, color: str = "90") -> None:
-        self.add(key, ("    " + line for line in _plain(text, color, self.layout.width - 4)))
+        lines = _plain(text, color, self.layout.width - len(self.gutter) - 2)
+        self.add(key, (self.prefix() + "  " + line for line in lines))
 
-    def thought(self, key: str, text: str) -> None:
-        if self.fold(key, "思考", self.layout.thinking, "3;90"):
+    def thought(self, number: int, text: str, title: str = "思考") -> None:
+        key = f"process/step{number}/thought"
+        preview = _preview(text)
+        if preview and not self.overrides.get(key, self.layout.thinking):
+            title += " · " + preview
+        if self.fold(key, title, self.layout.thinking, "3;35"):
             self.detail(key + "/body", text, "3;90")
 
-    def process(self, steps: list[Step], answer: Step | None, live: bool) -> None:
+    def header(self, opened: bool, snapshot: Snapshot | None = None) -> str:
+        progress = snapshot.tool_progress if snapshot else []
+        thinking = snapshot.draft_thinking if snapshot else ""
+        steps = self.step_count + int(bool(progress or thinking))
+        tools = self.tool_count + len(progress)
+        labels = [self.state, f"{steps} 步"]
+        if tools:
+            labels.append(f"{tools} 次工具")
+        labels.extend(self.stats)
+        start = self.turn.start
+        running = self.state == "进行中"
+        end = int(time.time() * 1000) if running else self.turn.end
+        if start is not None and end is not None and end >= start:
+            elapsed = (end - start) / 1000
+            labels.append(f"{int(elapsed)}s" if running else f"{elapsed:.1f}s")
+        activity = self.activity
+        if progress:
+            activity = f"{progress[-1].get('name')} · 生成参数"
+        elif thinking:
+            activity = _preview(thinking)
+        if activity and not opened:
+            labels.append(activity)
+        title = ("▾ " if opened else "▸ ") + " · ".join(labels)
+        return _tau(self.index) + " " + paint(clip(title, self.layout.width - 2), "1;36;48;5;235")
+
+    def process(self, answer: Step | None, stream: _Stream) -> None:
+        steps = self.turn.steps
         tools = [tool for step in steps for tool in step.tools]
         failed = [tool for tool in tools if tool.failed]
-        stopped = any(s.message.get("stopped") for s in steps)
-        count = sum(
-            bool(s.tools or s.message.get("thinking") or (s.text and s is not answer))
-            for s in steps
+        self.tool_count = len(tools)
+        nodes = [
+            s for s in steps if s.tools or s.message.get("thinking") or (s.text and s is not answer)
+        ]
+        self.step_count = len(nodes)
+        opened = self.overrides.get(
+            "process", stream.running or self.layout.tools or self.layout.thinking
         )
-        opened = False
-        if count:
-            state = "进行中" if live else "已完成"
-            if stopped:
-                state = "已中止"
+        if nodes or stream.has_step:
+            if any(s.message.get("stopped") for s in steps):
+                self.state = "已中止"
             elif any(s.error for s in steps):
-                state = "请求失败"
-            elif not live and any(t.result is None for t in tools):
-                state = "无结果"
-            labels = [state, f"{count} 步"]
-            if tools:
-                labels.append(f"{len(tools)} 次工具")
+                self.state = "请求失败"
+            elif stream.running:
+                self.state = "进行中"
+            elif any(t.result is None for t in tools):
+                self.state = "无结果"
             if failed:
-                labels.append(f"{len(failed)} 失败")
+                self.stats.append(f"{len(failed)} 失败")
             if any(t.result and t.result.get("stopped") for t in tools):
-                labels.append("工具已中止")
-            start, end = self.turn.start, self.turn.end
-            if not live and start is not None and end is not None and end >= start:
-                labels.append(f"{(end - start) / 1000:.1f}s")
-            opened = self.fold(
-                "process",
-                " · ".join(labels),
-                self.layout.tools or self.layout.thinking,
-                "36" if live else "90",
-                _tau(self.index) + " ",
-            )
-        recent = tools[-3:] if live else []
+                self.stats.append("工具已中止")
+            if failed and not stream.running:
+                self.activity = _tool_title(failed[-1], False)[0]
+            elif nodes and nodes[-1].tools:
+                calls = nodes[-1].tools
+                latest = next((t for t in calls if t.result is None), calls[-1])
+                self.activity = _tool_title(latest, stream.running)[0]
+            elif nodes:
+                self.activity = _preview(str(nodes[-1].message.get("thinking") or nodes[-1].text))
+            self.folds[len(self.rows)] = "process", opened
+            self.add("process", [self.header(opened)])
+        number = 0
         for part in self.turn.parts:
+            self.gutter = "  "
             if isinstance(part, Note):
                 self.note(part)
                 continue
             key = "process/" + part.key
-            if opened:
+            if opened and number < len(nodes) and part is nodes[number]:
+                number += 1
+                self.step(number)
                 if thinking := part.message.get("thinking"):
-                    self.thought(key + "/thought", str(thinking))
+                    self.thought(number, str(thinking))
                 if (
                     part.text
                     and part is not answer
                     and not part.error
                     and not part.message.get("stopped")
                 ):
-                    lines = markdown(part.text, self.layout.width - 4, self.layout.color)
-                    self.add(key + "/text", ("  │ " + line for line in lines))
-            for i, tool in enumerate(part.tools):
-                active = live and part is steps[-1]
-                if (
-                    opened
-                    or tool.failed
-                    or tool.result is None
-                    or any(tool is t for t in recent)
-                    or tool.name == "skill"
-                    or (tool.result and tool.result.get("stopped"))
-                ):
-                    self.tool(f"{key}/tool{i}", tool, active)
+                    lines = markdown(
+                        part.text, self.layout.width - len(self.gutter), self.layout.color
+                    )
+                    self.add(key + "/text", (self.prefix() + line for line in lines))
+                for i, tool in enumerate(part.tools):
+                    self.tool(f"{key}/tool{i}", tool, stream.running and part is steps[-1])
             if part.error or part.message.get("stopped"):
                 if part.text and part is not answer:
                     self.detail(key + "/partial", part.text)
@@ -214,7 +272,7 @@ class _Page:
                 step.key + "/status", (("  " if i else prefix) + r for i, r in enumerate(rows))
             )
 
-    def render(self, live: bool, drafting: bool, previous: _Page | None) -> None:
+    def render(self, stream: _Stream, previous: _Page | None) -> None:
         turn = self.turn
         for note in turn.before:
             self.note(note)
@@ -225,9 +283,8 @@ class _Page:
             if turn.skill:
                 self.note(Note("skill", "技能", turn.skill))
             self.rows.append("")
-        steps = turn.steps
-        answer = None if drafting and turn.label else turn.answer
-        self.process(steps, answer, live)
+        answer = None if stream.drafting and turn.label else turn.answer
+        self.process(answer, stream)
         if answer:
             if (self.rows and self.rows[-1]) or (not self.rows and self.index):
                 self.rows.append("")
@@ -264,11 +321,11 @@ class Transcript:
         self._rows: list[str] = []
         self._base = 0
         self._layout: _Layout | None = None
-        self._live = (False, False)
+        self._live = _Stream()
         self._draft: Draft | None = None
         self._overrides: dict[str, dict[str, bool]] = {}
         self._dirty = False
-        self._live_folds: dict[int, str] = {}
+        self._live_folds: dict[int, tuple[str, bool]] = {}
         self._live_sections: dict[str, int] = {}
 
     def prompt_before(self, start: int) -> tuple[int, str] | None:
@@ -332,17 +389,17 @@ class Transcript:
                 if not answer:
                     return turn.prompt
                 reply = turn.answer
-                if turn is self._turns[-1] and self._live[0]:
+                if turn is self._turns[-1] and self._live.running:
                     return ""
                 return reply.text if reply else ""
         return ""
 
     def details(self) -> Iterator[tuple[Anchor, str]]:
-        for row, section in self._live_folds.items():
+        for row, (section, _) in self._live_folds.items():
             yield Anchor(self._pages[-1].turn.key, section), _SGR.sub("", self._rows[row]).strip()
         for page in reversed(self._pages):
-            for row, section in page.folds.items():
-                label = _SGR.sub("", page.rows[row]).strip()
+            for row, (section, _) in page.folds.items():
+                label = _SGR.sub("", self._rows[self._starts[page.index] + row]).strip()
                 yield Anchor(page.turn.key, section), f"{label}  {page.turn.label[:36]}"
 
     def toggle(self, row: int) -> bool:
@@ -350,17 +407,12 @@ class Transcript:
         if i < 0:
             return False
         page = self._pages[i]
-        key = self._live_folds.get(row) or page.folds.get(row - self._starts[i])
-        if key is None:
+        fold = self._live_folds.get(row) or page.folds.get(row - self._starts[i])
+        if fold is None:
             return False
-        if key == "process":
-            default = page.layout.thinking or page.layout.tools
-        elif key == "thinking" or key.endswith("/thought"):
-            default = page.layout.thinking
-        else:
-            default = page.layout.tools
+        key, opened = fold
         changes = self._overrides.setdefault(page.turn.key, {})
-        changes[key] = not changes.get(key, default)
+        changes[key] = not opened
         self._dirty = True
         return True
 
@@ -370,19 +422,22 @@ class Transcript:
                 if key == "process":
                     if not changes[key]:
                         del changes[key]
-                elif (key == "thinking" or key.endswith("/thought")) == thinking:
+                elif key.endswith("/thought") == thinking:
                     del changes[key]
 
-    def _rebuild(self, layout: _Layout, live: tuple[bool, bool]) -> None:
+    def _rebuild(self, layout: _Layout, live: _Stream) -> None:
         pages: list[_Page] = []
         self._rows = []
         self._starts = []
-        for i, turn in enumerate(self._turns):
+        history = self._turns
+        if live.drafting and not history[-1].label and history[-1].answer:
+            history = [*history, Turn("draft")]
+        for i, turn in enumerate(history):
             self._starts.append(len(self._rows))
             overrides = self._overrides.get(turn.key, {})
             old = self._pages[i] if i < len(self._pages) else None
-            state = live if i == len(self._turns) - 1 else (False, False)
-            previous = self._live if i == len(self._pages) - 1 else (False, False)
+            state = live if i == len(history) - 1 else _Stream()
+            previous = self._live if i == len(self._pages) - 1 else _Stream()
             if (
                 old
                 and old.turn == turn
@@ -393,7 +448,7 @@ class Transcript:
                 page = old
             else:
                 page = _Page(turn, i, layout, overrides.copy())
-                page.render(*state, old)
+                page.render(state, old)
             pages.append(page)
             self._rows.extend(page.rows)
         self._pages = pages
@@ -421,29 +476,31 @@ class Transcript:
             self._dirty = True
             self._draft = None
         live = snapshot.running and not (snapshot.pending or snapshot.error or snapshot.issue)
-        state = (
-            snapshot.running,
-            bool(live and (snapshot.draft or snapshot.draft_thinking or snapshot.tool_progress)),
-        )
+        has_step = bool(live and (snapshot.draft_thinking or snapshot.tool_progress))
+        state = _Stream(snapshot.running, has_step or bool(live and snapshot.draft), has_step)
         if layout != self._layout or self._dirty or state != self._live:
             self._rebuild(layout, state)
         del self._rows[self._base :]
         self._live_sections.clear()
         self._live_folds.clear()
         last = self._pages[-1]
-        if state[1]:
+        process = last.sections.get("process")
+        opened = False
+        if snapshot.running and process is not None:
+            _, opened = last.folds[process]
+            self._rows[self._starts[-1] + process] = last.header(opened, snapshot if live else None)
+        if state.drafting:
             tail = _Page(last.turn, last.index, layout, last.overrides)
-            separate = "answer" in last.sections
-            index = last.index + int(separate)
-            marked = "process" in last.sections and not separate
-            if snapshot.draft_thinking:
-                title = "思考" if snapshot.draft else "思考中"
-                prefix = "  " if marked or snapshot.draft else _tau(index) + " "
-                if tail.fold("thinking", title, show_thinking, "3;90", prefix):
-                    tail.detail("thinking/body", snapshot.draft_thinking, "3;90")
-            for i, call in enumerate(snapshot.tool_progress):
-                title = f"  ● {call.get('name')} · 生成参数 {call.get('bytes')} B"
-                tail.add(f"progress{i}", [paint(clip(title, width), "36")])
+            if opened and has_step:
+                number = last.step_count + 1
+                tail.step(number)
+                if snapshot.draft_thinking:
+                    title = "思考" if snapshot.draft else "思考中"
+                    tail.thought(number, snapshot.draft_thinking, title)
+                for i, call in enumerate(snapshot.tool_progress):
+                    title = f"● {call.get('name')} · 生成参数 {call.get('bytes')} B"
+                    line = clip(title, width - len(tail.gutter))
+                    tail.add(f"process/live/progress{i}", [tail.prefix() + paint(line, "36")])
             if snapshot.draft:
                 if not self._draft or (self._draft.width, self._draft.color) != (
                     width - 2,
@@ -453,7 +510,7 @@ class Transcript:
                 rows = self._draft.render(snapshot.draft)
                 if tail.rows or (self._rows and self._rows[-1]):
                     tail.rows.append("")
-                tail.add("draft" if separate else "answer", _marked(rows, index, not marked))
+                tail.add("answer", _marked(rows, last.index, process is None))
             self._live_sections = {k: self._base + r for k, r in tail.sections.items()}
             self._live_folds = {self._base + r: k for r, k in tail.folds.items()}
             self._rows.extend(tail.rows)

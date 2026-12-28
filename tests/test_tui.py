@@ -309,7 +309,7 @@ def test_mouse_wheel_scrolls_without_editing_or_selecting_history(
     service = Interactive(replace(IDLE, messages=messages))
     output = run(
         service,
-        "上一条\r草稿\x1b[12~",
+        "上一条\r草稿",
         "\x1b[<64;1;",
         "2M",
         "\x1b[<65;1;2M\x1b[<0;1;2m\r",
@@ -318,7 +318,9 @@ def test_mouse_wheel_scrolls_without_editing_or_selecting_history(
     assert service.requests == [("existing", "上一条"), ("existing", "草稿"), ("existing", "草稿")]
     assert "回底" in output
     for mode in (1000, 1006):
-        assert f"\x1b[?{mode}h" in output and f"\x1b[?{mode}l" in output
+        assert (
+            output.index(f"\x1b[?{mode}h") < output.index("草稿") < output.index(f"\x1b[?{mode}l")
+        )
 
 
 def test_file_picker_and_paste_keep_attachments_scoped_to_draft(tmp_path: Path) -> None:
@@ -392,8 +394,9 @@ def test_footer_branch_and_context(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_native_selection_and_help_toggle() -> None:
-    output = run(Service(), "草稿\x1f", "\x1f\x04")
-    assert "\x1b[?1000h" not in output and "\x1b[?1006h" not in output
+    output = run(Service(), "\x1bOQ", "草稿\x1f", "\x1f\x1b[12~", "\x04")
+    for mode in (1000, 1006):
+        assert re.findall(rf"\x1b\[\?{mode}([hl])", output) == list("hlhl")
     assert "/resume" in output and "Ctrl+/" in output
 
 
@@ -532,8 +535,9 @@ def test_sticky_prompt_tracks_turn_and_both_jump_targets(monkeypatch: pytest.Mon
     assert screen.editor.text == "保留输入" and not service.requests
     monkeypatch.setenv("LINES", "15")
     monkeypatch.setenv("COLUMNS", "61")
-    output = run(service, "\x1b[1;5H", "\x1b[<0;5;11M", "\x04")
-    assert "回底" in output and output.count("结束") == 2
+    output = run(service, "\x1b[<0;55;1M\x1b[<0;55;1m", "\x1b[<0;16;11M", "\x04")
+    assert "[Ctrl+Home]" in output and "[↓ 回底 Ctrl+End]" in output
+    assert output.count("结束") == 2
 
 
 def test_injections_expand_independently_and_stay_in_view() -> None:
@@ -575,7 +579,7 @@ def test_stream_body_scrolls_and_scrollback_stays_put(monkeypatch: pytest.Monkey
     screen = _Screen(s)
     service = Service(s)
     rows, _ = screen.layout(50, 14)
-    assert "思考中" in rows[-6] and "推理" not in "".join(rows)
+    assert "思考中 · 推理" in rows[-6] and "Step 1" in rows[-6]
     screen.key(service, "\x14", 14)
     assert "推理" in screen.layout(50, 14)[0][-6]
     screen.key(service, "page-up", 14)
@@ -693,7 +697,7 @@ def test_thinking_toggle_preserves_individually_opened_tool() -> None:
             {"role": "user", "text": "检查"},
             {
                 "role": "assistant",
-                "thinking": "分析过程",
+                "thinking": "详细内容\n分析过程",
                 "tool_calls": [{"id": "r", "name": "read"}],
             },
             {"role": "tool", "tool_call_id": "r", "text": "文件内容"},
@@ -710,7 +714,36 @@ def test_thinking_toggle_preserves_individually_opened_tool() -> None:
     for show in (True, False):
         screen.key(service, "\x14", 18)
         frame = screen.frame(70, 18)
-        assert "文件内容" in frame and ("分析过程" in frame) == show
+        assert "文件内容" in frame and ("详细内容" in frame) == show
+        assert "分析过程" in frame
+
+
+def test_long_process_keeps_clickable_header_below_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    messages: list[Row] = [{"role": "user", "text": "长任务"}]
+    messages.extend({"role": "assistant", "thinking": f"检查 {i}"} for i in range(18))
+    service = Interactive(replace(IDLE, running=True, messages=messages))
+    screen = _Screen(service.current)
+    rows = screen.layout(60, 14)[0]
+    assert "Ctrl+Home" in rows[0] and "▾ 进行中 · 18 步" in rows[1]
+    assert "Step 18" in rows[8]
+    screen.key(service, "click:12:2", 14)
+    rows = screen.layout(60, 14)[0]
+    assert "▸ 进行中" in rows[2] and "Step" not in "".join(rows)
+    screen.key(service, "click:12:3", 14)
+    assert "Step 1 " in screen.frame(60, 14)
+
+
+def test_click_live_process_and_thought_previews(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    service = Interactive(replace(IDLE, running=True, draft_thinking="详情\n最新进度"))
+    screen = _Screen(service.current)
+    screen.editor.set_text("草稿")
+    assert "最新进度" in screen.layout(60, 15)[0][1]
+    for row, visible in [(2, True), (1, False), (1, True), (2, False)]:
+        screen.key(service, f"click:22:{row}", 15)
+        assert ("详情" in "".join(screen.layout(60, 15)[0][:8])) == visible
+    assert screen.editor.text == "草稿" and not service.requests
 
 
 def test_live_tool_preview_follows_outstanding_calls() -> None:
