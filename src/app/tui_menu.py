@@ -12,6 +12,7 @@ from .repl import THINKING_LEVELS
 from .settings import AUTO_TITLE_ROUNDS_MAX, UI_SETTINGS, WORKTREE_MODES
 from .tui_cells import cells, clip, paint, wrap
 from .tui_editor import Editor
+from .tui_turns import turns
 
 _LOCAL = {
     "/help": "快捷键与命令  Ctrl+/",
@@ -24,6 +25,7 @@ _LOCAL = {
     "/approval": "选择会话审批模式",
     "/actions": "扩展快捷动作",
     "/fork": "从助手回复建立分支",
+    "/rewind": "回退到之前的提问  Esc Esc",
     "/queue": "编辑、插队或移除排队消息",
     "/session": "当前会话和用量",
     "/tasks": "查看任务",
@@ -84,6 +86,28 @@ class Choice:
     label: str
     detail: str = ""
     current: str = ""
+
+
+def rewind_choices(messages: list[Row]) -> list[Choice]:
+    """快照里的用户提问, 最新的在前; 只收带 entry_id 的轮次."""
+    user_ids: set[str] = set()
+    for row in messages:
+        ident = row.get("entry_id")
+        if row.get("role") == "user" and isinstance(ident, str) and ident:
+            user_ids.add(ident)
+    return [
+        Choice(turn.key, turn.label)
+        for turn in reversed(turns(messages))
+        if turn.label and turn.key in user_ids
+    ]
+
+
+def rewind_prompt(messages: list[Row], entry_id: str) -> str:
+    """取该条提问要放回输入框的原文正文."""
+    for turn in turns(messages):
+        if turn.key == entry_id:
+            return turn.prompt
+    return ""
 
 
 @dataclass
@@ -225,6 +249,8 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
             and m.get("text")
             and isinstance(ident := m.get("entry_id"), str)
         ]
+    elif command == "/rewind":
+        choices = rewind_choices(snapshot.messages)
     elif command == "/model":
         choices = [Choice(model, model) for model in client.models(session)]
         current = f"{snapshot.provider}/{snapshot.model}"

@@ -1535,6 +1535,19 @@ class WebApp:
                 {"id": payload.get("id"), "enabled": payload.get("enabled")}
             )
             return {"output": result["output"], "send": result["send"]}
+        if method == "rewind":
+            entry_id = payload.get("entry_id")
+            if not isinstance(entry_id, str) or not entry_id:
+                raise WebRequestError(400, "entry_id 必须是非空字符串")
+            if self.running or self._active.busy:
+                raise WebRequestError(409, "已有运行中的轮次")
+            if self._switching:
+                raise WebRequestError(409, "会话切换中, 请稍后再试")
+            try:
+                session.runtime.rewind_user_message(entry_id)
+            except SessionError as error:
+                raise WebRequestError(400, str(error)) from error
+            return self._client_snapshot(include_skills=include_skills)
         if method == "fork":
             source = self._session_file()
             if source is None:

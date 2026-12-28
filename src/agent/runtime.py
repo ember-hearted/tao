@@ -1136,6 +1136,12 @@ class Runtime:
             target_id, message.content, source_text=message.source_text
         )
 
+    def rewind_user_message(self, target_id: str) -> None:
+        """回退到 target_id 这条用户消息之前, 删掉它和它之后的旧消息."""
+        self._require_session().rewind_user_message(target_id)
+        self._project_context_hash = _last_project_context_hash(self.messages)
+        self._user_entry_id = None
+
     def _require_session(self) -> SessionStore:
         if self._session is None:
             raise SessionError("当前 Runtime 没有会话")

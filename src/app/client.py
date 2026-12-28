@@ -178,6 +178,9 @@ class Client:
     def fork(self, session_id: str, entry_id: str) -> Snapshot:
         return self._snapshot("fork", session_id=session_id, entry_id=entry_id)
 
+    def rewind(self, session_id: str, entry_id: str) -> Snapshot:
+        return self._snapshot("rewind", session_id=session_id, entry_id=entry_id)
+
     def models(self, session_id: str) -> list[str]:
         values = self._call("models", session_id=session_id).get("models")
         if not isinstance(values, list) or not all(isinstance(v, str) for v in values):

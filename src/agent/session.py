@@ -1095,6 +1095,32 @@ class SessionStore:
         )
         return cast("ContextEditEntry", self.append_entry(entry))
 
+    def _editable_user_message(
+        self, target_id: str, *, action: str
+    ) -> tuple[list[SessionEntry], int]:
+        """校验编辑或回退目标, 返回当前分支与目标下标; 调用方须持锁并已加载。"""
+        target = self.get_entry(target_id)
+        if target is None:
+            raise SessionError(f"没有这条条目: {target_id}")
+        if not isinstance(target, MessageEntry) or not isinstance(target.message, UserMessage):
+            raise SessionError(f"只能{action}用户消息")
+        if not user_turn(target.message):
+            raise SessionError(f"注入的通知不能{action}")
+        if target_id not in self.context().message_ids:
+            raise SessionError(f"这条消息不在当前上下文中, 不能{action}")
+        branch = self.branch()
+        index = next(i for i, entry in enumerate(branch) if entry.id == target_id)
+        return branch, index
+
+    def _drop_context_tail(self, branch: list[SessionEntry], start: int) -> list[ContextEditEntry]:
+        """用 context_edit 把分支上目标之后的旧消息从上下文里删掉。"""
+        return [
+            self.append_context_edit(entry.id, None)
+            for entry in branch[start:]
+            if isinstance(entry, CustomMessageEntry)
+            or (isinstance(entry, MessageEntry) and not isinstance(entry.message, SystemMessage))
+        ]
+
     def edit_user_message(
         self,
         target_id: str,
@@ -1109,17 +1135,7 @@ class SessionStore:
         """
         with self._lock:
             self._load()
-            target = self.get_entry(target_id)
-            if target is None:
-                raise SessionError(f"没有这条条目: {target_id}")
-            if not isinstance(target, MessageEntry) or not isinstance(target.message, UserMessage):
-                raise SessionError("只能重新编辑用户消息")
-            if not user_turn(target.message):
-                raise SessionError("注入的通知不能重新编辑")
-            if target_id not in self.context().message_ids:
-                raise SessionError("这条消息不在当前上下文中, 不能重新编辑")
-            branch = self.branch()
-            index = next(i for i, entry in enumerate(branch) if entry.id == target_id)
+            branch, index = self._editable_user_message(target_id, action="重新编辑")
             replacement: dict[str, JsonValue] = {
                 "content": (
                     content if isinstance(content, str) else [block.to_dict() for block in content]
@@ -1127,11 +1143,20 @@ class SessionStore:
                 "source_text": source_text,
             }
             edits = [self.append_context_edit(target_id, replacement)]
-            for entry in branch[index + 1 :]:
-                if isinstance(entry, CustomMessageEntry) or (
-                    isinstance(entry, MessageEntry) and not isinstance(entry.message, SystemMessage)
-                ):
-                    edits.append(self.append_context_edit(entry.id, None))
+            edits.extend(self._drop_context_tail(branch, index + 1))
+            return edits
+
+    def rewind_user_message(self, target_id: str) -> list[ContextEditEntry]:
+        """回退到 target_id 之前: 删掉这条用户消息与它之后的旧消息。
+
+        与 edit_user_message 一样只追加 context_edit 事件, 旧行留在日志里。
+        目标必须在当前分支的模型上下文里且是人类发出的消息。
+        """
+        with self._lock:
+            self._load()
+            branch, index = self._editable_user_message(target_id, action="回退")
+            edits = [self.append_context_edit(target_id, None)]
+            edits.extend(self._drop_context_tail(branch, index + 1))
             return edits
 
     def add_label(self, target_id: str, label: str | None) -> LabelEntry:

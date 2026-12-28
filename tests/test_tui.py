@@ -75,6 +75,16 @@ class Service(Client):
         self.current = IDLE
         return self.current
 
+    def rewind(self, session_id: str, entry_id: str) -> Snapshot:
+        assert session_id == "existing"
+        self.actions.append(("rewind", session_id, entry_id))
+        index = next(
+            (i for i, row in enumerate(self.current.messages) if row.get("entry_id") == entry_id),
+            len(self.current.messages),
+        )
+        self.current = replace(self.current, messages=self.current.messages[:index])
+        return self.current
+
     def start(self, session_id: str, text: str, **attachments: object) -> Turn:
         assert not attachments
         if self.current.running:
@@ -981,6 +991,169 @@ def test_resume_fork_and_invalidation_on_external_session_switch() -> None:
         screen.key(service, key, 10)
     assert service.requests == [("existing", "a")]
     assert screen.snapshot.session_id == "branch"
+
+
+def rewind_snapshot() -> Snapshot:
+    return replace(
+        IDLE,
+        messages=[
+            {"role": "user", "text": "第一问", "entry_id": "u1"},
+            {"role": "assistant", "text": "第一答", "entry_id": "a1"},
+            {"role": "user", "text": "第二问", "entry_id": "u2"},
+            {"role": "assistant", "text": "第二答", "entry_id": "a2"},
+        ],
+    )
+
+
+def test_rewind_command_opens_picker_prefills_editor_and_rewinds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    service = Interactive(rewind_snapshot())
+    screen = _Screen(service.current)
+    for key in ("paste:/rewind", "\r"):
+        screen.key(service, key, 16)
+    assert screen.menu and screen.menu.command == "/rewind"
+    assert [choice.label for choice in screen.menu.choices] == ["第二问", "第一问"]
+    frame = screen.frame(90, 16)
+    assert "第一问" in frame and "第二问" in frame
+    assert "Enter 回退到该提问之前" in frame
+    screen.key(service, "\r", 16)
+    assert service.actions == [("rewind", "existing", "u2")]
+    assert screen.editor.text == "第二问"
+    assert screen.editor.cursor == len("第二问")
+    assert "已回退" in screen.notice and "已回退" in screen.frame(90, 16)
+    assert [row["text"] for row in screen.snapshot.messages] == ["第一问", "第一答"]
+
+
+def test_single_escape_arms_rewind_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    service = Interactive(rewind_snapshot())
+    screen = _Screen(service.current)
+    with patch("app.tui.time.monotonic", return_value=10):
+        assert screen.key(service, "\x1b", 16)
+    assert screen.menu is None and not service.actions
+    assert "再按 Esc 回退" in screen.frame(90, 16)
+
+
+def test_double_escape_opens_rewind_picker_and_rewinds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    service = Interactive(rewind_snapshot())
+    screen = _Screen(service.current)
+    with patch("app.tui.time.monotonic", return_value=10):
+        assert screen.key(service, "\x1b", 16)
+    assert "再按 Esc 回退" in screen.frame(90, 16)
+    with patch("app.tui.time.monotonic", return_value=10.5):
+        assert screen.key(service, "\x1b", 16)
+    assert screen.menu and screen.menu.command == "/rewind"
+    assert [choice.label for choice in screen.menu.choices] == ["第二问", "第一问"]
+    assert "再按 Esc 回退" not in screen.frame(90, 16)
+    screen.key(service, "\r", 16)
+    assert service.actions == [("rewind", "existing", "u2")]
+    assert screen.editor.text == "第二问"
+    assert screen.editor.cursor == len("第二问")
+    assert "已回退" in screen.notice
+    assert [row["text"] for row in screen.snapshot.messages] == ["第一问", "第一答"]
+
+
+def test_delayed_second_escape_or_other_key_does_not_open_picker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    service = Interactive(rewind_snapshot())
+    screen = _Screen(service.current)
+    with patch("app.tui.time.monotonic", return_value=10):
+        screen.key(service, "\x1b", 16)
+    with patch("app.tui.time.monotonic", return_value=12):
+        screen.key(service, "\x1b", 16)
+    assert screen.menu is None and not service.actions
+    assert "再按 Esc 回退" in screen.frame(90, 16)
+    screen.key(service, "a", 16)
+    assert "再按 Esc 回退" not in screen.frame(90, 16)
+    with patch("app.tui.time.monotonic", return_value=12.2):
+        screen.key(service, "\x1b", 16)
+    assert screen.menu is None
+    assert "再按 Esc 回退" in screen.frame(90, 16)
+
+
+def test_escape_handled_by_modal_or_pending_does_not_arm_rewind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    service = Interactive(rewind_snapshot())
+    panel_screen = _Screen(service.current)
+    panel_screen.key(service, "\x1f", 16)
+    assert panel_screen.panel
+    with patch("app.tui.time.monotonic", return_value=10):
+        panel_screen.key(service, "\x1b", 16)
+    assert panel_screen.panel is None and panel_screen.menu is None
+    assert "再按 Esc 回退" not in panel_screen.frame(90, 16)
+    with patch("app.tui.time.monotonic", return_value=10.1):
+        panel_screen.key(service, "\x1b", 16)
+    assert panel_screen.menu is None
+    assert "再按 Esc 回退" in panel_screen.frame(90, 16)
+
+    menu_screen = _Screen(service.current)
+    menu_screen.layout(90, 16)
+    menu_screen.key(service, "\x12", 16)
+    assert menu_screen.menu and menu_screen.menu.command == "回顾"
+    with patch("app.tui.time.monotonic", return_value=20):
+        menu_screen.key(service, "\x1b", 16)
+    assert menu_screen.menu is None
+    assert "再按 Esc 回退" not in menu_screen.frame(90, 16)
+    with patch("app.tui.time.monotonic", return_value=20.1):
+        menu_screen.key(service, "\x1b", 16)
+    assert menu_screen.menu is None
+    assert "再按 Esc 回退" in menu_screen.frame(90, 16)
+
+    pending = Service(
+        replace(
+            rewind_snapshot(),
+            running=True,
+            pending={"kind": "approval", "request_id": "a"},
+        )
+    )
+    pending_screen = _Screen(pending.current)
+    pending_screen.editor.set_text("x")
+    with patch("app.tui.time.monotonic", return_value=30):
+        pending_screen.key(pending, "\x1b", 16)
+    assert pending_screen.menu is None
+    assert "再按 Esc 回退" not in pending_screen.frame(90, 16)
+
+    suggestion = _Screen(IDLE)
+    suggestion.editor.set_text("/")
+    suggestion.layout(90, 16)
+    with patch("app.tui.time.monotonic", return_value=40):
+        suggestion.key(service, "\x1b", 16)
+    assert suggestion.menu is None
+    assert "再按 Esc 回退" not in suggestion.frame(90, 16)
+    with patch("app.tui.time.monotonic", return_value=40.1):
+        suggestion.key(service, "\x1b", 16)
+    assert suggestion.menu is None
+    assert "再按 Esc 回退" in suggestion.frame(90, 16)
+
+
+def test_rewind_without_prompts_reports_notice(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    service = Interactive(IDLE)
+    screen = _Screen(service.current)
+    for key in ("paste:/rewind", "\r"):
+        screen.key(service, key, 16)
+    assert screen.menu is None
+    assert "暂无可选项" in screen.notice
+    assert "暂无可选项" in screen.frame(90, 16)
+
+
+def test_rewind_command_in_pending_surface_opens_picker_not_answer() -> None:
+    pending: Row = {"kind": "question", "request_id": "q", "question": "?", "options": ["甲"]}
+    service = Interactive(replace(rewind_snapshot(), running=True, pending=pending))
+    screen = _Screen(service.current)
+    for key in ("paste:/rewind", "\r"):
+        screen.key(service, key, 16)
+    assert screen.menu and screen.menu.command == "/rewind"
+    assert not service.actions
 
 
 def test_steer_and_manage_specific_queue_item() -> None:
