@@ -1378,7 +1378,7 @@ wheels = [
 ]
 
 [[package]]
-name = "tao"
+name = "tao-agent"
 version = "0.1.0rc3"
 source = { editable = "." }
 dependencies = [

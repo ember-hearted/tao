@@ -123,6 +123,14 @@ class PromptBuildTest(unittest.TestCase):
         for path in ("docs/README.md", "docs/internals/"):
             self.assertIn(path, inside["docs"])
         self.assertIn("repository root", inside["docs"])
+        subdir = build_default_sections(cwd=str(repo / "src" / "app"), tools=())
+        self.assertEqual(subdir["docs"], DEFAULT_DOCS)
+
+    def test_default_docs_ignore_a_foreign_docs_directory(self) -> None:
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "README.md").write_text("# 别的项目\n", encoding="utf-8")
+        sections = build_default_sections(cwd=str(self.root), tools=())
+        self.assertEqual(sections["docs"], "")
 
     def test_tools_section_uses_snippet_then_description_and_notes_more_tools(self) -> None:
         tools = [

@@ -35,22 +35,30 @@
 
 ### 安装
 
-需要 Python 3.13+ 与 [uv](https://docs.astral.sh/uv/)。
+需要 [uv](https://docs.astral.sh/uv/), 它会自动装 Python 3.13。
 
-在仓库目录安装：
+```bash
+uv tool install "tao-agent[server]"
+```
+
+只用 CLI 和网页时去掉 `[server]`, 它只加 MCP、Redis 中继与 Postgres 会话后端。
+
+工具装在 `~/.local/bin`, `PATH` 里没有它时跑 `uv tool update-shell`。`tao` 命令在任何目录都能用, 会话按目录分开存。
+
+在仓库目录开发时：
 
 ```bash
 uv sync
 uv tool install --python 3.13 --editable ".[server]"
 ```
 
-也可以从远程仓库安装（需要 `git`）：
+从远程仓库装（需要 `git`）：
 
 ```bash
-uv tool install --python 3.13 "tao[server] @ git+https://github.com/ember-hearted/tao.git"
+uv tool install --python 3.13 "tao-agent[server] @ git+https://github.com/ember-hearted/tao.git"
 ```
 
-工具装在 `~/.local/bin`。未安装时可用仓库里的 `tao.cmd`。
+未安装时可用仓库里的 `tao.cmd`。
 
 ### 配置模型
 
