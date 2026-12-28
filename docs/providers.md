@@ -1,14 +1,14 @@
 # 模型配置
 
-内置表是 `src/ai/providers/models.json`. 用户文件默认 `~/.tao/models.json`. 环境变量 `TAO_MODELS_FILE` 指向其它文件; 该路径必须存在, 缺文件会报错. 默认路径不存在时只使用内置表.
+默认不含供应商. 包内的 `src/ai/providers/models.json` 是空表, 供应商与模型来自用户文件 `~/.tao/models.json`. 环境变量 `TAO_MODELS_FILE` 指向其它文件; 该路径必须存在, 缺文件会报错.
 
-加载时先读内置表, 再按供应商 id 覆盖, 模型按 id 覆盖, 未写的字段沿用旧值.
+加载时先读内置表, 再按供应商 id 覆盖, 模型按 id 覆盖, 未写的字段沿用旧值. 用户文件里的供应商条目可写 `{"disabled": true}` 隐藏内置供应商, 写 `{"disabled": false}` 时按独立供应商读取, 不继承内置条目.
 
 ## 额外请求体
 
 模型条目可写 `extraBody`, 值为 JSON 对象或 `null`. 发出 HTTP 请求前, 适配器把该对象递归合并进请求体: 两边都是对象时向下合并, 否则用 `extraBody` 的值覆盖或新增. 可用于 `chat_template_kwargs`、`enable_thinking`、`top_p`、`seed`、`service_tier` 以及代理自定义字段. 合并发生在构造请求之后、真正发送之前, 因此可以覆盖适配器已经写入的同名键.
 
-用户文件覆盖内置模型时:
+用户文件覆盖已有模型时:
 
 - 省略 `extraBody`: 沿用已有值
 - 写成 `null`: 清空为不追加
@@ -20,24 +20,29 @@
 
 在「设置 → 模型」中找到目标模型的「思考回放字段」。若端点支持在历史助手消息中接收独立思考，填入 `reasoning_content`。保存后，模型条目的对应配置为 `"compat": {"reasoningField": "reasoning_content"}`。正文保留在 `content`。该字段独立于思考档位和流式响应字段。
 
-已有的 `tai-test/deepseek-v4.1-flash-1017` 条目缺省使用 `reasoning_content`。显式配置优先。清空并保存会写入 `null`，恢复将思考合入正文的兼容行为。不要把该字段设为 `role`、`content` 或 `tool_calls`。
+旧配置中的 `tai-test/deepseek-v4.1-flash-1017` 条目缺省使用 `reasoning_content`。显式配置优先。清空并保存会写入 `null`，恢复将思考合入正文的兼容行为。不要把该字段设为 `role`、`content` 或 `tool_calls`。
 
 ## 密钥
 
-例如只覆盖内置供应商的密钥, 在用户文件中写入 (替换示例值, 不要加 `Bearer ` 前缀):
+例如在用户文件中配置一个供应商 (替换示例值, 不要加 `Bearer ` 前缀):
 
 ```json
 {
   "providers": {
-    "tai-test": {"apiKey": "your-api-key"}
+    "my-provider": {
+      "baseUrl": "https://api.example.com/v1",
+      "api": "openai-completions",
+      "apiKey": "$MY_PROVIDER_API_KEY",
+      "models": [{"id": "my-model"}]
+    }
   }
 }
 ```
 
-- `apiKey` 是供应商字段, 直接填写的值替换原来的环境变量引用. 也可以写 `"$TAI_TEST_API_KEY"` 或 `"${TAI_TEST_API_KEY}"` 引用环境变量.
-- 不需要鉴权时用 `null`. 省略该字段会继承内置设置. 嵌入时显式传入的 `api_key` 优先于文件配置.
+- `apiKey` 是供应商字段, 也可以直接写明文密钥. 写 `"$MY_PROVIDER_API_KEY"` 或 `"${MY_PROVIDER_API_KEY}"` 时引用环境变量.
+- 不需要鉴权时用 `null` 或省略. 嵌入时显式传入的 `api_key` 优先于文件配置.
 - 明文密钥只放在当前用户可读的配置文件中, 不要提交到仓库. Web 模型列表不会返回该字段, 只返回 `api_key_env` 与 `has_api_key`, 保存模型列表时保留原值.
-- 网页「设置 → 模型」的「模型配置」区按供应商分组: 先添加供应商 (供应商 ID、Base URL 与可选 API Key), 再在该供应商下添加模型并一起保存. 新增供应商写入用户文件的 `providers.<id>`, 含 `baseUrl`、`api: "openai-completions"`、可选 `apiKey` 和 `models`. 已有供应商可改 Base URL 与 API Key (留空保持原值); 自定义供应商可删除, 内置供应商与当前正在使用的供应商不能删除.
+- 网页「设置 → 模型」的「模型配置」区按供应商分组: 先添加供应商 (供应商 ID、Base URL 与可选 API Key), 再在该供应商下添加模型并一起保存. 新增供应商写入用户文件的 `providers.<id>`, 含 `baseUrl`、`api: "openai-completions"`、可选 `apiKey` 和 `models`. 已有供应商可改 Base URL 与 API Key (留空保持原值); 供应商均可删除, 当前正在使用的供应商需先切换当前模型.
 
 ## 运行时切换
 

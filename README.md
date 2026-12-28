@@ -108,12 +108,12 @@ uv run tao web --port 8001
 | 项 | 位置 |
 | --- | --- |
 | 会话 | `~/.tao/sessions/workspaces/<目录标识>`（按工作区目录） |
-| 模型覆盖 | `~/.tao/models.json`（可用 `TAO_MODELS_FILE` 改路径） |
+| 模型配置 | `~/.tao/models.json`（可用 `TAO_MODELS_FILE` 改路径） |
 | 设置 | `~/.tao/settings.json` |
 | 用户扩展 | `~/.tao/extensions` |
 | 项目任务 / 扩展 | `<cwd>/.tao/schedule.json`、`<cwd>/.tao/extensions` |
 
-内置模型表在 `src/ai/providers/models.json`。凭据也可放在 `~/.dsh/.credentials.yaml`。
+默认不含供应商，在 `~/.tao/models.json` 或网页「设置 → 模型」里配置。凭据也可放在 `~/.dsh/.credentials.yaml`。
 
 ## 开发
 

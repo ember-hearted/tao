@@ -2721,7 +2721,55 @@ class ModelsConfigTest(ServerTest):
         with self.assertRaises(ProviderError):
             find_provider("mycompat")
 
-    def test_remove_provider_rejects_builtin_unknown_and_conflicts(self) -> None:
+    def test_remove_builtin_provider_writes_disabled_marker_and_allows_readd(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+
+        status, data = self.post_json(
+            server,
+            "/api/models",
+            {"providers": [], "removed_providers": ["tai-test"]},
+        )
+
+        self.assertEqual(status, 200)
+        rows = cast("list[dict[str, object]]", data["providers"])
+        ids = [item["id"] for item in rows]
+        self.assertNotIn("tai-test", ids)
+        self.assertIn("deepseek", ids)
+        providers_doc = cast("dict[str, object]", self.user_document()["providers"])
+        self.assertEqual(providers_doc["tai-test"], {"disabled": True})
+        with self.assertRaises(ProviderError):
+            find_provider("tai-test")
+
+        re_added = {
+            "id": "tai-test",
+            "base_url": "https://new.example/v1",
+            "models": [
+                {
+                    "id": "fresh-model",
+                    "name": None,
+                    "context_window": 128_000,
+                    "max_output": 16_384,
+                    "input": ["text"],
+                    "reasoning": False,
+                }
+            ],
+        }
+        status, data = self.post_json(server, "/api/models", {"providers": [re_added]})
+
+        self.assertEqual(status, 200)
+        row = self.provider_from(cast("list[dict[str, object]]", data["providers"]), "tai-test")
+        self.assertEqual(row["base_url"], "https://new.example/v1")
+        self.assertEqual(
+            [model["id"] for model in self.models_from(row)],
+            ["fresh-model"],
+        )
+        tai_doc = cast(
+            "dict[str, object]",
+            cast("dict[str, object]", self.user_document()["providers"])["tai-test"],
+        )
+        self.assertIs(tai_doc["disabled"], False)
+
+    def test_remove_provider_rejects_unknown_and_conflicts(self) -> None:
         self.write_models(
             {
                 "mycompat": {
@@ -2736,7 +2784,6 @@ class ModelsConfigTest(ServerTest):
         providers = self.catalog_providers(server)
         tai_models = self.models_from(self.provider_from(providers, "tai-test"))
         cases: list[dict[str, object]] = [
-            {"providers": [], "removed_providers": ["deepseek"]},
             {"providers": [], "removed_providers": ["nope"]},
             {
                 "providers": [{"id": "tai-test", "models": tai_models}],
@@ -2751,6 +2798,33 @@ class ModelsConfigTest(ServerTest):
             self.assertEqual(status, 400, payload)
             self.assertIn("error", response)
         self.assertEqual(self.models_file.read_text(encoding="utf-8"), before)
+
+    def test_empty_catalog_opens_web_settings_and_allows_saving_unconfigured(self) -> None:
+        builtin = self.root / "builtin.json"
+        builtin.write_text('{"providers": {}}', encoding="utf-8")
+        with mock.patch("ai.providers.config.BUILTIN_MODELS_FILE", builtin):
+            options = ServeOptions(
+                provider="",
+                model="",
+                cwd=str(self.root),
+                session_path=str(self.root / "session.jsonl"),
+            )
+            app = build_app(options, err=io.StringIO())
+            self.addCleanup(app.close)
+            server = self.start_app(app)
+
+            status, data = self.get_json(server, "/api/models")
+            self.assertEqual(status, 200)
+            self.assertEqual(data["providers"], [])
+            self.assertEqual(data["current"], {"provider": "", "model": ""})
+
+            status, data = self.post_json(server, "/api/settings", {"provider": "", "model": ""})
+            self.assertEqual(status, 200)
+            self.assertEqual((data["provider"], data["model"]), ("", ""))
+
+            status, payload = self.post_json(server, "/api/chat", {"text": "你好"})
+            self.assertEqual(status, 400)
+            self.assertIn("尚未配置模型", cast(str, payload["error"]))
 
     def test_remove_current_provider_is_rejected(self) -> None:
         self.write_models(
