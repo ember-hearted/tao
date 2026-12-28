@@ -1237,7 +1237,7 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(tool["role"], "tool")
         self.assertIn("image omitted", as_text(tool["content"]))
 
-    def test_stream_started_is_not_retried(self) -> None:
+    def test_stream_started_retries_after_output(self) -> None:
         class BrokenResponse:
             status = 200
             headers: ClassVar[dict[str, str]] = {}
@@ -1267,12 +1267,36 @@ class ProviderTest(unittest.TestCase):
             key_env=None,
             models=(ModelInfo(id="m", context_window=8_000, max_output=100),),
         )
-        stream = OpenAIChatStream(config=config, model=config.models[0], timeout=1)
-        with patch.object(openai_module, "urlopen", fake_urlopen), self.assertRaises(ProviderError):
+        sleeps: list[float] = []
+        stream = OpenAIChatStream(
+            config=config,
+            model=config.models[0],
+            timeout=1,
+            sleep=sleeps.append,
+            jitter=lambda: 0,
+        )
+        with (
+            patch.object(openai_module, "urlopen", fake_urlopen),
+            self.assertRaises(ProviderError) as caught,
+        ):
             for chunk in stream(request_for([UserMessage(content="嗨", timestamp=1)])):
                 chunks.append(chunk)
-        self.assertEqual(calls, [1])
-        self.assertEqual([chunk.type for chunk in chunks], ["text_delta"])
+        self.assertEqual(calls, [1, 1, 1, 1])
+        self.assertEqual(sleeps, [0.5, 1, 2])
+        self.assertEqual(
+            [chunk.type for chunk in chunks],
+            [
+                "text_delta",
+                "run_issue",
+                "text_delta",
+                "run_issue",
+                "text_delta",
+                "run_issue",
+                "text_delta",
+            ],
+        )
+        self.assertEqual(caught.exception.issue.code, "TRANSPORT")
+        self.assertEqual(caught.exception.issue.attempt, 3)
 
 
 class ImageResizeTest(unittest.TestCase):

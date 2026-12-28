@@ -6805,6 +6805,21 @@ function bindEvents() {
     scrollToEnd();
   });
   onEvent("message_update", appendDelta);
+  onEvent("message_reset", () => {
+    const turn = ensureTurn();
+    if (turn.stream) {
+      if (turn.stream.frame) window.cancelAnimationFrame(turn.stream.frame);
+      turn.stream = null;
+    }
+    for (const node of turn.body.querySelectorAll(":scope > .text, :scope > .thinking__reasoning")) {
+      node.remove();
+    }
+    turn.text = null;
+    turn.reasoningSegment = null;
+    turn.nextStep = false;
+    startPhase(turn, "waiting", null, Date.now());
+    refreshProcessHead(turn);
+  });
   onEvent("tool_args_progress", ({index, name, bytes}) => {
     if (!current) return;
     current.generating.set(index, { name, bytes });

@@ -10,6 +10,7 @@ from ai.event import (
     AgentEvent,
     AgentStart,
     MessageEnd,
+    MessageReset,
     MessageStart,
     MessageUpdate,
     RunIssue,
@@ -72,6 +73,8 @@ class TaoTranslator:
                     type="message_update",
                     data={"delta": event.delta, "thinking": event.thinking_delta or ""},
                 )
+            case MessageReset():
+                return WireEvent(type="message_reset", data={})
             case RunIssue():
                 return WireEvent(type=event.type, data=event.to_dict())
             case ToolArgsProgress():

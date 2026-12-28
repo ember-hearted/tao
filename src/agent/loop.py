@@ -10,8 +10,9 @@
 6. finish_turn 决定继续还是结束. 没有决定时, 有工具结果或排队消息就再来一轮.
 7. 自然结束前, 非空的 final_prompt 触发一次无工具改写. 改写期间的插话恢复普通循环.
 
-事件顺序: agent_start -> (turn_start -> message_start -> (message_update | tool_args_progress)* ->
-message_end -> tool_execution_start -> tool_execution_update* -> tool_execution_end ->
+事件顺序: agent_start -> (turn_start -> message_start -> (message_update | message_reset |
+tool_args_progress)* -> message_end -> tool_execution_start -> tool_execution_update* ->
+tool_execution_end ->
 工具结果消息)* , 每轮在工具结果之后产出一条 turn_end -> agent_end. 事件协议由
 event.py 冻结, 本文件不新增事件种类.
 """
@@ -33,6 +34,7 @@ from ai.event import (
     AgentEvent,
     AgentStart,
     MessageEnd,
+    MessageReset,
     MessageStart,
     MessageUpdate,
     RunIssue,
@@ -728,6 +730,21 @@ async def _stream_turn(
                     first_token_ms = max(0, partial.timestamp - started)
                 yield MessageUpdate(message=partial, delta=chunk.text)
             case RunIssue(phase="retrying"):
+                if text or thinking:
+                    text = ""
+                    thinking = ""
+                    timestamp = config.now_ms()
+                    partial = AssistantMessage(
+                        content=[],
+                        provider=config.provider,
+                        model=model,
+                        usage=Usage(),
+                        stop_reason="pending",
+                        timestamp=timestamp,
+                    )
+                    started = timestamp
+                    first_token_ms = None
+                    yield MessageReset()
                 yield chunk
             case RunIssue():
                 yield chunk

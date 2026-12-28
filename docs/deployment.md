@@ -119,7 +119,7 @@ Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`�
 
 `tao/v1` 的 `run_issue` 事件和会话日志的 `run/issue` 记录使用相同的负载。`phase` 为 `retrying` 时，`attempt` 是即将进行的重试序号，从 1 开始。`phase` 为 `failed` 时，`attempt` 是已经重试的次数。`max_retries` 是重试上限，`delay_ms` 是本次等待毫秒数。`code` 用于分类，`status` 是 HTTP 状态码或 `null`。界面可直接显示 `description`，不必解析 `message`。详见[重试条件](providers.md#请求失败与重试)。
 
-收到模型增量或消息结束事件后清除重试提示。重连时从 `/api/history` 或 `/api/overview` 的 `issue` 恢复提示。失败的助手消息也带 `issue`，不把错误提示拼入发给模型的正文。兼容事件 `run_error` 带同一份 `issue` 时不再重复提示。`cancelled` 为 `true` 表示用户停止，不是请求失败。工具结果仍由 `tool_end` 独立报告。
+收到模型增量或消息结束事件后清除重试提示。重连时从 `/api/history` 或 `/api/overview` 的 `issue` 恢复提示。失败的助手消息也带 `issue`，不把错误提示拼入发给模型的正文。`tao/v1` 在已经出字后的重试前发 `message_reset`，客户端丢弃这条消息已流出的正文和思考，草稿缓存同时清空。兼容事件 `run_error` 带同一份 `issue` 时不再重复提示。`cancelled` 为 `true` 表示用户停止，不是请求失败。工具结果仍由 `tool_end` 独立报告。
 
 ## 嵌入和 MCP
 

@@ -80,7 +80,7 @@ from ai.message import (
     UserMessage,
 )
 from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamChunk, StreamFn, StreamRequest
+from ai.stream import StreamChunk, StreamFn, StreamRequest, TextDelta
 from ai.tool import (
     AbortHandle,
     ConstrainedSampling,
@@ -657,6 +657,7 @@ class LoopTest(unittest.TestCase):
         class ProgressStream(FauxStream):
             def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
                 if not self.requests:
+                    yield TextDelta(text="半截")
                     yield RunIssue(
                         phase="retrying",
                         code="TIMEOUT",
@@ -693,6 +694,33 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(len(stream.requests), 2)
         second_roles = [message.role for message in stream.requests[1].messages]
         self.assertEqual(second_roles, ["system", "user", "assistant", "toolResult"])
+
+    def test_message_reset_discards_streamed_partial_before_retry(self) -> None:
+        class ResetStream(FauxStream):
+            def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+                if not self.requests:
+                    yield TextDelta(text="旧")
+                    yield RunIssue(
+                        phase="retrying",
+                        code="SERVER",
+                        message="模型服务暂时不可用",
+                        attempt=1,
+                        max_retries=3,
+                    )
+                yield from super().__call__(request)
+
+        stream = ResetStream([FauxStep(text="新")])
+        agent = self.make_agent(stream)
+        events = asyncio.run(collect(agent.run("在吗")))
+        types = types_of(events)
+        self.assertLess(types.index("message_reset"), types.index("run_issue"))
+        final = next(event.message for event in events if isinstance(event, MessageEnd))
+        assert isinstance(final, AssistantMessage)
+        self.assertEqual(
+            [block.text for block in final.content if isinstance(block, TextContent)],
+            ["新"],
+        )
+        self.assertEqual(len(stream.requests), 1)
 
     def test_steering_inserted_after_tool_batch(self) -> None:
         call = tool_call("c1", text="hi")
