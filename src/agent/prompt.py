@@ -53,8 +53,8 @@ DEFAULT_DOCS = (
     "following cross-references\n"
     "</docs>"
 )
-# 本包所在的仓库根. 只有工作区落在它里面时, 上面的 docs 段才有意义.
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+# 检出里的仓库靠这两个文件认出来. 从 PyPI 装时本包不在仓库里, 只能从 cwd 往上找.
+_REPO_MARKERS = ("src/agent/prompt.py", "docs/README.md")
 
 
 def _repo_docs_section(cwd: str) -> str:
@@ -63,10 +63,13 @@ def _repo_docs_section(cwd: str) -> str:
     换到别的项目当通用 agent 时, tao 自己的 docs/ 是噪音, 不发.
     """
     try:
-        inside = Path(cwd).resolve().is_relative_to(_REPO_ROOT)
+        start = Path(cwd).resolve()
     except OSError:
         return ""
-    return DEFAULT_DOCS if inside and (_REPO_ROOT / "docs" / "README.md").is_file() else ""
+    for root in (start, *start.parents):
+        if all((root / marker).is_file() for marker in _REPO_MARKERS):
+            return DEFAULT_DOCS
+    return ""
 
 
 # 每条提示都带的规则, 排在工具指引与调用方追加项之后.
