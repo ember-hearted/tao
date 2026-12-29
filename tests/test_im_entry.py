@@ -409,6 +409,56 @@ def test_run_im_enters_and_stops_on_event(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
+def test_missing_default_config_creates_template_under_cwd(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.main import main
+
+    with patch("app.main.load_settings", return_value={}):
+        code = main(
+            [
+                "im",
+                "--provider",
+                "p",
+                "--model",
+                "m",
+                "--cwd",
+                str(tmp_path),
+                "--approval",
+                "read-only",
+            ]
+        )
+    assert code == 2
+    captured = capsys.readouterr()
+    path = tmp_path / ".tao" / "im" / "config.json"
+    assert path.is_file()
+    assert "IM 启动失败: 已创建 IM 配置模板" in captured.err
+    assert str(path) in captured.err
+    assert "lark.app_id" in captured.err
+    assert "source.users 或 source.chats" in captured.err
+    assert "source.dispatch.provider" not in captured.err
+    assert "source.dispatch.model" not in captured.err
+
+
+def test_missing_default_config_hints_missing_model(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        build_im_entry(
+            ImEntryOptions(
+                provider="",
+                model="",
+                cwd=str(tmp_path),
+            )
+        )
+    message = str(exc_info.value)
+    assert "已创建 IM 配置模板" in message
+    assert "source.dispatch.provider" in message
+    assert "source.dispatch.model" in message
+    assert not (tmp_path / "sessions").exists()
+
+
 def test_cli_parser_and_missing_config_error(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

@@ -23,7 +23,12 @@ from ..session_layout import scope_session_backend
 from .agent_runtime import ImTurnOutput, TaoImAgentHost
 from .commands import ImCommands
 from .dispatcher import ImDispatcher
-from .entry_config import ImEntryConfig, ImEntryDefaults, load_im_config
+from .entry_config import (
+    ImEntryConfig,
+    ImEntryDefaults,
+    create_im_config_template,
+    load_im_config,
+)
 from .host import ImHost
 from .intake import ImMessageEvent
 from .interaction import ImInteraction
@@ -36,7 +41,7 @@ from .model import ImDelivery, ImMessage, ImSessionRecord, ImSourceConfig, split
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ImEntryOptions:
-    config_path: Path = field(default_factory=lambda: Path(".tao/im/config.json"))
+    config_path: Path | None = None
     provider: str
     model: str
     agent: str | AgentProfile = "default"
@@ -127,7 +132,23 @@ def build_im_entry(
         model=options.model,
         cwd=base_cwd,
     )
-    bundle = load_im_config(options.config_path, defaults=defaults)
+    explicit_config = options.config_path is not None
+    config_path = (
+        Path(options.config_path).expanduser()
+        if options.config_path is not None
+        else Path(base_cwd) / ".tao" / "im" / "config.json"
+    )
+    if not explicit_config and not config_path.is_file():
+        create_im_config_template(config_path, defaults=defaults)
+        fields = ["lark.app_id", "lark.app_secret", "source.users 或 source.chats"]
+        if not defaults.provider.strip():
+            fields.append("source.dispatch.provider")
+        if not defaults.model.strip():
+            fields.append("source.dispatch.model")
+        raise ValueError(
+            f"已创建 IM 配置模板 {config_path}; 请填写 {'、'.join(fields)} 后重新运行 tao im"
+        )
+    bundle = load_im_config(config_path, defaults=defaults)
     source = bundle.source
     dispatch = source.dispatch
     if dispatch is None:

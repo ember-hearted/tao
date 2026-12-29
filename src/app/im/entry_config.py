@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -383,6 +384,54 @@ def _parse_source(value: JsonValue, lark: LarkConfig, defaults: ImEntryDefaults)
     )
 
 
+def create_im_config_template(
+    path: str | Path,
+    *,
+    defaults: ImEntryDefaults | None = None,
+) -> Path:
+    """首次运行时写入可编辑的 IM 配置模板, 不覆盖已有文件."""
+    config_path = Path(path).expanduser()
+    resolved = defaults or ImEntryDefaults()
+    base_cwd = str(Path(resolved.cwd).expanduser().resolve())
+    template: dict[str, object] = {
+        "lark": {
+            "app_id": "",
+            "app_secret": "",
+            "platform": "feishu",
+        },
+        "source": {
+            "id": "default",
+            "users": [],
+            "chats": [],
+            "writable": True,
+            "store": "all",
+            "dispatch": {
+                "agent_preset": resolved.agent_preset or "default",
+                "provider": resolved.provider,
+                "model": resolved.model,
+                "cwd": base_cwd,
+                "output": "lark",
+                "delivery": "steer",
+            },
+        },
+    }
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return config_path
+    except OSError as error:
+        raise ValueError(f"建不了 IM 配置文件 {config_path}: {error}") from error
+    payload = json.dumps(template, ensure_ascii=False, indent=2) + "\n"
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+    except OSError as error:
+        config_path.unlink(missing_ok=True)
+        raise ValueError(f"写不了 IM 配置文件 {config_path}: {error}") from error
+    return config_path
+
+
 def load_im_config(path: str | Path, *, defaults: ImEntryDefaults | None = None) -> ImEntryConfig:
     config_path = Path(path).expanduser()
     if not config_path.is_file():
@@ -404,4 +453,4 @@ def load_im_config(path: str | Path, *, defaults: ImEntryDefaults | None = None)
     return ImEntryConfig(lark=lark, host=host, source=source)
 
 
-__all__ = ("ImEntryConfig", "ImEntryDefaults", "load_im_config")
+__all__ = ("ImEntryConfig", "ImEntryDefaults", "create_im_config_template", "load_im_config")

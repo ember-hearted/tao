@@ -14,7 +14,7 @@ from .agent_runtime import (
 from .commands import ImCommands
 from .config import ImConfig
 from .dispatcher import ImDispatcher, dispatcher_session_key
-from .entry_config import ImEntryConfig, ImEntryDefaults, load_im_config
+from .entry_config import ImEntryConfig, ImEntryDefaults, create_im_config_template, load_im_config
 from .host import ImHost
 from .intake import (
     DELIVERY_ENVELOPE_BYTES,
@@ -164,6 +164,7 @@ __all__ = (
     "admitting_source",
     "allows",
     "chat_of",
+    "create_im_config_template",
     "delivery_message_id",
     "dispatcher_session_key",
     "ensure_parent_chat",

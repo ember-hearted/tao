@@ -68,7 +68,7 @@ class _ShellArgs(argparse.Namespace):
     host: str
     port: int
     format_name: str
-    config: str
+    config: str | None
 
 
 def _add_common_options(parser: argparse.ArgumentParser) -> None:
@@ -146,8 +146,8 @@ def build_parser() -> argparse.ArgumentParser:
     im = commands.add_parser("im", help="飞书 / Lark IM 常驻入口 (开发中 / 实验性)")
     im.add_argument(
         "--config",
-        default=".tao/im/config.json",
-        help="IM 配置文件路径 (默认 .tao/im/config.json)",
+        default=None,
+        help="IM 配置文件路径 (默认 <cwd>/.tao/im/config.json)",
     )
     server = commands.add_parser("serve", aliases=["web"], help="常驻服务与 Web 界面")
     for shell in (runner, tui, server):
@@ -385,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
             from .im.entry import ImEntryOptions, run_im
 
             options = ImEntryOptions(
-                config_path=Path(args.config),
+                config_path=None if args.config is None else Path(args.config),
                 provider=args.provider,
                 model=args.model,
                 agent=args.agent,
