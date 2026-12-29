@@ -194,6 +194,63 @@ class SessionCompactionTest(unittest.TestCase):
                 self.assertEqual(len(reopened.history_messages()), 7)
                 self.assertEqual(len(stream.requests), 3)
 
+    def test_manual_compaction_records_transaction_and_history_marker(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="旧" * 500, timestamp=1))
+        store.append_message(UserMessage(content="近期", timestamp=2))
+        runtime = Agent(
+            stream=FauxStream([FauxStep(text="摘要")]),
+            provider="faux",
+            model="faux-1",
+            session=store,
+        )
+        result = asyncio.run(runtime.compact_context())
+        self.assertEqual(result.status, "model")
+        self.assertEqual(
+            [event.type for event in store.events()],
+            ["user/message", "user/message", "compaction/start", "compaction/summary"],
+        )
+        view = SessionStore(self.path, cwd=str(self.root)).history()
+        self.assertEqual(len(view.messages), 2)
+        self.assertEqual(len(view.marks), 1)
+        mark = view.marks[0]
+        self.assertEqual(mark.summary, "摘要")
+        self.assertEqual(mark.folded, result.count)
+        self.assertEqual(mark.tokens_before, result.before)
+        self.assertEqual(mark.tokens_after, result.after)
+
+    def test_manual_compaction_abort_closes_transaction(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="旧" * 500, timestamp=1))
+        store.append_message(UserMessage(content="近期", timestamp=2))
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+            started.set()
+            release.wait(3)
+            yield from FauxStream([FauxStep(text="过期")])(request)
+
+        runtime = Agent(stream=slow, provider="faux", model="faux-1", session=store)
+
+        async def attempt():
+            task = asyncio.create_task(runtime.compact_context())
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            await runtime.abort()
+            release.set()
+            return await task
+
+        result = asyncio.run(attempt())
+        self.assertEqual(result.status, "aborted")
+        events = [
+            event
+            for event in store.events()
+            if event.type in ("compaction/start", "compaction/end", "compaction/summary")
+        ]
+        self.assertEqual([event.type for event in events], ["compaction/start", "compaction/end"])
+        self.assertEqual(events[-1].payload.get("status"), "aborted")
+        self.assertEqual(SessionStore(self.path, cwd=str(self.root)).history().marks, ())
+
     def test_semantic_compaction_merges_prior_checkpoint_and_multiline_history(self) -> None:
         store = self.store()
         store.append_message(UserMessage(content="已被替换的旧描述", timestamp=1))

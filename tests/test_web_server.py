@@ -6258,9 +6258,18 @@ class HistoryTest(SessionTestCase):
         command = {"text": "/compact"}
         status, result = self.post_json(server, "/api/chat", command)
         self.assertEqual(status, 200)
+        self.assertIs(result["compaction_applied"], True)
         self.assertIn("模型摘要", str(result["output"]))
         self.assertIn("估算", str(result["output"]))
         self.assertIn("1001 → 10", str(result["output"]))
+        history = self.get_json(server, "/api/history")[1]["messages"]
+        marks = [
+            row for row in cast(list[dict[str, JsonValue]], history) if row["role"] == "compaction"
+        ]
+        self.assertEqual(len(marks), 1)
+        self.assertEqual(marks[0]["text"], "关键结论")
+        self.assertEqual(marks[0]["folded"], 1)
+        self.assertEqual(marks[0]["tokens_after"], 10)
         self.assertEqual(
             self.post_json(server, "/api/chat", command)[1]["output"], "暂无可压缩的历史"
         )

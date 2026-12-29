@@ -847,6 +847,9 @@ class Interactive(Service):
         self.requests.append((session_id, entry_id))
         return replace(IDLE, session_id="branch")
 
+    def compact(self, session_id: str) -> None:
+        self.requests.append(("compact", session_id))
+
     def steer(
         self, session_id: str, turn_id: str, text: str, *, images: list[Row] | None = None
     ) -> None:
@@ -1364,6 +1367,43 @@ def test_stale_idle_snapshot_can_enqueue_without_replaying_request() -> None:
         submit.assert_called_once_with("existing", "稍后", images=[])
     assert "已加入队列" in screen.notice and not screen.editor.text
     assert not service.requests
+
+
+def test_compact_submits_without_blocking_and_shows_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    service = Interactive()
+    screen = _Screen(service.current)
+    for key in ("paste:/compact", "\r"):
+        screen.key(service, key, 16)
+    assert service.requests == [("compact", "existing")]
+    assert not screen.editor.text
+    screen.update(replace(service.current, compacting=True))
+    assert "正在压缩" in screen.frame(80, 16)
+    screen.update(
+        replace(
+            service.current,
+            compacting=False,
+            messages=[
+                {
+                    "role": "compaction",
+                    "entry_id": "c1",
+                    "text": "历史摘要",
+                    "folded": 1,
+                    "tokens_after": 8,
+                }
+            ],
+        )
+    )
+    assert "已压缩 1 条历史记录" in screen.frame(80, 16)
+    screen.update(
+        replace(
+            service.current,
+            compaction_result={"id": 1, "text": "摘要未减少上下文, 已保留原文"},
+        )
+    )
+    assert "未减少" in screen.notice
 
 
 def test_queue_preview_respects_height_and_esc_priority() -> None:

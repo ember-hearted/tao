@@ -2350,6 +2350,61 @@ svg {
   color: var(--muted);
 }
 
+.msg--compaction {
+  align-self: stretch;
+  max-width: 100%;
+}
+
+.compaction {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.compaction__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px;
+  list-style: none;
+  user-select: none;
+}
+
+summary.compaction__head {
+  cursor: pointer;
+}
+
+summary.compaction__head::-webkit-details-marker {
+  display: none;
+}
+
+.compaction[open] .compaction__head {
+  border-bottom: 1px solid var(--line);
+}
+
+.compaction__title {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.compaction__state {
+  color: var(--muted);
+}
+
+.msg--compaction[data-state="running"] .compaction__state {
+  color: var(--accent);
+}
+
+.compaction__body {
+  padding: 8px 10px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
 .composer {
   position: relative;
   flex: none;

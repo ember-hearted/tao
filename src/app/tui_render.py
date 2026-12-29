@@ -520,4 +520,6 @@ class Transcript:
                 self._rows.extend(_plain(snapshot.error, "31", width))
         if snapshot.pending:
             self._rows.extend(_pending(snapshot.pending, width))
+        if snapshot.compacting:
+            self._rows.extend(line for line in _plain("上下文压缩 · 正在压缩…", "36", width))
         return self._rows

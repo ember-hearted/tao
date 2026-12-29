@@ -95,6 +95,51 @@ def test_run_error_is_reported_once_unless_cancelled(cancelled: bool) -> None:
     assert errors == ([] if cancelled else ["请检查设置"])
 
 
+def test_compact_runs_in_background_and_appears_in_history(tmp_path: Path) -> None:
+    started = Signal()
+    release = Signal()
+
+    def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+        started.set()
+        release.wait(3)
+        yield from FauxStream([FauxStep(text="摘要")])(request)
+
+    stream = FauxStream(
+        [FauxStep(text="旧回答" + "x" * 4000), FauxStep(text="新回答"), FauxStep(text="摘要")]
+    )
+    with serve(tmp_path, stream) as server:
+        client = Client(server.url)
+        sid = client.snapshot().session_id
+        first = client.start(sid, "长问题" + "x" * 4000)
+        list(client.events(first))
+        second = client.start(sid, "第二问")
+        list(client.events(second))
+        server.app.runtime.set_stream(slow)
+        try:
+            client.compact(sid)
+            assert started.wait(2)
+            snapshot = client.snapshot()
+            assert snapshot.compacting is True
+            assert [row.get("role") for row in snapshot.messages] == [
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+            ]
+        finally:
+            release.set()
+        for _ in range(100):
+            snapshot = client.snapshot()
+            if not snapshot.compacting:
+                break
+            sleep(0.02)
+        assert not snapshot.compacting
+        compaction = [row for row in snapshot.messages if row.get("role") == "compaction"]
+        assert len(compaction) == 1
+        assert compaction[0].get("text") == "摘要"
+        assert compaction[0].get("folded") == 2
+
+
 def test_prompt_is_shared_and_bound_to_one_session(tmp_path: Path) -> None:
     stream = FauxStream([FauxStep(text="first"), FauxStep(text="second")])
     with serve(tmp_path, stream) as server:
