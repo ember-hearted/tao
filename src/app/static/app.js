@@ -3968,9 +3968,10 @@ function renderQueue(items) {
     const promoted = row.dataset.mode === "steer";
     promote.disabled = promoted;
     promote.textContent = promoted ? "插队中" : "插队";
+    const images = item.image_count ? `[${item.image_count} 张图片] ` : "";
     renderSkillText(
       row.firstChild,
-      (promoted ? "插队中 " : "排队 ") + (index + 1) + " · " + item.text,
+      (promoted ? "插队中 " : "排队 ") + (index + 1) + " · " + images + item.text,
     );
     if (queueBox.children[index] !== row) queueBox.insertBefore(row, queueBox.children[index] || null);
   }
@@ -6825,14 +6826,18 @@ function bindEvents() {
   });
   onEvent("queue_returned", data => {
     renderQueue(queueItems.filter(item => item.id !== data.id));
-    delivery(appendUser(data.text, [], chatEl, true), "failed", "本轮已结束，排队消息未送达");
+    delivery(appendUser(data.text, data.images, chatEl, true), "failed", "本轮已结束，排队消息未送达");
   });
   onEvent("message_end", (data) => {
     if (data.role === "user" && data.message?.queue_id) {
       renderQueue(queueItems.filter(item => item.id !== data.message.queue_id));
       finishTurn();
-      const text = data.message.source_text || data.message.content;
-      const box = appendUser(text, [], chatEl, true);
+      const { source_text, content } = data.message;
+      const blocks = Array.isArray(content) ? content : [];
+      const text = source_text ?? (typeof content === "string"
+        ? content : blocks.filter(block => block.type === "text").map(block => block.text).join(""));
+      const images = blocks.filter(block => block.type === "image");
+      const box = appendUser(text, images, chatEl, true);
       delivery(box, "sent", "");
       if (typeof data.entry_id === "string" && data.entry_id) {
         box.dataset.entryId = data.entry_id;

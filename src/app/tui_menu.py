@@ -13,6 +13,7 @@ from .settings import AUTO_TITLE_ROUNDS_MAX, UI_SETTINGS, WORKTREE_MODES
 from .tui_cells import cells, clip, paint, wrap
 from .tui_editor import Editor
 from .tui_turns import turns
+from .web.inputs import MAX_IMAGES
 
 _LOCAL = {
     "/help": "快捷键与命令  Ctrl+/",
@@ -282,11 +283,24 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
                 )
             )
     elif command == "/queue":
-        choices = [Choice(str(item["id"]), str(item["text"])) for item in snapshot.queued]
+        choices = [
+            Choice(str(item["id"]), queue_label(item), current=str(item["text"]))
+            for item in snapshot.queued
+        ]
     if not choices:
         raise ClientError(f"{_LOCAL[command]} · 暂无可选项")
     index = next((i for i, item in enumerate(choices) if item.value == current), 0)
     return Picker(command, choices, index=index)
+
+
+def queue_label(item: Row) -> str:
+    count = item.get("image_count")
+    tags = (
+        "".join(f"[Image #{i + 1}]" for i in range(min(count, MAX_IMAGES)))
+        if isinstance(count, int)
+        else ""
+    )
+    return " ".join(filter(None, (tags, str(item["text"]))))
 
 
 def queue_actions(item: Choice) -> Picker:

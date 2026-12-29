@@ -167,6 +167,15 @@ class UserMessage:
     queue_id: str | None = None
     settings_notice: bool = False
 
+    @property
+    def original_text(self) -> str:
+        """优先取展开前的用户原文, 纯图片消息没有文字。"""
+        if self.source_text is not None:
+            return self.source_text
+        if isinstance(self.content, str):
+            return self.content
+        return "\n".join(block.text for block in self.content if isinstance(block, TextContent))
+
     def to_dict(self) -> dict[str, JsonValue]:
         return {
             "role": self.role,

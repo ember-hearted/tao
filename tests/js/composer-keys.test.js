@@ -194,3 +194,52 @@ test("Ctrl+Enter sends and promotes while Enter keeps queueing", { timeout: 6000
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("TUI queue previews do not enter edits and image events keep their attachments", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      readyExpression: "typeof source !== 'undefined' && source !== null",
+    });
+    const result = await evaluate(page.cdp, `(() => {
+      resetChat();
+      const send = (name, data) =>
+        source.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
+      const image = { type: "image", mime_type: "image/gif", data: "R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=" };
+      renderQueue([{ id: "q", text: "原文", image_count: 2 }]);
+      const row = queueBox.firstElementChild;
+      const preview = row.firstElementChild.textContent;
+      row.querySelector("button").click();
+      const edit = row.querySelector("textarea").value;
+      send("message_end", { role: "user", entry_id: "a", message: {
+        queue_id: "q", content: [{type: "text", text: "原文"}, image, image],
+      } });
+      send("message_end", { role: "user", entry_id: "b", message: {
+        queue_id: "r", source_text: "/demo", content: [{type: "text", text: "隐藏的技能正文"}, image],
+      } });
+      send("message_end", { role: "user", entry_id: "c", message: {
+        queue_id: "s", content: [image],
+      } });
+      send("queue_returned", { id: "t", text: "未送达", images: [image] });
+      const messages = [...chatEl.querySelectorAll(".msg--user")].map(box => [
+        box.dataset.delivery,
+        box.querySelector(".msg__body")?.textContent || "",
+        box.querySelectorAll(".msg__images img").length,
+      ]);
+      return { preview, edit, messages, empty: queueBox.hidden };
+    })()`);
+    assert.match(result.preview, /2 张图片/);
+    assert.equal(result.edit, "原文");
+    assert.equal(result.empty, true);
+    assert.deepEqual(result.messages, [
+      ["sent", "原文", 2], ["sent", "/demo", 1], ["sent", "", 1], ["failed", "未送达", 1],
+    ]);
+  } finally {
+    if (page) await page.dispose();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

@@ -422,8 +422,8 @@ async def _run_loop(
             # 带排队标识的用户输入在实际采用时落盘, 钩子返回的内部通知已经落盘。
             for item in injected:
                 if isinstance(item, UserMessage) and item.queue_id:
-                    if review_input is not None and isinstance(item.content, str):
-                        review_input = item.source_text or item.content
+                    if review_input is not None:
+                        review_input = item.original_text
                     yield MessageStart(message=item)
                     yield MessageEnd(message=item)
             injected = []

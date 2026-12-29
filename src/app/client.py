@@ -42,6 +42,7 @@ class Snapshot:
     draft_thinking: str = ""
     queued: list[Row] = field(default_factory=list[Row])
     can_steer: bool = False
+    can_submit: bool = False
     commands: list[Row] = field(default_factory=list[Row])
     issue: Row | None = None
     tool_progress: list[Row] = field(default_factory=list[Row])
@@ -160,6 +161,7 @@ class Client:
             tool_progress=_rows(row.get("tool_progress", [])),
             queued=_rows(row.get("queued", [])),
             can_steer="queued" in row,
+            can_submit=row.get("can_submit") is True,
             commands=cached.commands if cached else _rows(row.get("commands", [])),
         )
 
@@ -201,14 +203,36 @@ class Client:
         images: list[Row] | None = None,
         files: list[Row] | None = None,
     ) -> Turn:
+        row = self._send("start", session_id, text, images, files)
+        return self._turn(session_id, row)
+
+    def submit(self, session_id: str, text: str, *, images: list[Row] | None = None) -> Turn | None:
+        row = self._send("submit", session_id, text, images)
+        return None if row.get("queued") is True else self._turn(session_id, row)
+
+    def _send(
+        self,
+        method: str,
+        session_id: str,
+        text: str,
+        images: list[Row] | None,
+        files: list[Row] | None = None,
+        *,
+        turn_id: str | None = None,
+    ) -> Row:
         params: Row = {"session_id": session_id, "text": text}
+        if turn_id is not None:
+            params["turn_id"] = turn_id
         if images:
             params["images"] = list(images)
         if files:
             params["files"] = list(files)
-        if (images or files) and len(json.dumps({"method": "start", **params})) > MAX_REQUEST_BYTES:
+        if (images or files) and len(json.dumps({"method": method, **params})) > MAX_REQUEST_BYTES:
             raise ClientError("消息和附件编码后超过 32MB, 请移除部分附件")
-        row = self._call("start", **params)
+        return self._call(method, **params)
+
+    @staticmethod
+    def _turn(session_id: str, row: Row) -> Turn:
         return Turn(
             session_id,
             _string(row, "turn_id"),
@@ -254,8 +278,14 @@ class Client:
     def cancel(self, session_id: str, turn_id: str) -> None:
         self._call("cancel", session_id=session_id, turn_id=turn_id)
 
-    def steer(self, session_id: str, turn_id: str, text: str) -> None:
-        self._call("steer", session_id=session_id, turn_id=turn_id, text=text)
+    def steer(
+        self, session_id: str, turn_id: str, text: str, *, images: list[Row] | None = None
+    ) -> None:
+        self._send("steer", session_id, text, images, turn_id=turn_id)
+
+    def take(self, session_id: str, turn_id: str, ident: str) -> tuple[str, list[Row]]:
+        row = self._call("take", session_id=session_id, turn_id=turn_id, id=ident)
+        return _string(row, "text"), _rows(row.get("images", []))
 
     def queue(
         self, session_id: str, turn_id: str, ident: str, action: str, text: str | None = None
