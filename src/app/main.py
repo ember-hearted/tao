@@ -149,6 +149,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="IM 配置文件路径 (默认 <cwd>/.tao/im/config.json)",
     )
+    im.add_argument(
+        "--list-chats",
+        action="store_true",
+        help="列出机器人所在的群与成员 open_id 后退出",
+    )
     server = commands.add_parser("serve", aliases=["web"], help="常驻服务与 Web 界面")
     for shell in (runner, tui, server):
         session = shell.add_mutually_exclusive_group()
@@ -382,7 +387,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         if args.command == "im":
-            from .im.entry import ImEntryOptions, run_im
+            from .im.entry import ImEntryOptions, run_im, run_im_list_chats
+            from .im.lark.errors import LarkApiError, LarkPlatformError
 
             options = ImEntryOptions(
                 config_path=None if args.config is None else Path(args.config),
@@ -399,6 +405,19 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=args.timeout,
                 session_backend=args.backend,
             )
+            if args.list_chats:
+                from .im.discover import PERMISSION_HINT
+
+                try:
+                    return asyncio.run(run_im_list_chats(options))
+                except KeyboardInterrupt:
+                    return 0
+                except (ValueError, OSError) as error:
+                    sys.stderr.write(f"列出群会话失败: {error}\n")
+                    return 2
+                except (LarkApiError, LarkPlatformError) as error:
+                    sys.stderr.write(f"列出群会话失败: {error}\n{PERMISSION_HINT}\n")
+                    return 2
             try:
                 return asyncio.run(run_im(options))
             except KeyboardInterrupt:

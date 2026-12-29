@@ -10,7 +10,12 @@ from pathlib import Path
 import pytest
 
 from agent.im import ImError
-from app.im.entry_config import ImEntryDefaults, create_im_config_template, load_im_config
+from app.im.entry_config import (
+    ImEntryDefaults,
+    create_im_config_template,
+    load_im_config,
+    load_im_lark_config,
+)
 from app.im.model import DEFAULT_DISPATCHER_PROMPT
 
 
@@ -205,6 +210,31 @@ def test_create_template_with_defaults_is_loadable_after_filling(tmp_path: Path)
     assert bundle.lark.app_id == "cli_a"
     assert bundle.source.dispatch is not None
     assert bundle.source.dispatch.agent_preset == "kb"
+
+
+def test_load_lark_only_ignores_missing_whitelist(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "config.json",
+        {"lark": {"app_id": "cli_a", "app_secret": "secret"}, "source": {"users": [], "chats": []}},
+    )
+    with pytest.raises(ValueError, match="白名单"):
+        load_im_config(path)
+    lark = load_im_lark_config(path)
+    assert lark.app_id == "cli_a"
+    assert lark.app_secret == "secret"
+    assert lark.bot_id == "lark:cli_a"
+
+
+def test_load_lark_only_reports_missing_section(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "config.json", {"source": {"users": ["ou_user"]}})
+    with pytest.raises(ValueError, match="缺少 lark 段"):
+        load_im_lark_config(path)
+    blank = write_config(
+        tmp_path / "blank.json",
+        {"lark": {"app_id": "", "app_secret": ""}, "source": {}},
+    )
+    with pytest.raises(ValueError, match=r"lark\.app_id"):
+        load_im_lark_config(blank)
 
 
 def test_config_errors_are_specific(tmp_path: Path) -> None:

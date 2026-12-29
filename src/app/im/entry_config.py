@@ -432,8 +432,7 @@ def create_im_config_template(
     return config_path
 
 
-def load_im_config(path: str | Path, *, defaults: ImEntryDefaults | None = None) -> ImEntryConfig:
-    config_path = Path(path).expanduser()
+def _read_config(config_path: Path) -> dict[str, JsonValue]:
     if not config_path.is_file():
         raise ValueError(f"找不到 IM 配置文件 {config_path}")
     try:
@@ -442,6 +441,21 @@ def load_im_config(path: str | Path, *, defaults: ImEntryDefaults | None = None)
         raise ValueError(f"读不了 IM 配置文件 {config_path}: {error}") from error
     data = _object(raw, "IM 配置")
     _keys(data, _TOP_KEYS, "IM 配置")
+    return data
+
+
+def load_im_lark_config(path: str | Path) -> LarkConfig:
+    """只读 lark 段, 供 `tao im --list-chats` 在未填白名单时运行."""
+    config_path = Path(path).expanduser()
+    data = _read_config(config_path)
+    if "lark" not in data:
+        raise ValueError("IM 配置缺少 lark 段")
+    return _parse_lark(data["lark"])
+
+
+def load_im_config(path: str | Path, *, defaults: ImEntryDefaults | None = None) -> ImEntryConfig:
+    config_path = Path(path).expanduser()
+    data = _read_config(config_path)
     if "lark" not in data:
         raise ValueError("IM 配置缺少 lark 段")
     if "source" not in data:
@@ -453,4 +467,10 @@ def load_im_config(path: str | Path, *, defaults: ImEntryDefaults | None = None)
     return ImEntryConfig(lark=lark, host=host, source=source)
 
 
-__all__ = ("ImEntryConfig", "ImEntryDefaults", "create_im_config_template", "load_im_config")
+__all__ = (
+    "ImEntryConfig",
+    "ImEntryDefaults",
+    "create_im_config_template",
+    "load_im_config",
+    "load_im_lark_config",
+)
