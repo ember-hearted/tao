@@ -22,7 +22,7 @@ from ..repl import StreamFactory, live_stream_factory
 from ..session_layout import scope_session_backend
 from .agent_runtime import ImTurnOutput, TaoImAgentHost
 from .commands import ImCommands
-from .discover import format_listings, list_chats
+from .discover import format_listings, list_chats, watch_ids
 from .dispatcher import ImDispatcher
 from .entry_config import (
     ImEntryConfig,
@@ -378,4 +378,42 @@ async def run_im_list_chats(
     return 0
 
 
-__all__ = ("ImEntry", "ImEntryOptions", "build_im_entry", "run_im", "run_im_list_chats")
+async def run_im_watch(
+    options: ImEntryOptions,
+    *,
+    http: LarkHttp | None = None,
+    connector: WebSocketConnector | None = None,
+    out: Callable[[str], None] = print,
+    stop_event: asyncio.Event | None = None,
+    once: bool = True,
+) -> int:
+    """只连长连接, 把首条消息的 chat_id / open_id 打印出来; 不校验白名单也不驱动 agent."""
+    config_path, explicit = _im_config_path(options)
+    if not explicit and not config_path.is_file():
+        create_im_config_template(config_path, defaults=_entry_defaults(options))
+        raise ValueError(
+            f"已创建 IM 配置模板 {config_path}; "
+            "请填写 lark.app_id、lark.app_secret 后重新运行 tao im --discover"
+        )
+    lark = load_im_lark_config(config_path)
+    out("正在监听飞书消息; 在飞书里给机器人发一条消息 (私聊或群消息都行), 收到后把 ID 打印出来")
+    code = await watch_ids(
+        lark,
+        http=http,
+        connector=connector,
+        out=out,
+        stop_event=stop_event,
+        once=once,
+    )
+    out(f"把 user 行的 ou_ 开头 ID 填进 {config_path} 的 source.users; chat 行是 source.chats")
+    return code
+
+
+__all__ = (
+    "ImEntry",
+    "ImEntryOptions",
+    "build_im_entry",
+    "run_im",
+    "run_im_list_chats",
+    "run_im_watch",
+)

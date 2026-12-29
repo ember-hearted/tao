@@ -2,25 +2,38 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
 from ai.message import JsonValue
 
+from .intake import ImInboundEvent
+from .lark.adapter import LarkAdapter
 from .lark.client import LarkApi
 from .lark.config import LarkConfig, resolve_base_url
 from .lark.errors import LarkApiError, LarkPlatformError
 from .lark.http import LarkHttp, UrllibLarkHttp
 from .lark.token import AccessToken, http_token_poster
+from .lark.ws import WebSocketConnector
 
 PAGE_SIZE = 100
 MAX_PAGES = 20
 
 PERMISSION_HINT = (
     "列群需要 im:chat:readonly 或 im:chat; 列成员需要 im:chat.members:read 或 im:chat. "
-    "缺权限时飞书会拒绝请求, 成员不可读不影响 chat_id 的打印"
+    "缺权限时飞书会拒绝请求, 成员不可读不影响 chat_id 的打印. "
+    "只用私聊时不必列群, 跑 tao im --discover 发一条消息即可"
 )
+
+CHAT_TYPE_LABELS: dict[str, str] = {
+    "direct": "私聊",
+    "group": "群",
+    "topic": "话题群",
+    "thread": "话题",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,10 +215,49 @@ def format_listings(
     return "\n".join(lines)
 
 
+def format_inbound(event: ImInboundEvent) -> str:
+    """把一条收到的消息排成 chat / user 两行, 与 --list-chats 的输出一致."""
+    label = CHAT_TYPE_LABELS.get(event.chat.type, event.chat.type)
+    chat_name = f"  {event.chat.name}" if event.chat.name else ""
+    user_name = f"  {event.sender.name}" if event.sender.name else ""
+    return f"chat  {event.chat.id}  ({label}){chat_name}\nuser  {event.sender.id}{user_name}"
+
+
+async def watch_ids(
+    lark: LarkConfig,
+    *,
+    http: LarkHttp | None = None,
+    connector: WebSocketConnector | None = None,
+    out: Callable[[str], None] = print,
+    stop_event: asyncio.Event | None = None,
+    once: bool = True,
+) -> int:
+    """连上长连接, 把收到的每条消息的 chat_id 与发送者 open_id 打印出来.
+
+    不经过白名单也不驱动 agent; 默认收到第一条就退出, 只用来查自己的 ID.
+    """
+    stop = stop_event or asyncio.Event()
+
+    async def on_inbound(event: ImInboundEvent) -> None:
+        out(format_inbound(event))
+        if once:
+            stop.set()
+
+    adapter = LarkAdapter(lark, on_inbound, http=http, connector=connector)
+    await adapter.start()
+    try:
+        await stop.wait()
+    finally:
+        await adapter.stop()
+    return 0
+
+
 __all__ = (
     "PERMISSION_HINT",
     "ImChatListing",
     "describe_lark_error",
+    "format_inbound",
     "format_listings",
     "list_chats",
+    "watch_ids",
 )

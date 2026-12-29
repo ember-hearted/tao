@@ -10,11 +10,21 @@ from typing import cast
 import pytest
 
 from ai.message import JsonValue
-from app.im.discover import ImChatListing, describe_lark_error, format_listings, list_chats
-from app.im.entry import ImEntryOptions, run_im_list_chats
+from app.im.discover import (
+    ImChatListing,
+    describe_lark_error,
+    format_inbound,
+    format_listings,
+    list_chats,
+    watch_ids,
+)
+from app.im.entry import ImEntryOptions, run_im_list_chats, run_im_watch
+from app.im.intake import ImInboundEvent
 from app.im.lark.config import LarkConfig
 from app.im.lark.errors import LarkApiError
 from app.im.lark.http import HttpRequest, HttpResponse
+from app.im.lark.proto import Frame, FrameType, encode_frame
+from app.im.model import ChatRef, ImUser
 
 
 def json_response(payload: JsonValue, status: int = 200) -> HttpResponse:
@@ -206,6 +216,194 @@ def test_missing_whitelist_error_hints_at_list_chats(tmp_path: Path) -> None:
     message = str(exc_info.value)
     assert "白名单" in message
     assert "--list-chats" in message
+
+
+def test_cli_discover_flag_is_parsed() -> None:
+    from app.main import build_parser
+
+    parsed = build_parser().parse_args(["im", "--discover", "--cwd", "/tmp"])
+    assert parsed.command == "im"
+    assert parsed.discover is True
+    assert parsed.list_chats is False
+
+
+def test_format_inbound_labels_direct_chat() -> None:
+    event = ImInboundEvent(
+        bot="lark:cli_a",
+        self_id="ou_bot",
+        event_id="ev_1",
+        message_id="om_1",
+        chat=ChatRef(id="oc_1", type="direct"),
+        sender=ImUser(id="ou_me", name="张三"),
+        text="你好",
+        time=1,
+    )
+    text = format_inbound(event)
+    assert "chat  oc_1  (私聊)" in text
+    assert "user  ou_me  张三" in text
+
+
+class WatchSocket:
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+        self.queue: asyncio.Queue[bytes | Exception] = asyncio.Queue()
+        self.closed = False
+
+    async def send(self, data: bytes) -> None:
+        self.sent.append(data)
+
+    async def recv(self) -> bytes:
+        item = await self.queue.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def close(self) -> None:
+        self.closed = True
+        self.queue.put_nowait(ConnectionError("closed"))
+
+    def push(self, data: bytes) -> None:
+        self.queue.put_nowait(data)
+
+
+class WatchConnector:
+    def __init__(self) -> None:
+        self.sockets: list[WatchSocket] = []
+
+    async def connect(self, url: str) -> WatchSocket:
+        del url
+        socket = WatchSocket()
+        self.sockets.append(socket)
+        return socket
+
+
+class WatchHttp:
+    def __init__(self) -> None:
+        self.requests: list[HttpRequest] = []
+
+    async def send(self, request: HttpRequest) -> HttpResponse:
+        self.requests.append(request)
+        url = request.url
+        if url.endswith("/auth/v3/tenant_access_token/internal"):
+            return json_response({"code": 0, "tenant_access_token": "t-1", "expire": 7200})
+        if url.endswith("/bot/v3/info"):
+            return json_response({"code": 0, "bot": {"open_id": "ou_bot", "app_name": "TAO"}})
+        if url.endswith("/callback/ws/endpoint"):
+            return json_response(
+                {
+                    "code": 0,
+                    "data": {
+                        "URL": "wss://example.test/ws?service_id=7&device_id=d",
+                        "ClientConfig": {"PingInterval": 120},
+                    },
+                }
+            )
+        raise AssertionError(f"unexpected request {request.method} {url}")
+
+
+def message_frame(
+    *,
+    message_id: str = "om_1",
+    event_id: str = "ev_1",
+    chat_id: str = "oc_1",
+    sender: str = "ou_me",
+    chat_type: str = "p2p",
+) -> bytes:
+    envelope: dict[str, JsonValue] = {
+        "schema": "2.0",
+        "header": {
+            "event_type": "im.message.receive_v1",
+            "event_id": event_id,
+            "app_id": "cli_a",
+        },
+        "event": {
+            "sender": {"sender_id": {"open_id": sender}, "sender_type": "user"},
+            "message": {
+                "message_id": message_id,
+                "chat_id": chat_id,
+                "chat_type": chat_type,
+                "message_type": "text",
+                "content": json.dumps({"text": "你好"}, ensure_ascii=False),
+                "create_time": "1700000000000",
+            },
+        },
+    }
+    return encode_frame(
+        Frame(
+            seq_id=1,
+            service=7,
+            method=int(FrameType.data),
+            headers=(
+                ("type", "event"),
+                ("message_id", f"frame-{event_id}"),
+                ("sum", "1"),
+                ("seq", "0"),
+            ),
+            payload=json.dumps(envelope, ensure_ascii=False).encode(),
+        )
+    )
+
+
+async def wait_until(predicate: object, timeout: float = 2.0) -> None:
+    from collections.abc import Callable as _Callable
+
+    check = cast(_Callable[[], bool], predicate)
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not check():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.01)
+
+
+def test_watch_ids_prints_chat_and_user_from_p2p_message() -> None:
+    async def scenario() -> None:
+        connector = WatchConnector()
+        lines: list[str] = []
+        task = asyncio.create_task(
+            watch_ids(
+                LarkConfig(app_id="cli_a", app_secret="secret"),
+                http=WatchHttp(),
+                connector=connector,
+                out=lines.append,
+            )
+        )
+        await wait_until(lambda: bool(connector.sockets))
+        socket = connector.sockets[0]
+        await wait_until(lambda: bool(socket.sent))
+        socket.push(message_frame(chat_id="oc_direct", sender="ou_me"))
+        assert await asyncio.wait_for(task, 3.0) == 0
+        text = "\n".join(lines)
+        assert "chat  oc_direct  (私聊)" in text
+        assert "user  ou_me" in text
+        assert socket.closed
+
+    asyncio.run(scenario())
+
+
+def test_run_im_watch_uses_lark_section_only(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        config_path = write_lark_config(tmp_path / ".tao" / "im" / "config.json")
+        connector = WatchConnector()
+        lines: list[str] = []
+        task = asyncio.create_task(
+            run_im_watch(
+                ImEntryOptions(provider="", model="", cwd=str(tmp_path)),
+                http=WatchHttp(),
+                connector=connector,
+                out=lines.append,
+            )
+        )
+        await wait_until(lambda: bool(connector.sockets))
+        socket = connector.sockets[0]
+        await wait_until(lambda: bool(socket.sent))
+        socket.push(message_frame())
+        assert await asyncio.wait_for(task, 3.0) == 0
+        text = "\n".join(lines)
+        assert "正在监听" in text
+        assert "user  ou_me" in text
+        assert str(config_path) in text
+
+    asyncio.run(scenario())
 
 
 def test_cli_list_chats_flag_reports_template(

@@ -103,7 +103,7 @@ Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`�
 
 `tao im` 默认从 `--cwd` 下的 `.tao/im/config.json` 读取配置，数据同样落在该目录。首次运行缺少默认配置时会生成模板，并提示填写飞书应用的 `lark.app_id`、`lark.app_secret`，以及至少一个 `source.users` 或 `source.chats` 白名单；没有可用默认模型时还要补 `source.dispatch.provider` 和 `source.dispatch.model`。显式传入 `--config` 时文件必须已存在。凭据不要提交，`.tao/` 默认在忽略列表。
 
-不知道自己的 open_id 时跑 `tao im --list-chats`：它只读同一份配置的 `lark` 段，不校验白名单，也不驱动 agent，打印机器人所在每个群的 `chat_id`（`oc_` 开头）和成员 open_id（`ou_` 开头），填回 `source.chats` 或 `source.users` 即可。该命令需要应用开启 `im:chat:readonly` 或 `im:chat`（列群）与 `im:chat.members:read`（列成员）；缺成员权限时仍会打印群 ID，并标注成员读不到的原因。私聊不进这个列表，可把机器人拉进一个群后从成员里取自己的 open_id。配置字段写错时报错会注明实际读的是哪份文件，换一份用 `--config` 指定。
+不知道自己的 open_id 时有两种取法。群里用 `tao im --list-chats`：它只读同一份配置的 `lark` 段，不校验白名单，也不驱动 agent，打印机器人所在每个群的 `chat_id`（`oc_` 开头）和成员 open_id（`ou_` 开头），填回 `source.chats` 或 `source.users` 即可；列群需要 `im:chat:readonly` 或 `im:chat`，列成员需要 `im:chat.members:read`，缺成员权限时仍会打印群 ID 并标注原因。只用私聊时跑 `tao im --discover`：它只连长连接，收到首条消息就打印 `chat` 与 `user` 两行后退出，同样不校验白名单、不驱动 agent，然后把 `ou_` 那行填进 `source.users`。私聊不进群列表，这两种方式都不需要先配对。配置字段写错时报错会注明实际读的是哪份文件，换一份用 `--config` 指定。
 
 以下是 `~/.tao/settings.json` 的服务器示例。命令行参数优先。部署时运行安装了 `[server]` 的全局 `tao serve`；本地源码开发时才用 `uv run --extra server python -m app.main serve` 加载可选依赖。环境变量请在服务进程中配置。
 
