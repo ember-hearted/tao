@@ -161,13 +161,22 @@ def test_format_listings_when_bot_has_no_group(tmp_path: Path) -> None:
     assert "im:chat:readonly" in text
 
 
-def write_lark_config(path: Path, *, app_id: str = "cli_a", app_secret: str = "secret") -> Path:
+def write_lark_config(
+    path: Path,
+    *,
+    app_id: str = "cli_a",
+    app_secret: str = "secret",
+    bind: str | None = None,
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    source: dict[str, object] = {"users": [], "chats": []}
+    if bind is not None:
+        source["bind"] = bind
     path.write_text(
         json.dumps(
             {
                 "lark": {"app_id": app_id, "app_secret": app_secret},
-                "source": {"users": [], "chats": []},
+                "source": source,
             }
         ),
         encoding="utf-8",
@@ -207,14 +216,15 @@ def test_run_list_chats_creates_template_when_missing(tmp_path: Path) -> None:
     assert (tmp_path / ".tao" / "im" / "config.json").is_file()
 
 
-def test_missing_whitelist_error_hints_at_list_chats(tmp_path: Path) -> None:
+def test_missing_whitelist_error_hints_at_lookup_commands(tmp_path: Path) -> None:
     from app.im.entry import build_im_entry
 
-    write_lark_config(tmp_path / ".tao" / "im" / "config.json")
+    write_lark_config(tmp_path / ".tao" / "im" / "config.json", bind="off")
     with pytest.raises(ValueError) as exc_info:
         build_im_entry(ImEntryOptions(provider="p", model="m", cwd=str(tmp_path)))
     message = str(exc_info.value)
     assert "白名单" in message
+    assert "--discover" in message
     assert "--list-chats" in message
 
 

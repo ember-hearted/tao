@@ -29,6 +29,7 @@ from .entry_config import (
     ImEntryConfig,
     ImEntryDefaults,
     create_im_config_template,
+    default_im_config_path,
     load_im_config,
     load_im_lark_config,
 )
@@ -119,11 +120,17 @@ class ImEntry:
 
 
 def _im_config_path(options: ImEntryOptions) -> tuple[Path, bool]:
-    """解析配置文件路径, 同时告诉调用方是不是显式传入的."""
-    base_cwd = str(Path(options.cwd).expanduser().resolve())
+    """解析配置文件路径, 同时告诉调用方是不是显式传入的.
+
+    顺序: `--config` > `<cwd>/.tao/im/config.json` > `~/.tao/im/config.json`;
+    都没时返回全局路径, 由调用方写模板.
+    """
     if options.config_path is not None:
         return Path(options.config_path).expanduser(), True
-    return Path(base_cwd) / ".tao" / "im" / "config.json", False
+    project = Path(options.cwd).expanduser().resolve() / ".tao" / "im" / "config.json"
+    if project.is_file():
+        return project, False
+    return default_im_config_path(), False
 
 
 def _entry_defaults(options: ImEntryOptions) -> ImEntryDefaults:
@@ -138,12 +145,14 @@ def _entry_defaults(options: ImEntryOptions) -> ImEntryDefaults:
 
 
 def _load_entry_config(config_path: Path, defaults: ImEntryDefaults) -> ImEntryConfig:
-    """加载完整配置; 缺白名单时顺手指出怎么查 ID."""
+    """加载完整配置; `bind=off` 又缺白名单时顺手指出怎么查 ID."""
     try:
         return load_im_config(config_path, defaults=defaults)
     except ValueError as error:
         if "白名单" in str(error):
-            raise ValueError(f"{error}; 不知道自己的 ID 时先跑 tao im --list-chats") from error
+            raise ValueError(
+                f"{error}; 先用 tao im --discover 或 tao im --list-chats 看 ID"
+            ) from error
         raise
 
 
@@ -160,7 +169,7 @@ def build_im_entry(
     config_path, _ = _im_config_path(options)
     if not explicit_config and not config_path.is_file():
         create_im_config_template(config_path, defaults=defaults)
-        fields = ["lark.app_id", "lark.app_secret", "source.users 或 source.chats"]
+        fields = ["lark.app_id", "lark.app_secret"]
         if not defaults.provider.strip():
             fields.append("source.dispatch.provider")
         if not defaults.model.strip():

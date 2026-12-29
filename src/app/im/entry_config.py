@@ -73,6 +73,7 @@ _DISPATCH_KEYS = frozenset(
     }
 )
 _RESTRICT_KEYS = frozenset({"allow", "deny"})
+DEFAULT_BIND = "first"
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +89,7 @@ class ImEntryConfig:
     lark: LarkConfig
     source: ImSourceConfig
     host: ImConfig = field(default_factory=ImConfig)
-    bind: str = "off"
+    bind: str = DEFAULT_BIND
 
 
 def _object(value: JsonValue, what: str) -> dict[str, JsonValue]:
@@ -357,9 +358,14 @@ def _parse_dispatch(value: JsonValue, defaults: ImEntryDefaults) -> ImSourceDisp
     )
 
 
+def default_im_config_path() -> Path:
+    """全局 IM 配置: 飞书凭据与白名单只填一份, 与当前目录无关."""
+    return Path.home() / ".tao" / "im" / "config.json"
+
+
 def _bind_mode(value: JsonValue) -> str:
     data = _object(value, "source")
-    raw = data.get("bind", "off")
+    raw = data.get("bind", DEFAULT_BIND)
     if raw not in ("off", "first"):
         raise ValueError("source.bind 只能是 off 或 first")
     return cast(str, raw)
@@ -369,7 +375,7 @@ def _parse_source(
     value: JsonValue,
     lark: LarkConfig,
     defaults: ImEntryDefaults,
-    bind: str = "off",
+    bind: str = DEFAULT_BIND,
 ) -> ImSourceConfig:
     data = _object(value, "source")
     _keys(data, _SOURCE_KEYS, "source")
@@ -379,8 +385,8 @@ def _parse_source(
     users = _string_list(data, "users", "source")
     if not chats and not users and bind != "first":
         raise ValueError(
-            "source 需要 chats 或 users 白名单, 避免任意用户驱动本地 agent; "
-            '想自动绑定首个发消息的人, 把 source.bind 设为 "first" 后重跑'
+            "source.bind=off 时 source 需要 chats 或 users 白名单, 避免任意用户驱动本地 agent; "
+            '把 source.bind 改成 "first" 可自动绑定首个发消息的人'
         )
     store_raw = _field_or_default(data, "store", "source", "all")
     if store_raw not in ("all", "addressed"):
@@ -421,7 +427,7 @@ def create_im_config_template(
             "id": "default",
             "users": [],
             "chats": [],
-            "bind": "off",
+            "bind": DEFAULT_BIND,
             "writable": True,
             "store": "all",
             "dispatch": {
@@ -506,9 +512,11 @@ def load_im_config(path: str | Path, *, defaults: ImEntryDefaults | None = None)
 
 
 __all__ = (
+    "DEFAULT_BIND",
     "ImEntryConfig",
     "ImEntryDefaults",
     "create_im_config_template",
+    "default_im_config_path",
     "load_im_config",
     "load_im_lark_config",
 )

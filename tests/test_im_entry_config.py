@@ -193,6 +193,7 @@ def test_create_template_with_defaults_is_loadable_after_filling(tmp_path: Path)
     assert raw["lark"] == {"app_id": "", "app_secret": "", "platform": "feishu"}
     assert raw["source"]["users"] == []
     assert raw["source"]["chats"] == []
+    assert raw["source"]["bind"] == "first"
     assert raw["source"]["dispatch"] == {
         "agent_preset": "kb",
         "provider": "faux",
@@ -212,13 +213,17 @@ def test_create_template_with_defaults_is_loadable_after_filling(tmp_path: Path)
     assert bundle.source.dispatch.agent_preset == "kb"
 
 
-def test_load_lark_only_ignores_missing_whitelist(tmp_path: Path) -> None:
+def test_empty_whitelist_binds_first_by_default(tmp_path: Path) -> None:
     path = write_config(
         tmp_path / "config.json",
         {"lark": {"app_id": "cli_a", "app_secret": "secret"}, "source": {"users": [], "chats": []}},
     )
-    with pytest.raises(ValueError, match="白名单"):
-        load_im_config(path)
+    bundle = load_im_config(
+        path,
+        defaults=ImEntryDefaults(provider="p", model="m", cwd=str(tmp_path)),
+    )
+    assert bundle.bind == "first"
+    assert bundle.source.users == ()
     lark = load_im_lark_config(path)
     assert lark.app_id == "cli_a"
     assert lark.app_secret == "secret"
@@ -239,10 +244,24 @@ def test_load_lark_only_reports_missing_section(tmp_path: Path) -> None:
     assert "--config" in str(exc_info.value)
 
 
+def test_default_config_path_lives_under_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.im.entry_config import default_im_config_path
+
+    if os.name != "nt":
+        monkeypatch.setenv("HOME", str(tmp_path))
+        assert default_im_config_path() == tmp_path / ".tao" / "im" / "config.json"
+
+
 def test_field_errors_name_the_file_they_came_from(tmp_path: Path) -> None:
     path = write_config(
         tmp_path / "config.json",
-        {"lark": {"app_id": "cli_a", "app_secret": "secret"}, "source": {"users": [], "chats": []}},
+        {
+            "lark": {"app_id": "cli_a", "app_secret": "secret"},
+            "source": {"bind": "off", "users": [], "chats": []},
+        },
     )
     with pytest.raises(ValueError, match="白名单") as exc_info:
         load_im_config(path)
@@ -334,9 +353,16 @@ def test_config_errors_are_specific(tmp_path: Path) -> None:
     fails(
         {
             "lark": {"app_id": "a", "app_secret": "b"},
-            "source": {},
+            "source": {"bind": "off"},
         },
         "白名单",
+    )
+    fails(
+        {
+            "lark": {"app_id": "a", "app_secret": "b"},
+            "source": {"bind": "anyone"},
+        },
+        "source.bind",
     )
     fails(
         {

@@ -147,7 +147,7 @@ def build_parser() -> argparse.ArgumentParser:
     im.add_argument(
         "--config",
         default=None,
-        help="IM 配置文件路径 (默认 <cwd>/.tao/im/config.json)",
+        help="IM 配置文件路径 (默认 <cwd>/.tao/im/config.json, 没有则用 ~/.tao/im/config.json)",
     )
     im.add_argument(
         "--list-chats",
