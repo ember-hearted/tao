@@ -413,10 +413,12 @@ def create_im_config_template(
     *,
     defaults: ImEntryDefaults | None = None,
 ) -> Path:
-    """首次运行时写入可编辑的 IM 配置模板, 不覆盖已有文件."""
+    """首次运行时写入可编辑的 IM 配置模板, 不覆盖已有文件.
+
+    `source.dispatch.cwd` 写相对路径 `"."`, 每次启动按启动目录解析; 想钉死某个目录改成绝对路径.
+    """
     config_path = Path(path).expanduser()
     resolved = defaults or ImEntryDefaults()
-    base_cwd = str(Path(resolved.cwd).expanduser().resolve())
     template: dict[str, object] = {
         "lark": {
             "app_id": "",
@@ -434,7 +436,7 @@ def create_im_config_template(
                 "agent_preset": resolved.agent_preset or "default",
                 "provider": resolved.provider,
                 "model": resolved.model,
-                "cwd": base_cwd,
+                "cwd": ".",
                 "output": "lark",
                 "delivery": "steer",
             },

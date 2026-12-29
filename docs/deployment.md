@@ -101,7 +101,7 @@ Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`�
 
 ### 飞书 / Lark IM
 
-`tao im` 的配置路径按 `--config`、`<cwd>/.tao/im/config.json`、`~/.tao/im/config.json` 的顺序取，都没时在末尾的全局路径生成模板。飞书凭据与白名单填在全局那即可在所有工作区复用；项目级只是可选覆盖。首次运行缺配置时只提示填写 `lark.app_id` 和 `lark.app_secret`；没有可用默认模型时还要补 `source.dispatch.provider` 和 `source.dispatch.model`。运行时数据（存储、会话、收据）仍在 `<cwd>/.tao/im`，不跟着配置走。显式传入 `--config` 时文件必须已存在。凭据不要提交，`.tao/` 默认在忽略列表。
+`tao im` 的配置路径按 `--config`、`<cwd>/.tao/im/config.json`、`~/.tao/im/config.json` 的顺序取，都没时在末尾的全局路径生成模板。飞书凭据与白名单填在全局那即可在所有工作区复用；项目级只是可选覆盖。首次运行缺配置时只提示填写 `lark.app_id` 和 `lark.app_secret`；没有可用默认模型时还要补 `source.dispatch.provider` 和 `source.dispatch.model`。运行时数据（存储、会话、收据）仍在 `<cwd>/.tao/im`，不跟着配置走。显式传入 `--config` 时文件必须已存在。凭据不要提交，`.tao/` 默认在忽略列表。模板里的 `source.dispatch.cwd` 写成 `"."`，每次启动按启动目录（或 `--cwd`）解析，所以在哪个目录跑 `tao im`，agent 的工作区就在哪；写死绝对路径就固定在那个目录。
 
 `source.bind` 默认就是 `"first"`，白名单留空即可：启动后第一条消息的发送者会被写进配置文件当时的 `source.users`（只改这一个字段，0600 写回），终端打印绑定了谁，之后只认这个 ID，不用改配置也不用重启。代价是先发消息的人取得绑定，所以要用刚建好的机器人立刻自己发一条。想手动维护白名单就写 `"bind": "off"`，此时 `source.users` 与 `source.chats` 至少填一个。
 

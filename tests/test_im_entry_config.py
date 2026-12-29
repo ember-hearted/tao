@@ -198,7 +198,7 @@ def test_create_template_with_defaults_is_loadable_after_filling(tmp_path: Path)
         "agent_preset": "kb",
         "provider": "faux",
         "model": "faux-1",
-        "cwd": str(tmp_path.resolve()),
+        "cwd": ".",
         "output": "lark",
         "delivery": "steer",
     }
@@ -211,6 +211,27 @@ def test_create_template_with_defaults_is_loadable_after_filling(tmp_path: Path)
     assert bundle.lark.app_id == "cli_a"
     assert bundle.source.dispatch is not None
     assert bundle.source.dispatch.agent_preset == "kb"
+    assert bundle.source.dispatch.cwd == str(tmp_path.resolve())
+
+
+def test_template_cwd_follows_launch_dir(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    create_im_config_template(
+        path,
+        defaults=ImEntryDefaults(provider="faux", model="faux-1", cwd=str(tmp_path / "a")),
+    )
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["lark"]["app_id"] = "cli_a"
+    raw["lark"]["app_secret"] = "secret"
+    write_config(path, raw)
+    for launch in (tmp_path / "a", tmp_path / "b"):
+        launch.mkdir()
+        bundle = load_im_config(
+            path,
+            defaults=ImEntryDefaults(provider="faux", model="faux-1", cwd=str(launch)),
+        )
+        assert bundle.source.dispatch is not None
+        assert bundle.source.dispatch.cwd == str(launch.resolve())
 
 
 def test_empty_whitelist_binds_first_by_default(tmp_path: Path) -> None:
