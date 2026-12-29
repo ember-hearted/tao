@@ -15,7 +15,7 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -51,7 +51,7 @@ from agent.session import (
 from agent.skills import SkillCatalog
 from agent.team import TeamBoardError
 from agent.titles import normalize_title, title_from_entries
-from ai.event import ToolExecutionEnd
+from ai.event import MessageEnd, ToolExecutionEnd
 from ai.message import (
     AssistantMessage,
     ImageContent,
@@ -549,6 +549,14 @@ def _history_nav(
     return nav
 
 
+def _queued_inputs(runtime: Runtime) -> Iterator[tuple[str, UserMessage]]:
+    pending = runtime.pending
+    for mode, queue in (("steer", pending.steering), ("follow_up", pending.follow_up)):
+        for item in queue:
+            if isinstance(item, UserMessage) and item.queue_id:
+                yield mode, item
+
+
 def _queued_images(item: UserMessage) -> list[ImageContent]:
     if isinstance(item.content, str):
         return []
@@ -592,6 +600,8 @@ def attachments_dir() -> Path:
 @dataclass(slots=True)
 class _Run:
     start: int
+    interactive: bool
+    stopping: asyncio.Event | None = None
     id: str = field(default_factory=lambda: uuid4().hex)
     end: int | None = None
     error: str = ""
@@ -2658,7 +2668,7 @@ class WebApp:
     ) -> None:
         session.interaction.enabled = interactive
         session.history_snapshot = None
-        session.latest = _Run(session.events.latest_id)
+        session.latest = _Run(session.events.latest_id, interactive)
         session.turn = asyncio.create_task(
             self._drive(session, prompt, edit_entry_id=edit_entry_id)
         )
@@ -2686,7 +2696,11 @@ class WebApp:
                 if not started:
                     started = True
                     entry = runtime.last_user_entry_id
-                    if entry is not None:
+                    if isinstance(prompt, UserMessage) and prompt.queue_id:
+                        events.publish(
+                            self._encoder.translate(MessageEnd(message=prompt, entry_id=entry))
+                        )
+                    elif entry is not None:
                         events.publish(WireEvent(type="user_entry", data={"entry_id": entry}))
                 if isinstance(event, RunIssue) and event.phase == "failed":
                     failure = event
@@ -2710,11 +2724,14 @@ class WebApp:
                 events.publish(self._encoder.encode(failure, runtime.session_id))
         finally:
             session.interaction.stop()
+            if run.stopping is not None:
+                await run.stopping.wait()
+            queued: list[UserMessage] = []
             for queue in (runtime.pending.steering, runtime.pending.follow_up):
                 for item in list(queue):
                     if isinstance(item, UserMessage) and item.queue_id:
                         queue.remove(item)
-                        events.publish(WireEvent(type="queue_returned", data=_queued_draft(item)))
+                        queued.append(item)
             session.turn = None
             run.cancelled = runtime.aborted
             run.error = run.error or runtime.error_message or ""
@@ -2729,6 +2746,18 @@ class WebApp:
                 await self._finish_approval(session)
             if not self._closed and session.pending_sandbox is not None:
                 await self._finish_sandbox(session)
+            if (
+                queued
+                and run.stopping is not None
+                and not self._closed
+                and not events.closed
+                and not session.turn
+            ):
+                session.runtime.pending.steering.extend(queued[1:])
+                self._start_turn(queued[0], run.interactive, session)
+            else:
+                for item in queued:
+                    events.publish(WireEvent(type="queue_returned", data=_queued_draft(item)))
             if session is not self._active or runtime.auto_title_rounds is not None:
                 self._publish(WireEvent(type="sessions_updated", data={}))
 
@@ -2798,16 +2827,12 @@ class WebApp:
         return item, files
 
     def _queued_messages(self) -> list[JsonValue]:
-        pending = self.runtime.pending
-        return [
-            _queued_draft(item, mode)
-            for mode, queue in (("steer", pending.steering), ("follow_up", pending.follow_up))
-            for item in queue
-            if isinstance(item, UserMessage) and item.queue_id
-        ]
+        return [_queued_draft(item, mode) for mode, item in _queued_inputs(self.runtime)]
 
-    def steer(self, text: str, display: str | None = None) -> dict[str, JsonValue]:
-        return self._submit(self._steer(text.strip(), display))
+    def steer(
+        self, text: str, display: str | None = None, *, images: Sequence[ImageContent] = ()
+    ) -> dict[str, JsonValue]:
+        return self._submit(self._steer(text.strip(), display, images=images))
 
     async def _steer(
         self, text: str, display: str | None = None, *, images: Sequence[ImageContent] = ()
@@ -2872,8 +2897,16 @@ class WebApp:
             return
         if not session.turn:
             raise WebRequestError(409, "当前没有运行中的轮次")
+        run = session.latest
+        assert run is not None
+        if run.stopping is not None:
+            return
+        run.stopping = asyncio.Event()
         session.interaction.stop()
-        await session.runtime.abort()
+        try:
+            await session.runtime.abort()
+        finally:
+            run.stopping.set()
 
     def models(self) -> dict[str, JsonValue]:
         """合并后的供应商与模型列表, 供设置下拉与模型配置弹窗读取."""
@@ -3415,6 +3448,11 @@ class WebApp:
         """先用工厂造新流, 成功才动 Runtime; 失败保留当前模型与流."""
         if provider == self.provider and model == self.model:
             return None
+        if (
+            any(_queued_images(item) for _, item in _queued_inputs(self.runtime))
+            and _model_image_input(provider, model) is False
+        ):
+            raise WebRequestError(409, "队列中有图片, 请先发送或取回后再切换到纯文本模型")
         factory = self._factory
         if factory is None:
             raise WebRequestError(400, "没有可用的流工厂, 不能切换模型")

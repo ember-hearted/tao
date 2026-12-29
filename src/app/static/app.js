@@ -3912,7 +3912,7 @@ async function sendCurrent({ promote = false } = {}) {
     return;
   }
 
-  if (busy && attached) return showToast("附件要等这一轮结束后再发", true);
+  if (busy && files.length) return showToast("文件要等这一轮结束后再发", true);
   const draft = worktreeSwitch.ariaChecked === "true" && !busy
     ? { text: inputEl.value, attachments, seq: historySeq } : null;
   inputEl.value = "";
@@ -3989,8 +3989,8 @@ async function submitMessage(text, images = [], files = [], { promote = false, e
     showToast("请等本轮结束后再重新编辑", true);
     return false;
   }
-  if (busy && (images.length || files.length || /^\/plan(?:\s|$)/.test(text))) {
-    showToast("图片、附件和规划命令请等本轮结束后再发", true);
+  if (busy && (files.length || /^\/plan(?:\s|$)/.test(text))) {
+    showToast("文件和规划命令请等本轮结束后再发", true);
     return false;
   }
   const editId = edit ? edit.dataset.entryId || "" : "";
@@ -4072,7 +4072,16 @@ async function submitMessage(text, images = [], files = [], { promote = false, e
       showSession(viewPath, { reloadCurrent: true });
       return false;
     }
-    delivery(box, "failed", message);
+    if (steer && error.status === 400 && images.length &&
+        !inputEl.value && !attachments.length && !readingAttachments) {
+      box.remove();
+      inputEl.value = text;
+      attachments = images.map(image => ({ ...image, kind: "image" }));
+      renderAttachments();
+      autoGrow();
+    } else {
+      delivery(box, "failed", message);
+    }
     showToast(message, true);
     if (!wasBusy && !current) setBusy(false);
     return false;
@@ -4084,7 +4093,6 @@ async function submitMessage(text, images = [], files = [], { promote = false, e
 async function abortTurn() {
   try {
     await postJson("/api/abort", {});
-    setConnection("busy");
   } catch (error) {
     showToast(error.message, true);
     setBusy(false);

@@ -503,10 +503,13 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 return self.app.chat(text, images)
             return self.app.chat(text)
         if path == "/api/steer":
+            text, images, files = chat_request(payload)
+            if files:
+                raise WebRequestError(400, "普通文件请等本轮结束后再发送")
             display = require_display(payload.get("display"))
-            if display is None:
-                return self.app.steer(self._require_text(payload))
-            return self.app.steer(self._require_text(payload), display)
+            if images:
+                return self.app.steer(text, display, images=images)
+            return self.app.steer(text) if display is None else self.app.steer(text, display)
         if path == "/api/queue":
             return self.app.update_queue(payload)
         if path == "/api/abort":
@@ -531,12 +534,6 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/tasks/close":
             return self.app.close_tasks()
         raise WebRequestError(404, f"没有这个接口: {path}")
-
-    def _require_text(self, payload: dict[str, JsonValue]) -> str:
-        text = payload.get("text")
-        if not isinstance(text, str) or not text.strip():
-            raise WebRequestError(400, "text 必须是非空字符串")
-        return text
 
     def _read_json(self) -> dict[str, JsonValue]:
         raw_length = self.headers.get("Content-Length", "0")
