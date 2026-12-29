@@ -206,10 +206,64 @@ def test_pr_cleanup_archives_session_and_removes_worktree(tmp_path: Path) -> Non
     )
     assert "已归档对话" in result
     assert "已清理 Worktree" in result
-    assert "已删除分支" in result
+    assert "已删除本地分支" in result
+    assert "远端分支" not in result
     assert backend.is_archived(dev)
     assert not tree.exists()
     assert git(repo, "branch", "--list", "tao/abcd1234abcd") == ""
+
+
+def test_pr_cleanup_deletes_remote_branch_without_worktree(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "origin", "main")
+    author = ("-c", "user.name=test", "-c", "user.email=test@example.org")
+    git(repo, "switch", "-c", "tao/abcd1234abcd")
+    git(repo, *author, "commit", "--allow-empty", "-m", "开发")
+    git(repo, "push", "origin", "tao/abcd1234abcd")
+    git(repo, "switch", "main")
+    git(repo, *author, "merge", "--no-ff", "tao/abcd1234abcd", "-m", "合并")
+    result = pr.cleanup_pr(
+        repo,
+        None,
+        number=12,
+        branch="tao/abcd1234abcd",
+        url="https://github.com/example/repo/pull/12",
+        archive_session=False,
+        remove_worktree=True,
+    )
+    assert "没有找到分支" in result
+    assert "已删除本地分支" in result
+    assert "已删除远端分支 `origin/tao/abcd1234abcd`" in result
+    assert git(repo, "branch", "--list", "tao/abcd1234abcd") == ""
+    assert git(origin, "branch", "--list", "tao/abcd1234abcd") == ""
+
+
+def test_pr_cleanup_keeps_remote_branch_when_local_delete_fails(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "origin", "main")
+    author = ("-c", "user.name=test", "-c", "user.email=test@example.org")
+    git(repo, "switch", "-c", "tao/abcd1234abcd")
+    git(repo, *author, "commit", "--allow-empty", "-m", "开发")
+    git(repo, "push", "origin", "tao/abcd1234abcd")
+    git(repo, "switch", "main")
+    result = pr.cleanup_pr(
+        repo,
+        None,
+        number=12,
+        branch="tao/abcd1234abcd",
+        url="https://github.com/example/repo/pull/12",
+        archive_session=False,
+        remove_worktree=True,
+    )
+    assert "本地分支 `tao/abcd1234abcd` 未删除" in result
+    assert "远端分支" not in result
+    assert git(origin, "branch", "--list", "tao/abcd1234abcd") != ""
 
 
 def test_pr_mode_shows_tools_and_tool_lists_prs(

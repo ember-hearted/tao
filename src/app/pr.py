@@ -263,6 +263,41 @@ def merge_pr(cwd: Path, number: int, method: str = "merge") -> str:
     return f"已合并 PR #{number}{suffix}"
 
 
+def _local_branch_exists(cwd: Path, branch: str) -> bool:
+    try:
+        return bool(_git(cwd, "branch", "--list", branch))
+    except OSError:
+        return False
+
+
+def _remote_branch_exists(cwd: Path, branch: str) -> bool:
+    try:
+        return bool(_git(cwd, "ls-remote", "--heads", "origin", f"refs/heads/{branch}", timeout=60))
+    except OSError:
+        return False
+
+
+def _delete_branch(cwd: Path, branch: str) -> list[str]:
+    """删除已合并的分支; 本地未删掉时不碰远端, 避免丢掉提交。"""
+    lines: list[str] = []
+    if _local_branch_exists(cwd, branch):
+        try:
+            _git(cwd, "branch", "-d", branch, timeout=30)
+        except OSError as error:
+            lines.append(f"- 本地分支 `{branch}` 未删除: {error}")
+            return lines
+        lines.append(f"- 已删除本地分支 `{branch}`")
+    if not _remote_branch_exists(cwd, branch):
+        return lines
+    try:
+        _git(cwd, "push", "origin", "--delete", branch, timeout=60)
+    except OSError as error:
+        lines.append(f"- 远端分支 `origin/{branch}` 未删除: {error}")
+    else:
+        lines.append(f"- 已删除远端分支 `origin/{branch}`")
+    return lines
+
+
 def cleanup_pr(
     cwd: Path,
     backend: SessionBackend | None,
@@ -274,7 +309,7 @@ def cleanup_pr(
     remove_worktree: bool = False,
     current_session: str | None = None,
 ) -> str:
-    """归档开发对话, 清理分支与 Worktree; 不强制删除有改动的 Worktree。"""
+    """归档开发对话, 清理本地与远端分支和 Worktree; 不强制删除有改动的 Worktree。"""
     if not is_main_branch(cwd):
         raise OSError("PR 模式需要在主分支上使用")
     if not archive_session and not remove_worktree:
@@ -330,6 +365,7 @@ def cleanup_pr(
         root = Path(_git(cwd, "rev-parse", "--show-toplevel")).resolve()
         if tree is None:
             lines.append(f"- 没有找到分支 `{branch}` 对应的 Worktree")
+            lines.extend(_delete_branch(cwd, branch))
         elif tree.resolve() == root:
             lines.append("- 主工作区不是 PR 的 Worktree, 未清理")
         else:
@@ -339,12 +375,7 @@ def cleanup_pr(
                 lines.append(f"- 清理 Worktree `{tree}` 失败: {error}")
             else:
                 lines.append(f"- 已清理 Worktree `{tree}`")
-                try:
-                    _git(cwd, "branch", "-d", branch, timeout=30)
-                except OSError as error:
-                    lines.append(f"- 分支 `{branch}` 未删除: {error}")
-                else:
-                    lines.append(f"- 已删除分支 `{branch}`")
+                lines.extend(_delete_branch(cwd, branch))
     return "\n".join(lines) if lines else "没有可清理的内容。"
 
 
