@@ -11,7 +11,7 @@ import sys
 import time
 from collections.abc import Callable, Generator, Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
 
@@ -22,7 +22,7 @@ from .client import Client, ClientError, Row, Snapshot
 from .repl import THINKING_LEVELS
 from .tui_cells import cells, clean, clip, paint, wrap
 from .tui_editor import Editor
-from .tui_media import add_attachment, clipboard_image, pick_file, selected_file
+from .tui_media import Attachment, clipboard_image, pick_file, selected_file
 from .tui_menu import (
     Choice,
     Panel,
@@ -31,6 +31,7 @@ from .tui_menu import (
     option,
     picker,
     queue_actions,
+    queue_label,
     reply_picker,
     rewind_prompt,
     session_label,
@@ -38,19 +39,20 @@ from .tui_menu import (
 )
 from .tui_render import Anchor, Transcript, brand
 from .web import ServeOptions, WebApp, WebRequestError
+from .web.inputs import MAX_IMAGES
 from .web.server import build_app
 from .worktrees import branch_status
 
 _BORDER = {"low": "36", "medium": "34", "high": "35"}
 _HELP = """/resume 继续会话 · /model 选择模型 · /help 查看快捷键
 输入   / 命令   Tab 或空格补全   ↑↓ 选项、移动或历史
-附件   Ctrl+V 粘贴图片   @file 选择文件   Ctrl+X 移除最后一个附件
+附件   Alt+V 或 Ctrl+V 粘贴图片   @file 选择文件   Ctrl+X 移除最后一个附件
 详情   Ctrl+G 选择折叠项   Ctrl+T 全部思考   Ctrl+O 全部工具与注入   Ctrl+/ 帮助
 回顾   Ctrl+R 搜索提问   Enter 跳转   Ctrl+Y 复用提问   Ctrl+Q 引用回答
 回退   Esc Esc 或 /rewind 选择提问   回退到该提问之前
 设置   /settings  ↑↓ 选择   ←→ 切换值   Enter 查看选项
 编辑   Ctrl+A/E 行首/行尾   Ctrl+B/F 左右   Ctrl+U/K 删到行首/行尾   Ctrl+W 删前一个词
-发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
+发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   Esc 取回队尾   /queue 管理队列
 浏览   PgUp/PgDn 翻页   Ctrl+Home 回到提问   Ctrl+End 回底
 鼠标   滚轮翻阅对话   点击预览展开或收起   F2 切换文本拖选
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
@@ -92,6 +94,8 @@ _NAV = {
     "12~": "mouse-mode",
     "47;5u": "\x1f",
     "27;5;47~": "\x1f",
+    "118;3u": "alt-v",
+    "27;3;118~": "alt-v",
     "13;2u": "\n",
     "13;5u": "\n",
     "27;2;13~": "\n",
@@ -204,6 +208,8 @@ def _status(s: Snapshot) -> tuple[str, str]:
         done = sum(t.get("status") == "completed" for t in leaves)
         phase += f"   任务 {done}/{len(leaves)}"
     if s.queued:
+        if not s.pending:
+            hint = "Esc 取回队尾   /queue 管理   Ctrl+C 中止"
         phase += f"   排队 {len(s.queued)}"
     return phase.strip(), hint
 
@@ -253,6 +259,8 @@ class _Screen:
         if old == snapshot:
             return
         self.snapshot = snapshot
+        if self.notice == "已加入队列":
+            self.notice = ""
         if old.commands is not snapshot.commands:
             self._commands = catalog(snapshot.commands)
         if old.session_id != snapshot.session_id or (old.pending or {}).get("request_id") != (
@@ -319,7 +327,7 @@ class _Screen:
                 self.menu = queue_actions(item)
             elif item.value == "edit":
                 self.editing = menu.target.value
-                self.reply.set_text(menu.target.label)
+                self.reply.set_text(menu.target.current)
             else:
                 client.queue(s.session_id, s.turn_id, menu.target.value, item.value)
                 return "已" + item.label
@@ -348,6 +356,43 @@ class _Screen:
         )
         self.setting_status = current
         return ""
+
+    def _take_last(self, client: Client) -> None:
+        s = self.snapshot
+        item = s.queued[-1]
+        editor = self.editor
+        count = item.get("image_count")
+        attached = sum(bool(a.image_type) for a in editor.attachments)
+        if isinstance(count, int) and count + attached > MAX_IMAGES:
+            raise ClientError(f"取回后超过 {MAX_IMAGES} 张图片, 请先处理当前草稿")
+        text, images = client.take(s.session_id, s.turn_id, str(item["id"]))
+        editor.cursor = 0
+        for image in images:
+            editor.attach(Attachment("排队图片", str(image["data"]), str(image["mime_type"])))
+        suffix = "\n" if editor.text[editor.cursor :] else ""
+        editor.key("paste:" + text + suffix, [])
+        editor.cursor -= len(suffix)
+        self.update(replace(s, queued=s.queued[:-1]))
+        self.notice = "已取回队尾消息, 可修改后发送"
+
+    def _send_message(self, client: Client, text: str, command: str) -> str:
+        s = self.snapshot
+        images = [a.payload() for a in self.editor.attachments if a.image_type]
+        files = [a.payload() for a in self.editor.attachments if not a.image_type]
+        if s.running and files:
+            raise ClientError("普通文件暂不支持排队, 请等本轮结束后发送")
+        if command not in _UNSTEERED_COMMANDS and not files:
+            if s.running and s.can_steer:
+                if images and not s.can_submit:
+                    raise ClientError("当前服务不支持图片排队, 请升级并重启 tao serve")
+                client.steer(s.session_id, s.turn_id, text, images=images)
+                return "已加入队列"
+            if s.can_submit:
+                result = client.submit(s.session_id, text, images=images)
+                return (result.output or "") if result else "已加入队列"
+        if images or files:
+            return client.start(s.session_id, text, images=images, files=files).output or ""
+        return client.start(s.session_id, text).output or ""
 
     def _submit(self, client: Client, text: str) -> str:
         s = self.snapshot
@@ -434,21 +479,9 @@ class _Screen:
             if not target:
                 raise ClientError("用法 /load 编号或ID")
             self.update(client.load(target))
-        elif self.editor.attachments:
-            draft = self.editor.attachments
-            result = client.start(
-                s.session_id,
-                text,
-                images=[a.payload() for a in draft if a.image_type],
-                files=[a.payload() for a in draft if not a.image_type],
-            )
-            draft.clear()
-            return result.output or ""
-        elif s.running and s.can_steer and command not in _UNSTEERED_COMMANDS:
-            client.steer(s.session_id, s.turn_id, text)
-            return "已加入队列"
         else:
-            output = client.start(s.session_id, text).output or ""
+            output = self._send_message(client, text, command)
+            self.editor.clear()
             if output and (command == "/cmd" or "\n" in output):
                 self.panel = Panel(command, output)
             else:
@@ -593,23 +626,23 @@ class _Screen:
         if editor is not self.reply and key in ("\r", "\t") and editor.file_target:
             try:
                 if path := pick_file(Path(self.snapshot.cwd)):
-                    add_attachment(editor.attachments, selected_file(path))
+                    editor.attach(selected_file(path))
                     editor.remove_file_target()
                     self.notice = ""
             except (ValueError, OSError) as error:
                 raise ClientError(str(error)) from error
             return
-        if editor is not self.reply and key == "\x16":
+        if editor is not self.reply and key in ("\x16", "alt-v"):
             try:
                 image = clipboard_image()
                 if image is not None:
-                    add_attachment(editor.attachments, image)
+                    editor.attach(image)
                 self.notice = "" if image else "剪贴板没有图片"
             except ValueError as error:
                 raise ClientError(str(error)) from error
             return
         if key == "\x18" and editor.attachments:
-            editor.attachments.pop()
+            editor.pop_attachment()
             self.notice = ""
         elif key == "\x0f":
             self.expand_tools = not self.expand_tools
@@ -631,12 +664,12 @@ class _Screen:
             self.scroll = 0
             self.notice = self._submit(client, "/cancel") if self.snapshot.running else ""
             if editor is not self.reply:
-                editor.remember(editor.text)
+                editor.remember(editor.message)
             editor.clear()
             if self.answers:
                 self.answers.index = -1
         elif key == "\r":
-            text = editor.text.strip()
+            text = editor.message.strip()
             pending = self.snapshot.pending
             if not text and pending and self.answers and self.answers.index >= 0:
                 if height < 5:
@@ -690,6 +723,9 @@ class _Screen:
         elif key == "\x1b":
             self.scroll = 0
             self.notice = ""
+            if self.snapshot.queued and editor is not self.reply:
+                self._take_last(client)
+                return
             if not self._can_double_escape():
                 return
             now = time.monotonic()
@@ -759,14 +795,26 @@ class _Screen:
             elif options:
                 hint = "↑↓ 选择   Enter 确认   Tab 或空格补全   Esc 收起"
         if editor.attachments and not self.panel:
-            names = "  ".join(a.name for a in reversed(editor.attachments))
-            hint = f"附件 {len(editor.attachments)} · Ctrl+X 移除  {names}"
+            names = "  ".join(a.name for a in reversed(editor.attachments) if not a.image_type)
+            hint = f"附件 {len(editor.attachments)} · Ctrl+X 移除"
+            if s.queued:
+                hint += "   Esc 取回队尾"
+            if names:
+                hint += "  " + names
         if not hint and not phase:
             hint = "Ctrl+/ 帮助   Ctrl+R 回顾   Ctrl+G 详情" if s.messages else "Ctrl+/"
         if not limit and (self.menu or self.answers or self.panel):
             phase, hint = "请增高终端", ""
         editor_top = budget - len(lines) - len(options)
-        available = editor_top
+        preview: list[str] = []
+        if s.queued and not (self.menu or self.panel or s.pending or self.editing):
+            shown = min(len(s.queued), 4, max(0, editor_top - 1))
+            for i in range(len(s.queued) - shown, len(s.queued)):
+                item = s.queued[i]
+                label = "插队" if item.get("mode") == "steer" else "待发"
+                text = f" {label} {i + 1}  {queue_label(item)}"
+                preview.append(paint(clip(text, width), "36" if i == len(s.queued) - 1 else "90"))
+        available = editor_top - len(preview)
         status: list[str] = []
         if s.running and s.issue and not s.pending and cells(phase) + 3 > width:
             status = wrap(phase, width)[: max(0, available - 1)]
@@ -825,6 +873,7 @@ class _Screen:
             *visible,
             *([""] * (available - len(visible))),
             *(paint(line, "33") for line in status),
+            *preview,
             paint(top + "─" * (width - cells(top)), color),
             *(" " + line for line in lines),
             paint("─" * width, color),
@@ -890,6 +939,8 @@ def _keyboard() -> Generator[Callable[[], str]]:
                     char = "\x1b[Z"
                 elif key == vk.VK_RETURN:
                     char = "\n" if shift or ctrl else "\r"
+                elif alt and not ctrl and key == ord("V"):
+                    char = "\x1bv"
                 elif ctrl and not alt and key == 0xBF:
                     char = "\x1f"  # VK_OEM_2 (Ctrl+/)
                 elif char == "\0":
@@ -953,6 +1004,9 @@ def _keys(read: Callable[[], str]) -> Iterator[str]:
                     break
                 buffer = tail
                 yield "paste:" + clean(value.replace("\r\n", "\n").replace("\r", "\n"))
+            elif buffer.startswith(("\x1bv", "\x1bV")):
+                buffer = buffer[2:]
+                yield "alt-v"
             elif buffer.startswith(("\x1b\r", "\x1b\n")):
                 buffer = buffer[2:]
                 yield "\n"
@@ -1068,7 +1122,7 @@ def _run_screen(client: Client) -> int:
                     if key == "mouse-mode":
                         sys.stdout.write(_MOUSE_ON if screen.mouse else _MOUSE_OFF)
                         sys.stdout.flush()
-                    if key in ("\r", "backtab", "\x03") or screen.setting_status:
+                    if key in ("\r", "backtab", "\x03", "\x1b") or screen.setting_status:
                         next_poll = 0
             finally:
                 sys.stdout.write("\x1b[?2026l\x1b[?25h" + _MOUSE_OFF + "\x1b[?2004l\x1b[?1049l")

@@ -1263,3 +1263,120 @@ def test_incremental_redraw_toggles_and_narrow_footer() -> None:
     output = run(service, "增量输入", "\x04")
     assert output.count("正文") == 1
     assert output.count("\x1b[?2026h") >= 2
+
+
+def test_alt_v_queue_and_take_restores_images_and_text() -> None:
+    from app.tui_media import image_attachment
+
+    photo = image_attachment(b"GIF89a")
+    service = Interactive(
+        replace(IDLE, running=True, turn_id="run", can_steer=True, can_submit=True)
+    )
+    screen = _Screen(service.current)
+    with (
+        patch("app.tui.clipboard_image", return_value=photo),
+        patch.object(service, "steer") as enqueue,
+    ):
+        for key in ("alt-v", "paste:对比", "alt-v"):
+            screen.key(service, key, 12)
+        assert "[Image #1]对比[Image #2]" in screen.frame(80, 12)
+        screen.key(service, "\r", 12)
+        enqueue.assert_called_once_with(
+            "existing", "run", "对比", images=[photo.payload(), photo.payload()]
+        )
+    assert not screen.editor.attachments and not screen.editor.text
+    screen.update(
+        replace(
+            service.current,
+            queued=[
+                {"id": "q1", "text": "早一点"},
+                {"id": "q2", "text": "对比", "image_count": 2},
+            ],
+        )
+    )
+    screen.key(service, "paste:草稿", 12)
+    rows, cursor = screen.layout(80, 12)
+    visible = "\n".join(rows)
+    assert len(rows) == 12 and visible.index("早一点") < visible.index("对比") < visible.index(
+        "草稿"
+    )
+    assert "Esc 取回" in visible and "[Image #2]" in visible and photo.data not in visible
+    assert cursor.endswith(";6H")
+    with patch.object(service, "take", return_value=("已更新", [photo.payload()] * 2)) as take:
+        screen.key(service, "\x1b", 12)
+        take.assert_called_once_with("existing", "run", "q2")
+    assert screen.editor.message == "已更新\n草稿"
+    assert [a.payload() for a in screen.editor.attachments] == [photo.payload()] * 2
+    assert [item["id"] for item in screen.snapshot.queued] == ["q1"]
+    assert "[Image #1][Image #2]已更新" in screen.frame(80, 12)
+    with patch.object(service, "take", side_effect=ClientError("消息已被取走")):
+        screen.key(service, "\x1b", 12)
+    assert screen.editor.message == "已更新\n草稿" and "已被取走" in screen.notice
+    screen.update(replace(service.current, queued=[]))
+    assert "早一点" not in screen.frame(80, 12)
+
+
+def test_alt_v_key_sequences_and_paste_boundary() -> None:
+    from app.tui import _keys
+
+    chunks = iter(["\x1b", "v", "\x1b[118;3u", "\x1b[27;3;118~", "\x1b[200~\x1bv\x1b[201~"])
+    keys = _keys(lambda: next(chunks))
+    for expected in ["alt-v"] * 3 + ["paste: v"]:
+        assert next(key for key in keys if key) == expected
+
+
+def test_stale_idle_snapshot_can_enqueue_without_replaying_request() -> None:
+    service = Interactive(replace(IDLE, can_submit=True, can_steer=True))
+    screen = _Screen(service.current)
+    with patch.object(service, "submit", return_value=None) as submit:
+        screen.key(service, "paste:稍后", 12)
+        screen.key(service, "\r", 12)
+        submit.assert_called_once_with("existing", "稍后", images=[])
+    assert "已加入队列" in screen.notice and not screen.editor.text
+    assert not service.requests
+
+
+def test_queue_preview_respects_height_and_esc_priority() -> None:
+    service = Interactive(
+        replace(
+            IDLE,
+            running=True,
+            can_steer=True,
+            queued=[{"id": str(i), "text": f"事项{i}\n\x1b[2J"} for i in range(9)],
+        )
+    )
+    screen = _Screen(service.current)
+    for height in range(3, 22):
+        rows, _ = screen.layout(32, height)
+        assert len(rows) == height and "\x1b[2J" not in "".join(rows)
+    assert "事项8" in screen.frame(60, 12)
+    with patch.object(service, "take") as take:
+        for key in ("/", "\x1b", "\x15", "paste:/queue", "\r", "\x1b"):
+            screen.key(service, key, 12)
+        screen.update(replace(service.current, pending={"kind": "approval", "request_id": "a"}))
+        screen.key(service, "\x1b", 12)
+        take.assert_not_called()
+
+
+def test_image_draft_survives_old_server_and_full_take() -> None:
+    from app.tui_media import image_attachment
+
+    service = Interactive(replace(IDLE, running=True, can_steer=True, turn_id="run"))
+    screen = _Screen(service.current)
+    screen.editor.attach(image_attachment(b"GIF89a"))
+    screen.key(service, "paste:草稿", 12)
+    screen.key(service, "\r", 12)
+    assert "升级" in screen.notice and not service.requests
+    screen.update(
+        replace(
+            service.current,
+            can_submit=True,
+            queued=[{"id": "full", "text": "已排队", "image_count": 4}],
+        )
+    )
+    with patch.object(service, "take") as take:
+        screen.key(service, "\x1b", 12)
+        take.assert_not_called()
+    assert "超过 4 张" in screen.notice
+    assert "[Image #1]草稿" in screen.frame(80, 12)
+    assert screen.snapshot.queued[0]["id"] == "full"

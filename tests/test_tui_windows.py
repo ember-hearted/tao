@@ -11,6 +11,9 @@ _WINDOWS_INPUT = r"""
 import os
 import sys
 from dataclasses import replace
+from unittest.mock import patch
+
+from app.tui_media import image_attachment
 
 import win32api
 import win32con as vk
@@ -53,6 +56,8 @@ press(vk.VK_BACK, '\b')
 press(vk.VK_LEFT)
 press(vk.VK_DELETE)
 press(0, '圳')
+press(ord('V'), 'v', vk.LEFT_ALT_PRESSED)
+press(vk.VK_BACK, '\b')
 press(0xBF, state=ctrl)  # Ctrl+/ 打开帮助, 回车应关闭帮助而不是发送草稿。
 press(vk.VK_RETURN, '\r')
 press(ord('L'), '\x0c', ctrl)
@@ -66,7 +71,9 @@ press(0, '\ud83d')
 press(0, '\ude80')
 press(vk.VK_RETURN, '\r')
 press(ord('D'), '\x04', ctrl)
-assert run_tui(client) == 0
+with patch("app.tui.clipboard_image", return_value=image_attachment(b"GIF89a")) as clipboard:
+    assert run_tui(client) == 0
+    clipboard.assert_called_once_with()
 assert client.requests == [
     ('existing', '/settings model local/b'),
     ('existing', '/settings thinking high'),
