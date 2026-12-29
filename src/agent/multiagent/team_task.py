@@ -65,6 +65,8 @@ class TeamClaimShape(Protocol):
 class TeamBoardPort(Protocol):
     """任务板工具需要的板子形状. 实现由调用方注入."""
 
+    def refresh(self) -> bool: ...
+
     def plan(self, rows: Sequence[dict[str, JsonValue]]) -> Sequence[TeamTaskShape]: ...
 
     @property
@@ -587,6 +589,7 @@ class TeamTaskListTool(_TeamTool):
     ) -> ToolResult:
         del tool_call_id, context, on_update
         try:
+            self.board.refresh()
             tasks = self.board.list(
                 status=_optional_status(params.get("status")),
                 owner=_optional_text(params, "owner"),

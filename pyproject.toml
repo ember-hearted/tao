@@ -10,6 +10,8 @@ dependencies = [
     "pillow>=13.0.0",
     "rich>=15,<16",
     "pywin32>=310 ; sys_platform == 'win32'",
+    "watchdog>=6",
+    "filelock>=3.20",
 ]
 
 [project.scripts]
@@ -18,7 +20,7 @@ tao = "app.main:main"
 [project.optional-dependencies]
 server = [
     "mcp>=1.20,<2",
-    "psycopg[binary]>=3",
+    "psycopg[binary]>=3.2.4",
     "redis>=5",
     "websockets>=15",
 ]

@@ -131,6 +131,104 @@ test("overview pauses while hidden and polls once per active interval after resu
   }
 });
 
+test("task events refresh the board during history load, between requests and after reconnect", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source && !activityBusy" });
+    const result = await evaluate(page.cdp, `(async () => {
+      source.close();
+      const tick = () => new Promise(resolve => window.setTimeout(resolve, 0));
+      const snapshot = (revision, status) => ({
+        session_id: "s", task_revision: revision,
+        tasks: [{ id: "leaf", subject: "上线", status, revision }],
+        task_history: [{ id: "leaf", subject: "上线", op: status === "completed" ? "complete" : "plan", revision }]
+      });
+      const send = revision => source.dispatchEvent(new MessageEvent("tasks_changed", {
+        data: JSON.stringify({ session_id: "s", revision }), lastEventId: String(revision)
+      }));
+      let next = snapshot(1, "pending");
+      const calls = [];
+      getJson = async url => {
+        calls.push(url);
+        return url.includes("tasks=0") ? {session_id:"s"} : next;
+      };
+      selectActivityTab("tasks");
+      openActivity({focus:false});
+      await tick();
+      const progress = () => activityPanes.tasks.querySelector(".task-tree-bar__note")?.textContent;
+      const before = progress();
+      let release;
+      next = new Promise(resolve => { release = resolve; });
+      const pending = refreshActivity();
+      loadingEvents = [];
+      historyCutoff = 4;
+      send(2); send(3); send(4);
+      await tick();
+      loadingEvents = null;
+      next = snapshot(4, "completed");
+      release(snapshot(1, "pending"));
+      await pending;
+      await tick();
+      const pushed = [progress(), byId("plan-progress").textContent, activityPanes.timeline.textContent];
+      const total = calls.length;
+      next = snapshot(2, "pending");
+      await refreshActivity();
+      const afterLateResponse = progress();
+      let poll;
+      const timeout = window.setTimeout;
+      window.setTimeout = (fn, delay) => {
+        if (delay === 1500 || delay === 12000) { poll = fn; return 99; }
+        return timeout(fn, delay);
+      };
+      source.dispatchEvent(new Event("open"));
+      next = snapshot(5, "pending");
+      await tick();
+      const afterReconnect = progress();
+      const idlePoll = Boolean(poll);
+      setBusy(true);
+      poll();
+      await tick();
+      const afterPoll = [calls.at(-1), progress()];
+      setBusy(false);
+      let expire;
+      const now = Date.now();
+      window.setTimeout = (fn, delay) => {
+        if (delay === 3000) { expire = fn; return 98; }
+        return timeout(fn, delay);
+      };
+      next = snapshot(6, "pending");
+      next.updated_at = new Date(now).toISOString();
+      next.tasks[0].cooldown_until = now + 3000;
+      await refreshActivity();
+      const limited = byId("plan-goal").textContent;
+      next = snapshot(6, "pending");
+      expire();
+      await tick();
+      const ready = byId("plan-goal").textContent;
+      next = {...snapshot(1, "completed"), session_id:"another"};
+      await refreshActivity();
+      return {before, pushed, total, afterLateResponse, afterReconnect, idlePoll, afterPoll,
+        limited, ready, switched:progress()};
+    })()`);
+    assert.equal(result.before, "0% · 已完成 0 / 1 步");
+    assert.deepEqual(result.pushed.slice(0, 2), ["100% · 已完成 1 / 1 步", "计划 100%"]);
+    assert.match(result.pushed[2], /完成 · 上线/);
+    assert.equal(result.total, 3);
+    assert.equal(result.afterLateResponse, result.pushed[0]);
+    assert.equal(result.afterReconnect, result.before);
+    assert.equal(result.idlePoll, false);
+    assert.deepEqual(result.afterPoll, ["/api/overview?tasks=0", result.before]);
+    assert.match(result.limited, /限流/);
+    assert.equal(result.ready, "上线");
+    assert.equal(result.switched, result.pushed[0]);
+  } finally {
+    await page?.dispose();
+    server.close();
+  }
+});
+
 test("streamed plain paragraph can turn into rich text without losing or duplicating a prefix", async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();

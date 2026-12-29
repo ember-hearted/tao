@@ -176,10 +176,11 @@ let subagentStates = "";
 let activityError = "";
 let activityTab = "subagents";
 let activityPinned = readActivityPinned();
-let activityBusy = false;
+let activityBusy = null;
 let activityRendered = "";
 let activityPoll = null;
 let activityRefreshTimer = null;
+let taskCooldownTimer = null;
 let activityTaskClosing = false;
 
 const toolLines = new Map();
@@ -1591,6 +1592,7 @@ function showSession(path, { reloadCurrent = false } = {}) {
   reviews.reset();
   if (agentView) switchAgent("lead");
   activityData = null;
+  window.clearTimeout(taskCooldownTimer);
   subagentStates = "";
   hideMenu();
   closeActivity();
@@ -3352,6 +3354,8 @@ function onEvent(name, handler) {
     const id = Number(event.lastEventId);
     lastFrameAt = Date.now();
     if (id) streamCursor = id;
+    // 历史消息的游标不覆盖任务树快照。
+    if (name === "tasks_changed") return handler(data);
     if (id && id <= historyCutoff) return;
     if (loadingEvents && name !== "session_changed") {
       loadingEvents.push({ id, apply: () => handler(data) });
@@ -5919,29 +5923,50 @@ function scheduleTargetLabel(target, currentSessionId = "") {
   return "默认目标";
 }
 
-function normalizeActivity(raw) {
+function normalizeActivity(raw, previous = null) {
   const source = raw && typeof raw === "object" ? raw : {};
   const workspace =
     source.workspace && typeof source.workspace === "object" ? source.workspace : {};
   const rows = (value) =>
     Array.isArray(value) ? value.filter((row) => row && typeof row === "object") : [];
-  const tasks = rows(source.tasks);
+  const session = activityText(source.session_id);
+  const revision = activityNumber(source.task_revision);
+  const cached = previous?.session_id === session &&
+    (!Array.isArray(source.tasks) || (revision !== null && revision < previous.task_revision))
+    ? previous : null;
+  const tasks = cached?.tasks ?? rows(source.tasks);
   return {
     workspace: {
       name: activityText(workspace.name, "工作区"),
       path: activityText(workspace.path, ""),
     },
     profile: activityText(source.profile, ""),
-    session_id: activityText(source.session_id, ""),
+    session_id: session,
     running: source.running === true,
     subagents: rows(source.subagents),
     schedule: rows(source.schedule),
     tasks,
-    plan: buildTaskPlan(tasks),
+    plan: cached?.plan ?? buildTaskPlan(tasks),
     can_plan: source.can_plan === true,
-    task_history: rows(source.task_history),
+    task_history: cached?.task_history ?? rows(source.task_history),
+    task_revision: cached?.task_revision ?? revision,
     updated_at: activityText(source.updated_at, ""),
   };
+}
+
+function applyActivity(raw) {
+  const previous = activityData;
+  activityData = normalizeActivity(raw, previous);
+  if (activityData.tasks === previous?.tasks) return;
+  renderPlanDock(activityData.plan);
+  window.clearTimeout(taskCooldownTimer);
+  // 限流到期会改变重试权限，但不会写入新的任务事件。
+  const deadline = Math.min(...activityData.tasks.map(task => task.cooldown_until ?? Infinity));
+  if (Number.isFinite(deadline)) {
+    const now = Date.parse(activityData.updated_at) || Date.now();
+    const delay = Math.min(2147483647, Math.max(250, deadline - now));
+    taskCooldownTimer = window.setTimeout(() => scheduleActivityRefresh(0), delay);
+  }
 }
 
 function stateMark(kind) {
@@ -6672,9 +6697,12 @@ interactionForm.addEventListener("submit", event => {
   respondToInteraction(false);
 });
 
-async function refreshActivity() {
-  if (activityBusy) return;
-  activityBusy = true;
+async function refreshActivity({ poll = false } = {}) {
+  if (activityBusy) {
+    if (!poll) activityBusy.again = true;
+    return;
+  }
+  activityBusy = { again: false };
   activityRefresh.disabled = true;
   try {
     const seq = historySeq;
@@ -6683,8 +6711,9 @@ async function refreshActivity() {
     // 请求期间若 SSE 已更新阶段或提示，不用旧快照覆盖它。
     const phase = current?.phase;
     const issue = current?.issue;
-    const raw = await getJson("/api/overview");
+    const raw = await getJson(poll ? "/api/overview?tasks=0" : "/api/overview");
     if (seq !== historySeq || gitRequest !== gitVersion) return scheduleActivityRefresh(0);
+    if (poll && activityText(raw.session_id) !== activityData?.session_id) return scheduleActivityRefresh(0);
     if (current && current.phase === phase && current.issue === issue && !current.failed && !current.stopped) {
       if (raw.issue?.phase === "retrying" || (raw.issue === null && issue)) {
         setRunIssue(current, raw.issue);
@@ -6699,7 +6728,7 @@ async function refreshActivity() {
     document.head.querySelector("title").textContent = workspaceName + " · tao";
     byId("workspace-switch").dataset.tip = "切换或添加工作区 · " + (raw.workspace?.path || "");
     renderInteraction(raw.pending_interaction, raw.session_id, raw.git?.cwd || raw.workspace?.path);
-    activityData = normalizeActivity(raw);
+    applyActivity(raw);
     const nextSubagentStates = activityData.subagents
       .map(item => `${item.name}:${item.status}`)
       .join("|");
@@ -6710,19 +6739,19 @@ async function refreshActivity() {
         reviews.updated();
       }
     }
-    renderPlanDock(activityData.plan);
     if (agentView && !agentView.timer) {
       const status = activityData.subagents.find(item => item.name === agentView.name)?.status;
       if (status === "running" || status !== agentView.status) refreshChild(agentView);
       agentView.status = status;
     }
-    const count = activityData.subagents.length;
     activityError = "";
   } catch (error) {
     activityError =
       error && typeof error.message === "string" ? error.message : "读取失败";
+    if (!poll && connected && !activityRefreshTimer) scheduleActivityRefresh(1500);
   } finally {
-    activityBusy = false;
+    if (activityBusy.again) scheduleActivityRefresh(0);
+    activityBusy = null;
     activityRefresh.disabled = false;
   }
   if (activityPanel.open) renderActivity();
@@ -6731,12 +6760,16 @@ async function refreshActivity() {
 
 async function closeTasks() {
   if (activityTaskClosing) return;
+  const seq = historySeq;
   activityTaskClosing = true;
   try {
-    const data = await postJson("/api/tasks/close", {});
+    const data = await postJson("/api/tasks/close", {
+      session_id: activityData.session_id,
+      task_revision: activityData.task_revision,
+    });
+    if (seq !== historySeq) return;
     const closed = Array.isArray(data.closed) ? data.closed.length : 0;
-    activityData = normalizeActivity(data);
-    renderPlanDock(activityData.plan);
+    applyActivity(data);
     activityError = "";
     renderActivity();
     if (closed > 0) {
@@ -6777,17 +6810,19 @@ function selectActivityTab(name) {
   Object.keys(activityPanes).forEach((key) => {
     activityPanes[key].hidden = key !== chosen;
   });
+  if (activityPanel.open) syncActivityPoll();
 }
 
-// 忙碌、待答和打开面板共用一次刷新。事件触发的刷新仍独立防抖。
+// 任务树和时间线由事件驱动。定时请求只取用量、审批、子代理等其余数据。
 function syncActivityPoll() {
   window.clearTimeout(activityPoll);
   if (document.hidden) return;
+  if (!busy && !pendingInteraction && activityPanel.open && ["tasks", "timeline"].includes(activityTab)) return;
   const active = busy || pendingInteraction || activityPanel.open;
   if (!active && !connected) return;
   activityPoll = window.setTimeout(() => {
     syncActivityPoll();
-    refreshActivity();
+    refreshActivity({ poll: true });
   }, active ? 1500 : 12000);
 }
 
@@ -6981,9 +7016,11 @@ function bindEvents() {
     if (current || (busy && !compacting) || compactionPending) return;
     showSession(viewPath, { reloadCurrent: true });
   });
+  onEvent("tasks_changed", () => scheduleActivityRefresh(0));
   onEvent("settings_changed", () => {
     commandsPromise = null;
     loadSettingsSummary();
+    scheduleActivityRefresh();
   });
   onEvent("session_changed", (data) => {
     const next = typeof data.path === "string" ? data.path : "";

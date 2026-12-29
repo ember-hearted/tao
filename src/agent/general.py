@@ -24,7 +24,7 @@ from ai.message import ImageContent, JsonValue, Message, SystemMessage, TextCont
 from ai.providers.config import ProviderError, find_model, find_provider
 from ai.relay import RelayEncoder
 from ai.sandbox import SandboxAdapter
-from ai.sse import EventBuffer, EventRelay
+from ai.sse import EventBuffer, EventRelay, WireEvent
 from ai.stream import StreamFn, with_input_rule
 from ai.tool import AbortHandle, Tool
 
@@ -357,6 +357,7 @@ class GeneralAgent(Runtime):
         )
         self._subagent_registry = subagent_registry
         self._team_board = board
+        board.on_change = self._tasks_changed
         self._planning = False
         self._resuming = False
         self._retries: set[str] = set()
@@ -812,6 +813,18 @@ class GeneralAgent(Runtime):
     @property
     def subagent_manager(self) -> SubagentManager:
         return self._subagent_manager
+
+    def _tasks_changed(self) -> None:
+        self._sync_session_id()
+        self.relay.publish(
+            WireEvent(
+                type="tasks_changed",
+                data={
+                    "session_id": self.session_id,
+                    "revision": self._team_board.revision,
+                },
+            )
+        )
 
     @property
     def team_board(self) -> TeamBoard:

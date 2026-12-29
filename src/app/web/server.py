@@ -251,7 +251,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, data)
             return
         if path == "/api/overview":
-            self._send_json(200, self.app.overview())
+            data = (
+                self.app.overview(tasks=False)
+                if _first(query, "tasks") == "0"
+                else self.app.overview()
+            )
+            self._send_json(200, data)
             return
         if path == "/api/events":
             self._stream_events(query)
@@ -532,7 +537,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/tasks/action":
             return self.app.task_action(payload)
         if path == "/api/tasks/close":
-            return self.app.close_tasks()
+            return self.app.close_tasks(payload) if payload else self.app.close_tasks()
         raise WebRequestError(404, f"没有这个接口: {path}")
 
     def _read_json(self) -> dict[str, JsonValue]:

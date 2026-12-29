@@ -46,6 +46,7 @@ class Snapshot:
     commands: list[Row] = field(default_factory=list[Row])
     issue: Row | None = None
     tool_progress: list[Row] = field(default_factory=list[Row])
+    task_cursor: str = ""
     compacting: bool = False
     compaction_result: Row | None = None
 
@@ -136,6 +137,8 @@ class Client:
             params["include_skills"] = True
         if previous is not None:
             params["revision"] = previous.revision
+            if previous.task_cursor:
+                params["task_cursor"] = previous.task_cursor
         row = self._call(method, **params)
         pending = row.get("pending")
         issue = row.get("issue")
@@ -153,7 +156,12 @@ class Client:
             revision=revision,
             draft=_string(row, "draft"),
             pending=None if pending is None else _row(pending),
-            tasks=_rows(row.get("tasks")),
+            tasks=previous.tasks
+            if previous
+            and row.get("tasks") is None
+            and previous.task_cursor == row.get("task_cursor")
+            else _rows(row.get("tasks")),
+            task_cursor=_string(row, "task_cursor", ""),
             error=_string(row, "error", ""),
             issue=issue if isinstance(issue, dict) else None,
             provider=_string(row, "provider", ""),
