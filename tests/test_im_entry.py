@@ -1,0 +1,458 @@
+"""`tao im` 入口端到端与 CLI 测试."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import Callable
+from pathlib import Path
+from typing import cast
+from unittest.mock import patch
+
+import pytest
+
+from agent.session import JsonlBackend
+from ai.message import JsonValue
+from ai.providers.faux import FauxStep, FauxStream
+from ai.stream import StreamFn
+from app.im.dispatcher import dispatcher_session_key
+from app.im.entry import ImEntryOptions, build_im_entry, run_im
+from app.im.lark.http import HttpRequest, HttpResponse
+from app.im.lark.proto import Frame, FrameType, encode_frame
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.value = 1_700_000_000_000
+
+    def __call__(self) -> int:
+        return self.value
+
+
+class FakeSocket:
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+        self.queue: asyncio.Queue[bytes | Exception] = asyncio.Queue()
+        self.closed = False
+
+    async def send(self, data: bytes) -> None:
+        if self.closed:
+            raise ConnectionError("closed")
+        self.sent.append(data)
+
+    async def recv(self) -> bytes:
+        item = await self.queue.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def close(self) -> None:
+        if not self.closed:
+            self.closed = True
+            self.queue.put_nowait(ConnectionError("closed"))
+
+    def push(self, data: bytes) -> None:
+        self.queue.put_nowait(data)
+
+
+class FakeConnector:
+    def __init__(self) -> None:
+        self.sockets: list[FakeSocket] = []
+        self.urls: list[str] = []
+
+    async def connect(self, url: str) -> FakeSocket:
+        self.urls.append(url)
+        socket = FakeSocket()
+        self.sockets.append(socket)
+        return socket
+
+
+def json_response(payload: JsonValue, status: int = 200) -> HttpResponse:
+    return HttpResponse(
+        status=status,
+        headers={"content-type": "application/json"},
+        body=json.dumps(payload, ensure_ascii=False).encode(),
+    )
+
+
+class EntryHttp:
+    def __init__(self) -> None:
+        self.requests: list[HttpRequest] = []
+        self._messages = 0
+
+    async def send(self, request: HttpRequest) -> HttpResponse:
+        self.requests.append(request)
+        url = request.url
+        if url.endswith("/auth/v3/tenant_access_token/internal"):
+            return json_response({"code": 0, "tenant_access_token": "token-1", "expire": 7200})
+        if url.endswith("/bot/v3/info"):
+            return json_response({"code": 0, "bot": {"open_id": "ou_bot", "app_name": "TAO"}})
+        if url.endswith("/callback/ws/endpoint"):
+            return json_response(
+                {
+                    "code": 0,
+                    "data": {
+                        "URL": "wss://example.test/ws?service_id=7&device_id=d",
+                        "ClientConfig": {"PingInterval": 120},
+                    },
+                }
+            )
+        if "/im/v1/messages" in url:
+            if request.method == "POST":
+                self._messages += 1
+                return json_response(
+                    {
+                        "code": 0,
+                        "data": {
+                            "message_id": f"om_{self._messages}",
+                            "chat_id": "oc_1",
+                            "create_time": "1700000000000",
+                        },
+                    }
+                )
+            return json_response({"code": 0})
+        raise AssertionError(f"unexpected request {request.method} {url}")
+
+    def message_posts(self) -> list[dict[str, JsonValue]]:
+        result: list[dict[str, JsonValue]] = []
+        for request in self.requests:
+            if "/im/v1/messages" not in request.url or request.method != "POST":
+                continue
+            parsed = cast(object, json.loads(request.body or b"{}"))
+            if isinstance(parsed, dict):
+                result.append(cast(dict[str, JsonValue], parsed))
+        return result
+
+    def cards(self) -> list[dict[str, JsonValue]]:
+        cards: list[dict[str, JsonValue]] = []
+        for request in self.requests:
+            if "/im/v1/messages" not in request.url or not request.body:
+                continue
+            parsed = cast(object, json.loads(request.body))
+            if not isinstance(parsed, dict):
+                continue
+            raw = cast(dict[str, JsonValue], parsed).get("content")
+            if not isinstance(raw, str):
+                continue
+            try:
+                content = cast(object, json.loads(raw))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(content, dict):
+                card = cast(dict[str, JsonValue], content)
+                if card.get("schema") == "2.0":
+                    cards.append(card)
+        return cards
+
+    def sent_text(self) -> str:
+        texts: list[str] = []
+        for request in self.requests:
+            if not request.body:
+                continue
+            try:
+                body_raw = cast(object, json.loads(request.body))
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(body_raw, dict):
+                continue
+            body = cast(dict[str, JsonValue], body_raw)
+            content = body.get("content")
+            if isinstance(content, str):
+                texts.append(content)
+            elif isinstance(content, dict):
+                texts.append(json.dumps(content, ensure_ascii=False))
+        return "\n".join(texts)
+
+
+def event_frame(
+    *,
+    message_id: str = "om_1",
+    event_id: str = "ev_1",
+    text: str = "请回复",
+    sender: str = "ou_user",
+    chat_id: str = "oc_1",
+) -> bytes:
+    envelope: dict[str, JsonValue] = {
+        "schema": "2.0",
+        "header": {
+            "event_type": "im.message.receive_v1",
+            "event_id": event_id,
+            "app_id": "cli_a",
+        },
+        "event": {
+            "sender": {
+                "sender_id": {"open_id": sender},
+                "sender_type": "user",
+            },
+            "message": {
+                "message_id": message_id,
+                "chat_id": chat_id,
+                "chat_type": "p2p",
+                "message_type": "text",
+                "content": json.dumps({"text": text}, ensure_ascii=False),
+                "create_time": "1700000000000",
+            },
+        },
+    }
+    return encode_frame(
+        Frame(
+            seq_id=1,
+            service=7,
+            method=int(FrameType.data),
+            headers=(
+                ("type", "event"),
+                ("message_id", f"frame-{event_id}"),
+                ("sum", "1"),
+                ("seq", "0"),
+            ),
+            payload=json.dumps(envelope, ensure_ascii=False).encode(),
+        )
+    )
+
+
+def control_frame(kind: str) -> bytes:
+    return encode_frame(
+        Frame(
+            service=7,
+            method=int(FrameType.control),
+            headers=(("type", kind),),
+        )
+    )
+
+
+async def wait_until(predicate: Callable[[], bool], timeout: float = 2.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError("condition did not become true")
+        await asyncio.sleep(0.005)
+
+
+def write_config(tmp_path: Path) -> Path:
+    path = tmp_path / ".tao" / "im" / "config.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "lark": {"app_id": "cli_a", "app_secret": "secret"},
+                "source": {
+                    "users": ["ou_user"],
+                    "dispatch": {
+                        "agent_preset": "default",
+                        "provider": "faux",
+                        "model": "faux-1",
+                        "cwd": str(tmp_path),
+                        "output": "lark",
+                    },
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def make_options(tmp_path: Path) -> ImEntryOptions:
+    return ImEntryOptions(
+        config_path=write_config(tmp_path),
+        provider="faux",
+        model="faux-1",
+        agent="default",
+        cwd=str(tmp_path),
+        approval="read-only",
+        skills=(),
+        session_backend=JsonlBackend(tmp_path / "sessions"),
+    )
+
+
+def test_entry_end_to_end_message_reply_commands_and_stop(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        http = EntryHttp()
+        connector = FakeConnector()
+        calls = [0]
+
+        def factory(_provider: str, _model: str) -> StreamFn:
+            calls[0] += 1
+            return cast(
+                StreamFn,
+                FauxStream([FauxStep(thinking="先想一想", text="你好,这是回复")]),
+            )
+
+        entry = build_im_entry(
+            make_options(tmp_path),
+            stream_factory=factory,
+            http=http,
+            connector=connector,
+        )
+        await entry.start()
+        assert entry.started
+        await wait_until(lambda: bool(connector.sockets))
+        socket = connector.sockets[0]
+        await wait_until(lambda: bool(socket.sent))
+        socket.push(control_frame("pong"))
+        socket.push(event_frame())
+        await wait_until(
+            lambda: "你好,这是回复" in http.sent_text(),
+            timeout=3.0,
+        )
+        record = entry.im_host.sessions.get(dispatcher_session_key("default"))
+        assert record is not None
+        assert record.chat == "lark:cli_a|oc_1"
+        session_files = list((tmp_path / "sessions").rglob(f"{record.session_id}.jsonl"))
+        assert session_files
+        acks = [
+            frame
+            for frame in (decode_frame_safe(raw) for raw in socket.sent)
+            if frame is not None and frame.method == int(FrameType.data)
+        ]
+        assert acks
+        assert json.loads(acks[0].payload) == {"code": 200}
+
+        def activity_done() -> bool:
+            activity = entry.im_host.activity.current(record.session_id)
+            return activity is not None and activity.status == "done"
+
+        await wait_until(activity_done)
+
+        def has_thinking_panel(value: object) -> bool:
+            if isinstance(value, list):
+                return any(has_thinking_panel(item) for item in cast(list[object], value))
+            if not isinstance(value, dict):
+                return False
+            mapping = cast(dict[str, object], value)
+            if mapping.get("tag") == "collapsible_panel":
+                header = cast(dict[str, object], mapping.get("header", {}))
+                title = cast(dict[str, object], header.get("title", {}))
+                content = title.get("content")
+                if isinstance(content, str) and "思考过程" in content:
+                    return True
+            return any(has_thinking_panel(item) for item in mapping.values())
+
+        def has_activity_card(card: dict[str, JsonValue]) -> bool:
+            body = cast(dict[str, JsonValue], card["body"])
+            elements = cast(list[JsonValue], body["elements"])
+            has_answer = any(
+                isinstance(element, dict)
+                and element.get("tag") == "markdown"
+                and "你好,这是回复" in str(element.get("content", ""))
+                for element in elements
+            )
+            return has_thinking_panel(elements) and has_answer
+
+        await wait_until(lambda: any(has_activity_card(card) for card in http.cards()))
+
+        # /status 命令不进入模型, 直接回复会话状态.
+        socket.push(
+            event_frame(
+                message_id="om_status",
+                event_id="ev_status",
+                text="/status",
+            )
+        )
+        await wait_until(lambda: "会话:" in http.sent_text())
+        assert record.session_id in http.sent_text()
+        assert calls[0] == 1
+
+        # /new 重置代际.
+        socket.push(event_frame(message_id="om_new", event_id="ev_new", text="/new"))
+        await wait_until(lambda: "已开始新会话。" in http.sent_text())
+        updated = entry.im_host.sessions.get(dispatcher_session_key("default"))
+        assert updated is not None
+        assert updated.generation == 1
+        assert updated.session_id != record.session_id
+
+        await entry.stop()
+        assert not entry.started
+        assert socket.closed
+        await entry.stop()
+
+    asyncio.run(scenario())
+
+
+def decode_frame_safe(data: bytes) -> Frame | None:
+    from app.im.lark.proto import decode_frame
+
+    try:
+        return decode_frame(data)
+    except ValueError:
+        return None
+
+
+def test_run_im_enters_and_stops_on_event(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        http = EntryHttp()
+        connector = FakeConnector()
+        stop = asyncio.Event()
+
+        def factory(_provider: str, _model: str) -> StreamFn:
+            return cast(StreamFn, FauxStream([FauxStep(text="ok")]))
+
+        options = make_options(tmp_path)
+        task = asyncio.create_task(
+            run_im(
+                options,
+                stream_factory=factory,
+                http=http,
+                connector=connector,
+                stop_event=stop,
+            )
+        )
+        await wait_until(lambda: bool(connector.sockets))
+        socket = connector.sockets[0]
+        await wait_until(lambda: bool(socket.sent))
+        stop.set()
+        assert await task == 0
+        assert socket.closed
+
+    asyncio.run(scenario())
+
+
+def test_cli_parser_and_missing_config_error(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.main import build_parser, main
+
+    parsed = build_parser().parse_args(
+        [
+            "im",
+            "--config",
+            "custom.json",
+            "--provider",
+            "p",
+            "--model",
+            "m",
+            "--cwd",
+            str(tmp_path),
+            "--approval",
+            "read-only",
+        ]
+    )
+    assert parsed.command == "im"
+    assert parsed.config == "custom.json"
+    assert parsed.provider == "p"
+    assert parsed.model == "m"
+    assert parsed.cwd == str(tmp_path)
+    assert parsed.approval_arg == "read-only"
+
+    with patch("app.main.load_settings", return_value={}):
+        code = main(
+            [
+                "im",
+                "--config",
+                str(tmp_path / "missing.json"),
+                "--provider",
+                "p",
+                "--model",
+                "m",
+                "--cwd",
+                str(tmp_path),
+                "--approval",
+                "read-only",
+            ]
+        )
+    assert code == 2
+    captured = capsys.readouterr()
+    assert "IM 启动失败" in captured.err

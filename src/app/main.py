@@ -68,6 +68,7 @@ class _ShellArgs(argparse.Namespace):
     host: str
     port: int
     format_name: str
+    config: str
 
 
 def _add_common_options(parser: argparse.ArgumentParser) -> None:
@@ -142,6 +143,12 @@ def build_parser() -> argparse.ArgumentParser:
     printer.add_argument("prompt", nargs="?", default=None, help="要发送的 prompt; 缺省读 stdin")
     printer.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
     runner = commands.add_parser("run", help="行式 REPL")
+    im = commands.add_parser("im", help="飞书 / Lark IM 常驻入口 (开发中 / 实验性)")
+    im.add_argument(
+        "--config",
+        default=".tao/im/config.json",
+        help="IM 配置文件路径 (默认 .tao/im/config.json)",
+    )
     server = commands.add_parser("serve", aliases=["web"], help="常驻服务与 Web 界面")
     for shell in (runner, tui, server):
         session = shell.add_mutually_exclusive_group()
@@ -150,9 +157,9 @@ def build_parser() -> argparse.ArgumentParser:
             "--continue", dest="continue_latest", action="store_true", help="续跑最近一个会话文件"
         )
         session.add_argument("--new", action="store_true", help="新建会话, 不删旧文件")
-    for shell in (printer, runner, server):
+    for shell in (printer, runner, server, im):
         shell.add_argument("--cwd", default=".", help="工作目录")
-    for shell in (printer, runner, tui, server):
+    for shell in (printer, runner, tui, server, im):
         _add_common_options(shell)
     server.add_argument("--relay", choices=("memory", "redis"))
     server.add_argument("--redis-url")
@@ -307,8 +314,11 @@ def main(argv: list[str] | None = None) -> int:
             args.provider, args.model, allow_empty=args.command == "serve"
         )
     except ProviderError as error:
-        sys.stderr.write(f"{error}\n")
-        return 2
+        if args.command != "im":
+            sys.stderr.write(f"{error}\n")
+            return 2
+        args.provider = args.provider or ""
+        args.model = args.model or ""
     with ExitStack() as stack:
         try:
             config = load_settings()
@@ -371,6 +381,31 @@ def main(argv: list[str] | None = None) -> int:
                     workspace_profile=profile_for,
                 )
             )
+        if args.command == "im":
+            from .im.entry import ImEntryOptions, run_im
+
+            options = ImEntryOptions(
+                config_path=Path(args.config),
+                provider=args.provider,
+                model=args.model,
+                agent=args.agent,
+                cwd=args.cwd,
+                system=args.system,
+                approval=args.approval,
+                sandbox=args.sandbox,
+                extensions=tuple(args.extension),
+                skills=_skills_option(args),
+                thinking=args.thinking,
+                timeout=args.timeout,
+                session_backend=args.backend,
+            )
+            try:
+                return asyncio.run(run_im(options))
+            except KeyboardInterrupt:
+                return 0
+            except (ValueError, OSError) as error:
+                sys.stderr.write(f"IM 启动失败: {error}\n")
+                return 2
         return asyncio.run(run_print(_print_options(args)))
 
 

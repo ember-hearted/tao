@@ -1387,6 +1387,7 @@ dependencies = [
     { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "rich" },
     { name = "watchdog" },
+    { name = "websockets" },
 ]
 
 [package.optional-dependencies]
@@ -1394,7 +1395,6 @@ server = [
     { name = "mcp" },
     { name = "psycopg", extra = ["binary"] },
     { name = "redis" },
-    { name = "websockets" },
 ]
 
 [package.dev-dependencies]
@@ -1417,7 +1417,7 @@ requires-dist = [
     { name = "redis", marker = "extra == 'server'", specifier = ">=5" },
     { name = "rich", specifier = ">=15,<16" },
     { name = "watchdog", specifier = ">=6" },
-    { name = "websockets", marker = "extra == 'server'", specifier = ">=15" },
+    { name = "websockets", specifier = ">=15" },
 ]
 provides-extras = ["server"]
 

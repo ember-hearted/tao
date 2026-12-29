@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
+from agent.ask_user import Interaction
 from agent.general import GeneralAgent
 from agent.im import FileImAdapter, ImMessage, ImService
 from agent.permissions import ApprovalMode
@@ -160,28 +161,52 @@ class AgentHost:
             if runtime.error_message is not None:
                 self.last_error = runtime.error_message
 
-    def _build_runtime(self, session_path: Path) -> GeneralAgent:
+    def build_runtime_with(
+        self,
+        session: SessionStore,
+        *,
+        profile: AgentProfile | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        cwd: str | None = None,
+        system: str | None = None,
+        skills: SkillCatalog | None = None,
+        interaction: Interaction | None = None,
+        use_legacy_im: bool = True,
+    ) -> GeneralAgent:
+        """按指定会话与组合覆盖构造 GeneralAgent, 供新 IM 与后台任务复用."""
         if self._stream_factory is None:
             raise RuntimeError("AgentHost 没有流工厂")
-        stream = self._stream_factory(self.provider, self.model)
+        resolved_provider = self.provider if provider is None else provider
+        resolved_model = self.model if model is None else model
+        resolved_cwd = self.cwd if cwd is None else cwd
+        resolved_profile = self.profile if profile is None else profile
+        resolved_system = self.system if system is None else system
+        stream = self._stream_factory(resolved_provider, resolved_model)
         enabled, rounds = auto_title_config()
         return build_general_agent(
-            profile=self.profile,
+            profile=resolved_profile,
             stream=stream,
-            provider=self.provider,
-            model=self.model,
-            cwd=self.cwd,
-            system=self.system,
+            provider=resolved_provider,
+            model=resolved_model,
+            cwd=resolved_cwd,
+            system=resolved_system,
             approval=self.approval,
             sandbox=self.sandbox,
             extensions=self.extensions,
-            skills=self.skills,
+            skills=self.skills if skills is None else skills,
             thinking=self.thinking,
-            session=SessionStore(session_path, cwd=self.cwd, backend=self.session_backend),
+            session=session,
+            interaction=interaction,
             stream_factory=self._stream_factory,
             schedule=self.schedule,
-            im=self.im,
+            im=self.im if use_legacy_im else None,
             auto_title_rounds=rounds if enabled else None,
+        )
+
+    def _build_runtime(self, session_path: Path) -> GeneralAgent:
+        return self.build_runtime_with(
+            SessionStore(session_path, cwd=self.cwd, backend=self.session_backend)
         )
 
     async def _deliver_schedule(self, task: ScheduledTask) -> str:

@@ -15,10 +15,11 @@ type ReceiptStatus = Literal["confirmed", "failed"]
 class ImError(ValueError):
     """IM 输入, 聊天或发送失败; code 是稳定的机器码."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, permanent: bool = False) -> None:
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+        self.permanent = permanent
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
