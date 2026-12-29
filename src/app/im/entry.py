@@ -21,6 +21,7 @@ from ..host import AgentHost
 from ..repl import StreamFactory, live_stream_factory
 from ..session_layout import scope_session_backend
 from .agent_runtime import ImTurnOutput, TaoImAgentHost
+from .binding import ImFirstBind
 from .commands import ImCommands
 from .discover import format_listings, list_chats, watch_ids
 from .dispatcher import ImDispatcher
@@ -32,7 +33,7 @@ from .entry_config import (
     load_im_lark_config,
 )
 from .host import ImHost
-from .intake import ImMessageEvent
+from .intake import ImInboundEvent, ImMessageEvent
 from .interaction import ImInteraction
 from .lark.adapter import LarkAdapter
 from .lark.http import LarkHttp
@@ -307,9 +308,23 @@ def build_im_entry(
     im_host.intake.on_message(interaction.on_message)
     im_host.intake.on_message(dispatcher.handle)
 
+    binder: ImFirstBind | None = None
+    if bundle.bind == "first" and not source.users:
+        binder = ImFirstBind(
+            source=source,
+            registry=im_host.sources,
+            config_path=config_path,
+        )
+        binder.start_notice()
+
+    async def on_inbound(event: ImInboundEvent) -> None:
+        if binder is not None and not event.sender.is_bot:
+            await binder.bind(event.sender.id)
+        await im_host.intake.receive(event)
+
     adapter = LarkAdapter(
         bundle.lark,
-        on_inbound=im_host.intake.receive,
+        on_inbound=on_inbound,
         on_card_action=interaction.on_card_action,
         http=http,
         connector=connector,

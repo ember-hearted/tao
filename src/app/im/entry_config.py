@@ -59,7 +59,7 @@ _HOST_KEYS = frozenset(
         "source_wait_ms",
     }
 )
-_SOURCE_KEYS = frozenset({"id", "bot", "chats", "users", "writable", "store", "dispatch"})
+_SOURCE_KEYS = frozenset({"id", "bot", "chats", "users", "writable", "store", "dispatch", "bind"})
 _DISPATCH_KEYS = frozenset(
     {
         "agent_preset",
@@ -88,6 +88,7 @@ class ImEntryConfig:
     lark: LarkConfig
     source: ImSourceConfig
     host: ImConfig = field(default_factory=ImConfig)
+    bind: str = "off"
 
 
 def _object(value: JsonValue, what: str) -> dict[str, JsonValue]:
@@ -356,15 +357,31 @@ def _parse_dispatch(value: JsonValue, defaults: ImEntryDefaults) -> ImSourceDisp
     )
 
 
-def _parse_source(value: JsonValue, lark: LarkConfig, defaults: ImEntryDefaults) -> ImSourceConfig:
+def _bind_mode(value: JsonValue) -> str:
+    data = _object(value, "source")
+    raw = data.get("bind", "off")
+    if raw not in ("off", "first"):
+        raise ValueError("source.bind 只能是 off 或 first")
+    return cast(str, raw)
+
+
+def _parse_source(
+    value: JsonValue,
+    lark: LarkConfig,
+    defaults: ImEntryDefaults,
+    bind: str = "off",
+) -> ImSourceConfig:
     data = _object(value, "source")
     _keys(data, _SOURCE_KEYS, "source")
     source_id = _field_or_default(data, "id", "source", "default")
     bot = _field_or_default(data, "bot", "source", lark.bot_id)
     chats = _string_list(data, "chats", "source")
     users = _string_list(data, "users", "source")
-    if not chats and not users:
-        raise ValueError("source 需要 chats 或 users 白名单, 避免任意用户驱动本地 agent")
+    if not chats and not users and bind != "first":
+        raise ValueError(
+            "source 需要 chats 或 users 白名单, 避免任意用户驱动本地 agent; "
+            '想自动绑定首个发消息的人, 把 source.bind 设为 "first" 后重跑'
+        )
     store_raw = _field_or_default(data, "store", "source", "all")
     if store_raw not in ("all", "addressed"):
         raise ValueError("source.store 只能是 all 或 addressed")
@@ -404,6 +421,7 @@ def create_im_config_template(
             "id": "default",
             "users": [],
             "chats": [],
+            "bind": "off",
             "writable": True,
             "store": "all",
             "dispatch": {
@@ -480,10 +498,11 @@ def load_im_config(path: str | Path, *, defaults: ImEntryDefaults | None = None)
     try:
         lark = _parse_lark(data["lark"])
         host = ImConfig() if "host" not in data else _parse_host(data["host"])
-        source = _parse_source(data["source"], lark, resolved)
+        bind = _bind_mode(data["source"])
+        source = _parse_source(data["source"], lark, resolved, bind)
     except ValueError as error:
         raise _config_error(error, config_path) from error
-    return ImEntryConfig(lark=lark, host=host, source=source)
+    return ImEntryConfig(lark=lark, source=source, host=host, bind=bind)
 
 
 __all__ = (
