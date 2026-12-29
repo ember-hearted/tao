@@ -102,6 +102,17 @@ def _prompt(message: Row, key: str) -> tuple[list[Note], str, str]:
     return notes, text, " ".join(labels) or ("" if notes else "[图片]")
 
 
+def _compaction_title(row: Row) -> str:
+    folded, before, after = row.get("folded"), row.get("tokens_before"), row.get("tokens_after")
+    if isinstance(folded, int) and isinstance(after, int):
+        return f"上下文压缩 · 已压缩 {folded} 条历史记录 · 约 {after} tokens"
+    if isinstance(after, int):
+        return f"上下文压缩 · 约 {after} tokens"
+    if isinstance(before, int):
+        return f"上下文压缩 · 约 {before} tokens"
+    return "上下文压缩"
+
+
 def turns(messages: list[Row]) -> list[Turn]:
     result: list[Turn] = []
     turn = Turn("root")
@@ -112,6 +123,15 @@ def turns(messages: list[Row]) -> list[Turn]:
         i += 1
         role = row.get("role")
         stamp = row.get("timestamp")
+        if role == "compaction":
+            if turn.label or turn.parts or turn.before:
+                result.append(turn)
+            marker = Turn(
+                key, before=[Note(key, _compaction_title(row), str(row.get("text") or ""))]
+            )
+            result.append(marker)
+            turn = Turn(f"{key}:after")
+            continue
         if role in ("system", "user"):
             notes, prompt, label = _prompt(row, key)
             if not label:

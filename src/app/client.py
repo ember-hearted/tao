@@ -46,6 +46,8 @@ class Snapshot:
     commands: list[Row] = field(default_factory=list[Row])
     issue: Row | None = None
     tool_progress: list[Row] = field(default_factory=list[Row])
+    compacting: bool = False
+    compaction_result: Row | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +139,8 @@ class Client:
         row = self._call(method, **params)
         pending = row.get("pending")
         issue = row.get("issue")
+        raw_result = row.get("compaction_result")
+        compaction_result = raw_result if isinstance(raw_result, dict) else None
         revision = _string(row, "revision")
         cached = previous if previous is not None and previous.revision == revision else None
         return Snapshot(
@@ -163,6 +167,8 @@ class Client:
             can_steer="queued" in row,
             can_submit=row.get("can_submit") is True,
             commands=cached.commands if cached else _rows(row.get("commands", [])),
+            compacting=row.get("compacting") is True,
+            compaction_result=compaction_result,
         )
 
     def snapshot(self, previous: Snapshot | None = None) -> Snapshot:
@@ -277,6 +283,9 @@ class Client:
 
     def cancel(self, session_id: str, turn_id: str) -> None:
         self._call("cancel", session_id=session_id, turn_id=turn_id)
+
+    def compact(self, session_id: str) -> None:
+        self._call("compact", session_id=session_id)
 
     def steer(
         self, session_id: str, turn_id: str, text: str, *, images: list[Row] | None = None

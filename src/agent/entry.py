@@ -309,6 +309,9 @@ class CompactionEntry(EntryBase):
     from_hook: bool = False
     system_message: SystemMessage | None = None
     details: JsonValue = None
+    # 折叠掉的历史条数与压缩后的估算 tokens; 供界面显示压缩结果.
+    folded: int | None = None
+    tokens_after: int | None = None
     kind: Literal["compaction"] = "compaction"
 
     def to_dict(self) -> dict[str, JsonValue]:
@@ -323,6 +326,8 @@ class CompactionEntry(EntryBase):
             self.system_message.to_dict() if self.system_message is not None else None
         )
         data["details"] = self.details
+        data["folded"] = self.folded
+        data["tokens_after"] = self.tokens_after
         return data
 
     @classmethod
@@ -339,6 +344,8 @@ class CompactionEntry(EntryBase):
             from_hook=_bool_or(data, "from_hook", False, lineno),
             system_message=_optional_system_message(data, "system_message", lineno),
             details=data.get("details"),
+            folded=_optional_int(data, "folded", lineno),
+            tokens_after=_optional_int(data, "tokens_after", lineno),
         )
 
 
@@ -751,6 +758,15 @@ def _int_or(data: dict[str, JsonValue], key: str, default: int, lineno: int) -> 
         return default
     if isinstance(value, bool) or not isinstance(value, int):
         raise _decode_error(lineno, f"字段 {key} 应为整数")
+    return value
+
+
+def _optional_int(data: dict[str, JsonValue], key: str, lineno: int) -> int | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _decode_error(lineno, f"字段 {key} 应为整数或 null")
     return value
 
 

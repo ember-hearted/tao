@@ -100,6 +100,21 @@ class ContextView:
     summary: str | None
     entries: list[SessionEntry]
     message_ids: list[str | None] = field(default_factory=list[str | None])
+    # 历史里每次压缩的可见标记, 按展开前的消息下标定位.
+    marks: tuple[CompactionMark, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CompactionMark:
+    """历史里的一次压缩标记: 落点 before 是它前面的消息条数."""
+
+    id: str
+    before: int
+    summary: str
+    tokens_before: int
+    tokens_after: int | None = None
+    folded: int | None = None
+    at: str = ""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1034,6 +1049,8 @@ class SessionStore:
         usage: Usage | None = None,
         from_hook: bool = False,
         system_message: SystemMessage | None = None,
+        folded: int | None = None,
+        tokens_after: int | None = None,
     ) -> CompactionEntry:
         entry = CompactionEntry(
             id="",
@@ -1045,6 +1062,8 @@ class SessionStore:
             usage=usage,
             from_hook=from_hook,
             system_message=system_message,
+            folded=folded,
+            tokens_after=tokens_after,
         )
         return cast("CompactionEntry", self.append_entry(entry))
 
@@ -1227,10 +1246,7 @@ class SessionStore:
 
     def history(self, leaf_id: str | None = None) -> ContextView:
         """给会话导航回放完整分支, 保留编辑和隐藏操作, 不套用模型压缩检查点."""
-        entries: list[SessionEntry] = [
-            e for e in self.branch(leaf_id) if not isinstance(e, CompactionEntry)
-        ]
-        return self._replay_context(entries)
+        return self._replay_context(self.branch(leaf_id), include_summary=False)
 
     def history_messages(self, leaf_id: str | None = None) -> list[Message]:
         return self.history(leaf_id).messages
@@ -1245,7 +1261,9 @@ class SessionStore:
         """按轮次切当前历史, 最近一轮优先返回. 切页只切完整轮次."""
         return page_history(self.history(leaf_id), limit=limit, before=before)
 
-    def _replay_context(self, entries: list[SessionEntry]) -> ContextView:
+    def _replay_context(
+        self, entries: list[SessionEntry], *, include_summary: bool = True
+    ) -> ContextView:
         edits: dict[str, ContextEditEntry] = {}
         for entry in entries:
             if isinstance(entry, ContextEditEntry):
@@ -1253,6 +1271,7 @@ class SessionStore:
         system = _SystemReplay()
         messages: list[Message] = []
         message_ids: list[str | None] = []
+        marks: list[CompactionMark] = []
 
         def add(entry_id: str, message: Message) -> None:
             messages.append(message)
@@ -1270,6 +1289,19 @@ class SessionStore:
                     if edited is not None:
                         add(entry.id, edited)
                 case CompactionEntry():
+                    if not include_summary:
+                        marks.append(
+                            CompactionMark(
+                                id=entry.id,
+                                before=len(messages),
+                                summary=entry.summary,
+                                tokens_before=entry.tokens_before,
+                                tokens_after=entry.tokens_after,
+                                folded=entry.folded,
+                                at=entry.at,
+                            )
+                        )
+                        continue
                     if compaction_seen:
                         continue
                     compaction_seen = True
@@ -1294,8 +1326,14 @@ class SessionStore:
         if head is not None:
             messages.insert(0, head)
             message_ids.insert(0, None)
+            if marks:
+                marks = [replace(mark, before=mark.before + 1) for mark in marks]
         return ContextView(
-            messages=messages, summary=summary, entries=entries, message_ids=message_ids
+            messages=messages,
+            summary=summary,
+            entries=entries,
+            message_ids=message_ids,
+            marks=tuple(marks),
         )
 
     def messages(self, leaf_id: str | None = None) -> list[Message]:
@@ -1460,11 +1498,17 @@ def page_history(
         if limit < 1:
             raise SessionError("limit 必须是正整数")
         start = _history_recent_start(messages, end, limit)
+    marks = tuple(
+        replace(mark, before=mark.before - start)
+        for mark in view.marks
+        if start < mark.before <= end or (start == 0 and mark.before == 0)
+    )
     page = ContextView(
         messages=messages[start:end],
         summary=view.summary,
         entries=view.entries,
         message_ids=ids[start:end],
+        marks=marks,
     )
     has_more = start > 0
     cursor: str | None = None
@@ -1479,6 +1523,7 @@ def page_history(
 
 
 __all__ = (
+    "CompactionMark",
     "ContextView",
     "HistoryPage",
     "JsonlBackend",

@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Literal, TextIO
 
 from agent.ask_user import Interaction, Question
+from agent.compaction import CompactionResult
 from agent.general import GeneralAgent
 from agent.im import ImService
 from agent.loop import ThreadedStream
@@ -369,8 +370,7 @@ def _describe_commands(runtime: Runtime, out: TextIO) -> None:
     out.flush()
 
 
-async def _compact_output(runtime: Runtime) -> str:
-    result = await runtime.compact_context()
+def compact_text(result: CompactionResult) -> str:
     if not result.applied:
         return {
             "empty": "暂无可压缩的历史",
@@ -385,6 +385,10 @@ async def _compact_output(runtime: Runtime) -> str:
         "custom": "已生成自定义摘要",
     }[result.status]
     return f"{label}, 折叠 {result.count} 条历史, 估算 {result.before} → {result.after} tokens"
+
+
+async def _compact_output(runtime: Runtime) -> str:
+    return compact_text(await runtime.compact_context())
 
 
 async def _run_extension_command(runtime: Runtime, text: str, out: TextIO, err: TextIO) -> None:

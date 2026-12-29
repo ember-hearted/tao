@@ -981,6 +981,13 @@ class Runtime:
             return CompactionResult("unchanged")
         leaf = self.projection_leaf
         signal = self._compacting = ManualAbort()
+        manual = keep_tokens is None
+        started = False
+        committed = False
+        status = "error"
+        if manual and self._session is not None:
+            self._start_compaction()
+            started = True
         try:
             if custom:
                 outcome = self._custom_summary(plan.prefix)
@@ -989,24 +996,32 @@ class Runtime:
                     plan.prefix, self.stream, signal, self._context_window
                 )
             if signal.aborted:
-                return CompactionResult("aborted")
+                status = "aborted"
+                return CompactionResult(status)
             if outcome is None or not outcome.text.strip():
-                return CompactionResult("empty")
+                status = "empty"
+                return CompactionResult(status)
             if leaf != self.projection_leaf:
-                return CompactionResult("changed")
+                status = "changed"
+                return CompactionResult(status)
             new = estimate_tokens([build_summary_message(outcome.text)])
             if not custom and new >= old:
-                return CompactionResult("unchanged")
-            self._commit_summary(plan, outcome)
+                status = "unchanged"
+                return CompactionResult(status)
             tail = estimate_tokens(plan.tail)
-            return CompactionResult(
-                "fallback" if outcome.fallback_reason else "custom" if custom else "model",
-                len(plan.prefix),
-                old + tail,
-                new + tail,
+            self._commit_summary(
+                plan,
+                outcome,
+                folded=len(plan.prefix),
+                tokens_after=new + tail,
             )
+            committed = True
+            status = "fallback" if outcome.fallback_reason else "custom" if custom else "model"
+            return CompactionResult(status, len(plan.prefix), old + tail, new + tail)
         finally:
             self._compacting = None
+            if started and not committed:
+                self._end_compaction(status)
 
     def _refresh_project_context(self) -> None:
         """重读项目上下文, 与上一条提醒的指纹不同才注入一条 user 消息.
@@ -1206,7 +1221,14 @@ class Runtime:
         start, first_kept = plan
         return _CompactionPlan(projection[:start], projection[start:], first_kept)
 
-    def _commit_summary(self, plan: _CompactionPlan, outcome: SummaryOutcome) -> None:
+    def _commit_summary(
+        self,
+        plan: _CompactionPlan,
+        outcome: SummaryOutcome,
+        *,
+        folded: int | None = None,
+        tokens_after: int | None = None,
+    ) -> None:
         if isinstance(plan.target, Replace):
             self._append_memory(build_summary_message(outcome.text), surface_op=plan.target)
         else:
@@ -1224,9 +1246,37 @@ class Runtime:
                     usage=outcome.usage,
                     system_message=self._current_system_message(),
                     details=details,
+                    folded=folded,
+                    tokens_after=tokens_after,
                 )
             )
         self._project_context_hash = None
+
+    def _start_compaction(self) -> None:
+        session = self._require_session()
+        session.append_event(
+            Event(
+                type="compaction/start",
+                seq=None,
+                at="",
+                payload={"kind": "manual"},
+                id="",
+                parent_id=None,
+            )
+        )
+
+    def _end_compaction(self, status: str) -> None:
+        session = self._require_session()
+        session.append_event(
+            Event(
+                type="compaction/end",
+                seq=None,
+                at="",
+                payload={"status": status},
+                id="",
+                parent_id=None,
+            )
+        )
 
     def _set_tools_section(self, tools: Sequence[ToolLike]) -> None:
         section = tools_section(tools)
