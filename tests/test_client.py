@@ -405,8 +405,13 @@ def test_web_approval_answered_once_from_another_client(tmp_path: Path) -> None:
 
 def test_cross_client_cancel_stops_waiting_for_next_token(tmp_path: Path) -> None:
     hold = Signal()
+    requests: list[StreamRequest] = []
 
     def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+        requests.append(request)
+        if len(requests) > 1:
+            yield StreamDone(content="接着回答", stop_reason="stop", tool_calls=[], usage=Usage())
+            return
         yield TextDelta(text="partial")
         hold.wait(5)
         yield StreamDone(content="partial", stop_reason="stop", tool_calls=[], usage=Usage())
@@ -433,18 +438,55 @@ def test_cross_client_cancel_stops_waiting_for_next_token(tmp_path: Path) -> Non
             with pytest.raises(ClientError):
                 b.cancel(session, "old-turn")
             images: list[JsonObject] = [{"mime_type": "image/png", "data": "YWJj"}]
-            b.steer(session, turn.turn_id, "未发送", images=images)
+            b.steer(session, turn.turn_id, "请看图", images=images)
             start = monotonic()
             b.cancel(session, turn.turn_id)
             assert list(events)[-1].data == {"cancelled": True}
             assert monotonic() - start < 2
-            assert not b.snapshot().running
-            (returned,) = [
-                e.data for e in server.app.events.events_since(0) if e.type == "queue_returned"
+            final = b.snapshot()
+            while final.running and monotonic() - start < 2:
+                sleep(0.02)
+                final = b.snapshot()
+            assert not final.running and final.turn_id != turn.turn_id
+            assert not final.queued and not final.error
+            assert final.messages[-1]["text"] == "接着回答"
+            assert len(requests) == 2
+            assert requests[-1].messages[-1].content == [
+                TextContent(text="请看图"),
+                ImageContent(mime_type="image/png", data="YWJj"),
             ]
-            assert returned["text"] == "未发送" and returned["images"] == images
+            assert not any(e.type == "queue_returned" for e in server.app.events.events_since(0))
         finally:
             hold.set()
+
+
+def test_provider_failure_does_not_auto_send_queue(tmp_path: Path) -> None:
+    hold = Signal()
+    requests: list[StreamRequest] = []
+
+    def fail(request: StreamRequest) -> Iterator[StreamChunk]:
+        requests.append(request)
+        yield TextDelta(text="partial")
+        hold.wait(5)
+        raise RuntimeError("请求失败")
+
+    with serve(tmp_path, fail) as server:
+        client = Client(server.url)
+        session = client.snapshot().session_id
+        turn = client.start(session, "第一问")
+        images: list[JsonObject] = [{"mime_type": "image/png", "data": "YWJj"}]
+        try:
+            assert next(client.events(turn)).data["delta"] == "partial"
+            client.steer(session, turn.turn_id, "等待", images=images)
+        finally:
+            hold.set()
+        assert list(client.events(turn))[-1].data == {"cancelled": False}
+        assert len(requests) == 1
+        assert not client.snapshot().queued
+        (returned,) = [
+            e.data for e in server.app.events.events_since(0) if e.type == "queue_returned"
+        ]
+        assert returned["text"] == "等待" and returned["images"] == images
 
 
 def test_terminal_only_provider_reply_is_delivered(tmp_path: Path) -> None:

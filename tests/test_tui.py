@@ -311,6 +311,32 @@ def test_double_interrupt_and_editor_preservation() -> None:
     assert screen.editor.text == ""
 
 
+@pytest.mark.parametrize("queued", [False, True])
+def test_escape_interrupts_running_turn_and_keeps_draft(queued: bool) -> None:
+    from app.tui_media import image_attachment
+
+    service = Service(
+        replace(
+            IDLE,
+            running=True,
+            turn_id="current",
+            queued=[{"id": "q", "text": "接着做"}] if queued else [],
+        )
+    )
+    screen = _Screen(service.current)
+    screen.editor.attach(image_attachment(b"GIF89a"))
+    screen.key(service, "paste:草稿", 12)
+    with patch.object(service, "take") as take:
+        assert screen.key(service, "\x1b", 12)
+        take.assert_not_called()
+    assert service.actions == [("cancel", "existing", "current")]
+    assert "已请求中止" in screen.frame(80, 12)
+    screen.update(replace(IDLE, running=True, turn_id="next") if queued else service.current)
+    frame = screen.frame(80, 12)
+    assert "[Image #1]草稿" in frame
+    assert "已请求中止" not in frame and "再按 Esc" not in frame
+
+
 def test_mouse_wheel_scrolls_without_editing_or_selecting_history(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1037,6 +1063,8 @@ def test_single_escape_arms_rewind_hint(monkeypatch: pytest.MonkeyPatch) -> None
         assert screen.key(service, "\x1b", 16)
     assert screen.menu is None and not service.actions
     assert "再按 Esc 回退" in screen.frame(90, 16)
+    screen.update(replace(service.current, running=True, turn_id="t"))
+    assert "Esc 中止" in screen.frame(90, 16)
 
 
 def test_double_escape_opens_rewind_picker_and_rewinds(
@@ -1123,6 +1151,7 @@ def test_escape_handled_by_modal_or_pending_does_not_arm_rewind(
     with patch("app.tui.time.monotonic", return_value=30):
         pending_screen.key(pending, "\x1b", 16)
     assert pending_screen.menu is None
+    assert not pending.actions
     assert "再按 Esc 回退" not in pending_screen.frame(90, 16)
 
     suggestion = _Screen(IDLE)
@@ -1300,17 +1329,18 @@ def test_alt_v_queue_and_take_restores_images_and_text() -> None:
     assert len(rows) == 12 and visible.index("早一点") < visible.index("对比") < visible.index(
         "草稿"
     )
-    assert "Esc 取回" in visible and "[Image #2]" in visible and photo.data not in visible
+    assert "Esc 中止" in visible and "Ctrl+↑ 取回" in visible
+    assert "[Image #2]" in visible and photo.data not in visible
     assert cursor.endswith(";6H")
     with patch.object(service, "take", return_value=("已更新", [photo.payload()] * 2)) as take:
-        screen.key(service, "\x1b", 12)
+        screen.key(service, "ctrl-up", 12)
         take.assert_called_once_with("existing", "run", "q2")
     assert screen.editor.message == "已更新\n草稿"
     assert [a.payload() for a in screen.editor.attachments] == [photo.payload()] * 2
     assert [item["id"] for item in screen.snapshot.queued] == ["q1"]
     assert "[Image #1][Image #2]已更新" in screen.frame(80, 12)
     with patch.object(service, "take", side_effect=ClientError("消息已被取走")):
-        screen.key(service, "\x1b", 12)
+        screen.key(service, "ctrl-up", 12)
     assert screen.editor.message == "已更新\n草稿" and "已被取走" in screen.notice
     screen.update(replace(service.current, queued=[]))
     assert "早一点" not in screen.frame(80, 12)
@@ -1351,11 +1381,34 @@ def test_queue_preview_respects_height_and_esc_priority() -> None:
         assert len(rows) == height and "\x1b[2J" not in "".join(rows)
     assert "事项8" in screen.frame(60, 12)
     with patch.object(service, "take") as take:
-        for key in ("/", "\x1b", "\x15", "paste:/queue", "\r", "\x1b"):
+        for key in ("\x1f", "\x1b", "/", "\x1b", "\x15", "paste:/queue", "\r", "\x1b"):
             screen.key(service, key, 12)
+        screen.key(service, "paste:@file", 12)
+        assert "Esc 收起" in screen.frame(80, 12)
+        screen.key(service, "\x1b", 12)
+        screen.key(service, "\x15", 12)
+        for key in ("paste:/queue", "\r", "\r", "\r"):
+            screen.key(service, key, 12)
+        assert screen.editing
+        screen.key(service, "\x1b", 12)
+        assert not screen.editing
         screen.update(replace(service.current, pending={"kind": "approval", "request_id": "a"}))
         screen.key(service, "\x1b", 12)
+        screen.key(service, "ctrl-up", 12)
+        screen.update(replace(service.current, pending={"kind": "question", "request_id": "q"}))
+        screen.key(service, "\x1b", 12)
         take.assert_not_called()
+    assert not service.actions and not service.requests
+
+
+def test_ctrl_up_takes_queue_tail_without_interrupting() -> None:
+    service = Interactive(
+        replace(IDLE, running=True, turn_id="run", queued=[{"id": "q", "text": "接着做"}])
+    )
+    with patch.object(service, "take", return_value=("接着做", [])) as take:
+        output = run(service, "\x1b[1;", "5A", "\x04")
+        take.assert_called_once_with("existing", "run", "q")
+    assert "已取回队尾消息" in output and not service.actions
 
 
 def test_image_draft_survives_old_server_and_full_take() -> None:
@@ -1375,7 +1428,7 @@ def test_image_draft_survives_old_server_and_full_take() -> None:
         )
     )
     with patch.object(service, "take") as take:
-        screen.key(service, "\x1b", 12)
+        screen.key(service, "ctrl-up", 12)
         take.assert_not_called()
     assert "超过 4 张" in screen.notice
     assert "[Image #1]草稿" in screen.frame(80, 12)

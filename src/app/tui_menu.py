@@ -26,15 +26,15 @@ _LOCAL = {
     "/approval": "选择会话审批模式",
     "/actions": "扩展快捷动作",
     "/fork": "从助手回复建立分支",
-    "/rewind": "回退到之前的提问  Esc Esc",
-    "/queue": "编辑、插队或移除排队消息",
+    "/rewind": "回退到之前的提问  空闲时 Esc Esc",
+    "/queue": "编辑、插队或移除排队消息  Ctrl+↑ 取回队尾",
     "/session": "当前会话和用量",
     "/tasks": "查看任务",
     "/sessions": "列出会话编号",
     "/load": "切换到指定编号或 ID",
     "/settings": "查看或修改模型、审批、沙箱、输出语言、自动标题与自动审批",
     "/compact": "立即压缩上下文",
-    "/cancel": "中止当前轮次  Ctrl+C",
+    "/cancel": "中止当前轮次  Esc 或 Ctrl+C",
     "/quit": "断开终端  Ctrl+D",
 }
 

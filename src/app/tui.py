@@ -49,10 +49,11 @@ _HELP = """/resume 继续会话 · /model 选择模型 · /help 查看快捷键
 附件   Alt+V 或 Ctrl+V 粘贴图片   @file 选择文件   Ctrl+X 移除最后一个附件
 详情   Ctrl+G 选择折叠项   Ctrl+T 全部思考   Ctrl+O 全部工具与注入   Ctrl+/ 帮助
 回顾   Ctrl+R 搜索提问   Enter 跳转   Ctrl+Y 复用提问   Ctrl+Q 引用回答
-回退   Esc Esc 或 /rewind 选择提问   回退到该提问之前
+回退   空闲时连按两次 Esc 或输入 /rewind   回退到所选提问之前
 设置   /settings  ↑↓ 选择   ←→ 切换值   Enter 查看选项
 编辑   Ctrl+A/E 行首/行尾   Ctrl+B/F 左右   Ctrl+U/K 删到行首/行尾   Ctrl+W 删前一个词
-发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   Esc 取回队尾   /queue 管理队列
+发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   Ctrl+↑ 取回队尾   /queue 管理队列
+中止   Esc 或 Ctrl+C 中止当前轮次   有排队消息时立即开始下一轮
 浏览   PgUp/PgDn 翻页   Ctrl+Home 回到提问   Ctrl+End 回底
 鼠标   滚轮翻阅对话   点击预览展开或收起   F2 切换文本拖选
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
@@ -61,7 +62,7 @@ _HELP = """/resume 继续会话 · /model 选择模型 · /help 查看快捷键
 扩展   /actions 快捷动作   /cmd 名字   /skill:名字   /commands 查看目录
 重载   /reload 重新加载扩展与技能
 执行   /tasks 任务   /allow 仅允许本次   /deny 拒绝   /skip 跳过问题
-离开   Ctrl+C 中止当前轮次   连按两次 Ctrl+C、Ctrl+D 或 /quit 退出终端"""
+离开   连按两次 Ctrl+C、Ctrl+D 或 /quit 退出终端"""
 _PICKERS = {
     "/resume",
     "/model",
@@ -85,6 +86,7 @@ _NAV = {
     "F": "end",
     "1~": "home",
     "4~": "end",
+    "1;5A": "ctrl-up",
     "1;5H": "ctrl-home",
     "1;5~": "ctrl-home",
     "1;5F": "ctrl-end",
@@ -189,7 +191,7 @@ def _footer(s: Snapshot, width: int, branch: str = "") -> list[str]:
 
 def _status(s: Snapshot) -> tuple[str, str]:
     phase = "执行中" if s.running else ""
-    hint = "Enter 排队   /queue 队列   Ctrl+C 中止" if s.running and s.can_steer else ""
+    hint = "Esc 中止" if s.running else ""
     if s.pending:
         if s.pending["kind"] == "approval":
             phase, hint = "待审批", "↑↓ 选择   Enter 确认   PgUp 查看参数"
@@ -209,8 +211,10 @@ def _status(s: Snapshot) -> tuple[str, str]:
         phase += f"   任务 {done}/{len(leaves)}"
     if s.queued:
         if not s.pending:
-            hint = "Esc 取回队尾   /queue 管理   Ctrl+C 中止"
+            hint = f"{hint}   Ctrl+↑ 取回队尾   /queue 管理".strip()
         phase += f"   排队 {len(s.queued)}"
+    elif s.running and s.can_steer and not s.pending:
+        hint += "   Enter 排队   /queue 队列"
     return phase.strip(), hint
 
 
@@ -259,8 +263,13 @@ class _Screen:
         if old == snapshot:
             return
         self.snapshot = snapshot
-        if self.notice == "已加入队列":
+        if self.notice == "已加入队列" or (
+            self.notice == "已请求中止"
+            and (not snapshot.running or old.turn_id != snapshot.turn_id)
+        ):
             self.notice = ""
+        if snapshot.running:
+            self._esc_until = 0
         if old.commands is not snapshot.commands:
             self._commands = catalog(snapshot.commands)
         if old.session_id != snapshot.session_id or (old.pending or {}).get("request_id") != (
@@ -493,16 +502,6 @@ class _Screen:
         self.notice = ""
         self.menu = menu
 
-    def _can_double_escape(self) -> bool:
-        return (
-            not self.snapshot.running
-            and not self.snapshot.pending
-            and not self.editing
-            and not self.menu
-            and not self.panel
-            and self.editor is not self.reply
-        )
-
     def key(self, client: Client, key: str, height: int) -> bool:
         if key == "\x04":
             return False
@@ -720,13 +719,16 @@ class _Screen:
                 self.answers.index = -1
         elif key in ("up", "down"):
             self.scroll = max(0, self.scroll + (1 if key == "up" else -1))
+        elif key == "ctrl-up" and self.snapshot.queued and editor is not self.reply:
+            self.scroll = 0
+            self._take_last(client)
         elif key == "\x1b":
             self.scroll = 0
             self.notice = ""
-            if self.snapshot.queued and editor is not self.reply:
-                self._take_last(client)
+            if editor is self.reply:
                 return
-            if not self._can_double_escape():
+            if self.snapshot.running:
+                self.notice = self._submit(client, "/cancel")
                 return
             now = time.monotonic()
             if esc_until and now < esc_until:
@@ -784,6 +786,7 @@ class _Screen:
         elif self.answers:
             options = self.answers.lines(width, limit)
         elif editor is not self.reply and editor.file_target:
+            hint = "Enter 或 Tab 选择文件   Esc 收起"
             options = [option(True, "@file", "选择本地文件 · Enter 或 Tab", width)] if limit else []
         elif not s.pending:
             options = [
@@ -794,11 +797,13 @@ class _Screen:
                 hint = "编辑排队消息   Enter 保存   Esc 放弃"
             elif options:
                 hint = "↑↓ 选择   Enter 确认   Tab 或空格补全   Esc 收起"
-        if editor.attachments and not self.panel:
+        if editor.attachments and not self.panel and not options:
             names = "  ".join(a.name for a in reversed(editor.attachments) if not a.image_type)
             hint = f"附件 {len(editor.attachments)} · Ctrl+X 移除"
+            if s.running:
+                hint += "   Esc 中止"
             if s.queued:
-                hint += "   Esc 取回队尾"
+                hint += "   Ctrl+↑ 取回队尾"
             if names:
                 hint += "  " + names
         if not hint and not phase:
@@ -933,7 +938,7 @@ def _keyboard() -> Generator[Callable[[], str]]:
                 alt = state & (vk.LEFT_ALT_PRESSED | vk.RIGHT_ALT_PRESSED)
                 shift = state & vk.SHIFT_PRESSED
                 if key in nav:
-                    prefix = "1;5" if ctrl and key in (vk.VK_HOME, vk.VK_END) else ""
+                    prefix = "1;5" if ctrl and key in (vk.VK_UP, vk.VK_HOME, vk.VK_END) else ""
                     char = "\x1b[" + prefix + nav[key]
                 elif key == vk.VK_TAB and shift:
                     char = "\x1b[Z"
@@ -1122,7 +1127,7 @@ def _run_screen(client: Client) -> int:
                     if key == "mouse-mode":
                         sys.stdout.write(_MOUSE_ON if screen.mouse else _MOUSE_OFF)
                         sys.stdout.flush()
-                    if key in ("\r", "backtab", "\x03", "\x1b") or screen.setting_status:
+                    if key in ("\r", "backtab", "\x03", "\x1b", "ctrl-up") or screen.setting_status:
                         next_poll = 0
             finally:
                 sys.stdout.write("\x1b[?2026l\x1b[?25h" + _MOUSE_OFF + "\x1b[?2004l\x1b[?1049l")

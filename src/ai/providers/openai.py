@@ -364,12 +364,18 @@ def _user_content(
 ) -> object:
     if isinstance(content, str):
         return _untrusted(content)
+    if not model.supports_image:
+        text = "\n".join(
+            block.text if isinstance(block, TextContent) else "(image omitted: vision unsupported)"
+            for block in content
+        )
+        return _untrusted(text)
     parts: list[dict[str, object]] = []
     for block in content:
         if isinstance(block, TextContent):
             if block.text:
                 parts.append({"type": "text", "text": _untrusted(block.text)})
-        elif model.supports_image:
+        else:
             # 图片在这里按模型限制压一遍; 纯函数幂等, 已合规的图原样编码, 不重采样.
             image = resize_image(block, _resize_options(model))
             parts.append(
@@ -380,8 +386,6 @@ def _user_content(
                     },
                 }
             )
-        else:
-            parts.append({"type": "text", "text": "(image omitted: vision unsupported)"})
     return parts
 
 

@@ -195,6 +195,61 @@ test("Ctrl+Enter sends and promotes while Enter keeps queueing", { timeout: 6000
   }
 });
 
+test("busy composer queues and promotes images but keeps drafts with ordinary files", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      readyExpression: "typeof source !== 'undefined' && source !== null",
+    });
+    const image = { mime_type: "image/gif", data: "R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=" };
+    const result = await evaluate(page.cdp, `(async () => {
+      setBusy(true);
+      const calls = [];
+      postJson = async (url, payload) => {
+        calls.push([url, payload]);
+        return { ok: true, id: "q" + calls.length };
+      };
+      scheduleActivityRefresh = () => {};
+      const blob = await (await fetch("data:${image.mime_type};base64,${image.data}")).blob();
+      const photo = new File([blob], "photo.gif", { type: blob.type });
+      const note = new File(["hello"], "note.txt", { type: "text/plain" });
+      const press = async (text, files, ctrlKey = false) => {
+        await addAttachments(files);
+        inputEl.value = text;
+        inputEl.dispatchEvent(new KeyboardEvent("keydown", {
+          key: "Enter", ctrlKey, bubbles: true, cancelable: true,
+        }));
+        await new Promise(resolve => setTimeout(resolve, 0));
+      };
+      await press("看图", [photo]);
+      await press("插队", [photo], true);
+      await press("", [photo]);
+      postJson = async () => { throw Object.assign(new Error("不支持图片"), { status: 400 }); };
+      await press("保留图文", [photo]);
+      const restored = [inputEl.value, attachments[0]?.data, chatEl.querySelectorAll(".msg--user").length];
+      clearAttachments();
+      await press("草稿", [photo, note], true);
+      return { calls, restored, draft: inputEl.value, count: attachmentsEl.childElementCount };
+    })()`);
+    assert.deepEqual(result.calls, [
+      ["/api/steer", { text: "看图", images: [image] }],
+      ["/api/steer", { text: "插队", images: [image] }],
+      ["/api/queue", { id: "q2", action: "promote" }],
+      ["/api/steer", { text: "", images: [image] }],
+    ]);
+    assert.deepEqual(result.restored, ["保留图文", image.data, 0]);
+    assert.equal(result.draft, "草稿");
+    assert.equal(result.count, 2);
+  } finally {
+    if (page) await page.dispose();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("TUI queue previews do not enter edits and image events keep their attachments", async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
