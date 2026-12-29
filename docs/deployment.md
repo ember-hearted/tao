@@ -4,7 +4,7 @@
 
 发布说明用双语 Markdown：仅允许一个 `## 中文` 在前和一个 `## English` 在后；每个语言区至少一个 `### ` 小节，每个小节至少一条 `- ` 列表项，每条列表项都要含 `#<数字>` 的 PR 引用。语言区内只允许 `### ` 小节和 `- ` 列表项（空行与 `---` 分隔线除外），不接受 `* `、`+ `、有序列表、裸段落以及第一个 `### ` 之前的列表项。任何位置出现 `TODO`、`TBD`、`FIXME`、`#<`、`#PR`、`<!--`、`{{`、`}}`、`待填写`、`待补充`、`请填写`、`在此填写` 等未填占位符都会失败。用 `uv run python scripts/release.py --init-notes` 打印模板（传 `-` 相同），`--init-notes FILE` 创建父目录并写入模板，目标已存在时拒绝覆盖；该命令不需要 pyproject.toml 或版本。用 `--notes-file FILE` 校验说明，合法时输出 `notes: OK` 与 `languages`、`subsections`、`bullets` 计数，可与 `--check` 同用或单独使用，非法时把原因输出到 stderr 并退出 1。与 `--dry-run` 同用时先校验，通过后预演输出含 `notes: OK`，`gh release create` 命令追加 `--notes-file <路径>`；校验失败时不打印命令。
 
-TUI（`tao tui`）、ACP（`tao acp`）、执行沙箱（`--sandbox` / `sandbox`）和 IM 为开发中 / 实验性。
+全屏终端（`tao tui`）已正式支持。ACP（`tao acp`）、执行沙箱（`--sandbox` / `sandbox`）和 IM 为开发中 / 实验性。
 
 把下面的文件放在工作区 .agents/agents/reports.py。用 `tao run --agent reports` 在终端运行，或用 `tao serve --agent reports` 启动本机 Web 服务。插件目录里的 Python 文件通过 `activate(api)` 注册工具、命令、提示段或循环钩子，写法见 [扩展开发手册](extensions.md)。只加载可信的 Python 代码。
 
@@ -53,7 +53,7 @@ Web 可以在生成摘要期间点停止。取消或上下文发生变化时，�
 
 按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。支持 `read-only`、`workspace-write`、`bypass`、`auto-review`，旧值 `full-access`、`danger-full-access` 并入 `bypass`。显式指定 `--approval` 会锁定审批模式。服务器部署可用 `--approval read-only` 固定只读。
 
-TUI（开发中 / 实验性）用 `/approval`，行式终端用 `/settings approval workspace-write`。行式终端会同时保存默认值。运行中可以提交变更，审批和沙箱等本轮结束再重建，Web 和 TUI 还会等待后台作业和子代理结束。待答的审批必须单独回应。模型与思考档位的生效时机见[运行时切换](providers.md#运行时切换)。
+TUI 用 `/approval`，行式终端用 `/settings approval workspace-write`。行式终端会同时保存默认值。运行中可以提交变更，审批和沙箱等本轮结束再重建，Web 和 TUI 还会等待后台作业和子代理结束。待答的审批必须单独回应。模型与思考档位的生效时机见[运行时切换](providers.md#运行时切换)。
 
 Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、自动审批档位显示、SSE 格式、执行沙箱和 Worktree 位置到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。`workspace-write` 工作区内完全放行，工作区外读取允许，非读取操作直接拒绝。`bypass` 跳过审批。`auto-review` 由 AI 审批，仅高危操作询问用户，可能误放行且会额外调用模型；设置 `auto_review` 默认关闭，关闭时选择器不显示这一档，已有会话继续生效。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱为实验性，默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
 

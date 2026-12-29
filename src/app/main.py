@@ -127,10 +127,10 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tao",
-        description="tao 应用层. TUI、ACP、执行沙箱与 IM 为开发中 / 实验性.",
+        description="tao 应用层. ACP、执行沙箱与 IM 为开发中 / 实验性.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    tui = commands.add_parser("tui", help="在当前目录启动独立全屏终端 (开发中 / 实验性)")
+    tui = commands.add_parser("tui", help="在当前目录启动独立全屏终端")
     attach = commands.add_parser("attach", help="通过全屏终端连接常驻服务")
     acp = commands.add_parser("acp", help="通过标准输入输出接入 ACP 编辑器 (开发中 / 实验性)")
     for client in (attach, acp):
