@@ -4052,7 +4052,13 @@ summary.compaction__head::-webkit-details-marker {
 
 .provider-card__field {
   display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   gap: 5px;
+}
+
+.provider-card__field:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
 }
 
 .provider-card__field > span {
@@ -4061,7 +4067,7 @@ summary.compaction__head::-webkit-details-marker {
   font-weight: 500;
 }
 
-.provider-card__field input {
+.provider-card__field :is(input, .picker) {
   width: 100%;
   height: 34px;
   padding: 0 10px;
@@ -4075,11 +4081,11 @@ summary.compaction__head::-webkit-details-marker {
     box-shadow 160ms var(--ease);
 }
 
-.provider-card__field input:hover {
+.provider-card__field :is(input, .picker):hover {
   border-color: var(--line-strong);
 }
 
-.provider-card__field input:focus {
+.provider-card__field :is(input, .picker):focus {
   border-color: var(--accent-border);
   outline: 0;
   box-shadow: var(--focus-ring);

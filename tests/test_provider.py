@@ -37,8 +37,8 @@ from ai.message import (
     Usage,
     UserMessage,
 )
+from ai.providers import _shared
 from ai.providers import config as config_module
-from ai.providers import openai as openai_module
 from ai.providers.config import (
     Compat,
     ImageInputLimits,
@@ -1301,7 +1301,7 @@ class ProviderTest(unittest.TestCase):
             jitter=lambda: 0,
         )
         with (
-            patch.object(openai_module, "urlopen", fake_urlopen),
+            patch.object(_shared, "urlopen", fake_urlopen),
             self.assertRaises(ProviderError) as caught,
         ):
             for chunk in stream(request_for([UserMessage(content="嗨", timestamp=1)])):

@@ -48,7 +48,7 @@ def provider(sleeps: list[float] | None = None) -> OpenAIChatStream:
 
 @pytest.fixture
 def http() -> Iterator[MagicMock]:
-    with patch("ai.providers.openai.urlopen") as mock:
+    with patch("ai.providers._shared.urlopen") as mock:
         yield mock
 
 
@@ -202,7 +202,7 @@ def test_cancel_during_sleep(http: MagicMock) -> None:
     def cancel(_delay: float) -> None:
         cancelled.set()
 
-    with patch("ai.providers.openai.time.sleep", side_effect=cancel) as sleep:
+    with patch("ai.providers._shared.time.sleep", side_effect=cancel) as sleep:
         assert not list(stream)
     sleep.assert_called_once_with(0.1)
     assert http.call_count == 1

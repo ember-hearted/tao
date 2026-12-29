@@ -8,46 +8,24 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 
 from ..stream import RunIssue, StreamFn
+from ._shared import DEFAULT_MAX_RETRIES, HTTPStream, PayloadHook, ResponseHook
+from .anthropic import AnthropicMessagesStream
 from .config import (
-    ModelInfo,
     ProviderConfig,
     ProviderError,
     find_model,
     find_provider,
     load_providers,
 )
-from .openai import DEFAULT_MAX_RETRIES, OpenAIChatStream, PayloadHook, ResponseHook
+from .openai import OpenAIChatStream
 
-type AdapterFactory = Callable[
-    [ProviderConfig, ModelInfo, str, float, int, PayloadHook | None, ResponseHook | None],
-    StreamFn,
-]
-
-
-def _openai_factory(
-    config: ProviderConfig,
-    model: ModelInfo,
-    api_key: str,
-    timeout: float,
-    max_retries: int,
-    on_payload: PayloadHook | None,
-    on_response: ResponseHook | None,
-) -> StreamFn:
-    return OpenAIChatStream(
-        config=config,
-        model=model,
-        api_key=api_key,
-        timeout=timeout,
-        max_retries=max_retries,
-        on_payload=on_payload,
-        on_response=on_response,
-    )
-
-
-_FACTORIES: dict[str, AdapterFactory] = {"openai": _openai_factory}
+_FACTORIES: dict[str, type[HTTPStream]] = {
+    "openai": OpenAIChatStream,
+    "anthropic": AnthropicMessagesStream,
+}
 
 
 def create_stream(
@@ -68,7 +46,15 @@ def create_stream(
     factory = _FACTORIES.get(config.protocol)
     if factory is None:
         raise ProviderError(f"没有处理协议 {config.protocol} 的适配器")
-    return factory(config, info, key, timeout, max_retries, on_payload, on_response)
+    return factory(
+        config=config,
+        model=info,
+        api_key=key,
+        timeout=timeout,
+        max_retries=max_retries,
+        on_payload=on_payload,
+        on_response=on_response,
+    )
 
 
 def _resolve_api_key(
