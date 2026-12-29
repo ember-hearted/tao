@@ -129,9 +129,9 @@ class PrCleanupTool:
     name = "pr_cleanup"
     label = "清理 PR 资源"
     description = (
-        "Archive the development conversation and/or remove the Worktree for a handled PR. "
-        "Call only after the user answers whether to archive the conversation and remove "
-        "the Worktree."
+        "Archive the development conversation and/or remove the Worktree and merged local and "
+        "remote branch for a handled PR. Call only after the user answers whether to archive "
+        "the conversation and remove the Worktree."
     )
     parameters = JsonSchemaObject(
         properties={
@@ -150,7 +150,7 @@ class PrCleanupTool:
             },
             "remove_worktree": {
                 "type": "boolean",
-                "description": "Remove the linked Worktree and its merged branch",
+                "description": "Remove the linked Worktree and its merged local and remote branch",
             },
         },
         required=("number", "archive_session", "remove_worktree"),
