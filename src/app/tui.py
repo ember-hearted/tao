@@ -190,8 +190,11 @@ def _footer(s: Snapshot, width: int, branch: str = "") -> list[str]:
 
 
 def _status(s: Snapshot) -> tuple[str, str]:
-    phase = "执行中" if s.running else ""
-    hint = "Esc 中止" if s.running else ""
+    if s.compacting:
+        phase, hint = "正在压缩", "Esc 中止"
+    else:
+        phase = "执行中" if s.running else ""
+        hint = "Esc 中止" if s.running else ""
     if s.pending:
         if s.pending["kind"] == "approval":
             phase, hint = "待审批", "↑↓ 选择   Enter 确认   PgUp 查看参数"
@@ -263,6 +266,11 @@ class _Screen:
         if old == snapshot:
             return
         self.snapshot = snapshot
+        result = snapshot.compaction_result
+        if result is not None and (old.compaction_result or {}).get("id") != result.get("id"):
+            text = result.get("text")
+            if isinstance(text, str) and text:
+                self.notice = text
         if self.notice == "已加入队列" or (
             self.notice == "已请求中止"
             and (not snapshot.running or old.turn_id != snapshot.turn_id)
@@ -414,10 +422,17 @@ class _Screen:
             self.panel = Panel(text, _HELP)
             return ""
         if text == "/cancel":
-            if not s.running:
+            if not s.running and not s.compacting:
                 return "当前没有正在运行的轮次"
             client.cancel(s.session_id, s.turn_id)
             return "已请求中止"
+        if command == "/compact":
+            if text != "/compact":
+                raise ClientError("用法: /compact")
+            if s.running or s.compacting:
+                raise ClientError("请在本轮结束后压缩上下文")
+            client.compact(s.session_id)
+            return ""
         if s.pending and command not in (
             "/commands",
             "/tasks",
@@ -661,7 +676,11 @@ class _Screen:
             self.notice = ""
         elif key == "\x03":
             self.scroll = 0
-            self.notice = self._submit(client, "/cancel") if self.snapshot.running else ""
+            self.notice = (
+                self._submit(client, "/cancel")
+                if self.snapshot.running or self.snapshot.compacting
+                else ""
+            )
             if editor is not self.reply:
                 editor.remember(editor.message)
             editor.clear()
@@ -727,7 +746,7 @@ class _Screen:
             self.notice = ""
             if editor is self.reply:
                 return
-            if self.snapshot.running:
+            if self.snapshot.running or self.snapshot.compacting:
                 self.notice = self._submit(client, "/cancel")
                 return
             now = time.monotonic()
@@ -1095,14 +1114,16 @@ def _run_screen(client: Client) -> int:
                             disconnected = ""
                             second = int(time.time())
                             dirty |= screen.snapshot != snapshot or (
-                                snapshot.running and second != last_second
+                                (snapshot.running or snapshot.compacting) and second != last_second
                             )
                             last_second = second
                             screen.update(snapshot)
                         except ClientError as error:
                             disconnected = screen.notice = str(error)
                             dirty = True
-                        next_poll = time.monotonic() + (0.15 if screen.snapshot.running else 1)
+                        next_poll = time.monotonic() + (
+                            0.15 if screen.snapshot.running or screen.snapshot.compacting else 1
+                        )
                     if branch_cwd != screen.snapshot.cwd or time.monotonic() >= next_branch:
                         branch_cwd = screen.snapshot.cwd
                         branch = branch_status(Path(branch_cwd))[0] or ""

@@ -24,7 +24,7 @@ from typing import Any, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 from agent.agents import AgentRegistryError
-from agent.compaction import user_turn
+from agent.compaction import CompactionResult, user_turn
 from agent.entry import (
     CustomEntry,
     MessageEntry,
@@ -40,6 +40,7 @@ from agent.projection import RequestHeader
 from agent.runtime import Runtime
 from agent.schedule import ScheduleTarget
 from agent.session import (
+    CompactionMark,
     ContextView,
     HistoryPage,
     JsonlBackend,
@@ -94,11 +95,11 @@ from ..repl import (
     THINKING_LEVELS,
     ReplOptions,
     StreamFactory,
-    _compact_output,
     _find_empty_session,
     _new_session_path,
     _run_extension_command,
     _session_is_empty,
+    compact_text,
 )
 from ..reviewer import Stage, review_language, run_review, verify_records
 from ..session_layout import SessionIndex
@@ -499,6 +500,18 @@ def _history_message(
             return None
 
 
+def _compaction_row(mark: CompactionMark) -> dict[str, JsonValue]:
+    return {
+        "role": "compaction",
+        "entry_id": mark.id,
+        "text": mark.summary,
+        "tokens_before": mark.tokens_before,
+        "tokens_after": mark.tokens_after,
+        "folded": mark.folded,
+        "timestamp": 0,
+    }
+
+
 def _history_messages(
     messages: Sequence[Message],
     legacy_source: Callable[[str], str] | None = None,
@@ -506,10 +519,21 @@ def _history_messages(
     entry_ids: Sequence[str | None] = (),
     attachments: dict[str, Attachment] | None = None,
     include_skills: bool = False,
+    marks: Sequence[CompactionMark] = (),
 ) -> list[JsonValue]:
     """投影消息序列转成按原顺序排列的线形状, 跳过系统消息."""
     rows: list[JsonValue] = []
+    ordered = sorted(marks, key=lambda mark: mark.before)
+    mark_index = 0
+
+    def flush_marks(index: int) -> None:
+        nonlocal mark_index
+        while mark_index < len(ordered) and ordered[mark_index].before <= index:
+            rows.append(_compaction_row(ordered[mark_index]))
+            mark_index += 1
+
     for index, message in enumerate(messages):
+        flush_marks(index)
         row = _history_message(message, attachments)
         if row is not None:
             if entry_ids and isinstance(message, (UserMessage, AssistantMessage)):
@@ -529,6 +553,10 @@ def _history_messages(
                         if sep and prefix and (not tail or tail.startswith("\n\n<attachments>")):
                             row["skill_body"] = prefix
             rows.append(row)
+    flush_marks(len(messages))
+    while mark_index < len(ordered):
+        rows.append(_compaction_row(ordered[mark_index]))
+        mark_index += 1
     return rows
 
 
@@ -690,6 +718,9 @@ class _Session:
     sandbox_waiter: asyncio.Task[None] | None = None
     review_run: dict[str, JsonValue] | None = None
     review_task: asyncio.Task[None] | None = None
+    compact_task: asyncio.Task[None] | None = None
+    compact_seq: int = 0
+    compact_result: str = ""
 
     def __post_init__(self) -> None:
         self.client_id = (
@@ -707,6 +738,7 @@ class _Session:
         return (
             self.turn is not None
             or self.runtime.compacting
+            or self.compact_task is not None
             or self.wake_pending
             or (
                 isinstance(self.runtime, GeneralAgent)
@@ -764,6 +796,11 @@ class _Session:
     def pending(self) -> dict[str, JsonValue] | None:
         pending = self.interaction.pending
         return pending.payload() if pending and not pending.answer.done() else None
+
+    def compact_result_payload(self) -> dict[str, JsonValue] | None:
+        if not self.compact_seq:
+            return None
+        return {"id": self.compact_seq, "text": self.compact_result}
 
 
 class WebApp:
@@ -954,6 +991,9 @@ class WebApp:
             session.interaction.stop()
             if session.runtime.compacting:
                 await session.runtime.abort()
+            if session.compact_task:
+                session.compact_task.cancel()
+                await asyncio.gather(session.compact_task, return_exceptions=True)
             if session.turn:
                 session.turn.cancel()
                 await asyncio.gather(session.turn, return_exceptions=True)
@@ -1499,6 +1539,7 @@ class WebApp:
                 entry_ids=view.message_ids,
                 attachments=self._active.attachments,
                 include_skills=include_skills,
+                marks=view.marks,
             )
             for message in messages:
                 if isinstance(message, dict):
@@ -1527,6 +1568,8 @@ class WebApp:
             "can_submit": True,
             "cwd": str(Path(self._session_cwd).resolve()),
             "running": self.running,
+            "compacting": self.runtime.compacting,
+            "compaction_result": self._active.compact_result_payload(),
             "turn_id": run.id if run else "",
             "revision": revision,
             "messages": messages,
@@ -1636,6 +1679,13 @@ class WebApp:
                 raise WebRequestError(400, "未绑定会话文件")
             await self._fork_session({"path": str(source), "entry_id": payload.get("entry_id")})
             return self._client_snapshot(include_skills=include_skills)
+        if method == "compact":
+            if self._switching or self._active.unselected:
+                raise WebRequestError(409, "请先选择会话或新建对话")
+            if self._active.busy or self.runtime.compacting:
+                raise WebRequestError(409, "请在本轮结束后压缩上下文")
+            await self._start_compact(session)
+            return {"ok": True}
         if method == "respond":
             await self._respond(
                 {
@@ -1665,6 +1715,9 @@ class WebApp:
             current = session.latest
             assert current is not None
             return {"turn_id": current.id, "cursor": current.start}
+        if method == "cancel" and session.runtime.compacting:
+            await self._abort(session)
+            return {"ok": True}
         run = session.latest
         if run is None or run.id != payload.get("turn_id"):
             raise WebRequestError(409, "轮次已失效, 请重新加载")
@@ -1819,6 +1872,7 @@ class WebApp:
             "profile": profile,
             "session_id": session_id,
             "running": self.running,
+            "compacting": self.runtime.compacting,
             "jobs": self.runtime.jobs.listing() if isinstance(self.runtime, GeneralAgent) else [],
             "subagents": subagents,
             "schedule": scheduled,
@@ -2326,6 +2380,7 @@ class WebApp:
                 self._legacy_skill_source,
                 entry_ids=page.view.message_ids,
                 attachments=self._active.attachments if current else None,
+                marks=page.view.marks,
             )
         history: dict[str, JsonValue] = {
             "path": str(target),
@@ -2338,6 +2393,7 @@ class WebApp:
         history["tool_labels"] = dict(self.runtime.tool_labels)
         if current:
             history["file_session"] = self._active.client_id
+            history["compacting"] = self.runtime.compacting
         session = self._active if current else self._background.get(target)
         if session and session.turn:
             history["running"] = True
@@ -2519,7 +2575,10 @@ class WebApp:
             session = self._active
             self._publish(WireEvent(type="sessions_updated", data={}))
             try:
-                return {"ok": True, "output": await _compact_output(session.runtime)}
+                result = await session.runtime.compact_context()
+                output = self._record_compact_result(session, result)
+                session.events.publish(WireEvent(type="history_changed", data={}))
+                return {"ok": True, "output": output, "compaction_applied": result.applied}
             finally:
                 self._publish(WireEvent(type="sessions_updated", data={}))
         if command == "/reload":
@@ -2842,6 +2901,32 @@ class WebApp:
     def _publish(self, event: WireEvent) -> None:
         if not self._closed:
             self.events.publish(event)
+
+    def _record_compact_result(self, session: _Session, result: CompactionResult) -> str:
+        output = compact_text(result)
+        session.compact_seq += 1
+        session.compact_result = "" if result.applied else output
+        return output
+
+    async def _start_compact(self, session: _Session) -> None:
+        session.compact_task = asyncio.create_task(self._drive_compact(session))
+        # 让任务先跑进 compact_context, 调用方拿到返回时 snapshot 已能看到正在压缩.
+        await asyncio.sleep(0)
+
+    async def _drive_compact(self, session: _Session) -> None:
+        try:
+            result = await session.runtime.compact_context()
+            self._record_compact_result(session, result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            session.compact_seq += 1
+            session.compact_result = str(error) or "压缩失败"
+        finally:
+            session.compact_task = None
+            session.events.publish(WireEvent(type="history_changed", data={}))
+            session.events.publish(WireEvent(type="sessions_updated", data={}))
+            self._publish(WireEvent(type="sessions_updated", data={}))
 
     def respond(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
         self._submit(self._respond(payload))

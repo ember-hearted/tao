@@ -129,6 +129,7 @@ const mobileQuery = window.matchMedia("(max-width: 900px)");
 
 let busy = false;
 let compacting = false;
+let compactionPending = false;
 let connected = false;
 let current = null;
 let follow = true;
@@ -1780,6 +1781,48 @@ function appendCommandOutput(text, thread = chatEl) {
   appendChatBox(thread, box);
 }
 
+function compactionSummaryText(row) {
+  const folded = row && typeof row.folded === "number" ? row.folded : null;
+  const tokens = row && typeof row.tokens_after === "number" ? row.tokens_after : null;
+  if (folded !== null && tokens !== null) {
+    return `已压缩 ${folded} 条历史记录（约 ${tokens} tokens）`;
+  }
+  if (tokens !== null) return `约 ${tokens} tokens`;
+  return "上下文已压缩";
+}
+
+function appendCompaction(row = {}, thread = chatEl) {
+  const running = row.state === "running";
+  const box = document.createElement("div");
+  box.className = "msg msg--compaction";
+  box.dataset.state = running ? "running" : "done";
+  if (typeof row.entry_id === "string" && row.entry_id) box.dataset.entryId = row.entry_id;
+  const text = typeof row.text === "string" ? row.text : "";
+  const card = document.createElement(text && !running ? "details" : "div");
+  card.className = "compaction";
+  const head = document.createElement(text && !running ? "summary" : "div");
+  head.className = "compaction__head";
+  const title = document.createElement("span");
+  title.className = "compaction__title";
+  title.textContent = "上下文压缩";
+  const state = document.createElement("span");
+  state.className = "compaction__state";
+  state.setAttribute("role", "status");
+  state.textContent = running ? "正在压缩…" : compactionSummaryText(row);
+  head.append(title, state);
+  card.append(head);
+  if (text && !running) {
+    const body = document.createElement("div");
+    body.className = "compaction__body";
+    body.innerHTML = markdown.render(text);
+    window.TaoFileLinks.decorate(body);
+    card.append(body);
+  }
+  box.append(card);
+  appendChatBox(thread, box, true);
+  return box;
+}
+
 function appendChatBox(thread, box, force = false) {
   thread.appendChild(box);
   if (thread !== chatEl) return;
@@ -3056,6 +3099,12 @@ function renderHistory(messages, thread = chatEl, running = false, { indexBase =
 
   messages.forEach((row) => {
     if (!row || typeof row !== "object") return;
+    if (row.role === "compaction") {
+      appendCompaction(row, thread);
+      turn = null;
+      count += 1;
+      return;
+    }
     if (row.role === "user") {
       report = isAgentNotice(row);
       if (report) return;
@@ -3258,6 +3307,14 @@ async function loadHistory(path, seq) {
     historyLoadPromise = null;
     historyNav = Array.isArray(data.nav) ? data.nav : null;
     renderHistory(Array.isArray(data.messages) ? data.messages : [], chatEl, data.running);
+    compacting = data.compacting === true;
+    if (compacting) {
+      if (!chatEl.querySelector('.msg--compaction[data-state="running"]')) {
+        appendCompaction({ state: "running" });
+      }
+      setBusy(true);
+      composerHint.textContent = "正在压缩上下文… 点击停止可取消";
+    }
     if (data.draft) appendDelta({ delta: data.draft.text, thinking: data.draft.thinking });
     const activity = data.model_activity;
     if (current && activity) {
@@ -3894,20 +3951,28 @@ async function sendCurrent({ promote = false } = {}) {
       return;
     }
     const seq = historySeq;
+    inputEl.value = "";
+    autoGrow();
+    clearAttachments();
+    inputEl.focus();
     compacting = true;
+    compactionPending = true;
     setBusy(true);
-    composerHint.textContent = "正在用当前模型生成历史摘要… 点击停止可取消";
+    composerHint.textContent = "正在压缩上下文… 点击停止可取消";
+    const card = appendCompaction({ state: "running" });
     try {
       const data = await postJson("/api/chat", { text });
       if (seq !== historySeq) return;
-      if (inputEl.value.trim() === text) {
-        inputEl.value = "";
-        autoGrow();
-      }
-      showToast(data.output);
+      card.remove();
+      if (typeof data.output === "string" && data.output) showToast(data.output);
+      if (data.compaction_applied === true) showSession(viewPath, { reloadCurrent: true });
     } catch (error) {
-      if (seq === historySeq) showToast(error.message, true);
+      if (seq === historySeq) {
+        card.remove();
+        showToast(error.message, true);
+      }
     } finally {
+      compactionPending = false;
       if (seq === historySeq) {
         compacting = false;
         setBusy(false);
@@ -6947,8 +7012,8 @@ function bindEvents() {
   });
   onEvent("sessions_updated", loadSessions);
   onEvent("history_changed", () => {
-    // 回退或重新编辑改了历史视图; 正在流式输出的页面自己管, 其余页面重拉。
-    if (busy || current) return;
+    // 回退、重新编辑或压缩改了历史视图; 正在流式输出的页面自己管, 其余页面重拉。
+    if (current || (busy && !compacting) || compactionPending) return;
     showSession(viewPath, { reloadCurrent: true });
   });
   onEvent("tasks_changed", () => scheduleActivityRefresh(0));

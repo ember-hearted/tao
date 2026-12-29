@@ -39,6 +39,30 @@ def test_failed_assistant_keeps_partial_text_and_reports_once() -> None:
     assert "服务错误" in _view(replace(_EMPTY, error="服务错误"))
 
 
+def test_compaction_progress_and_history_marker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert "正在压缩" in _view(replace(_EMPTY, compacting=True))
+    snapshot = replace(
+        _EMPTY,
+        messages=[
+            {"role": "user", "text": "旧问题"},
+            {"role": "assistant", "text": "旧答复"},
+            {
+                "role": "compaction",
+                "entry_id": "c1",
+                "text": "摘要正文",
+                "folded": 2,
+                "tokens_before": 100,
+                "tokens_after": 20,
+            },
+        ],
+    )
+    visible = _view(snapshot)
+    assert "上下文压缩" in visible and "已压缩 2 条历史记录" in visible
+    assert "约 20 tokens" in visible and "摘要正文" not in visible
+    assert "摘要正文" in _view(snapshot, tools=True)
+
+
 def test_stopped_assistant_does_not_report_failure() -> None:
     stopped = replace(
         _EMPTY,
@@ -46,6 +70,27 @@ def test_stopped_assistant_does_not_report_failure() -> None:
         error="请求失败",
     )
     assert _view(stopped).strip() == "τ 已中止"
+
+
+def test_compaction_marker_after_turn_stays_visible(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    snapshot = replace(
+        _EMPTY,
+        messages=[
+            {"role": "user", "text": "问题"},
+            {"role": "assistant", "text": "回答"},
+            {
+                "role": "compaction",
+                "entry_id": "c1",
+                "text": "摘要",
+                "folded": 1,
+                "tokens_after": 5,
+            },
+        ],
+    )
+    visible = _view(snapshot)
+    assert visible.index("回答") < visible.index("上下文压缩")
+    assert "已压缩 1 条历史记录" in visible
 
 
 def test_markdown_and_streamed_thinking(monkeypatch: pytest.MonkeyPatch) -> None:
