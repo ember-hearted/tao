@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import inspect
 import io
+import logging
 import re
 import threading
 import time
@@ -50,6 +51,7 @@ from agent.session import (
     session_id_from_path,
 )
 from agent.skills import SkillCatalog
+from agent.task_notify import watch_tasks
 from agent.team import TeamBoardError
 from agent.titles import normalize_title, title_from_entries
 from ai.event import MessageEnd, ToolExecutionEnd
@@ -838,7 +840,10 @@ class WebApp:
         self._switching = False
         self._closed = False
         self._session_cache: dict[Path, tuple[float, int, dict[str, JsonValue]]] = {}
+        self._stop_tasks: Callable[[], None] = lambda: None
+        self._task_refresh: asyncio.TimerHandle | None = None
         self._start_loop()
+        self._watch_tasks()
         if services is not None and self._loop is not None:
             asyncio.run_coroutine_threadsafe(services.start(), self._loop).result(timeout=5.0)
 
@@ -869,6 +874,32 @@ class WebApp:
             session.runtime.relay = session.events
             session.runtime.set_idle_results_hook(lambda: self._request_wake(session))
 
+    def _watch_tasks(self) -> None:
+        self._stop_tasks()
+        loop, path = self._loop, self._session_file()
+        if path is None or loop is None or not isinstance(self.runtime, GeneralAgent):
+            return
+
+        def changed() -> None:
+            if not self._closed:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(self._schedule_task_refresh)
+
+        self._stop_tasks = watch_tasks(self.session_backend, path, changed)
+        changed()
+
+    def _schedule_task_refresh(self) -> None:
+        if self._task_refresh is None and not self._closed:
+            self._task_refresh = asyncio.get_running_loop().call_later(0.04, self._refresh_tasks)
+
+    def _refresh_tasks(self) -> None:
+        self._task_refresh = None
+        if not self._closed and isinstance(self.runtime, GeneralAgent):
+            try:
+                self.runtime.team_board.refresh()
+            except (OSError, ValueError, SessionError, TeamBoardError) as error:
+                logging.getLogger(__name__).warning("同步任务板失败: %s", error)
+
     def _start_loop(self) -> None:
         """起后台事件循环线程. 循环就绪后才返回, 调用方可以直接投递协程."""
         ready = threading.Event()
@@ -895,6 +926,7 @@ class WebApp:
         if self._closed:
             return
         self._closed = True
+        self._stop_tasks()
         loop, thread = self._loop, self._thread
         if loop is None or thread is None:
             self.events.close()
@@ -1032,9 +1064,9 @@ class WebApp:
                     row["waiting"] = True
         return {"current": current, "sessions": rows}
 
-    def overview(self) -> dict[str, JsonValue]:
+    def overview(self, *, tasks: bool = True) -> dict[str, JsonValue]:
         """当前会话的运行现场: 子代理, 定时任务, 任务树."""
-        return self._submit(self._overview())
+        return self._submit(self._overview(tasks=tasks))
 
     @property
     def _session_cwd(self) -> str:
@@ -1251,14 +1283,16 @@ class WebApp:
             and self.runtime.session_empty
         )
 
-    async def _overview(self) -> dict[str, JsonValue]:
+    async def _overview(self, *, tasks: bool = True) -> dict[str, JsonValue]:
         while True:
             session = self._active
             cwd = Path(self._session_cwd).resolve()
             branch, committed = await asyncio.to_thread(branch_status, cwd)
             if session is self._active:
                 break
-        result = self._overview_payload()
+        if tasks and isinstance(self.runtime, GeneralAgent):
+            self.runtime.team_board.refresh()
+        result = self._overview_payload(include_tasks=tasks)
         result["git"] = {
             "branch": branch,
             "worktree": cwd != Path(self.cwd).resolve(),
@@ -1439,7 +1473,11 @@ class WebApp:
         return self._submit(self._client_request(payload))
 
     def _client_snapshot(
-        self, previous: JsonValue = None, *, include_skills: bool = False
+        self,
+        previous: JsonValue = None,
+        *,
+        include_skills: bool = False,
+        task_cursor: JsonValue = None,
     ) -> dict[str, JsonValue]:
         run = self._active.latest
         revision = (
@@ -1467,9 +1505,13 @@ class WebApp:
                     images = message.pop("images", None)
                     if isinstance(images, list):
                         message["image_count"] = len(images)
-        tasks: list[JsonValue] = []
-        if isinstance(self.runtime, GeneralAgent):
-            tasks.extend(t.to_payload() for t in self.runtime.team_board.list())
+        board = self.runtime.team_board if isinstance(self.runtime, GeneralAgent) else None
+        if previous is None and board is not None:
+            board.refresh()
+        cursor = f"{self._active.client_id}:{board.revision if board else 0}"
+        tasks: list[JsonValue] | None = None
+        if task_cursor != cursor:
+            tasks = [t.to_payload() for t in board.list()] if board else []
         draft = self._active.events.draft() if self.running else {}
         return {
             "session_id": self._active.client_id,
@@ -1489,6 +1531,7 @@ class WebApp:
             "revision": revision,
             "messages": messages,
             "tasks": tasks,
+            "task_cursor": cursor,
             "error": run.error if run and not run.cancelled else "",
             "issue": self._active.events.issue,
             "draft": draft.get("text", ""),
@@ -1510,7 +1553,11 @@ class WebApp:
         ident = payload.get("session_id")
         include_skills = payload.get("include_skills") is True
         if method == "snapshot":
-            return self._client_snapshot(payload.get("revision"), include_skills=include_skills)
+            return self._client_snapshot(
+                payload.get("revision"),
+                include_skills=include_skills,
+                task_cursor=payload.get("task_cursor"),
+            )
         if method == "sessions":
             return {
                 "sessions": [
@@ -1715,7 +1762,7 @@ class WebApp:
                 return False
         return False
 
-    def _overview_payload(self) -> dict[str, JsonValue]:
+    def _overview_payload(self, *, include_tasks: bool = True) -> dict[str, JsonValue]:
         subagents: list[JsonValue] = []
         scheduled: list[JsonValue] = []
         tasks: list[JsonValue] = []
@@ -1748,6 +1795,7 @@ class WebApp:
                         task.target, session_id, session_file
                     )
                     scheduled.append(payload)
+        if include_tasks and isinstance(self.runtime, GeneralAgent):
             board = self.runtime.team_board
             for task in board.list():
                 row = task.to_payload()
@@ -1774,8 +1822,17 @@ class WebApp:
             "jobs": self.runtime.jobs.listing() if isinstance(self.runtime, GeneralAgent) else [],
             "subagents": subagents,
             "schedule": scheduled,
-            "tasks": tasks,
-            "task_history": history,
+            **(
+                {
+                    "tasks": tasks,
+                    "task_history": history,
+                    "task_revision": self.runtime.team_board.revision
+                    if isinstance(self.runtime, GeneralAgent)
+                    else 0,
+                }
+                if include_tasks
+                else {}
+            ),
             "queued_messages": self._queued_messages(),
             "can_plan": isinstance(self.runtime, GeneralAgent) and self.runtime.can_plan,
             "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -1824,11 +1881,11 @@ class WebApp:
             raise WebRequestError(409, str(error)) from error
         return self._overview_payload()
 
-    def close_tasks(self) -> dict[str, JsonValue]:
+    def close_tasks(self, payload: dict[str, JsonValue] | None = None) -> dict[str, JsonValue]:
         """整棵任务树一起完成并关闭: 当前会话所有未 retire 任务都留墓碑."""
-        return self._submit(self._close_tasks())
+        return self._submit(self._close_tasks(payload))
 
-    async def _close_tasks(self) -> dict[str, JsonValue]:
+    async def _close_tasks(self, payload: dict[str, JsonValue] | None) -> dict[str, JsonValue]:
         if self.running:
             raise WebRequestError(409, "运行中不能关闭任务树; 等这一轮结束再试")
         if not isinstance(self.runtime, GeneralAgent):
@@ -1836,9 +1893,17 @@ class WebApp:
         if not self.runtime.can_plan:
             raise WebRequestError(403, "当前会话未启用计划编辑")
         board = self.runtime.team_board
+        if payload and (
+            payload.get("session_id") != self.runtime.session_id
+            or payload.get("task_revision") != board.revision
+        ):
+            raise WebRequestError(409, "会话或任务板已变化, 请刷新任务树")
         if self.runtime.subagent_manager.running or board.queued:
             raise WebRequestError(409, "请等待子代理完成后再关闭任务树")
-        closed: list[JsonValue] = list(board.close_all())
+        try:
+            closed: list[JsonValue] = list(board.close_all())
+        except TeamBoardError as error:
+            raise WebRequestError(409, str(error)) from error
         result = self._overview_payload()
         result["closed"] = closed
         return result
@@ -1992,7 +2057,7 @@ class WebApp:
                 continue
             if self._session_fields_at(resolved, mtime, size).get("empty"):
                 with contextlib.suppress(OSError):
-                    backend.discard(resolved)
+                    backend.discard(resolved, protect_tasks=True)
                 self._session_cache.pop(resolved, None)
 
     async def _activate(self, target: _Session) -> None:
@@ -2002,6 +2067,7 @@ class WebApp:
         previous.history_snapshot = None
         self._active = target
         target.events.foreground = self.events
+        self._watch_tasks()
         retired = [state for state in self._background.values() if not state.busy]
         self._background = {path: state for path, state in self._background.items() if state.busy}
         if previous.busy and current is not None:
@@ -2133,8 +2199,11 @@ class WebApp:
                 )
             )
             # 新会话总是从空文件开始, 清掉空会话里残留的系统提示/元数据.
-            with contextlib.suppress(OSError):
-                self.session_backend.discard(Path(target))
+            if reused is not None and Path(target) == reused:
+                try:
+                    self.session_backend.discard(reused, protect_tasks=True)
+                except OSError as error:
+                    raise WebRequestError(409, "会话已变化, 请重新选择") from error
         else:
             target = str(self._session_path_from(payload))
             if Path(target) == self._session_file():
@@ -2581,7 +2650,7 @@ class WebApp:
         # 空会话也可能已写入模式、思考档位和原目录提示。只继承设置, 重新生成提示。
         header = draft.header
         if header is not None:
-            backend.discard(path)
+            backend.discard(path, protect_tasks=True)
         try:
             fresh = SessionStore(path, cwd=str(cwd), backend=backend)
             fresh.append_custom("tao.worktree", True)
@@ -2596,7 +2665,7 @@ class WebApp:
                 raise WebRequestError(400, "当前服务不支持独立工作目录")
             return target
         except Exception:
-            backend.discard(path)
+            backend.discard(path, protect_tasks=True)
             if header is not None:
                 backend.install(path, header, draft.events())
             else:

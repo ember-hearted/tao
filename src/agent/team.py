@@ -23,9 +23,10 @@ EVENT_TYPES 里登记.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal, Self, cast
@@ -35,6 +36,7 @@ from ai.message import JsonValue
 from .agents import LEAD_NAME
 from .entry import Event
 from .session import SessionStore
+from .task_store import TaskBackend, TaskConflict, TaskSnapshot
 
 # 一个板子容纳的非墓碑任务上限. 墓碑不占名额, 删掉旧任务才能腾位置.
 MAX_TASKS = 256
@@ -311,8 +313,8 @@ def _edit(row: dict[str, JsonValue], old: TeamTask | None) -> TeamTask:
 class TeamBoard:
     """任务板. 默认关闭, 显式 enabled=True 才接受写操作.
 
-    构造时若给了 root 会话, 先从会话事件里重放已有任务; 之后每次变更先追加
-    一条 `team/task` 事件, 再改内存, 写盘失败不会留下半个变更.
+    持久会话优先读任务快照, 快照失效时从事件恢复。每次变更在版本校验通过后
+    提交一条 `team/task` 事件, 再替换内存状态。
     """
 
     def __init__(
@@ -334,8 +336,80 @@ class TeamBoard:
         self._cooldowns: dict[tuple[str, str], int] = {}
         self._history: deque[dict[str, JsonValue]] = deque(maxlen=100)
         self.queued: dict[str, str] = {}
+        self._revision = 0
+        self._identity: str | None = None
+        self.on_change: Callable[[], None] | None = None
         if session is not None:
-            self._replay(session.events())
+            if isinstance(session.backend, TaskBackend):
+                self.refresh(initial=True)
+            else:
+                self._replay(session.events())
+
+    @property
+    def revision(self) -> int:
+        return self._revision
+
+    def _snapshot(self, session_id: str) -> TaskSnapshot:
+        return TaskSnapshot(
+            session_id,
+            self._revision,
+            {
+                "tasks": [task.to_payload() for task in self._tasks.values()],
+                "planned": list[JsonValue](sorted(self._planned)),
+                "history": list(self._history),
+                "cooldowns": [[p, m, until] for (p, m), until in self._cooldowns.items()],
+            },
+        )
+
+    @staticmethod
+    def _rebuild(session_id: str, events: list[Event]) -> TaskSnapshot:
+        return TeamBoard.recover(events)._snapshot(session_id)
+
+    def refresh(self, *, initial: bool = False) -> bool:
+        """在所属事件循环中替换持久状态, 保留本进程的派发队列和回调。"""
+        session = self._session
+        if session is None or not isinstance(session.backend, TaskBackend):
+            return False
+        snapshot = session.backend.load_tasks(session.path, self._rebuild)
+        if snapshot is None:
+            if not self._revision:
+                return False
+            restored = TeamBoard()
+        else:
+            if (snapshot.session_id, snapshot.revision) == (self._identity, self._revision):
+                return False
+            data = snapshot.data
+            restored = TeamBoard()
+            restored._identity = snapshot.session_id
+            restored._revision = snapshot.revision
+            for row in cast(list[dict[str, JsonValue]], data["tasks"]):
+                task = TeamTask.from_payload(row)
+                restored._tasks[task.id] = task
+            restored._view, restored._groups = _project(restored._tasks)
+            restored._planned.update(cast(list[str], data["planned"]))
+            restored._history.extend(cast(list[dict[str, JsonValue]], data["history"]))
+            for provider, model, until in cast(list[tuple[str, str, int]], data["cooldowns"]):
+                restored._cooldowns[provider, model] = until
+        if not initial:
+            session.refresh()
+        self._adopt(restored)
+        return True
+
+    def _adopt(self, board: TeamBoard) -> None:
+        self._identity, self._revision = board._identity, board._revision
+        self._tasks, self._view, self._groups = board._tasks, board._view, board._groups
+        self._planned, self._history = board._planned, board._history
+        self._cooldowns = board._cooldowns
+        self.changed()
+
+    def changed(self) -> None:
+        if self.on_change is not None:
+            try:
+                self.on_change()
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "任务已更新, 发布通知失败: %s", type(exc).__name__
+                )
 
     @classmethod
     def recover(
@@ -417,8 +491,8 @@ class TeamBoard:
 
     def close_all(self) -> list[str]:
         self._require_enabled()
-        if self.queued:
-            raise TeamBoardError("WRONG_STATUS", "尚有排队任务")
+        if self.queued or any(t.status == "in_progress" for t in self._tasks.values()):
+            raise TeamBoardError("WRONG_STATUS", "尚有排队或执行中的任务")
         changes = {
             t.id: replace(t, status="retired", owner=None, revision=t.revision + 1)
             for t in self._tasks.values()
@@ -450,11 +524,38 @@ class TeamBoard:
                 parent_id=None,
                 payload={"op": "plan", "tasks": [t.to_payload() for t in changes.values()]},
             )
-        if self._session is not None:
-            event = self._session.append_event(event)
-        for task in changes.values():
-            self._remember(task, event)
-        self._tasks, self._view, self._groups = proposed, view, groups
+        staged = TeamBoard()
+        staged._tasks = self._tasks
+        staged._planned = self._planned.copy()
+        staged._history = self._history.copy()
+        staged._cooldowns = self._cooldowns.copy()
+
+        def apply(stored: Event) -> None:
+            for task in changes.values():
+                staged._remember(task, stored)
+            staged._tasks, staged._view, staged._groups = proposed, view, groups
+            staged._revision = stored.seq or self._revision + 1
+
+        session = self._session
+        if session is not None and isinstance(session.backend, TaskBackend):
+
+            def project(stored: Event) -> TaskSnapshot:
+                header = session.header
+                assert header is not None
+                staged._identity = header.id
+                apply(stored)
+                return staged._snapshot(header.id)
+
+            try:
+                session.append_event(event, task=(self._revision, project))
+            except TaskConflict as conflict:
+                self.refresh()
+                raise TeamBoardError(
+                    "STALE_REVISION", "任务板已更新, 请按最新状态重试"
+                ) from conflict
+        else:
+            apply(session.append_event(event) if session is not None else event)
+        self._adopt(staged)
 
     def history(self) -> list[dict[str, JsonValue]]:
         return list(reversed(self._history))
@@ -695,6 +796,7 @@ class TeamBoard:
 
     def _replay(self, events: Sequence[Event]) -> None:
         for event, task in _snapshots(events):
+            self._revision = event.seq or self._revision
             self._remember(task, event)
             self._tasks[task.id] = task
         self._view, self._groups = _project(self._tasks)
@@ -710,7 +812,24 @@ class TeamBoard:
         """先写事件再改内存. 写盘失败时板子保持原样."""
         if task.id in self.queued:
             raise TeamBoardError("WRONG_STATUS", f"{task.id} 正在排队")
-        self._save({task.id: task}, {**self._tasks, task.id: task}, task_event(task, op))
+        original = self._tasks.get(task.id)
+        identity = self._identity
+        for attempt in range(4):
+            try:
+                self._save({task.id: task}, {**self._tasks, task.id: task}, task_event(task, op))
+                return
+            except TeamBoardError as error:
+                # 其他任务同时完成时允许重新提交。换人、改任务、切会话后不能代旧 owner 写入。
+                if (
+                    error.reason != "STALE_REVISION"
+                    or attempt == 3
+                    or op not in ("claim", "complete", "release")
+                    or self._identity != identity
+                    or self._tasks.get(task.id) != original
+                ):
+                    raise
+                if op == "claim":
+                    self.ready(task.id)
 
     def _require_enabled(self) -> None:
         if not self._enabled:

@@ -509,6 +509,7 @@ class SubagentManager:
         board = self._board
         if not self.management or board is None or not board.enabled:
             raise AgentRegistryError("未开启超管模式")
+        board.refresh()
         planned = board.ready(task_id) if task_id is not None else None
         if planned is not None:
             if task:
@@ -539,12 +540,18 @@ class SubagentManager:
             raise AgentRegistryError("任务板已满, 请先整理已完成任务")
         handle = self._restored_handle(descriptor) if descriptor else self._new_worker(parent, name)
         item = planned or board.add(subject=_limit_description(task), description=task)
-        if not descriptor:
-            handle.descriptor = replace(handle.descriptor, task_id=item.id)
-            self._parent_session().append_event(descriptor_event(handle.descriptor, "spawn"))
-        self._registry.register(handle)
         target = handle.descriptor.name
+        item = board.claim(task_id=item.id, owner=target, expected_revision=item.revision).task
+        try:
+            if not descriptor:
+                handle.descriptor = replace(handle.descriptor, task_id=item.id)
+                self._parent_session().append_event(descriptor_event(handle.descriptor, "spawn"))
+            self._registry.register(handle)
+        except Exception:
+            board.release(task_id=item.id, owner=target, expected_revision=item.revision)
+            raise
         board.queued[item.id] = target
+        board.changed()
         handle.assignment = item
         handle.description = item.subject
         self._start(parent, handle, task)
@@ -971,7 +978,7 @@ class SubagentManager:
 
         task 为 None 是空闲投递: 只跑 run(None), 由排队的 follow-up 带出内容.
         """
-        from .team import TaskFailure
+        from .team import TaskFailure, TeamBoardError
 
         board = self._board
         item = handle.assignment
@@ -981,9 +988,7 @@ class SubagentManager:
         try:
             if item and board:
                 board.queued.pop(item.id, None)
-                item = board.claim(
-                    task_id=item.id, owner=name, expected_revision=item.revision
-                ).task
+                board.changed()
             error_text = None
             try:
                 async for _ in handle.runtime.run(task, trusted_input=False):
@@ -1025,6 +1030,13 @@ class SubagentManager:
                 name=name, status=status, summary=f"[{item.id}] {item.subject}\n{summary}"
             )
             self._results.append(notice.to_message(timestamp=int(time.time() * 1000)))
+        except TeamBoardError as error:
+            status = "failed"
+            notice = SubagentNotice(
+                name=name, status=status, summary=f"任务状态已变化, 未提交结果: {error}"
+            )
+            self._results.append(notice.to_message(timestamp=int(time.time() * 1000)))
+            self._wake_pending = True
         finally:
             if handle.assignment is not None:
                 handle.assignment = None
