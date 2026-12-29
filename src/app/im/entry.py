@@ -21,18 +21,20 @@ from ..host import AgentHost
 from ..repl import StreamFactory, live_stream_factory
 from ..session_layout import scope_session_backend
 from .agent_runtime import ImTurnOutput, TaoImAgentHost
+from .binding import ImFirstBind
 from .commands import ImCommands
-from .discover import format_listings, list_chats
+from .discover import format_listings, list_chats, watch_ids
 from .dispatcher import ImDispatcher
 from .entry_config import (
     ImEntryConfig,
     ImEntryDefaults,
     create_im_config_template,
+    default_im_config_path,
     load_im_config,
     load_im_lark_config,
 )
 from .host import ImHost
-from .intake import ImMessageEvent
+from .intake import ImInboundEvent, ImMessageEvent
 from .interaction import ImInteraction
 from .lark.adapter import LarkAdapter
 from .lark.http import LarkHttp
@@ -118,11 +120,17 @@ class ImEntry:
 
 
 def _im_config_path(options: ImEntryOptions) -> tuple[Path, bool]:
-    """解析配置文件路径, 同时告诉调用方是不是显式传入的."""
-    base_cwd = str(Path(options.cwd).expanduser().resolve())
+    """解析配置文件路径, 同时告诉调用方是不是显式传入的.
+
+    顺序: `--config` > `<cwd>/.tao/im/config.json` > `~/.tao/im/config.json`;
+    都没时返回全局路径, 由调用方写模板.
+    """
     if options.config_path is not None:
         return Path(options.config_path).expanduser(), True
-    return Path(base_cwd) / ".tao" / "im" / "config.json", False
+    project = Path(options.cwd).expanduser().resolve() / ".tao" / "im" / "config.json"
+    if project.is_file():
+        return project, False
+    return default_im_config_path(), False
 
 
 def _entry_defaults(options: ImEntryOptions) -> ImEntryDefaults:
@@ -137,12 +145,14 @@ def _entry_defaults(options: ImEntryOptions) -> ImEntryDefaults:
 
 
 def _load_entry_config(config_path: Path, defaults: ImEntryDefaults) -> ImEntryConfig:
-    """加载完整配置; 缺白名单时顺手指出怎么查 ID."""
+    """加载完整配置; `bind=off` 又缺白名单时顺手指出怎么查 ID."""
     try:
         return load_im_config(config_path, defaults=defaults)
     except ValueError as error:
         if "白名单" in str(error):
-            raise ValueError(f"{error}; 不知道自己的 ID 时先跑 tao im --list-chats") from error
+            raise ValueError(
+                f"{error}; 先用 tao im --discover 或 tao im --list-chats 看 ID"
+            ) from error
         raise
 
 
@@ -159,7 +169,7 @@ def build_im_entry(
     config_path, _ = _im_config_path(options)
     if not explicit_config and not config_path.is_file():
         create_im_config_template(config_path, defaults=defaults)
-        fields = ["lark.app_id", "lark.app_secret", "source.users 或 source.chats"]
+        fields = ["lark.app_id", "lark.app_secret"]
         if not defaults.provider.strip():
             fields.append("source.dispatch.provider")
         if not defaults.model.strip():
@@ -307,9 +317,23 @@ def build_im_entry(
     im_host.intake.on_message(interaction.on_message)
     im_host.intake.on_message(dispatcher.handle)
 
+    binder: ImFirstBind | None = None
+    if bundle.bind == "first" and not source.users:
+        binder = ImFirstBind(
+            source=source,
+            registry=im_host.sources,
+            config_path=config_path,
+        )
+        binder.start_notice()
+
+    async def on_inbound(event: ImInboundEvent) -> None:
+        if binder is not None and not event.sender.is_bot:
+            await binder.bind(event.sender.id)
+        await im_host.intake.receive(event)
+
     adapter = LarkAdapter(
         bundle.lark,
-        on_inbound=im_host.intake.receive,
+        on_inbound=on_inbound,
         on_card_action=interaction.on_card_action,
         http=http,
         connector=connector,
@@ -378,4 +402,42 @@ async def run_im_list_chats(
     return 0
 
 
-__all__ = ("ImEntry", "ImEntryOptions", "build_im_entry", "run_im", "run_im_list_chats")
+async def run_im_watch(
+    options: ImEntryOptions,
+    *,
+    http: LarkHttp | None = None,
+    connector: WebSocketConnector | None = None,
+    out: Callable[[str], None] = print,
+    stop_event: asyncio.Event | None = None,
+    once: bool = True,
+) -> int:
+    """只连长连接, 把首条消息的 chat_id / open_id 打印出来; 不校验白名单也不驱动 agent."""
+    config_path, explicit = _im_config_path(options)
+    if not explicit and not config_path.is_file():
+        create_im_config_template(config_path, defaults=_entry_defaults(options))
+        raise ValueError(
+            f"已创建 IM 配置模板 {config_path}; "
+            "请填写 lark.app_id、lark.app_secret 后重新运行 tao im --discover"
+        )
+    lark = load_im_lark_config(config_path)
+    out("正在监听飞书消息; 在飞书里给机器人发一条消息 (私聊或群消息都行), 收到后把 ID 打印出来")
+    code = await watch_ids(
+        lark,
+        http=http,
+        connector=connector,
+        out=out,
+        stop_event=stop_event,
+        once=once,
+    )
+    out(f"把 user 行的 ou_ 开头 ID 填进 {config_path} 的 source.users; chat 行是 source.chats")
+    return code
+
+
+__all__ = (
+    "ImEntry",
+    "ImEntryOptions",
+    "build_im_entry",
+    "run_im",
+    "run_im_list_chats",
+    "run_im_watch",
+)

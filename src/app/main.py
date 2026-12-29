@@ -147,12 +147,17 @@ def build_parser() -> argparse.ArgumentParser:
     im.add_argument(
         "--config",
         default=None,
-        help="IM 配置文件路径 (默认 <cwd>/.tao/im/config.json)",
+        help="IM 配置文件路径 (默认 <cwd>/.tao/im/config.json, 没有则用 ~/.tao/im/config.json)",
     )
     im.add_argument(
         "--list-chats",
         action="store_true",
         help="列出机器人所在的群与成员 open_id 后退出",
+    )
+    im.add_argument(
+        "--discover",
+        action="store_true",
+        help="监听一条消息并打印 chat_id / open_id 后退出 (只用私聊时用这个)",
     )
     server = commands.add_parser("serve", aliases=["web"], help="常驻服务与 Web 界面")
     for shell in (runner, tui, server):
@@ -387,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
         if args.command == "im":
-            from .im.entry import ImEntryOptions, run_im, run_im_list_chats
+            from .im.entry import ImEntryOptions, run_im, run_im_list_chats, run_im_watch
             from .im.lark.errors import LarkApiError, LarkPlatformError
 
             options = ImEntryOptions(
@@ -405,18 +410,22 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=args.timeout,
                 session_backend=args.backend,
             )
-            if args.list_chats:
-                from .im.discover import PERMISSION_HINT
+            if args.list_chats or args.discover:
+                from .im.discover import PERMISSION_HINT, describe_lark_error
 
+                prefix = "监听消息失败" if args.discover else "列出群会话失败"
                 try:
+                    if args.discover:
+                        return asyncio.run(run_im_watch(options))
                     return asyncio.run(run_im_list_chats(options))
                 except KeyboardInterrupt:
                     return 0
                 except (ValueError, OSError) as error:
-                    sys.stderr.write(f"列出群会话失败: {error}\n")
+                    sys.stderr.write(f"{prefix}: {error}\n")
                     return 2
                 except (LarkApiError, LarkPlatformError) as error:
-                    sys.stderr.write(f"列出群会话失败: {error}\n{PERMISSION_HINT}\n")
+                    detail = describe_lark_error(error)
+                    sys.stderr.write(f"{prefix}: {detail}\n{PERMISSION_HINT}\n")
                     return 2
             try:
                 return asyncio.run(run_im(options))

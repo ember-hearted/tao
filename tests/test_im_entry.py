@@ -409,7 +409,7 @@ def test_run_im_enters_and_stops_on_event(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_missing_default_config_creates_template_under_cwd(
+def test_missing_config_creates_global_template(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -436,9 +436,32 @@ def test_missing_default_config_creates_template_under_cwd(
     assert "IM 启动失败: 已创建 IM 配置模板" in captured.err
     assert str(path) in captured.err
     assert "lark.app_id" in captured.err
-    assert "source.users 或 source.chats" in captured.err
+    assert "lark.app_secret" in captured.err
+    assert "source.users" not in captured.err
     assert "source.dispatch.provider" not in captured.err
     assert "source.dispatch.model" not in captured.err
+
+
+def test_config_path_prefers_explicit_then_project_then_global(tmp_path: Path) -> None:
+    from app.im.entry import _im_config_path
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    explicit = tmp_path / "custom.json"
+    options = ImEntryOptions(config_path=explicit, provider="", model="", cwd=str(project))
+    assert _im_config_path(options) == (explicit, True)
+    # 没有项目配置时用全局的 (conftest 把它指到 tmp_path/.tao/im).
+    assert _im_config_path(ImEntryOptions(provider="", model="", cwd=str(project))) == (
+        tmp_path / ".tao" / "im" / "config.json",
+        False,
+    )
+    local = project / ".tao" / "im" / "config.json"
+    local.parent.mkdir(parents=True)
+    local.write_text("{}", encoding="utf-8")
+    assert _im_config_path(ImEntryOptions(provider="", model="", cwd=str(project))) == (
+        local,
+        False,
+    )
 
 
 def test_missing_default_config_hints_missing_model(

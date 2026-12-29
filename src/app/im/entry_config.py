@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from agent.im import ImError
 from ai.message import JsonValue
 
 from .config import ImConfig
@@ -58,7 +59,7 @@ _HOST_KEYS = frozenset(
         "source_wait_ms",
     }
 )
-_SOURCE_KEYS = frozenset({"id", "bot", "chats", "users", "writable", "store", "dispatch"})
+_SOURCE_KEYS = frozenset({"id", "bot", "chats", "users", "writable", "store", "dispatch", "bind"})
 _DISPATCH_KEYS = frozenset(
     {
         "agent_preset",
@@ -72,6 +73,7 @@ _DISPATCH_KEYS = frozenset(
     }
 )
 _RESTRICT_KEYS = frozenset({"allow", "deny"})
+DEFAULT_BIND = "first"
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +89,7 @@ class ImEntryConfig:
     lark: LarkConfig
     source: ImSourceConfig
     host: ImConfig = field(default_factory=ImConfig)
+    bind: str = DEFAULT_BIND
 
 
 def _object(value: JsonValue, what: str) -> dict[str, JsonValue]:
@@ -355,15 +358,36 @@ def _parse_dispatch(value: JsonValue, defaults: ImEntryDefaults) -> ImSourceDisp
     )
 
 
-def _parse_source(value: JsonValue, lark: LarkConfig, defaults: ImEntryDefaults) -> ImSourceConfig:
+def default_im_config_path() -> Path:
+    """全局 IM 配置: 飞书凭据与白名单只填一份, 与当前目录无关."""
+    return Path.home() / ".tao" / "im" / "config.json"
+
+
+def _bind_mode(value: JsonValue) -> str:
+    data = _object(value, "source")
+    raw = data.get("bind", DEFAULT_BIND)
+    if raw not in ("off", "first"):
+        raise ValueError("source.bind 只能是 off 或 first")
+    return cast(str, raw)
+
+
+def _parse_source(
+    value: JsonValue,
+    lark: LarkConfig,
+    defaults: ImEntryDefaults,
+    bind: str = DEFAULT_BIND,
+) -> ImSourceConfig:
     data = _object(value, "source")
     _keys(data, _SOURCE_KEYS, "source")
     source_id = _field_or_default(data, "id", "source", "default")
     bot = _field_or_default(data, "bot", "source", lark.bot_id)
     chats = _string_list(data, "chats", "source")
     users = _string_list(data, "users", "source")
-    if not chats and not users:
-        raise ValueError("source 需要 chats 或 users 白名单, 避免任意用户驱动本地 agent")
+    if not chats and not users and bind != "first":
+        raise ValueError(
+            "source.bind=off 时 source 需要 chats 或 users 白名单, 避免任意用户驱动本地 agent; "
+            '把 source.bind 改成 "first" 可自动绑定首个发消息的人'
+        )
     store_raw = _field_or_default(data, "store", "source", "all")
     if store_raw not in ("all", "addressed"):
         raise ValueError("source.store 只能是 all 或 addressed")
@@ -403,6 +427,7 @@ def create_im_config_template(
             "id": "default",
             "users": [],
             "chats": [],
+            "bind": DEFAULT_BIND,
             "writable": True,
             "store": "all",
             "dispatch": {
@@ -444,33 +469,54 @@ def _read_config(config_path: Path) -> dict[str, JsonValue]:
     return data
 
 
+def _config_error(error: ValueError, config_path: Path) -> ValueError:
+    """给字段级报错补上实际读的文件, 免得改错地方."""
+    suffix = f" (配置文件 {config_path}; 可用 --config 指定另一份)"
+    if isinstance(error, ImError):
+        return ImError(
+            error.code,
+            f"{error.message}{suffix}",
+            permanent=error.permanent,
+        )
+    return ValueError(f"{error}{suffix}")
+
+
 def load_im_lark_config(path: str | Path) -> LarkConfig:
     """只读 lark 段, 供 `tao im --list-chats` 在未填白名单时运行."""
     config_path = Path(path).expanduser()
     data = _read_config(config_path)
     if "lark" not in data:
-        raise ValueError("IM 配置缺少 lark 段")
-    return _parse_lark(data["lark"])
+        raise ValueError(f"IM 配置缺少 lark 段: {config_path}")
+    try:
+        return _parse_lark(data["lark"])
+    except ValueError as error:
+        raise _config_error(error, config_path) from error
 
 
 def load_im_config(path: str | Path, *, defaults: ImEntryDefaults | None = None) -> ImEntryConfig:
     config_path = Path(path).expanduser()
     data = _read_config(config_path)
     if "lark" not in data:
-        raise ValueError("IM 配置缺少 lark 段")
+        raise ValueError(f"IM 配置缺少 lark 段: {config_path}")
     if "source" not in data:
-        raise ValueError("IM 配置缺少 source 段")
+        raise ValueError(f"IM 配置缺少 source 段: {config_path}")
     resolved = defaults or ImEntryDefaults()
-    lark = _parse_lark(data["lark"])
-    host = ImConfig() if "host" not in data else _parse_host(data["host"])
-    source = _parse_source(data["source"], lark, resolved)
-    return ImEntryConfig(lark=lark, host=host, source=source)
+    try:
+        lark = _parse_lark(data["lark"])
+        host = ImConfig() if "host" not in data else _parse_host(data["host"])
+        bind = _bind_mode(data["source"])
+        source = _parse_source(data["source"], lark, resolved, bind)
+    except ValueError as error:
+        raise _config_error(error, config_path) from error
+    return ImEntryConfig(lark=lark, source=source, host=host, bind=bind)
 
 
 __all__ = (
+    "DEFAULT_BIND",
     "ImEntryConfig",
     "ImEntryDefaults",
     "create_im_config_template",
+    "default_im_config_path",
     "load_im_config",
     "load_im_lark_config",
 )
