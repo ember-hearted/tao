@@ -30,6 +30,7 @@ from agent.session import (
     MessageEntry,
     SessionError,
     SessionStore,
+    StaleHistoryCursor,
     new_session_id,
     session_id_from_path,
 )
@@ -799,8 +800,15 @@ class SessionStoreTest(unittest.TestCase):
     def test_history_page_rejects_bad_cursor_and_limit(self) -> None:
         store = self.store()
         store.append_message(UserMessage(content="问", timestamp=1))
-        with self.assertRaisesRegex(SessionError, "游标"):
+        with self.assertRaisesRegex(StaleHistoryCursor, "游标"):
             store.history_page(limit=2, before="missing")
+        # 回退删掉旧消息后, 旧页给出的游标就指向不存在的条目。
+        user = store.append_message(UserMessage(content="再问", timestamp=2))
+        page = store.history_page(limit=1)
+        self.assertEqual(page.cursor, user.id)
+        store.rewind_user_message(user.id)
+        with self.assertRaisesRegex(StaleHistoryCursor, "游标"):
+            store.history_page(limit=1, before=page.cursor)
         with self.assertRaisesRegex(SessionError, "limit"):
             store.history_page(limit=0)
 

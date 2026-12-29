@@ -4508,6 +4508,8 @@ class SessionsTest(SessionTestCase):
         entry = event_data(events.wait("user_entry"))["entry_id"]
         self.assertEqual(entry, first.id)
         events.wait("agent_end")
+        names = events.names()
+        self.assertLess(names.index("history_changed"), names.index("user_entry"))
         request = str(self.stream.requests[-1].messages)
         self.assertIn("改过的问题", request)
         self.assertNotIn("第一问", request)
@@ -6399,6 +6401,41 @@ class HistoryTest(SessionTestCase):
             status, payload = self.get_json(server, url)
             self.assertEqual(status, 400, url)
             self.assertIn("error", payload)
+
+    def test_stale_history_cursor_code_and_rewind_notifies_other_clients(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        users: list[MessageEntry] = []
+        for turn in range(1, 4):
+            users.append(store.append_message(UserMessage(content=f"问{turn}", timestamp=turn)))
+            store.append_message(
+                AssistantMessage(
+                    content=[TextContent(text=f"答{turn}")],
+                    provider="faux",
+                    model="faux-1",
+                    usage=Usage(),
+                    stop_reason="stop",
+                    timestamp=turn,
+                )
+            )
+        server = self.start_with_sessions()
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, newest = self.get_json(server, "/api/history?limit=2")
+        self.assertEqual(status, 200, newest)
+        cursor = cast(str, newest["cursor"])
+        self.assertEqual(cursor, users[2].id)
+        session_id = cast(str, server.app.client_request({"method": "snapshot"})["session_id"])
+        status, _ = self.post_json(
+            server,
+            "/api/client",
+            {"method": "rewind", "session_id": session_id, "entry_id": cursor},
+        )
+        self.assertEqual(status, 200)
+        events.wait("history_changed")
+        status, payload = self.get_json(server, f"/api/history?limit=2&before={quote(cursor)}")
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["code"], "history_cursor_gone")
+        self.assertIn("游标", cast(str, payload["error"]))
 
     def test_history_pages_do_not_re_read_the_loaded_session(self) -> None:
         self.write_session(self.initial.name, "已经加载")

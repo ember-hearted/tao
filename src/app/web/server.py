@@ -169,7 +169,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             else:
                 self._serve_static(parsed.path)
         except WebRequestError as error:
-            self._send_json(error.status, {"error": str(error)})
+            self._send_json(error.status, error.payload())
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception as error:  # 兜底: 单个请求出错不拖垮服务
@@ -184,7 +184,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             result = validated_sends(self._post_api(parsed.path, payload))
         except WebRequestError as error:
             status = error.status
-            result = {"error": str(error)}
+            result = error.payload()
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception as error:  # 兜底: 单个请求出错不拖垮服务

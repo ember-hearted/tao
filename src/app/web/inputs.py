@@ -18,9 +18,16 @@ IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 class WebRequestError(Exception):
     """处理器能给前端一个明确状态码的请求错误。"""
 
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(self, status: int, message: str, *, code: str | None = None) -> None:
         super().__init__(message)
         self.status = status
+        self.code = code
+
+    def payload(self) -> dict[str, JsonValue]:
+        body: dict[str, JsonValue] = {"error": str(self)}
+        if self.code is not None:
+            body["code"] = self.code
+        return body
 
 
 @dataclass(frozen=True, slots=True)

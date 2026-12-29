@@ -3191,7 +3191,11 @@ function loadOlderHistory() {
       params.set("nav", "0"); // 首屏已有完整导航。
       const response = await fetch(apiUrl("/api/history?" + params.toString()));
       const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+      if (!response.ok) {
+        const error = new Error(data.error || "HTTP " + response.status);
+        error.code = typeof data.code === "string" ? data.code : "";
+        throw error;
+      }
       if (seq !== historySeq) return false;
       historyHasMore = Boolean(data.has_more);
       historyCursor = typeof data.cursor === "string" ? data.cursor : null;
@@ -3203,8 +3207,16 @@ function loadOlderHistory() {
           threadScroll.scrollHeight <= threadScroll.clientHeight + 40;
       }
     } catch (error) {
-      if (seq === historySeq && window.location.protocol !== "file:") {
-        showToast("读取更早历史失败: " + error.message, true);
+      if (seq === historySeq) {
+        if (error.code === "history_cursor_gone") {
+          // 游标指向的消息已被回退或编辑删掉, 旧页全部过期, 直接重拉当前会话历史。
+          showToast("会话历史已变化，已重新加载");
+          showSession(viewPath, { reloadCurrent: true });
+          return false;
+        }
+        if (window.location.protocol !== "file:") {
+          showToast("读取更早历史失败: " + error.message, true);
+        }
       }
     } finally {
       if (seq === historySeq) {
@@ -6886,6 +6898,11 @@ function bindEvents() {
     loadSessions();
   });
   onEvent("sessions_updated", loadSessions);
+  onEvent("history_changed", () => {
+    // 回退或重新编辑改了历史视图; 正在流式输出的页面自己管, 其余页面重拉。
+    if (busy || current) return;
+    showSession(viewPath, { reloadCurrent: true });
+  });
   onEvent("settings_changed", () => {
     commandsPromise = null;
     loadSettingsSummary();
