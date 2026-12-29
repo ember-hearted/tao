@@ -143,9 +143,9 @@ def test_read_project_version_rejects_missing_fields(tmp_path: Path) -> None:
 
 def test_repository_version_matches_reset_line() -> None:
     version = read_project_version(REPO_ROOT / "pyproject.toml")
-    assert version == "0.1.5"
+    assert version == "0.1.6"
     release = resolve_release(None, REPO_ROOT / "pyproject.toml")
-    assert release.tag == "v0.1.5"
+    assert release.tag == "v0.1.6"
     assert release.prerelease is False
 
 
