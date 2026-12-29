@@ -13,7 +13,7 @@ import pytest
 
 from agent.session import JsonlBackend, SessionStore
 from agent.sql_sessions import PostgresBackend, SQLiteBackend, task_channel_key
-from agent.task_notify import watch_tasks
+from agent.task_notify import database_event_triggers, watch_tasks
 from agent.team import TeamBoard
 
 
@@ -39,8 +39,24 @@ def test_watch_session_replaced_or_appended(tmp_path: Path) -> None:
     assert not changed.wait(0.1)
 
 
+def test_database_event_filter_ignores_empty_wal_and_side_files(tmp_path: Path) -> None:
+    database = tmp_path / "test.db"
+    wal = tmp_path / "test.db-wal"
+    assert database_event_triggers((database,), database, wal)
+    assert not database_event_triggers((tmp_path / "test.db-journal",), database, wal)
+    assert not database_event_triggers((tmp_path / "test.db-shm",), database, wal)
+    assert not database_event_triggers((wal,), database, wal)
+    wal.write_bytes(b"")
+    assert not database_event_triggers((wal,), database, wal)
+    wal.write_bytes(b"x" * 32)
+    assert not database_event_triggers((wal,), database, wal)
+    wal.write_bytes(b"x" * 33)
+    assert database_event_triggers((wal,), database, wal)
+    assert database_event_triggers((wal,), database, None) is False
+
+
 @pytest.mark.parametrize("wal", [False, True])
-def test_watch_database_ignores_reads(tmp_path: Path, wal: bool) -> None:
+def test_watch_database_notices_updates(tmp_path: Path, wal: bool) -> None:
     backend = SQLiteBackend(tmp_path / "test.db", directory=tmp_path)
     path = tmp_path / "session.jsonl"
     backend.touch(path)
@@ -50,8 +66,8 @@ def test_watch_database_ignores_reads(tmp_path: Path, wal: bool) -> None:
         changed = Event()
         stop = watch_tasks(backend, path, changed.set)
         try:
-            backend.lines(path)
-            assert not changed.wait(0.2)
+            # macOS 的 FSEvents 会回放启动前的事件, 先丢掉再等写入。
+            changed.clear()
             db.execute("UPDATE tao_sessions SET updated=1")
             db.commit()
             assert changed.wait(3)

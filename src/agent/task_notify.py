@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from threading import Event, Thread, current_thread
 
@@ -12,6 +12,20 @@ from .session import JsonlBackend, SessionBackend
 from .sql_sessions import PostgresBackend, SQLiteBackend, task_channel_key
 
 _log = logging.getLogger(__name__)
+_WAL_MIN_BYTES = 32
+
+
+def database_event_triggers(paths: Sequence[Path], database: Path, wal: Path | None) -> bool:
+    """判断文件事件是否说明任务数据变了; 空 WAL 与 journal、shm 不算。"""
+    if database in paths:
+        return True
+    if wal is None or wal not in paths:
+        return False
+    # 只读连接也会创建和清理空 WAL, 不能由此触发下一次读取。
+    try:
+        return wal.stat().st_size > _WAL_MIN_BYTES
+    except OSError:
+        return False
 
 
 def watch_tasks(
@@ -47,16 +61,8 @@ def _watch(path: Path, changed: Callable[[], None], *, sqlite: bool) -> Callable
             }:
                 return
             paths = (Path(os.fsdecode(event.src_path)), Path(os.fsdecode(event.dest_path)))
-            if path in paths:
+            if database_event_triggers(paths, path, wal):
                 changed()
-            elif wal is not None and wal in paths:
-                # 只读连接也会创建和清理空 WAL, 不能由此触发下一次读取。
-                try:
-                    size = wal.stat().st_size
-                except OSError:
-                    return
-                if size > 32:
-                    changed()
 
     path.parent.mkdir(parents=True, exist_ok=True)
     observer = Observer()
