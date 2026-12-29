@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -22,12 +22,14 @@ from ..repl import StreamFactory, live_stream_factory
 from ..session_layout import scope_session_backend
 from .agent_runtime import ImTurnOutput, TaoImAgentHost
 from .commands import ImCommands
+from .discover import format_listings, list_chats
 from .dispatcher import ImDispatcher
 from .entry_config import (
     ImEntryConfig,
     ImEntryDefaults,
     create_im_config_template,
     load_im_config,
+    load_im_lark_config,
 )
 from .host import ImHost
 from .intake import ImMessageEvent
@@ -115,6 +117,35 @@ class ImEntry:
                 await self.im_host.stop()
 
 
+def _im_config_path(options: ImEntryOptions) -> tuple[Path, bool]:
+    """解析配置文件路径, 同时告诉调用方是不是显式传入的."""
+    base_cwd = str(Path(options.cwd).expanduser().resolve())
+    if options.config_path is not None:
+        return Path(options.config_path).expanduser(), True
+    return Path(base_cwd) / ".tao" / "im" / "config.json", False
+
+
+def _entry_defaults(options: ImEntryOptions) -> ImEntryDefaults:
+    return ImEntryDefaults(
+        agent_preset=(
+            options.agent.name if isinstance(options.agent, AgentProfile) else options.agent
+        ),
+        provider=options.provider,
+        model=options.model,
+        cwd=str(Path(options.cwd).expanduser().resolve()),
+    )
+
+
+def _load_entry_config(config_path: Path, defaults: ImEntryDefaults) -> ImEntryConfig:
+    """加载完整配置; 缺白名单时顺手指出怎么查 ID."""
+    try:
+        return load_im_config(config_path, defaults=defaults)
+    except ValueError as error:
+        if "白名单" in str(error):
+            raise ValueError(f"{error}; 不知道自己的 ID 时先跑 tao im --list-chats") from error
+        raise
+
+
 def build_im_entry(
     options: ImEntryOptions,
     *,
@@ -123,21 +154,9 @@ def build_im_entry(
     connector: WebSocketConnector | None = None,
     env: Mapping[str, str] | None = None,
 ) -> ImEntry:
-    base_cwd = str(Path(options.cwd).expanduser().resolve())
-    defaults = ImEntryDefaults(
-        agent_preset=(
-            options.agent.name if isinstance(options.agent, AgentProfile) else options.agent
-        ),
-        provider=options.provider,
-        model=options.model,
-        cwd=base_cwd,
-    )
+    defaults = _entry_defaults(options)
     explicit_config = options.config_path is not None
-    config_path = (
-        Path(options.config_path).expanduser()
-        if options.config_path is not None
-        else Path(base_cwd) / ".tao" / "im" / "config.json"
-    )
+    config_path, _ = _im_config_path(options)
     if not explicit_config and not config_path.is_file():
         create_im_config_template(config_path, defaults=defaults)
         fields = ["lark.app_id", "lark.app_secret", "source.users 或 source.chats"]
@@ -148,7 +167,7 @@ def build_im_entry(
         raise ValueError(
             f"已创建 IM 配置模板 {config_path}; 请填写 {'、'.join(fields)} 后重新运行 tao im"
         )
-    bundle = load_im_config(config_path, defaults=defaults)
+    bundle = _load_entry_config(config_path, defaults)
     source = bundle.source
     dispatch = source.dispatch
     if dispatch is None:
@@ -339,4 +358,24 @@ async def run_im(
     return 0
 
 
-__all__ = ("ImEntry", "ImEntryOptions", "build_im_entry", "run_im")
+async def run_im_list_chats(
+    options: ImEntryOptions,
+    *,
+    http: LarkHttp | None = None,
+    out: Callable[[str], None] = print,
+) -> int:
+    """只读 lark 凭据, 打印机器人所在的群与成员 open_id."""
+    config_path, explicit = _im_config_path(options)
+    if not explicit and not config_path.is_file():
+        create_im_config_template(config_path, defaults=_entry_defaults(options))
+        raise ValueError(
+            f"已创建 IM 配置模板 {config_path}; "
+            "请填写 lark.app_id、lark.app_secret 后重新运行 tao im --list-chats"
+        )
+    lark = load_im_lark_config(config_path)
+    listings = await list_chats(lark, http=http)
+    out(format_listings(listings, config_path=config_path))
+    return 0
+
+
+__all__ = ("ImEntry", "ImEntryOptions", "build_im_entry", "run_im", "run_im_list_chats")

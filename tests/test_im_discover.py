@@ -1,0 +1,194 @@
+"""`tao im --list-chats` 测试."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from ai.message import JsonValue
+from app.im.discover import ImChatListing, format_listings, list_chats
+from app.im.entry import ImEntryOptions, run_im_list_chats
+from app.im.lark.config import LarkConfig
+from app.im.lark.errors import LarkApiError
+from app.im.lark.http import HttpRequest, HttpResponse
+
+
+def json_response(payload: JsonValue, status: int = 200) -> HttpResponse:
+    return HttpResponse(
+        status=status,
+        headers={"content-type": "application/json"},
+        body=json.dumps(payload, ensure_ascii=False).encode(),
+    )
+
+
+def page(items: list[dict[str, str]], token: str | None = None) -> dict[str, JsonValue]:
+    data: dict[str, JsonValue] = {
+        "items": cast(JsonValue, items),
+        "has_more": token is not None,
+        "page_token": token or "",
+    }
+    return {"code": 0, "data": data}
+
+
+class DiscoverHttp:
+    def __init__(self) -> None:
+        self.requests: list[HttpRequest] = []
+
+    async def send(self, request: HttpRequest) -> HttpResponse:
+        self.requests.append(request)
+        url = request.url
+        if url.endswith("/auth/v3/tenant_access_token/internal"):
+            return json_response({"code": 0, "tenant_access_token": "t-1", "expire": 7200})
+        if "/im/v1/chats/oc_1/members" in url:
+            if "page_token=p2" in url:
+                return json_response(
+                    page([{"member_id": "ou_b", "name": "李四", "member_id_type": "open_id"}])
+                )
+            return json_response(
+                page(
+                    [{"member_id": "ou_a", "name": "张三", "member_id_type": "open_id"}],
+                    "p2",
+                )
+            )
+        if "/im/v1/chats/oc_2/members" in url:
+            return json_response(page([{"member_id": "ou_c", "name": "王五"}]))
+        if url.split("?")[0].endswith("/im/v1/chats"):
+            if "page_token=next" in url:
+                return json_response(page([{"chat_id": "oc_2", "name": "二群"}]))
+            return json_response(
+                page([{"chat_id": "oc_1", "name": "一群"}], "next"),
+            )
+        raise AssertionError(f"unexpected request {request.method} {url}")
+
+    def urls(self) -> list[str]:
+        return [request.url for request in self.requests]
+
+
+def test_list_chats_paginates_chats_and_members() -> None:
+    http = DiscoverHttp()
+    lark = LarkConfig(app_id="cli_a", app_secret="secret")
+    listings = asyncio.run(list_chats(lark, http=http))
+    assert [listing.chat_id for listing in listings] == ["oc_1", "oc_2"]
+    assert listings[0].name == "一群"
+    assert listings[0].member_ids() == ("ou_a", "ou_b")
+    assert listings[1].member_ids() == ("ou_c",)
+    assert [name for _, name in listings[0].members] == ["张三", "李四"]
+    assert any("member_id_type=open_id" in url for url in http.urls())
+
+
+def test_list_chats_can_skip_members() -> None:
+    http = DiscoverHttp()
+    lark = LarkConfig(app_id="cli_a", app_secret="secret")
+    listings = asyncio.run(list_chats(lark, http=http, with_members=False))
+    assert [listing.members for listing in listings] == [(), ()]
+    assert not any("/members" in url for url in http.urls())
+
+
+def test_list_chats_surfaces_api_errors() -> None:
+    class RefusingHttp(DiscoverHttp):
+        async def send(self, request: HttpRequest) -> HttpResponse:
+            if "/im/v1/chats" in request.url:
+                return json_response({"code": 99991672, "msg": "no scope"}, status=403)
+            return await super().send(request)
+
+    lark = LarkConfig(app_id="cli_a", app_secret="secret")
+    with pytest.raises(LarkApiError) as exc_info:
+        asyncio.run(list_chats(lark, http=RefusingHttp()))
+    assert exc_info.value.code == 99991672
+
+
+def test_format_listings_prints_ids_and_hint(tmp_path: Path) -> None:
+    listings = (ImChatListing(chat_id="oc_1", name="一群", members=(("ou_a", "张三"),)),)
+    text = format_listings(listings, config_path=tmp_path / "config.json")
+    assert "chat  oc_1  一群" in text
+    assert "user  ou_a  张三" in text
+    assert str(tmp_path / "config.json") in text
+    assert "source.chats" in text
+    assert "source.users" in text
+
+
+def test_format_listings_when_bot_has_no_group(tmp_path: Path) -> None:
+    text = format_listings((), config_path=tmp_path / "config.json")
+    assert "不在任何群里" in text
+    assert "im:chat:readonly" in text
+
+
+def write_lark_config(path: Path, *, app_id: str = "cli_a", app_secret: str = "secret") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "lark": {"app_id": app_id, "app_secret": app_secret},
+                "source": {"users": [], "chats": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_run_list_chats_does_not_need_whitelist(tmp_path: Path) -> None:
+    config_path = write_lark_config(tmp_path / ".tao" / "im" / "config.json")
+    lines: list[str] = []
+    code = asyncio.run(
+        run_im_list_chats(
+            ImEntryOptions(provider="", model="", cwd=str(tmp_path)),
+            http=DiscoverHttp(),
+            out=lines.append,
+        )
+    )
+    assert code == 0
+    text = "\n".join(lines)
+    assert "chat  oc_1  一群" in text
+    assert "user  ou_b  李四" in text
+    assert str(config_path) in text
+
+
+def test_run_list_chats_creates_template_when_missing(tmp_path: Path) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        asyncio.run(
+            run_im_list_chats(
+                ImEntryOptions(provider="", model="", cwd=str(tmp_path)),
+                http=DiscoverHttp(),
+                out=lambda _text: None,
+            )
+        )
+    message = str(exc_info.value)
+    assert "已创建 IM 配置模板" in message
+    assert "--list-chats" in message
+    assert (tmp_path / ".tao" / "im" / "config.json").is_file()
+
+
+def test_missing_whitelist_error_hints_at_list_chats(tmp_path: Path) -> None:
+    from app.im.entry import build_im_entry
+
+    write_lark_config(tmp_path / ".tao" / "im" / "config.json")
+    with pytest.raises(ValueError) as exc_info:
+        build_im_entry(ImEntryOptions(provider="p", model="m", cwd=str(tmp_path)))
+    message = str(exc_info.value)
+    assert "白名单" in message
+    assert "--list-chats" in message
+
+
+def test_cli_list_chats_flag_reports_template(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from unittest.mock import patch
+
+    from app.main import build_parser, main
+
+    parsed = build_parser().parse_args(["im", "--list-chats", "--cwd", str(tmp_path)])
+    assert parsed.command == "im"
+    assert parsed.list_chats is True
+
+    with patch("app.main.load_settings", return_value={}):
+        code = main(["im", "--list-chats", "--cwd", str(tmp_path)])
+    assert code == 2
+    captured = capsys.readouterr()
+    assert "列出群会话失败" in captured.err
+    assert "已创建 IM 配置模板" in captured.err
