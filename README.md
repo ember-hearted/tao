@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.svg" width="800" height="220" alt="τ：本地工作区里的通用 agent">
+  <img src="docs/assets/banner.svg" width="800" height="220" alt="τ：心诚所至，向阳花开">
 </p>
 
 # τ
@@ -18,7 +18,7 @@
 ```text
 .
 ├── src
-│   ├── app          入口与装配：print / REPL / Web
+│   ├── app          入口与装配：print / REPL / TUI / Web
 │   ├── agent        循环、会话、权限
 │   ├── workspace    读写与命令
 │   └── ai           消息、工具契约、流、供应商
@@ -59,7 +59,7 @@ uv run pytest
 uv run tao web --port 8001
 ```
 
-源码版用 `uv run tao ...` 或 `uv run python -m app.main ...` 启动；验证 Web 时换一个端口，避免和日常全局 `tao web` 占用的 8000 冲突。不要在仓库里执行 `uv tool install --editable ".[server]"`，它会把全局 `tao` 改成指向当前源码；需要切回发行版时执行 `uv tool install --reinstall --prerelease allow "tao-agent[server]"`。Windows 未安装全局命令时，可在仓库内用 `tao.cmd` 临时运行源码。
+源码版用 `uv run tao ...` 或 `uv run python -m app.main ...` 启动；验证 Web 时换一个端口，避免和日常全局 `tao web` 占用的 8000 冲突。不要在仓库里执行 `uv tool install --editable ".[server]"`，它会把全局 `tao` 改成指向当前源码；需要切回发行版时执行 `uv tool install --reinstall "tao-agent[server]"`。Windows 未安装全局命令时，可在仓库内用 `tao.cmd` 临时运行源码。
 
 ### 配置模型
 
@@ -67,7 +67,7 @@ uv run tao web --port 8001
 
 ### 启动
 
-日常使用已安装的 `tao`：在项目目录运行 `tao run` 进入行式对话；用 `/resume` 查看这个目录的会话。要用网页，运行 `tao serve`（别名 `tao web`）后打开 <http://127.0.0.1:8000>。
+日常使用已安装的 `tao`：在项目目录运行 `tao tui` 进入独立全屏终端，或用 `tao run` 进入行式对话；用 `/resume` 查看这个目录的会话。要用网页，运行 `tao serve`（别名 `tao web`）后打开 <http://127.0.0.1:8000>。
 
 ## 使用
 
@@ -95,6 +95,7 @@ uv run tao web --port 8001
 | 命令 | 作用 |
 | --- | --- |
 | `tao print "…"` | 一轮文本，不启动常驻宿主 |
+| `tao tui` | 在当前目录启动全屏终端，无需先启动服务 |
 | `tao run` | 行式 REPL。`--continue` 续最近未归档会话 |
 | `tao serve` 或 `tao web` | 常驻服务和网页，默认 `http://127.0.0.1:8000` |
 | `tao attach` | 接入已有服务，支持 `--url` 和 `--workspace`。断开后任务继续运行 |
