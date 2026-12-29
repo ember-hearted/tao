@@ -821,7 +821,10 @@ class Interactive(Service):
         self.requests.append((session_id, entry_id))
         return replace(IDLE, session_id="branch")
 
-    def steer(self, session_id: str, turn_id: str, text: str) -> None:
+    def steer(
+        self, session_id: str, turn_id: str, text: str, *, images: list[Row] | None = None
+    ) -> None:
+        assert not images
         self.requests.append((session_id, turn_id, text))
 
     def queue(

@@ -237,6 +237,8 @@ BUILTIN_COMMANDS: tuple[CommandEntry, ...] = (
     CommandEntry(name="/quit", description="结束会话 (关闭页面)", kind="builtin"),
 )
 
+_CHAT_COMMANDS = frozenset(entry.name for entry in BUILTIN_COMMANDS) | {"/cmd", "/plan"}
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ServeOptions:
@@ -545,6 +547,24 @@ def _history_nav(
             text = legacy_source(text)
         nav.append({"entry_id": entry_id, "text": text[:240]})
     return nav
+
+
+def _queued_images(item: UserMessage) -> list[ImageContent]:
+    if isinstance(item.content, str):
+        return []
+    return [block for block in item.content if isinstance(block, ImageContent)]
+
+
+def _queued_draft(item: UserMessage, mode: str | None = None) -> dict[str, JsonValue]:
+    row: dict[str, JsonValue] = {"id": item.queue_id, "text": item.original_text}
+    images = _queued_images(item)
+    if mode is not None:
+        row["mode"] = mode
+        if images:
+            row["image_count"] = len(images)
+    elif images:
+        row["images"] = [{"mime_type": image.mime_type, "data": image.data} for image in images]
+    return row
 
 
 def _model_image_input(provider: str, model: str) -> bool | None:
@@ -1449,6 +1469,7 @@ class WebApp:
             "commands": commands,
             "stats": stats,
             "queued": self._queued_messages(),
+            "can_submit": True,
             "cwd": str(Path(self._session_cwd).resolve()),
             "running": self.running,
             "turn_id": run.id if run else "",
@@ -1563,8 +1584,15 @@ class WebApp:
                 session,
             )
             return {"ok": True}
-        if method == "start":
+        if method in ("submit", "steer", "take") and (self._switching or session.pending()):
+            raise WebRequestError(409, "会话正在切换或有待答请求, 请刷新后重试")
+        if method in ("start", "submit"):
             text, images, files = chat_request(payload)
+            if method == "submit":
+                self._check_client_message(text, files)
+                if self.running:
+                    await self._steer(text.strip(), images=images)
+                    return {"queued": True}
             if self.running and text.split(maxsplit=1)[:1] != ["/settings"]:
                 raise WebRequestError(409, "已有运行中的轮次")
             result = await self._chat(text, images, True, files=files)
@@ -1580,10 +1608,14 @@ class WebApp:
         if run is None or run.id != payload.get("turn_id"):
             raise WebRequestError(409, "轮次已失效, 请重新加载")
         if method == "steer":
-            text = payload.get("text")
-            if not isinstance(text, str) or not text.strip():
-                raise WebRequestError(400, "需要消息文本")
-            return await self._steer(text.strip())
+            text, images, files = chat_request(payload)
+            self._check_client_message(text, files)
+            return await self._steer(text.strip(), images=images)
+        if method == "take":
+            queue, index, item = self._queued_item(payload.get("id"))
+            draft = _queued_draft(item)
+            del queue[index]
+            return draft
         if method == "queue":
             return await self._queue_action(payload)
         if method == "cancel":
@@ -1593,6 +1625,12 @@ class WebApp:
         if method != "events":
             raise WebRequestError(400, "未知客户端操作")
         return self._client_events(session.events, run, payload.get("cursor"), session.pending())
+
+    @staticmethod
+    def _check_client_message(text: str, files: Sequence[FileUpload | str]) -> None:
+        command = text.split(maxsplit=1)[:1]
+        if files or (command and command[0] in _CHAT_COMMANDS):
+            raise WebRequestError(400, "排队只支持普通消息和图片")
 
     @staticmethod
     def _client_events(
@@ -2381,23 +2419,12 @@ class WebApp:
         message = text.strip()
         command = message.split(maxsplit=1)[0] if message else ""
         attached = bool(images or files)
-        no_attachment = {"/help", "/commands", "/quit", "/settings", "/cmd", "/compact", "/reload"}
-        if attached and command in no_attachment:
+        if attached and command in _CHAT_COMMANDS and command != "/plan":
             raise WebRequestError(400, f"{command} 不接收附件, 请移除附件或另发消息")
-        slash_commands = {
-            "/compact",
-            "/reload",
-            "/plan",
-            "/settings",
-            "/help",
-            "/commands",
-            "/quit",
-            "/cmd",
-        }
         if edit_entry_id is not None:
             if worktree_session is not None:
                 raise WebRequestError(400, "重新编辑不支持创建 Worktree")
-            if command in slash_commands:
+            if command in _CHAT_COMMANDS:
                 raise WebRequestError(400, "重新编辑不支持斜杠命令")
         if command == "/compact":
             if message != "/compact":
@@ -2481,12 +2508,6 @@ class WebApp:
             result = await self._resume_task()
             if result:
                 return {"ok": True, "output": result}
-        if images and _model_image_input(self.provider, self.model) is False:
-            raise WebRequestError(
-                400,
-                f"当前模型 {self.provider}/{self.model} 不支持图片输入; "
-                "换一个支持图片输入的模型, 或去掉图片",
-            )
         if not self.provider or not self.model:
             raise WebRequestError(400, "尚未配置模型, 请在「设置 → 模型」中添加供应商和模型")
         self._check_turn(self._active)
@@ -2693,15 +2714,7 @@ class WebApp:
                 for item in list(queue):
                     if isinstance(item, UserMessage) and item.queue_id:
                         queue.remove(item)
-                        events.publish(
-                            WireEvent(
-                                type="queue_returned",
-                                data={
-                                    "id": item.queue_id,
-                                    "text": item.source_text or str(item.content),
-                                },
-                            )
-                        )
+                        events.publish(WireEvent(type="queue_returned", data=_queued_draft(item)))
             session.turn = None
             run.cancelled = runtime.aborted
             run.error = run.error or runtime.error_message or ""
@@ -2755,6 +2768,12 @@ class WebApp:
     ) -> tuple[UserMessage, list[Attachment]]:
         if text.split(maxsplit=1)[:1] == ["/compact"]:
             raise WebRequestError(409, "请在本轮结束后压缩上下文")
+        if images and _model_image_input(self.provider, self.model) is False:
+            raise WebRequestError(
+                400,
+                f"当前模型 {self.provider}/{self.model} 不支持图片输入; "
+                "换一个支持图片输入的模型, 或去掉图片",
+            )
         expanded = self._expand_skill(text)
         files: list[Attachment] = []
         listing = ""
@@ -2778,30 +2797,26 @@ class WebApp:
         )
         return item, files
 
-    def _queued_row(self, item: UserMessage, mode: str) -> dict[str, JsonValue] | None:
-        if not item.queue_id or not isinstance(item.content, str):
-            return None
-        return {"id": item.queue_id, "text": item.source_text or item.content, "mode": mode}
-
     def _queued_messages(self) -> list[JsonValue]:
-        rows: list[JsonValue] = []
-        for item in self.runtime.pending.steering:
-            if isinstance(item, UserMessage) and (row := self._queued_row(item, "steer")):
-                rows.append(row)
-        for item in self.runtime.pending.follow_up:
-            if isinstance(item, UserMessage) and (row := self._queued_row(item, "follow_up")):
-                rows.append(row)
-        return rows
+        pending = self.runtime.pending
+        return [
+            _queued_draft(item, mode)
+            for mode, queue in (("steer", pending.steering), ("follow_up", pending.follow_up))
+            for item in queue
+            if isinstance(item, UserMessage) and item.queue_id
+        ]
 
     def steer(self, text: str, display: str | None = None) -> dict[str, JsonValue]:
         return self._submit(self._steer(text.strip(), display))
 
-    async def _steer(self, text: str, display: str | None = None) -> dict[str, JsonValue]:
+    async def _steer(
+        self, text: str, display: str | None = None, *, images: Sequence[ImageContent] = ()
+    ) -> dict[str, JsonValue]:
         if text.split(maxsplit=1)[:1] == ["/plan"]:
             raise WebRequestError(409, "请等当前轮次结束再规划")
         if not self.running:
             raise WebRequestError(409, "当前没有运行中的轮次")
-        item, _ = self._input_message(text, uuid4().hex, display=display)
+        item, _ = self._input_message(text, uuid4().hex, images=images, display=display)
         self.runtime.pending.follow_up.append(item)
         return {"ok": True, "id": item.queue_id, "queued_messages": self._queued_messages()}
 
@@ -2812,26 +2827,23 @@ class WebApp:
         self._update_queue(payload.get("id"), payload.get("action"), payload.get("text"))
         return {"ok": True, "queued_messages": self._queued_messages()}
 
-    def _queued_item(
-        self, ident: JsonValue
-    ) -> tuple[deque[str | UserMessage], int, UserMessage] | None:
+    def _queued_item(self, ident: JsonValue) -> tuple[deque[str | UserMessage], int, UserMessage]:
         for queue in (self.runtime.pending.steering, self.runtime.pending.follow_up):
             for index, item in enumerate(queue):
                 if isinstance(item, UserMessage) and item.queue_id and item.queue_id == ident:
                     return queue, index, item
-        return None
+        raise WebRequestError(409, "消息已被取走或移除, 无法再修改")
 
     def _update_queue(self, ident: JsonValue, action: JsonValue, text: JsonValue) -> None:
-        found = self._queued_item(ident)
-        if found is None:
-            raise WebRequestError(409, "消息已被取走或移除, 无法再修改")
-        queue, index, item = found
+        queue, index, item = self._queued_item(ident)
         if action == "edit":
             if not isinstance(text, str) or not text.strip():
                 raise WebRequestError(400, "消息不能为空")
             if text.split(maxsplit=1)[:1] == ["/plan"]:
                 raise WebRequestError(409, "请等当前轮次结束再规划")
-            queue[index], _ = self._input_message(text.strip(), item.queue_id)
+            queue[index], _ = self._input_message(
+                text.strip(), item.queue_id, images=_queued_images(item)
+            )
             return
         if action == "remove":
             del queue[index]

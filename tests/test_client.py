@@ -25,7 +25,7 @@ from agent.extensions import (
 from agent.jobs import JobManager
 from agent.runtime import Runtime
 from agent.session import JsonlBackend
-from ai.message import JsonObject, ToolCall, Usage
+from ai.message import ImageContent, JsonObject, TextContent, ToolCall, Usage, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import (
     StreamChunk,
@@ -222,6 +222,104 @@ def test_terminal_draft_and_queue_are_bound_to_one_turn(tmp_path: Path) -> None:
             hold.set()
 
 
+def test_submit_during_run_retrieves_latest_text_and_images_once(tmp_path: Path) -> None:
+    skill = tmp_path / ".agents/skills/demo/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\nname: demo\ndescription: 示例\n---\n技能正文", encoding="utf-8")
+    hold = Signal()
+    images: list[JsonObject] = [
+        {"mime_type": "image/png", "data": "YWJj"},
+        {"mime_type": "image/gif", "data": "R0lGODlh"},
+    ]
+
+    def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+        yield ThinkingDelta(text="planning")
+        hold.wait(5)
+        yield StreamDone(content="ok", stop_reason="stop", tool_calls=[], usage=Usage())
+
+    with serve(tmp_path, slow) as server:
+        try:
+            client = Client(server.url)
+            idle = client.snapshot()
+            assert idle.can_submit
+            session = idle.session_id
+            turn = client.submit(session, "开始")
+            assert turn is not None
+            assert next(client.events(turn)).data["thinking"] == "planning"
+            with pytest.raises(ClientError, match="已有运行"):
+                client.start(session, "普通 start")
+            with pytest.raises(ClientError, match="只支持"):
+                client.submit(session, "/compact")
+            assert client.submit(session, "", images=images) is None
+            (row,) = client.snapshot(idle).queued
+            ident = str(row["id"])
+            assert row == {"id": ident, "mode": "follow_up", "text": "", "image_count": 2}
+            assert web(server, "overview")["queued_messages"] == [row]
+            web(server, "queue", {"id": ident, "action": "edit", "text": "/demo 改过"})
+            web(server, "queue", {"id": ident, "action": "promote"})
+            with pytest.raises(ClientError, match="轮次已失效"):
+                client.take(session, "stale", ident)
+            with pytest.raises(ClientError, match="会话已切换"):
+                client.take("other", turn.turn_id, ident)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                attempts = [
+                    pool.submit(client.take, session, turn.turn_id, ident) for _ in range(2)
+                ]
+            assert [f.result() for f in attempts if not f.exception()] == [("/demo 改过", images)]
+            (error,) = [f.exception() for f in attempts if f.exception()]
+            assert isinstance(error, ClientError) and "取走或移除" in str(error)
+            assert not client.snapshot().queued
+            hold.set()
+            assert list(client.events(turn))[-1].type == "done"
+            assert [m["text"] for m in client.snapshot().messages] == ["开始", "ok"]
+        finally:
+            hold.set()
+
+
+def test_queued_images_validated_and_delivered_to_next_request(tmp_path: Path) -> None:
+    hold = Signal()
+    requests: list[StreamRequest] = []
+    images: list[JsonObject] = [{"mime_type": "image/png", "data": "YWJj"}]
+
+    def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+        requests.append(request)
+        yield TextDelta(text="ok")
+        hold.wait(5)
+        yield StreamDone(content="ok", stop_reason="stop", tool_calls=[], usage=Usage())
+
+    with serve(tmp_path, slow) as server:
+        try:
+            client = Client(server.url)
+            session = client.snapshot().session_id
+            turn = client.start(session, "开始")
+            assert next(client.events(turn)).data["delta"] == "ok"
+            with (
+                patch("app.web.handlers._model_image_input", return_value=False),
+                pytest.raises(ClientError, match="不支持图片"),
+            ):
+                client.steer(session, turn.turn_id, "看图", images=images)
+            with pytest.raises(ClientError, match="最多 4"):
+                client.steer(session, turn.turn_id, "", images=images * 5)
+            assert not client.snapshot().queued
+            client.steer(session, turn.turn_id, "看图", images=images)
+            ident = str(client.snapshot().queued[0]["id"])
+            client.queue(session, turn.turn_id, ident, "edit", "说明图片")
+            hold.set()
+            assert list(client.events(turn))[-1].type == "done"
+            assert len(requests) == 2
+            user = next(m for m in reversed(requests[1].messages) if isinstance(m, UserMessage))
+            assert user.content == [
+                TextContent(text="说明图片"),
+                ImageContent(mime_type="image/png", data="YWJj"),
+            ]
+            final = client.snapshot()
+            assert not final.queued
+            assert final.messages[2]["image_count"] == 1
+            assert "YWJj" not in str(final.messages)
+        finally:
+            hold.set()
+
+
 def test_terminal_tool_progress_clears_on_completion(tmp_path: Path) -> None:
     hold = Signal()
 
@@ -293,6 +391,9 @@ def test_web_approval_answered_once_from_another_client(tmp_path: Path) -> None:
         assert snap.pending and snap.pending["kind"] == "approval"
         assert not (tmp_path / "proof.txt").exists()
         request = str(snap.pending["request_id"])
+        with pytest.raises(ClientError, match="待答请求"):
+            client.submit(snap.session_id, "确认")
+        assert client.snapshot().pending == snap.pending
         client.respond(snap.session_id, request, "allow_once")
         with pytest.raises(ClientError):
             client.respond(snap.session_id, request, "allow_once")
@@ -331,11 +432,17 @@ def test_cross_client_cancel_stops_waiting_for_next_token(tmp_path: Path) -> Non
             assert b.load(session).draft == "partial"
             with pytest.raises(ClientError):
                 b.cancel(session, "old-turn")
+            images: list[JsonObject] = [{"mime_type": "image/png", "data": "YWJj"}]
+            b.steer(session, turn.turn_id, "未发送", images=images)
             start = monotonic()
             b.cancel(session, turn.turn_id)
             assert list(events)[-1].data == {"cancelled": True}
             assert monotonic() - start < 2
             assert not b.snapshot().running
+            (returned,) = [
+                e.data for e in server.app.events.events_since(0) if e.type == "queue_returned"
+            ]
+            assert returned["text"] == "未发送" and returned["images"] == images
         finally:
             hold.set()
 
