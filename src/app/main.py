@@ -406,7 +406,7 @@ def main(argv: list[str] | None = None) -> int:
                 session_backend=args.backend,
             )
             if args.list_chats:
-                from .im.discover import PERMISSION_HINT
+                from .im.discover import PERMISSION_HINT, describe_lark_error
 
                 try:
                     return asyncio.run(run_im_list_chats(options))
@@ -416,7 +416,8 @@ def main(argv: list[str] | None = None) -> int:
                     sys.stderr.write(f"列出群会话失败: {error}\n")
                     return 2
                 except (LarkApiError, LarkPlatformError) as error:
-                    sys.stderr.write(f"列出群会话失败: {error}\n{PERMISSION_HINT}\n")
+                    detail = describe_lark_error(error)
+                    sys.stderr.write(f"列出群会话失败: {detail}\n{PERMISSION_HINT}\n")
                     return 2
             try:
                 return asyncio.run(run_im(options))

@@ -10,6 +10,7 @@ from ai.message import JsonValue
 
 from .lark.client import LarkApi
 from .lark.config import LarkConfig, resolve_base_url
+from .lark.errors import LarkApiError, LarkPlatformError
 from .lark.http import LarkHttp, UrllibLarkHttp
 from .lark.token import AccessToken, http_token_poster
 
@@ -17,7 +18,8 @@ PAGE_SIZE = 100
 MAX_PAGES = 20
 
 PERMISSION_HINT = (
-    "需要应用权限 im:chat:readonly (列群) 与 im:chat.members:read (列成员); 没权限时飞书会拒绝请求"
+    "列群需要 im:chat:readonly 或 im:chat; 列成员需要 im:chat.members:read 或 im:chat. "
+    "缺权限时飞书会拒绝请求, 成员不可读不影响 chat_id 的打印"
 )
 
 
@@ -25,10 +27,23 @@ PERMISSION_HINT = (
 class ImChatListing:
     chat_id: str
     name: str
-    members: tuple[tuple[str, str], ...]
+    members: tuple[tuple[str, str], ...] = ()
+    members_error: str | None = None
 
     def member_ids(self) -> tuple[str, ...]:
         return tuple(member_id for member_id, _ in self.members)
+
+
+def describe_lark_error(error: LarkApiError | LarkPlatformError) -> str:
+    """把飞书响应里的 msg 带出来; 缺权限时它带着可点击的申请链接."""
+    text = str(error)
+    body = error.body if isinstance(error, LarkApiError) else None
+    raw_msg = body.get("msg") if isinstance(body, dict) else None
+    if isinstance(raw_msg, str):
+        msg = raw_msg.strip()
+        if msg and msg not in text:
+            return f"{text}: {msg}"
+    return text
 
 
 def _as_list(value: JsonValue) -> list[dict[str, JsonValue]]:
@@ -93,7 +108,7 @@ async def _member_page(
     )
 
 
-async def _members(api: LarkApi, chat_id: str) -> tuple[tuple[str, str], ...]:
+async def _read_members(api: LarkApi, chat_id: str) -> dict[str, str]:
     found: dict[str, str] = {}
     token: str | None = None
     for _ in range(MAX_PAGES):
@@ -106,7 +121,19 @@ async def _members(api: LarkApi, chat_id: str) -> tuple[tuple[str, str], ...]:
         token = _page_token(payload)
         if token is None:
             break
-    return tuple(sorted(found.items(), key=lambda pair: (pair[1], pair[0])))
+    return found
+
+
+async def _members(
+    api: LarkApi,
+    chat_id: str,
+) -> tuple[tuple[tuple[str, str], ...], str | None]:
+    """读成员列表; 缺权限或网络失败时降级, 保留已经拿到的群 ID."""
+    try:
+        found = await _read_members(api, chat_id)
+    except (LarkApiError, LarkPlatformError) as error:
+        return (), describe_lark_error(error)
+    return tuple(sorted(found.items(), key=lambda pair: (pair[1], pair[0]))), None
 
 
 async def list_chats(
@@ -125,12 +152,16 @@ async def list_chats(
             chat_id = _as_str(item.get("chat_id"))
             if not chat_id:
                 continue
-            members = await _members(api, chat_id) if with_members else ()
+            members: tuple[tuple[str, str], ...] = ()
+            members_error: str | None = None
+            if with_members:
+                members, members_error = await _members(api, chat_id)
             listings.append(
                 ImChatListing(
                     chat_id=chat_id,
                     name=_as_str(item.get("name")),
                     members=members,
+                    members_error=members_error,
                 )
             )
         token = _page_token(payload)
@@ -151,6 +182,7 @@ def format_listings(
         lines.append("机器人不在任何群里; 把它拉进目标群后重跑, 或直接用私聊的 open_id")
         lines.append(PERMISSION_HINT)
         return "\n".join(lines)
+    member_errors = False
     for listing in listings:
         label = listing.name or "(无名群)"
         lines.append(f"chat  {listing.chat_id}  {label}")
@@ -158,7 +190,12 @@ def format_listings(
             continue
         for member_id, name in listing.members:
             lines.append(f"  user  {member_id}  {name or '(无名)'}")
+        if listing.members_error is not None:
+            member_errors = True
+            lines.append(f"  (成员读不到: {listing.members_error})")
     lines.append("")
+    if member_errors:
+        lines.append(PERMISSION_HINT)
     lines.append(f"把放行的 ID 填进 {config_path}:")
     lines.append("  source.chats 填 chat 行的 oc_ 开头 ID, source.users 填 user 行的 ou_ 开头 ID")
     lines.append("只填 chats 表示该群所有成员都能驱动; 只填 users 表示无论私聊还是群只认这些人")
@@ -168,6 +205,7 @@ def format_listings(
 __all__ = (
     "PERMISSION_HINT",
     "ImChatListing",
+    "describe_lark_error",
     "format_listings",
     "list_chats",
 )

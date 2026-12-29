@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
+from agent.im import ImError
 from ai.message import JsonValue
 
 from .config import ImConfig
@@ -444,26 +445,44 @@ def _read_config(config_path: Path) -> dict[str, JsonValue]:
     return data
 
 
+def _config_error(error: ValueError, config_path: Path) -> ValueError:
+    """给字段级报错补上实际读的文件, 免得改错地方."""
+    suffix = f" (配置文件 {config_path}; 可用 --config 指定另一份)"
+    if isinstance(error, ImError):
+        return ImError(
+            error.code,
+            f"{error.message}{suffix}",
+            permanent=error.permanent,
+        )
+    return ValueError(f"{error}{suffix}")
+
+
 def load_im_lark_config(path: str | Path) -> LarkConfig:
     """只读 lark 段, 供 `tao im --list-chats` 在未填白名单时运行."""
     config_path = Path(path).expanduser()
     data = _read_config(config_path)
     if "lark" not in data:
-        raise ValueError("IM 配置缺少 lark 段")
-    return _parse_lark(data["lark"])
+        raise ValueError(f"IM 配置缺少 lark 段: {config_path}")
+    try:
+        return _parse_lark(data["lark"])
+    except ValueError as error:
+        raise _config_error(error, config_path) from error
 
 
 def load_im_config(path: str | Path, *, defaults: ImEntryDefaults | None = None) -> ImEntryConfig:
     config_path = Path(path).expanduser()
     data = _read_config(config_path)
     if "lark" not in data:
-        raise ValueError("IM 配置缺少 lark 段")
+        raise ValueError(f"IM 配置缺少 lark 段: {config_path}")
     if "source" not in data:
-        raise ValueError("IM 配置缺少 source 段")
+        raise ValueError(f"IM 配置缺少 source 段: {config_path}")
     resolved = defaults or ImEntryDefaults()
-    lark = _parse_lark(data["lark"])
-    host = ImConfig() if "host" not in data else _parse_host(data["host"])
-    source = _parse_source(data["source"], lark, resolved)
+    try:
+        lark = _parse_lark(data["lark"])
+        host = ImConfig() if "host" not in data else _parse_host(data["host"])
+        source = _parse_source(data["source"], lark, resolved)
+    except ValueError as error:
+        raise _config_error(error, config_path) from error
     return ImEntryConfig(lark=lark, host=host, source=source)
 
 

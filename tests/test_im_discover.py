@@ -10,7 +10,7 @@ from typing import cast
 import pytest
 
 from ai.message import JsonValue
-from app.im.discover import ImChatListing, format_listings, list_chats
+from app.im.discover import ImChatListing, describe_lark_error, format_listings, list_chats
 from app.im.entry import ImEntryOptions, run_im_list_chats
 from app.im.lark.config import LarkConfig
 from app.im.lark.errors import LarkApiError
@@ -99,6 +99,40 @@ def test_list_chats_surfaces_api_errors() -> None:
     with pytest.raises(LarkApiError) as exc_info:
         asyncio.run(list_chats(lark, http=RefusingHttp()))
     assert exc_info.value.code == 99991672
+
+
+def test_list_chats_keeps_chat_ids_when_members_are_forbidden() -> None:
+    class SharingHttp(DiscoverHttp):
+        async def send(self, request: HttpRequest) -> HttpResponse:
+            if "/members" in request.url:
+                return json_response(
+                    {"code": 99991672, "msg": "Access denied, need im:chat.members:read"},
+                    status=400,
+                )
+            return await super().send(request)
+
+    lark = LarkConfig(app_id="cli_a", app_secret="secret")
+    listings = asyncio.run(list_chats(lark, http=SharingHttp()))
+    assert [listing.chat_id for listing in listings] == ["oc_1", "oc_2"]
+    assert all(listing.members == () for listing in listings)
+    errors = [listing.members_error for listing in listings]
+    assert all(error is not None for error in errors)
+    assert any("im:chat.members:read" in cast(str, error) for error in errors)
+    text = format_listings(listings, config_path="/tmp/config.json")
+    assert "成员读不到" in text
+    assert "im:chat.members:read" in text
+
+
+def test_describe_lark_error_carries_platform_message() -> None:
+    error = LarkApiError(
+        "GET /im/v1/chats answered 400",
+        code=99991672,
+        status=400,
+        body={"code": 99991672, "msg": "Access denied, need im:chat.members:read"},
+    )
+    detail = describe_lark_error(error)
+    assert detail.startswith("GET /im/v1/chats answered 400")
+    assert "im:chat.members:read" in detail
 
 
 def test_format_listings_prints_ids_and_hint(tmp_path: Path) -> None:

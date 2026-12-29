@@ -233,8 +233,34 @@ def test_load_lark_only_reports_missing_section(tmp_path: Path) -> None:
         tmp_path / "blank.json",
         {"lark": {"app_id": "", "app_secret": ""}, "source": {}},
     )
-    with pytest.raises(ValueError, match=r"lark\.app_id"):
+    with pytest.raises(ValueError, match=r"lark\.app_id") as exc_info:
         load_im_lark_config(blank)
+    assert str(blank) in str(exc_info.value)
+    assert "--config" in str(exc_info.value)
+
+
+def test_field_errors_name_the_file_they_came_from(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "config.json",
+        {"lark": {"app_id": "cli_a", "app_secret": "secret"}, "source": {"users": [], "chats": []}},
+    )
+    with pytest.raises(ValueError, match="白名单") as exc_info:
+        load_im_config(path)
+    assert str(path) in str(exc_info.value)
+
+
+def test_missing_sections_name_the_file(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "no_lark.json", {"source": {"users": ["ou_user"]}})
+    with pytest.raises(ValueError, match="缺少 lark 段") as exc_info:
+        load_im_config(path)
+    assert str(path) in str(exc_info.value)
+    other = write_config(
+        tmp_path / "no_source.json",
+        {"lark": {"app_id": "cli_a", "app_secret": "secret"}},
+    )
+    with pytest.raises(ValueError, match="缺少 source 段") as exc_info:
+        load_im_config(other)
+    assert str(other) in str(exc_info.value)
 
 
 def test_config_errors_are_specific(tmp_path: Path) -> None:
