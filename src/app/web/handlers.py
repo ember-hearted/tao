@@ -45,6 +45,7 @@ from agent.session import (
     SessionBackend,
     SessionError,
     SessionStore,
+    StaleHistoryCursor,
     page_history,
     session_id_from_path,
 )
@@ -139,6 +140,8 @@ DEFAULT_PORT = 8000
 SUBMIT_TIMEOUT_SECONDS = 30.0
 # 按钮触发的会话消息界面只显示按钮文字; 完整提示进会话文件可溯源.
 MAX_DISPLAY_CHARS = 80
+# 历史分页游标已被回退或重新编辑作废, 前端据此重新拉当前页而不是报错.
+_CURSOR_GONE = "history_cursor_gone"
 
 
 def send_item(text: str, display: str) -> dict[str, JsonValue]:
@@ -1578,6 +1581,7 @@ class WebApp:
                 session.runtime.rewind_user_message(entry_id)
             except SessionError as error:
                 raise WebRequestError(400, str(error)) from error
+            session.events.publish(WireEvent(type="history_changed", data={}))
             return self._client_snapshot(include_skills=include_skills)
         if method == "fork":
             source = self._session_file()
@@ -2238,6 +2242,8 @@ class WebApp:
                     if paged
                     else HistoryPage(view=view)
                 )
+            except StaleHistoryCursor as error:
+                raise WebRequestError(400, str(error), code=_CURSOR_GONE) from error
             except SessionError as error:
                 raise WebRequestError(400, str(error)) from error
             if include_nav:
@@ -2695,6 +2701,9 @@ class WebApp:
             async for event in stream:
                 if not started:
                     started = True
+                    if edit_entry_id is not None:
+                        # 原位编辑会删掉后面的旧消息, 别的页面手里的分页游标跟着失效。
+                        events.publish(WireEvent(type="history_changed", data={}))
                     entry = runtime.last_user_entry_id
                     if isinstance(prompt, UserMessage) and prompt.queue_id:
                         events.publish(

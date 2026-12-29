@@ -82,6 +82,10 @@ class SessionError(Exception):
     """会话文件读不懂或断链。一律带行号与原文片段, 不吞。"""
 
 
+class StaleHistoryCursor(SessionError):
+    """历史游标指向的消息已不在当前视图里。回退或重新编辑之后旧游标会这样失效。"""
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ContextView:
     """回放之后的有效上下文。
@@ -1449,7 +1453,7 @@ def page_history(
         try:
             end = ids.index(before)
         except ValueError:
-            raise SessionError(f"没有这条历史游标: {before}") from None
+            raise StaleHistoryCursor(f"没有这条历史游标: {before}") from None
     if limit is None:
         start = 0
     else:
@@ -1483,6 +1487,7 @@ __all__ = (
     "SessionFile",
     "SessionRecovery",
     "SessionStore",
+    "StaleHistoryCursor",
     "TreeNode",
     "new_session_id",
     "page_history",
