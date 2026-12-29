@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
 
 from agent.im import ImError
-from app.im.entry_config import ImEntryDefaults, load_im_config
+from app.im.entry_config import ImEntryDefaults, create_im_config_template, load_im_config
 from app.im.model import DEFAULT_DISPATCHER_PROMPT
 
 
@@ -167,6 +169,42 @@ def test_load_config_null_dispatch_and_absolute_cwd(tmp_path: Path) -> None:
     )
     assert bundle2.source.dispatch is not None
     assert bundle2.source.dispatch.cwd == str(tmp_path.resolve())
+
+
+def test_create_template_with_defaults_is_loadable_after_filling(tmp_path: Path) -> None:
+    path = tmp_path / ".tao" / "im" / "config.json"
+    defaults = ImEntryDefaults(
+        agent_preset="kb",
+        provider="faux",
+        model="faux-1",
+        cwd=str(tmp_path),
+    )
+    created = create_im_config_template(path, defaults=defaults)
+    assert created == path
+    assert path.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["lark"] == {"app_id": "", "app_secret": "", "platform": "feishu"}
+    assert raw["source"]["users"] == []
+    assert raw["source"]["chats"] == []
+    assert raw["source"]["dispatch"] == {
+        "agent_preset": "kb",
+        "provider": "faux",
+        "model": "faux-1",
+        "cwd": str(tmp_path.resolve()),
+        "output": "lark",
+        "delivery": "steer",
+    }
+    assert create_im_config_template(path, defaults=defaults) == path
+    raw["lark"]["app_id"] = "cli_a"
+    raw["lark"]["app_secret"] = "secret"
+    raw["source"]["users"] = ["ou_user"]
+    write_config(path, raw)
+    bundle = load_im_config(path, defaults=defaults)
+    assert bundle.lark.app_id == "cli_a"
+    assert bundle.source.dispatch is not None
+    assert bundle.source.dispatch.agent_preset == "kb"
 
 
 def test_config_errors_are_specific(tmp_path: Path) -> None:
