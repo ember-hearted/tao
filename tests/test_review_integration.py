@@ -5,7 +5,7 @@ from pathlib import Path
 from agent.general import GeneralAgent
 from agent.permissions import Permissions
 from ai.event import MessageUpdate
-from ai.message import TextContent, ToolCall, ToolResultMessage, UserMessage
+from ai.message import ImageContent, TextContent, ToolCall, ToolResultMessage, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from app.profiles.default import build_profile
 
@@ -100,3 +100,33 @@ def test_headless_auto_review_denies_without_user_authority(tmp_path: Path) -> N
     assert isinstance(result, ToolResultMessage) and result.is_error
     assert isinstance(result.content[0], TextContent)
     assert "AUTO_REVIEW_DENIED" in result.content[0].text
+
+
+def test_image_only_follow_up_does_not_inherit_previous_authorization(tmp_path: Path) -> None:
+    stream = FauxStream([FauxStep(text="好"), write_step(), FauxStep(text="完成")])
+
+    async def scenario() -> None:
+        agent = GeneralAgent(
+            profile=build_profile(),
+            stream=stream,
+            provider="test",
+            model="m",
+            cwd=str(tmp_path),
+            permissions=Permissions(mode="auto-review"),
+        )
+        async for event in agent.run("允许写 a"):
+            if isinstance(event, MessageUpdate) and event.delta == "好":
+                agent.pending.follow_up.append(
+                    UserMessage(
+                        content=[ImageContent(mime_type="image/png", data="YWJj")],
+                        timestamp=0,
+                        queue_id="q",
+                    )
+                )
+        await agent.close()
+
+    asyncio.run(scenario())
+    assert not (tmp_path / "a").exists()
+    assert len(stream.requests) == 3
+    result = stream.requests[-1].messages[-1]
+    assert isinstance(result, ToolResultMessage) and result.is_error

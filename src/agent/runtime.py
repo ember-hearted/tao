@@ -1064,12 +1064,7 @@ class Runtime:
                 and not message.settings_notice
                 and self.approval_mode == "auto-review"
             ):
-                source = message.source_text if message.source_text is not None else message.content
-                review_input = (
-                    source
-                    if isinstance(source, str)
-                    else "\n".join(block.text for block in source if isinstance(block, TextContent))
-                )
+                review_input = message.original_text
             if edit_entry_id is None:
                 self._user_entry_id = self._persist(message)
             else:
