@@ -1649,6 +1649,29 @@ class ChatImagesTest(ServerTest):
             [ImageContent(data=PNG_ABC, mime_type="image/png")],
         )
 
+    def test_steer_accepts_an_image_without_text(self) -> None:
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="本轮答完", more=("看到了",), gate=gate)
+        server = self.start(runtime)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.addCleanup(gate.set)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        status, payload = self.post_json(
+            server, "/api/steer", {"text": "", "images": [self.image()]}
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            payload["queued_messages"],
+            [{"id": payload["id"], "text": "", "mode": "follow_up", "image_count": 1}],
+        )
+        gate.set()
+        events.wait("agent_end")
+        self.assertEqual(
+            self.last_user(stream).content, [ImageContent(data=PNG_ABC, mime_type="image/png")]
+        )
+
     def test_unsupported_mime_is_a_400(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
         status, payload = self.post_json(
@@ -1703,6 +1726,48 @@ class ChatImagesTest(ServerTest):
         message = cast(str, payload["error"])
         self.assertIn("不支持图片", message)
         self.assertIn("kimi-k2", message)
+
+    def test_text_only_deepseek_does_not_accept_queued_images(self) -> None:
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="收到", gate=gate)
+        app = WebApp(runtime, provider="deepseek", model="deepseek-chat")
+        server = self.start_app(app)
+        self.addCleanup(gate.set)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        status, result = self.post_json(
+            server, "/api/steer", {"text": "看图", "images": [self.image()]}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("不支持图片", str(result))
+        self.assertEqual(self.get_json(server, "/api/overview")[1]["queued_messages"], [])
+        gate.set()
+        events.wait("agent_end")
+        users = [m.content for m in stream.requests[-1].messages if isinstance(m, UserMessage)]
+        self.assertEqual(users, ["第一问"])
+
+    def test_queued_image_survives_attempt_to_switch_to_text_only_model(self) -> None:
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="完成", more=("看到了",), gate=gate)
+        server = self.start(runtime, stream_factory=lambda provider, model: FauxStream([]))
+        self.addCleanup(gate.set)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        self.post_json(server, "/api/steer", {"text": "", "images": [self.image()]})
+        switch = {"provider": "deepseek", "model": "deepseek-chat"}
+        status, result = self.post_json(server, "/api/settings", switch)
+        self.assertEqual(status, 409, result)
+        self.assertIn("图片", str(result))
+        gate.set()
+        events.wait("agent_end")
+        self.assertEqual(
+            self.last_user(stream).content, [ImageContent(data=PNG_ABC, mime_type="image/png")]
+        )
+        self.assertEqual(self.post_json(server, "/api/settings", switch)[0], 200)
 
     def test_image_model_passes_the_gate(self) -> None:
         """闸门读模型的 input 模态; tai-test 的模型声明了 image, 带图能进一轮."""
@@ -1905,9 +1970,12 @@ class AttachmentsTest(ServerTest):
         gate = threading.Event()
         runtime, _ = self.slow_runtime(answer="好", gate=gate)
         server = self.start(runtime)
+        self.addCleanup(gate.set)
         self.assertEqual(self.post_json(server, "/api/chat", {"text": "第一问"})[0], 200)
-        status, _ = self.post_json(server, "/api/chat", {"text": "第二问", "files": [self.file()]})
-        self.assertEqual(status, 409)
+        payload = {"text": "第二问", "files": [self.file()]}
+        self.assertEqual(self.post_json(server, "/api/chat", payload)[0], 409)
+        self.assertEqual(self.post_json(server, "/api/steer", payload)[0], 400)
+        self.assertEqual(self.get_json(server, "/api/overview")[1]["queued_messages"], [])
         self.assertFalse(self.attachments.exists())
         self.post_json(server, "/api/abort")
         gate.set()
@@ -2163,20 +2231,48 @@ class SteerAbortTest(ServerTest):
             ["第一问", "改过的乙", "改过的甲"],
         )
 
-    def test_aborted_follow_up_is_returned_without_leaking_to_next_request(self) -> None:
+    def test_abort_starts_a_new_run_with_promoted_and_ordinary_messages(self) -> None:
         gate = threading.Event()
-        runtime, _ = self.slow_runtime(answer="收到", gate=gate)
+        runtime, stream = self.slow_runtime(answer="看到了", gate=gate)
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
+        self.addCleanup(gate.set)
         self.post_json(server, "/api/chat", {"text": "第一问"})
         events.wait("tool_start")
-        self.post_json(server, "/api/steer", {"text": "尚未发送"})
-        self.post_json(server, "/api/abort", {})
+        follow = self.post_json(server, "/api/steer", {"text": "再总结"})[1]["id"]
+        image = {"mime_type": "image/png", "data": PNG_ABC}
+        status, queued = self.post_json(server, "/api/steer", {"text": "看图", "images": [image]})
+        self.assertEqual(status, 200, queued)
+        promoted = queued["id"]
+        status, _ = self.post_json(server, "/api/queue", {"id": promoted, "action": "promote"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.post_json(server, "/api/abort")[0], 200)
         gate.set()
-        self.assertIn("尚未发送", str(events.wait("queue_returned")))
-        self.assertFalse(runtime.pending.steering)
-        self.assertFalse(runtime.pending.follow_up)
+        end = events.wait("agent_end")
+        self.assertNotIn("queue_returned", events.names())
+
+        resumed = EventStream(server, headers={"Last-Event-ID": str(end["id"])})
+        self.addCleanup(resumed.close)
+        resumed.wait("agent_end")
+        self.assertNotIn("queue_returned", resumed.names())
+        self.assertEqual(text_deltas(resumed.snapshot()), "看到了")
+        self.assertEqual(len(stream.requests), 2)
+        blocks = [TextContent(text="看图"), ImageContent(data=PNG_ABC, mime_type="image/png")]
+        for messages in (stream.requests[1].messages, runtime.messages):
+            self.assertEqual(
+                [m.content for m in messages if isinstance(m, UserMessage)],
+                ["第一问", blocks, "再总结"],
+            )
+        self.assertEqual(
+            [
+                cast(dict[str, JsonValue], event_data(e)["message"])["queue_id"]
+                for e in resumed.snapshot()
+                if e["event"] == "message_end" and event_data(e)["role"] == "user"
+            ],
+            [promoted, follow],
+        )
+        self.assertEqual(self.get_json(server, "/api/overview")[1]["queued_messages"], [])
 
     def test_inline_skill_in_queued_message(self) -> None:
         stream = self.slow_stream("收到", more=("技能跟上",))

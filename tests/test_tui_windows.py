@@ -79,6 +79,16 @@ assert client.requests == [
     ('existing', '/settings thinking high'),
     ('existing', '深圳\naaà🚀'),
 ], ascii(client.requests)
+client = Interactive(
+    replace(IDLE, running=True, turn_id="t", queued=[{"id": "q", "text": "接着做"}])
+)
+press(vk.VK_UP, state=ctrl)
+press(vk.VK_ESCAPE, '\x1b')
+press(ord('D'), '\x04', ctrl)
+with patch.object(client, "take", return_value=("接着做", [])) as take:
+    assert run_tui(client) == 0
+    take.assert_called_once_with("existing", "t", "q")
+assert client.actions == [("cancel", "existing", "t")], ascii(client.actions)
 assert (stdin.GetConsoleMode(), stdout.GetConsoleMode()) == modes
 """
 

@@ -15,7 +15,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast
 from unittest.mock import patch
@@ -298,7 +298,7 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(first.count("</user_input>"), 1)
         self.assertIn("&lt;/user_input&gt;", first)
         self.assertNotIn("<system>", first)
-        second = as_text(as_dict(as_list(as_dict(raw[1])["content"])[0])["text"])
+        second = as_text(as_dict(raw[1])["content"])
         self.assertIn("&amp; &lt;tag&gt;", second)
         self.assertIn("<user_input>", second)
 
@@ -1103,21 +1103,46 @@ class ProviderTest(unittest.TestCase):
         stream = create_stream(provider="ollama", model="qwen3", env={})
         self.assertTrue(callable(stream))
 
-    def test_user_images_are_dropped_without_image_input(self) -> None:
+    def test_deepseek_replays_queued_images_after_interrupted_tools(self) -> None:
+        image = ImageContent(data="QUJD", mime_type="image/png")
         messages: list[Message] = [
-            UserMessage(
-                content=[
-                    TextContent(text="看图"),
-                    ImageContent(data="QUJD", mime_type="image/png"),
-                ],
+            AssistantMessage(
+                content=[ToolCall(id=key, name="read", arguments={}) for key in ("a", "b")],
+                stop_reason="toolUse",
+                usage=Usage(),
+                provider="test",
+                model="test",
                 timestamp=1,
-            )
+            ),
+            ToolResultMessage(
+                tool_call_id="a", tool_name="read", content=[image], is_error=False, timestamp=2
+            ),
+            UserMessage(content=[TextContent(text="看图 <tag>"), image], queue_id="q", timestamp=3),
+            UserMessage(content=[image], queue_id="q2", timestamp=4),
+            UserMessage(content="继续", timestamp=5),
         ]
-        with fake_server(chunks=[]) as server:
-            list(stream_for(server)(request_for(messages)))
-            body = server.bodies[0]
-        parts = as_list(as_dict(as_list(body["messages"])[0])["content"])
-        self.assertEqual([as_dict(part)["type"] for part in parts], ["text", "text"])
+        with fake_server() as server:
+            for provider, name in (
+                ("deepseek", "deepseek-chat"),
+                ("tai-test", "deepseek-v4.1-flash-1017"),
+            ):
+                config = replace(find_provider(provider), base_url=server.base_url)
+                stream = OpenAIChatStream(
+                    config=config, model=config_module.find_model(config, name)
+                )
+                list(stream(request_for(messages)))
+            plain, vision = server.bodies
+        for body in (plain, vision):
+            rows = [as_dict(row) for row in as_list(body["messages"])]
+            self.assertEqual([row["role"] for row in rows[:3]], ["assistant", "tool", "tool"])
+            self.assertEqual([row["tool_call_id"] for row in rows[1:3]], ["a", "b"])
+            self.assertEqual(rows[-1]["content"], "<user_input>继续</user_input>")
+        self.assertNotIn("QUJD", str(plain))
+        users = [as_text(as_dict(row)["content"]) for row in as_list(plain["messages"])[3:]]
+        self.assertIn("看图 &lt;tag&gt;", users[0])
+        self.assertIn("image omitted", users[0])
+        self.assertIn("image omitted", users[1])
+        self.assertEqual(str(vision).count("data:image/png;base64,QUJD"), 3)
 
     def test_user_images_are_encoded_with_image_input(self) -> None:
         messages: list[Message] = [
