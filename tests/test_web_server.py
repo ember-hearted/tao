@@ -2610,6 +2610,43 @@ class ModelsConfigTest(ServerTest):
         self.assertEqual(config.api_key, "sk-new-secret")
         self.assertEqual([item.id for item in config.models], ["new-model"])
 
+    def test_anthropic_protocol_round_trip_and_edit(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        entry: dict[str, object] = {
+            "id": "custom",
+            "api": "anthropic-messages",
+            "base_url": "https://api.anthropic.com",
+            "api_key": "private-key",
+            "models": [
+                {
+                    "id": "claude",
+                    "input": ["text"],
+                    "context_window": 200_000,
+                    "max_output": 8192,
+                    "reasoning": False,
+                }
+            ],
+        }
+        status, raw = self.post(server, "/api/models", {"providers": [entry]})
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"private-key", raw)
+        row = self.provider_from(self.catalog_providers(server), "custom")
+        self.assertEqual(row.pop("api"), "anthropic-messages")
+        for api, expected, code in [
+            (None, "anthropic", 200),
+            ("typo", "anthropic", 400),
+            ("openai-completions", "openai", 200),
+            ("anthropic", "anthropic", 200),
+        ]:
+            if api:
+                row["api"] = api
+            status, _ = self.post(server, "/api/models", {"providers": [row]})
+            self.assertEqual(status, code)
+            config = find_provider("custom")
+            self.assertEqual(config.protocol, expected)
+            self.assertEqual(config.api_key, "private-key")
+        self.assertIn('"anthropic-messages"', self.models_file.read_text(encoding="utf-8"))
+
     def test_create_provider_without_api_key_omits_field(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
         payload: dict[str, object] = {

@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
-from .message import Message, RunIssue, StopReason, ToolCall, Usage
+from .message import AssistantContent, Message, RunIssue, StopReason, ToolCall, Usage
 from .tool import Tool, ToolDeclaration
 
 _INPUT_RULE = (
@@ -84,6 +84,8 @@ class StreamDone:
     usage: Usage
     # 完整思考文本. 空串表示这次流没有思考内容.
     thinking: str = ""
+    # 供应商要求原样回放的有序内容块, 包括签名与隐藏思考。
+    content_blocks: tuple[AssistantContent, ...] = ()
     type: Literal["stream_done"] = "stream_done"
 
 

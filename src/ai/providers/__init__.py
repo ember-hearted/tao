@@ -1,7 +1,7 @@
 """供应商层. 外部只从这里取入口与错误类型."""
 
 from ..message import RunIssue
-from . import config, faux, openai, registry
+from . import anthropic, config, faux, openai, registry
 from .config import ModelInfo, ProviderConfig, ProviderError
 from .faux import FauxStep, FauxStream
 from .registry import create_stream, list_providers
@@ -20,6 +20,7 @@ __all__ = (
     "ModelInfo",
     "ProviderConfig",
     "ProviderError",
+    "anthropic",
     "config",
     "create_stream",
     "faux",

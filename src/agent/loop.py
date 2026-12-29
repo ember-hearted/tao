@@ -759,12 +759,20 @@ async def _stream_turn(
                     yield chunk
             case StreamDone():
                 content: list[AssistantContent] = []
-                if chunk.thinking:
-                    content.append(ThinkingContent(thinking=chunk.thinking))
-                if chunk.content:
-                    content.append(TextContent(text=chunk.content))
-                if tools is not None and chunk.stop_reason in ("stop", "toolUse"):
-                    content.extend(chunk.tool_calls)
+                include_calls = tools is not None and chunk.stop_reason in ("stop", "toolUse")
+                if chunk.content_blocks:
+                    content.extend(
+                        block
+                        for block in chunk.content_blocks
+                        if include_calls or not isinstance(block, ToolCall)
+                    )
+                else:
+                    if chunk.thinking:
+                        content.append(ThinkingContent(thinking=chunk.thinking))
+                    if chunk.content:
+                        content.append(TextContent(text=chunk.content))
+                    if include_calls:
+                        content.extend(chunk.tool_calls)
                 completed = config.now_ms()
                 issue = None
                 if chunk.stop_reason == "error":

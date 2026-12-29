@@ -1,8 +1,8 @@
 """Web 模型配置接口: 读合并后的模型表, 把编辑结果写回用户级 models.json.
 
 只编辑每个模型在界面上给出的几项: id, name, contextWindow, maxTokens, input,
-thinkingLevelMap 是否启用、compat.reasoningField 和 extraBody. 供应商可改 baseUrl/apiKey, 新增或删除
-自定义供应商. 未暴露的 compat、cost、inputLimits 等字段保留原值.
+thinkingLevelMap 是否启用、compat.reasoningField 和 extraBody. 供应商可改 api/baseUrl/apiKey,
+新增或删除自定义供应商. 未暴露的 compat、cost、inputLimits 等字段保留原值.
 密钥只写不回显. 删除内置模型写 {"id": ..., "disabled": true} 标记; 删除
 用户新增的模型直接去掉条目.
 """
@@ -19,10 +19,13 @@ from typing import cast
 
 from ai.message import JsonValue
 from ai.providers.config import (
+    API_NAMES,
     InputModality,
+    Protocol,
     ProviderError,
     builtin_providers,
     load_providers,
+    parse_protocol,
     user_models_path,
 )
 
@@ -43,6 +46,7 @@ _PROVIDER_FIELDS = frozenset(
     {
         "id",
         "models",
+        "api",
         "base_url",
         "api_key",
         "has_api_key",
@@ -75,6 +79,7 @@ class _ModelEdit:
 @dataclass(frozen=True, slots=True)
 class _ProviderEdit:
     id: str
+    protocol: Protocol | None
     base_url: str | None
     api_key: str | None
     api_key_given: bool
@@ -110,6 +115,7 @@ def catalog() -> dict[str, JsonValue]:
         rows.append(
             {
                 "id": config.id,
+                "api": API_NAMES[config.protocol],
                 "base_url": config.base_url,
                 "api_key_env": config.key_env,
                 "has_api_key": bool(config.key_env or config.api_key),
@@ -175,7 +181,7 @@ def save(
                 raise ProviderError(f"providers.{provider_id}.models: 新建供应商至少需要一个模型")
             entry: dict[str, object] = {
                 "baseUrl": edit.base_url,
-                "api": "openai-completions",
+                "api": API_NAMES[edit.protocol or "openai"],
             }
             if provider_id in builtins:
                 entry["disabled"] = False
@@ -183,6 +189,8 @@ def save(
                 entry["apiKey"] = edit.api_key
         else:
             entry = dict(cast("dict[str, object]", raw_entry)) if raw_entry is not None else {}
+            if edit.protocol is not None and edit.protocol != config.protocol:
+                entry["api"] = API_NAMES[edit.protocol]
             if edit.base_url is not None and edit.base_url != config.base_url:
                 entry["baseUrl"] = edit.base_url
             if edit.api_key_given:
@@ -309,6 +317,7 @@ def _parse_payload(payload: Mapping[str, JsonValue]) -> _ParsedPayload:
             edits.append(edit)
         providers[provider_id] = _ProviderEdit(
             id=provider_id,
+            protocol=parse_protocol(obj["api"], f"{where}.api") if "api" in obj else None,
             base_url=base_url,
             api_key=api_key,
             api_key_given=api_key_given,

@@ -18,8 +18,8 @@ from typing import Any, Literal, cast
 
 from ..message import JsonValue, RunIssue
 
-# 目前只实现了一种协议. 加协议时同时扩这个集合与 registry 的工厂表.
-Protocol = Literal["openai"]
+Protocol = Literal["openai", "anthropic"]
+API_NAMES: dict[Protocol, str] = {"openai": "openai-completions", "anthropic": "anthropic-messages"}
 
 # 模型自己能收哪些模态. 判断收不收图只问 "image" 在不在里面, 不另设布尔.
 InputModality = Literal["text", "image"]
@@ -339,7 +339,7 @@ def _parse_provider(
         base_url = _string(obj["baseUrl"], f"{where}.baseUrl")
     protocol = base.protocol if base is not None else None
     if "api" in obj:
-        protocol = _parse_protocol(obj["api"], f"{where}.api")
+        protocol = parse_protocol(obj["api"], f"{where}.api")
     if base_url is None:
         raise ProviderError(f"{where}.baseUrl: 新供应商缺少必填字段")
     if protocol is None:
@@ -394,11 +394,12 @@ def _parse_provider(
     )
 
 
-def _parse_protocol(value: object, where: str) -> Protocol:
+def parse_protocol(value: object, where: str) -> Protocol:
     text = _string(value, where)
-    if text in ("openai", "openai-completions"):
-        return "openai"
-    raise ProviderError(f"{where}: 不支持的协议 {text!r} (当前只支持 openai-completions)")
+    for protocol, api in API_NAMES.items():
+        if text in (protocol, api):
+            return protocol
+    raise ProviderError(f"{where}: 不支持的协议 {text!r} (支持 {', '.join(API_NAMES.values())})")
 
 
 def _parse_api_key(value: object, where: str) -> tuple[str | None, str | None]:

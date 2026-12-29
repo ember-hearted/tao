@@ -160,6 +160,7 @@ let modelsDraft = [];
 let modelsLoaded = false;
 let modelsDirty = false;
 let modelsExpandedKey = null;
+let protocolPicker = null;
 let modelsRemovedProviders = [];
 let modelsDraftSeq = 0;
 let modelsCurrent = { provider: "", model: "" };
@@ -4490,6 +4491,7 @@ function normalizeProviders(catalog) {
     const models = Array.isArray(item.models) ? item.models : [];
     providers.push({
       id: item.id,
+      api: item.api || "openai-completions",
       base_url: typeof item.base_url === "string" ? item.base_url : "",
       api_key_env:
         typeof item.api_key_env === "string" && item.api_key_env ? item.api_key_env : null,
@@ -5095,7 +5097,7 @@ function collectModelsPayload() {
         extra_body: extraBody.value,
       });
     }
-    const entry = { id: providerId, base_url: baseUrl, models };
+    const entry = { id: providerId, api: provider.api, base_url: baseUrl, models };
     const apiKey = String(provider.api_key_text || "").trim();
     if (apiKey) entry.api_key = apiKey;
     providers.push(entry);
@@ -5286,6 +5288,7 @@ function cloneModelsProviders(providers, current) {
   return providers.map((provider) => ({
     key: provider.id,
     id: provider.id,
+    api: provider.api,
     base_url: provider.base_url || "",
     api_key_env: provider.api_key_env || null,
     has_api_key: !!provider.has_api_key,
@@ -5326,7 +5329,7 @@ function apiKeyPlaceholder(provider) {
 }
 
 function providerField(labelText, input) {
-  const wrap = document.createElement("label");
+  const wrap = document.createElement(input.matches(".picker") ? "div" : "label");
   wrap.className = "provider-card__field";
   const text = document.createElement("span");
   text.textContent = labelText;
@@ -5463,7 +5466,7 @@ function modelCard(provider, model, index) {
   });
   const replayField = modelField("思考回放字段", replayInput);
   replayField.classList.add("model-card__replay");
-  row.append(replayField);
+  if (provider.api !== "anthropic-messages") row.append(replayField);
 
   const extraInput = document.createElement("textarea");
   extraInput.className = "model-card__extra-body";
@@ -5509,7 +5512,9 @@ function modelCard(provider, model, index) {
   const help = document.createElement("span");
   help.className = "model-card__help";
   help.textContent = "?";
-  const helpTip = "开启后该模型支持思考档位；关闭时 thinking 不向供应商发送档位参数。";
+  const helpTip = provider.api === "anthropic-messages"
+    ? "仅在模型支持自适应思考和 output_config.effort 时开启。"
+    : "开启后该模型支持思考档位；关闭时 thinking 不向供应商发送档位参数。";
   help.dataset.tip = helpTip;
   help.setAttribute("aria-label", helpTip);
   reasoningLabel.append(reasoningText, help);
@@ -5596,25 +5601,33 @@ function renderProviderCard(provider, index) {
       });
       row.append(providerField("供应商 ID", idInput));
     }
+    const api = document.createElement("button");
+    api.type = "button";
+    api.className = "picker provider-card__api";
+    api.id = `provider-api-${index}`;
+    api.setAttribute("role", "combobox");
+    api.setAttribute("aria-label", "接口协议");
+    api.addEventListener("change", () => {
+      provider.api = api.value;
+      modelsDirty = true;
+      renderModelsPanel();
+      providerCardEl(provider.key)?.querySelector(".provider-card__api")?.focus();
+    });
+    row.append(providerField("接口协议", api));
+    const anthropic = provider.api === "anthropic-messages";
     const baseInput = textInput("provider-card__base-url", provider.base_url, "Base URL");
-    baseInput.placeholder = "https://api.example.com/v1";
+    baseInput.placeholder = anthropic ? "https://api.anthropic.com" : "https://api.example.com/v1";
     baseInput.addEventListener("input", () => {
       provider.base_url = baseInput.value;
       modelsDirty = true;
     });
-    row.append(providerField("Base URL", baseInput));
-    if (!provider.is_new) {
-      row.append(providerField("API Key", makeKeyInput()));
-    }
+    row.append(providerField("Base URL", baseInput), providerField("API Key", makeKeyInput()));
     body.append(row);
-    if (provider.is_new) {
-      body.append(providerField("API Key", makeKeyInput()));
-    }
 
     const note = document.createElement("p");
     note.className = "provider-card__note";
-    note.textContent =
-      "OpenAI 兼容接口（openai-completions）· 密钥写入本机模型配置文件且不会回显";
+    const endpoint = anthropic ? "/v1/messages · x-api-key" : "/chat/completions · Bearer";
+    note.textContent = `${endpoint} · 密钥写入本机模型配置文件且不会回显`;
     body.append(note);
 
     const modelsWrap = document.createElement("div");
@@ -5663,6 +5676,8 @@ function renderProviderCard(provider, index) {
 }
 
 function renderModelsPanel() {
+  protocolPicker?.abort();
+  protocolPicker = null;
   if (!modelsLoaded) {
     providersListEl.replaceChildren();
     const failed = document.createElement("p");
@@ -5688,7 +5703,16 @@ function renderModelsPanel() {
     return;
   }
   modelsDraft.forEach((provider, index) => {
-    providersListEl.append(renderProviderCard(provider, index));
+    const card = renderProviderCard(provider, index);
+    providersListEl.append(card);
+    const api = card.querySelector(".provider-card__api");
+    if (!api) return;
+    protocolPicker = new AbortController();
+    const fill = createPicker(api, protocolPicker.signal);
+    fill([
+      { label: "OpenAI Chat Completions", value: "openai-completions" },
+      { label: "Anthropic Messages", value: "anthropic-messages" },
+    ], provider.api);
   });
 }
 
@@ -5732,6 +5756,7 @@ function addProviderDraft() {
   modelsDraft.unshift({
     key,
     id: "",
+    api: "openai-completions",
     base_url: "",
     api_key_env: null,
     has_api_key: false,

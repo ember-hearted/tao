@@ -55,7 +55,7 @@ def run(lines: list[bytes], *, cancel: bool = False) -> list[AgentEvent]:
                 await agent.abort()
         return events
 
-    with patch("ai.providers.openai.urlopen") as http, patch("ai.providers.openai.time") as clock:
+    with patch("ai.providers._shared.urlopen") as http, patch("ai.providers._shared.time") as clock:
         clock.monotonic.return_value = 1.0
         response = http.return_value.__enter__.return_value
         response.__iter__.return_value = iter(lines)
@@ -97,7 +97,7 @@ def test_interleaved_progress_on_tao_sse() -> None:
 
 def test_live_progress_resumes_after_throttle_interval() -> None:
     provider = stream_for(FakeServer(base_url="http://localhost", bodies=[], auths=[]))
-    with patch("ai.providers.openai.urlopen") as http, patch("ai.providers.openai.time") as clock:
+    with patch("ai.providers._shared.urlopen") as http, patch("ai.providers._shared.time") as clock:
         response = http.return_value.__enter__.return_value
         response.__iter__.return_value = iter(
             [
