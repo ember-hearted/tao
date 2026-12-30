@@ -242,6 +242,16 @@ class ImSessionHost:
     def trigger(self, session_id: str) -> ImMessage | None:
         return self._triggers.get(session_id)
 
+    def admitted_trigger(self, session_id: str, message_id: str) -> ImMessage | None:
+        """旧会话的投递标记只有 message_id, 从已接收的收据恢复触发消息。"""
+        for stored in self._deliveries.values():
+            if stored.session != session_id or not stored.admitted:
+                continue
+            delivery = stored.delivery
+            if delivery_message_id(session_id, delivery.id) == message_id:
+                return delivery.trigger or (delivery.messages[-1] if delivery.messages else None)
+        return None
+
     def pending_deliveries(self, session_id: str | None = None) -> int:
         return sum(
             1
@@ -349,6 +359,8 @@ class ImSessionHost:
 
     async def deliver(self, target: str, delivery: ImDelivery) -> None:
         record = self._resolve(target)
+        if self._held:
+            raise ImError("unavailable", "IM session delivery is on hold")
         record_key = f"{record.session_id}|{delivery.id}"
         known = self._deliveries.get(record_key)
         if known is not None:

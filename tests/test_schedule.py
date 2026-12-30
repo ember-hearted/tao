@@ -70,6 +70,49 @@ def test_after_one_shot_delivers_once_and_ends(tmp_path: Path) -> None:
     assert reloaded.get(task.id).status == "ended"
 
 
+def test_schedule_visible_to_already_running_service(tmp_path: Path) -> None:
+    path = tmp_path / "schedule.json"
+    web = ScheduleService(path)
+    im = ScheduleService(path)
+    task = im.create(
+        title="提醒",
+        prompt="检查部署",
+        timing={"kind": "after", "after_seconds": 60},
+        target={"kind": "session", "session_id": "im-session"},
+    )
+    assert web.list() == [task]
+    other = im.create(title="新任务", prompt="巡检", timing={"kind": "after", "after_seconds": 60})
+    web.pause(task.id)
+    assert im.get(task.id).status == "paused"
+    assert web.get(other.id) == other
+    im.delete(other.id)
+    assert web.list() == [im.get(task.id)]
+
+
+def test_schedule_only_one_service_delivers_while_others_can_edit(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 1, 1, tzinfo=UTC))
+    path = tmp_path / "schedule.json"
+    first = ScheduleService(path, now=clock)
+    second = ScheduleService(path, now=clock)
+    task = first.create(title="提醒", prompt="检查", timing={"kind": "after", "after_seconds": 1})
+    clock.advance(2)
+    calls: list[str] = []
+
+    async def deliver(item: ScheduledTask) -> None:
+        calls.append(item.id)
+        await asyncio.sleep(0)
+        second.create(title="巡检", prompt="巡检", timing={"kind": "after", "after_seconds": 60})
+
+    async def scenario() -> None:
+        results = await asyncio.gather(first.process_due(deliver), second.process_due(deliver))
+        assert sorted(results) == [False, True]
+
+    asyncio.run(scenario())
+    assert calls == [task.id]
+    assert second.get(task.id).status == "ended"
+    assert [item.title for item in first.list(active=True)] == ["巡检"]
+
+
 def test_every_catches_up_to_latest_occurrence(tmp_path: Path) -> None:
     clock = _Clock(datetime(2026, 1, 1, 0, 0, tzinfo=UTC))
     service = ScheduleService(tmp_path / "schedule.json", now=clock)
@@ -318,6 +361,7 @@ def test_schedule_tools_create_list_view_edit(tmp_path: Path) -> None:
     )
     assert created.is_error is False
     task_payload = cast(dict[str, JsonValue], _payload(created)["task"])
+    assert task_payload["target"] == {"kind": "new_once"}
     task_id = cast(str, task_payload["id"])
 
     listed = asyncio.run(ScheduleListTool(service).execute("call-2", {}, context))

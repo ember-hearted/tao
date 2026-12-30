@@ -14,7 +14,7 @@ from typing import Literal, Protocol, cast
 from xml.sax.saxutils import escape
 
 from agent.ask_user import Interaction
-from agent.entry import CustomEntry
+from agent.entry import CustomEntry, MessageEntry
 from agent.general import GeneralAgent
 from agent.session import SessionBackend, SessionStore
 from ai.event import (
@@ -28,7 +28,7 @@ from ai.event import (
     TurnEnd,
     TurnStart,
 )
-from ai.message import AssistantMessage, TextContent
+from ai.message import AssistantMessage, JsonValue, TextContent, ToolResultMessage
 from ai.tool import ToolResult
 
 from ..host import AgentHost
@@ -121,6 +121,42 @@ def session_has_delivery(
     return _has_marker(SessionStore(path, cwd=cwd, backend=backend), message_id)
 
 
+def _legacy_task_id(message: ToolResultMessage) -> str | None:
+    if message.tool_name != "schedule_create" or message.is_error:
+        return None
+    if isinstance(message.details, dict) and "id" in message.details:
+        return None
+    # 旧版工具只在结果正文里返回任务 id。
+    if not message.content or not isinstance(message.content[0], TextContent):
+        return None
+    try:
+        result: JsonValue = json.loads(message.content[0].text)
+    except json.JSONDecodeError:
+        return None
+    task = result.get("task") if isinstance(result, dict) else None
+    task_id = task.get("id") if isinstance(task, dict) else None
+    return task_id if isinstance(task_id, str) else None
+
+
+def schedule_origin(store: SessionStore, task_id: str) -> ImMessage | str | None:
+    """取创建者的触发消息。旧版只能从工具结果回溯到该轮的投递标识。"""
+    message_id: JsonValue = None
+    for entry in store.branch():
+        if isinstance(entry, CustomEntry) and isinstance(entry.data, dict):
+            if entry.custom_kind == _DELIVERY_KIND:
+                message_id = entry.data.get("message_id")
+            elif entry.custom_kind == "im/schedule" and entry.data.get("id") == task_id:
+                return ImMessage.from_payload(entry.data.get("trigger"))
+        elif (
+            isinstance(message_id, str)
+            and isinstance(entry, MessageEntry)
+            and isinstance(entry.message, ToolResultMessage)
+            and _legacy_task_id(entry.message) == task_id
+        ):
+            return message_id
+    return None
+
+
 def _record_delivery(
     path: Path,
     *,
@@ -132,6 +168,24 @@ def _record_delivery(
     if _has_marker(store, message_id):
         return
     store.append_custom(_DELIVERY_KIND, {"message_id": message_id})
+
+
+def _record_schedule(store: SessionStore, result: ToolResult, trigger: ImMessage) -> None:
+    if result.is_error or not isinstance(result.details, dict):
+        return
+    # 定时任务可能晚于 IM 收据过期。只保留原发起人的路由和鉴权信息。
+    origin = ImMessage(
+        key=trigger.key,
+        chat=trigger.chat,
+        sender=trigger.sender,
+        seq=trigger.seq,
+        text="",
+        time=trigger.time,
+        via=trigger.via,
+    )
+    store.append_custom(
+        "im/schedule", {"id": result.details.get("id"), "trigger": origin.to_payload()}
+    )
 
 
 class TaoImAgent:
@@ -277,6 +331,12 @@ class TaoImAgent:
             self._runtime = runtime
             prompt = format_delivery(delivery)
             async for event in runtime.run(prompt, trusted_input=False):
+                if (
+                    isinstance(event, ToolExecutionEnd)
+                    and event.tool_name == "schedule_create"
+                    and trigger is not None
+                ):
+                    _record_schedule(session, event.result, trigger)
                 done_text, current_text, current_turn = self._handle_event(
                     event,
                     done_text,
@@ -511,5 +571,6 @@ __all__ = (
     "TaoImAgentHost",
     "format_delivery",
     "format_message",
+    "schedule_origin",
     "session_has_delivery",
 )

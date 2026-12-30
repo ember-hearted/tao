@@ -39,7 +39,7 @@ _TIMING_SCHEMA: dict[str, JsonValue] = {
 _TARGET_SCHEMA: dict[str, JsonValue] = {
     "type": "object",
     "description": (
-        "Delivery target, defaults to new_once. kind=session reuses an existing session "
+        "Delivery target. kind=session reuses an existing session "
         "(give session_path or session_id; the tool binds the current session id "
         "automatically inside a session); kind=new_once creates a session on first "
         "delivery and reuses it; kind=new creates a new session for every delivery."
@@ -123,12 +123,6 @@ class ScheduleCreateTool(_ScheduleTool):
         "Create a scheduled task; when due, deliver prompt as a user message to the target session."
     )
     prompt_snippet: str | None = "schedule_create: create a scheduled task"
-    prompt_guidelines: str | None = (
-        "Use schedule_create for work that should run later or on a repeating schedule; "
-        "timing.kind is after/at/every/cron; to set a reminder for the current session, "
-        "pass target {kind: session}; no need to look up the session path, the tool binds "
-        "the current session id automatically; target.kind defaults to new_once."
-    )
     read_only: bool = False
     category: ToolCategory = "write"
     execution_mode: Literal["sequential", "parallel"] = "sequential"
@@ -148,6 +142,15 @@ class ScheduleCreateTool(_ScheduleTool):
         required=("title", "prompt", "timing"),
     )
 
+    def __init__(self, service: ScheduleService) -> None:
+        super().__init__(service)
+        self.prompt_guidelines = (
+            "Use schedule_create for work that should run later or on a repeating schedule; "
+            "timing.kind is after/at/every/cron; to set a reminder for the current session, "
+            "pass target {kind: session}; the tool binds the current session id automatically. "
+            f"If target is omitted, it defaults to {service.default_tool_target}."
+        )
+
     async def execute(
         self,
         tool_call_id: str,
@@ -159,7 +162,9 @@ class ScheduleCreateTool(_ScheduleTool):
         title = params.get("title")
         prompt = params.get("prompt")
         timing = params.get("timing")
-        target = _bind_session_target(params.get("target"), context)
+        target = _bind_session_target(
+            params.get("target", {"kind": self._service.default_tool_target}), context
+        )
         try:
             if not isinstance(title, str) or not isinstance(prompt, str):
                 raise ValueError("title 与 prompt 必须是字符串")
@@ -171,7 +176,7 @@ class ScheduleCreateTool(_ScheduleTool):
             )
         except (ScheduleError, ValueError) as error:
             return _error(error)
-        return make_result(_dump(_task_payload(task)))
+        return make_result(_dump(_task_payload(task)), details={"id": task.id})
 
 
 class ScheduleListTool(_ScheduleTool):
