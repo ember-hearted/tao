@@ -15,6 +15,7 @@ from typing import Literal, Protocol, cast
 from xml.sax.saxutils import escape, unescape
 
 from agent.ask_user import Interaction
+from agent.compaction import CompactionResult
 from agent.entry import CustomEntry, MessageEntry
 from agent.general import GeneralAgent
 from agent.session import SessionBackend, SessionStore
@@ -282,6 +283,22 @@ class TaoImAgent:
 
     async def when_idle(self) -> None:
         await self._idle.wait()
+
+    async def compact(self) -> CompactionResult:
+        if self._running:
+            return CompactionResult("busy")
+        if not self._backend.exists(self.session_path):
+            return CompactionResult("empty")
+        session = SessionStore(
+            self.session_path,
+            cwd=self.record.composition.cwd,
+            backend=self._backend,
+        )
+        runtime = self._runtime_factory(self.record, session, self._interaction)
+        try:
+            return await runtime.compact_context()
+        finally:
+            await runtime.close()
 
     async def close(self) -> None:
         self._closed = True

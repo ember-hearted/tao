@@ -14,7 +14,7 @@ from agent.entry import CustomEntry
 from agent.profile import AgentProfile
 from agent.session import JsonlBackend, SessionStore
 from ai.event import AgentEnd
-from ai.message import ToolCall
+from ai.message import ToolCall, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamFn
 from app.host import AgentHost
@@ -698,5 +698,67 @@ def test_delivery_marker_write_failure_keeps_pending(tmp_path: Path) -> None:
         assert im.sessions.pending_deliveries(record.session_id) == 0
         await agents.dispose_all()
         await im.stop()
+
+    asyncio.run(scenario())
+
+
+def test_im_compact_runs_runtime_compaction_and_reports_busy(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    async def scenario() -> None:
+        host, calls = make_agent_host(
+            tmp_path,
+            steps_for_call=lambda: [FauxStep(text="摘要")],
+        )
+        agents = TaoImAgentHost(
+            host,
+            runtime_factory=lambda record, session, interaction: host.build_runtime_with(
+                session,
+                cwd=str(tmp_path),
+                provider="faux",
+                model="faux-1",
+                use_legacy_im=False,
+            ),
+        )
+        im = ImHost(tmp_path / "im", agents=agents, clock=Clock())
+        await im.start()
+        await im.sessions.when_recovered()
+        record = await im.sessions.ensure(make_spec(tmp_path, output="none"))
+
+        empty = await im.sessions.compact(record.session_id)
+        assert empty.status == "empty"
+        assert calls[0] == 0
+
+        path = host.session_backend.directory / f"{record.session_id}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        store = SessionStore(path, cwd=str(tmp_path), backend=host.session_backend)
+        store.append_message(UserMessage(content="旧" * 500, timestamp=1))
+        store.append_message(UserMessage(content="近期", timestamp=2))
+        result = await im.sessions.compact(record.session_id)
+        assert result.status == "model"
+        assert result.applied
+        reopened = SessionStore(path, cwd=str(tmp_path), backend=host.session_backend)
+        assert len(reopened.history().marks) == 1
+        await agents.dispose_all()
+        await im.stop()
+
+        second = tmp_path / "second"
+        second.mkdir()
+        host2, _ = make_agent_host(second)
+        blocked = BlockingRuntime()
+        agents2 = TaoImAgentHost(host2, runtime_factory=Mock(return_value=blocked))
+        im2 = ImHost(second / "im", agents=agents2, clock=Clock())
+        await im2.start()
+        await im2.sessions.when_recovered()
+        record2 = await im2.sessions.ensure(make_spec(second, output="none"))
+        await im2.sessions.deliver(
+            record2.session_id,
+            ImDelivery(id="busy", messages=(make_message(),)),
+        )
+        await asyncio.wait_for(blocked.started.wait(), 2)
+        busy = await im2.sessions.compact(record2.session_id)
+        assert busy.status == "busy"
+        await agents2.dispose_all()
+        await im2.stop()
 
     asyncio.run(scenario())

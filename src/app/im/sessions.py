@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol, cast, runtime_checkable
 
+from agent.compaction import CompactionResult
 from agent.im import ImError
 from ai.message import JsonValue
 
@@ -58,6 +59,8 @@ class ImSessionAgent(Protocol):
     async def accept(self, message_id: str, delivery: ImDelivery) -> None: ...
 
     async def when_idle(self) -> None: ...
+
+    async def compact(self) -> CompactionResult: ...
 
 
 type DeliveryStart = Callable[[Callable[[], None]], Awaitable[None]]
@@ -528,6 +531,11 @@ class ImSessionHost:
             return False
         agent.cancel()
         return True
+
+    async def compact(self, target: str) -> CompactionResult:
+        record = self._resolve(target)
+        agent = await self.agent(record.session_id)
+        return await agent.compact()
 
     async def admit(
         self,
