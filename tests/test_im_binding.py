@@ -199,7 +199,7 @@ def test_first_bind_rechecks_saved_deliveries_before_recovery(tmp_path: Path) ->
             options,
             http=EntryHttp(),
             connector=connector,
-            stream_factory=lambda *_: cast(StreamFn, FauxStream([])),
+            stream_factory=lambda _provider, _model: cast(StreamFn, FauxStream([])),
         )
         await first.start()
         try:
@@ -220,7 +220,7 @@ def test_first_bind_rechecks_saved_deliveries_before_recovery(tmp_path: Path) ->
             options,
             http=http,
             connector=connector,
-            stream_factory=lambda *_: cast(StreamFn, stream),
+            stream_factory=lambda _provider, _model: cast(StreamFn, stream),
         )
         await entry.start()
         try:

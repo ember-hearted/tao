@@ -75,6 +75,9 @@ class ImInteraction:
         self._by_chat: dict[str, _Pending] = {}
         self._by_id: dict[str, _Pending] = {}
 
+    def set_users(self, users: tuple[str, ...]) -> None:
+        self._users = users
+
     @property
     def enabled(self) -> bool:
         return True
