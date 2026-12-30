@@ -225,7 +225,10 @@ class _SettingProxyHandler(urllib.request.BaseHandler):
         if proxy:
             hostport = urlsplit(proxy).netloc.rpartition("@")[2]
             if hostport:
+                origin = req.host
                 req.set_proxy(hostport, "http")
+                if origin and not req.has_header("Host"):
+                    req.add_unredirected_header("Host", origin)
         return req
 
 

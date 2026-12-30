@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast
@@ -159,3 +160,85 @@ def test_urllib_transport_sends_through_resolved_env_proxy(
         server.shutdown()
         server.server_close()
         opener_for.cache_clear()
+
+
+class _FakeHttpsResponse:
+    status = 200
+    code = 200
+    reason = "OK"
+
+    def __init__(self) -> None:
+        self.headers: dict[str, str] = {"Content-Length": "11"}
+        self.msg = "OK"
+        self.url = ""
+
+    def info(self) -> dict[str, str]:
+        return self.headers
+
+    def read(self) -> bytes:
+        return b'{"ok": true}'
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> _FakeHttpsResponse:
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        self.close()
+        return False
+
+
+class _FakeHttpsConnection:
+    debuglevel = 0
+    _http_vsn = 11
+    _http_vsn_str = "HTTP/1.1"
+    seen: ClassVar[list[tuple[str, str | None, dict[str, str]]]] = []
+
+    def __init__(self, host: str, timeout: float | None = None, **kwargs: object) -> None:
+        del timeout, kwargs
+        self.host = host
+        self.tunnel: str | None = None
+        self.sock = None
+
+    def set_debuglevel(self, level: int) -> None:
+        del level
+
+    def set_tunnel(self, host: str, port: int | None = None, headers: object = None) -> None:
+        del port, headers
+        self.tunnel = host
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        body: object = None,
+        headers: dict[str, str] | None = None,
+        encode_chunked: bool = False,
+    ) -> None:
+        del method, url, body, encode_chunked
+        type(self).seen.append((self.host, self.tunnel, dict(headers or {})))
+
+    def getresponse(self) -> _FakeHttpsResponse:
+        return _FakeHttpsResponse()
+
+    def close(self) -> None:
+        return None
+
+
+def test_https_through_proxy_keeps_origin_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_proxy_env(monkeypatch)
+    _FakeHttpsConnection.seen = []
+    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeHttpsConnection)
+    opener_for.cache_clear()
+    try:
+        request = HttpRequest("GET", "https://open.feishu.cn/check", {})
+        response = asyncio.run(UrllibLarkHttp(proxy="http://proxy.local:8080").send(request))
+    finally:
+        opener_for.cache_clear()
+    assert response.status == 200
+    assert response.body == b'{"ok": true}'
+    host, tunnel, headers = _FakeHttpsConnection.seen[0]
+    assert tunnel == "open.feishu.cn"
+    assert host == "proxy.local:8080"
+    assert headers["Host"] == "open.feishu.cn"
