@@ -69,6 +69,49 @@ function actionSnapshot(selector) {
   })()`;
 }
 
+test("refresh during automatic compaction allows sending after the turn", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      readyExpression: "typeof source !== 'undefined' && source && !activityBusy",
+    });
+    const result = await evaluate(page.cdp, `(async () => {
+      const original = window.fetch;
+      window.fetch = (url, ...args) => String(url).includes("/api/history")
+        ? Promise.resolve(new Response(JSON.stringify({
+            path: "A", running: true, compacting: true, messages: [],
+          })))
+        : original(url, ...args);
+      const sent = [];
+      postJson = async (url, data) => {
+        if (url === "/api/chat") sent.push(data.text);
+        return { ok: true, output: "ok" };
+      };
+      const emit = (type, data = {}) => source.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }));
+      const states = [];
+      for (const event of ["agent_end", "run_error", "cancelled"]) {
+        await loadHistory("A", historySeq);
+        const before = compacting;
+        if (event === "agent_end") emit("agent_start");
+        if (event === "cancelled") emit("run_error", { cancelled: true });
+        else emit(event);
+        states.push([before, busy, !!chatEl.querySelector('.msg--compaction[data-state="running"]')]);
+        inputEl.value = event;
+        await sendCurrent();
+      }
+      return { states, sent };
+    })()`);
+    assert.deepEqual(result.states, Array(3).fill([true, false, false]));
+    assert.deepEqual(result.sent, ["agent_end", "run_error", "cancelled"]);
+  } finally {
+    if (page) await page.dispose();
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
 test("manual compaction shows progress, prevents duplicate sends and allows cancellation", async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();

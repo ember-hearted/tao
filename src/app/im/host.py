@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .activity import ImActivityTracker
 from .config import ImConfig
+from .dispatcher import allows_delivery
 from .intake import ImIntake
 from .model import ImSourceConfig
 from .receipts import ImReceiptStore
@@ -58,6 +59,7 @@ class ImHost:
         self.sessions = ImSessionHost(
             root,
             agents=agents,
+            allow_delivery=lambda record, delivery: allows_delivery(self.sources, record, delivery),
             config=self.config,
             clock=clock,
         )

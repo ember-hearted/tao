@@ -177,3 +177,75 @@ def test_bound_entry_answers_first_sender_and_ignores_others(tmp_path: Path) -> 
         await entry.stop()
 
     asyncio.run(scenario())
+
+
+def test_first_bind_rechecks_saved_deliveries_before_recovery(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from agent.permissions import ConfirmationUnavailable
+
+    async def scenario() -> None:
+        options = ImEntryOptions(
+            config_path=write_bind_config(tmp_path),
+            provider="faux",
+            model="faux-1",
+            cwd=str(tmp_path),
+            approval="read-only",
+            skills=(),
+            session_backend=JsonlBackend(tmp_path / "sessions"),
+        )
+        connector = FakeConnector()
+        first = build_im_entry(
+            options,
+            http=EntryHttp(),
+            connector=connector,
+            stream_factory=lambda _provider, _model: cast(StreamFn, FauxStream([])),
+        )
+        await first.start()
+        try:
+            await wait_until(lambda: bool(connector.sockets))
+            with patch.object(first.im_host.sessions, "admit"):
+                connector.sockets[0].push(event_frame(sender="ou_previous"))
+                await wait_until(lambda: first.im_host.sessions.pending_deliveries() == 1)
+                await first.im_host.intake.idle()
+        finally:
+            await first.stop()
+
+        # 清空名单后重新绑定, 旧发送人的待投递记录不能抢在新绑定之前运行。
+        write_bind_config(tmp_path)
+        connector = FakeConnector()
+        http = EntryHttp()
+        stream = FauxStream([FauxStep(text="new reply")])
+        entry = build_im_entry(
+            options,
+            http=http,
+            connector=connector,
+            stream_factory=lambda _provider, _model: cast(StreamFn, stream),
+        )
+        await entry.start()
+        try:
+            await entry.im_host.sessions.when_recovered()
+            old = entry.im_host.sessions.list()[0]
+            assert entry.agents.live(old.session_id) is None
+            await wait_until(lambda: bool(connector.sockets))
+            connector.sockets[0].push(
+                event_frame(
+                    message_id="om_2",
+                    event_id="ev_2",
+                    chat_id="oc_2",
+                    sender="ou_new",
+                )
+            )
+            await wait_until(lambda: "new reply" in http.sent_text(), timeout=3)
+            assert len(stream.requests) == 1
+            assert entry.im_host.sessions.pending_deliveries(old.session_id) == 1
+            token = entry.interaction.bind("lark:cli_a|oc_1", None, user_id="ou_previous")
+            try:
+                with pytest.raises(ConfirmationUnavailable):
+                    await asyncio.wait_for(entry.interaction.confirm("bash", {}), timeout=1)
+            finally:
+                entry.interaction.reset(token)
+        finally:
+            await entry.stop()
+
+    asyncio.run(scenario())

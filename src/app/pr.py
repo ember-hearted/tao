@@ -33,7 +33,7 @@ MAIN_BRANCHES = ("main", "master")
 _CLI_TIMEOUT = 30
 _JOB_HEADER = re.compile(r"\[job_id=([0-9a-f]+) status=(running|completed)\]")
 _PR_LIST_FIELDS = "number,title,headRefName,baseRefName,isDraft,mergeable,url"
-_PR_VIEW_FIELDS = "number,title,headRefName,url,state"
+_PR_VIEW_FIELDS = "number,headRefName,headRefOid,baseRefName,url,state,isCrossRepository"
 
 
 def is_main_branch(cwd: Path) -> bool:
@@ -263,38 +263,92 @@ def merge_pr(cwd: Path, number: int, method: str = "merge") -> str:
     return f"已合并 PR #{number}{suffix}"
 
 
-def _local_branch_exists(cwd: Path, branch: str) -> bool:
-    try:
-        return bool(_git(cwd, "branch", "--list", branch))
-    except OSError:
+@dataclass(frozen=True, slots=True)
+class _MergedBranch:
+    name: str
+    oid: str
+    local: bool
+    remote: bool
+
+    @property
+    def ref(self) -> str:
+        return f"refs/heads/{self.name}"
+
+
+def _origin_matches(remote: str, pr_url: str, number: int) -> bool:
+    remote = re.sub(r"^git@([a-zA-Z0-9.-]+):", r"ssh://git@\1/", remote)
+    match = re.fullmatch(
+        r"(?:https://|ssh://git@)([a-zA-Z0-9.-]+)/([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+?)(?:\.git)?/?",
+        remote,
+    )
+    if not match:
         return False
+    expected = f"https://{match[1]}/{match[2]}/pull/{number}"
+    return pr_url.casefold() == expected.casefold()
 
 
-def _remote_branch_exists(cwd: Path, branch: str) -> bool:
-    try:
-        return bool(_git(cwd, "ls-remote", "--heads", "origin", f"refs/heads/{branch}", timeout=60))
-    except OSError:
-        return False
+def _verified_branch(
+    cwd: Path, number: int, raw: dict[str, JsonValue], branch: str
+) -> _MergedBranch:
+    if raw.get("number") != number or raw.get("state") != "MERGED":
+        raise OSError("没有确认 PR 已合并, 未清理")
+    if raw.get("isCrossRepository") is not False:
+        raise OSError("无法确认 PR 来自同一仓库, 未清理")
+    oid = _text(raw, "headRefOid")
+    if not re.fullmatch("[0-9a-f]{40}", oid) or oid == "0" * 40:
+        raise OSError("未取得 PR 合并时的提交, 未清理")
+    base = _text(raw, "baseRefName")
+    if not base or branch != raw.get("headRefName") or branch == base:
+        raise OSError("分支与 PR 的开发分支不符, 未清理")
+    _git(cwd, "check-ref-format", "--branch", branch)
+    for flags in ((), ("--push",)):
+        origin = _git(cwd, "remote", "get-url", *flags, "--all", "origin")
+        if not _origin_matches(origin, _text(raw, "url"), number):
+            raise OSError("无法确认 origin 与 PR 属于同一仓库, 未清理")
+
+    ref = f"refs/heads/{branch}"
+    local = _git(cwd, "for-each-ref", "--format=%(objectname) %(refname)%(symref)", ref)
+    if local and local != f"{oid} {ref}":
+        raise OSError("本地分支与 PR 合并时的提交不符, 未清理")
+    refs = _git(cwd, "ls-remote", "--symref", "origin", "HEAD", ref, timeout=60)
+    remote = False
+    for line in refs.splitlines():
+        value, _, key = line.partition("\t")
+        if key == "HEAD" and value == f"ref: {ref}":
+            raise OSError("远端默认分支不能清理")
+        if key == ref:
+            if value != oid:
+                raise OSError("远端分支与 PR 合并时的提交不符, 未清理")
+            remote = True
+    return _MergedBranch(branch, oid, bool(local), remote)
 
 
-def _delete_branch(cwd: Path, branch: str) -> list[str]:
-    """删除已合并的分支; 本地未删掉时不碰远端, 避免丢掉提交。"""
+def _delete_branch(cwd: Path, branch: _MergedBranch) -> list[str]:
     lines: list[str] = []
-    if _local_branch_exists(cwd, branch):
+    if branch.local:
         try:
-            _git(cwd, "branch", "-d", branch, timeout=30)
+            if branch.name in worktrees(cwd):
+                raise OSError("分支仍被 Worktree 使用")
+            _git(cwd, "update-ref", "--no-deref", "-d", branch.ref, branch.oid, timeout=30)
         except OSError as error:
-            lines.append(f"- 本地分支 `{branch}` 未删除: {error}")
+            lines.append(f"- 本地分支 `{branch.name}` 未删除: {error}")
             return lines
-        lines.append(f"- 已删除本地分支 `{branch}`")
-    if not _remote_branch_exists(cwd, branch):
+        lines.append(f"- 已删除本地分支 `{branch.name}`")
+    if not branch.remote:
         return lines
     try:
-        _git(cwd, "push", "origin", "--delete", branch, timeout=60)
+        _git(
+            cwd,
+            "push",
+            f"--force-with-lease={branch.ref}:{branch.oid}",
+            "origin",
+            f":{branch.ref}",
+            timeout=60,
+        )
     except OSError as error:
-        lines.append(f"- 远端分支 `origin/{branch}` 未删除: {error}")
+        lines.append(f"- 远端分支 `origin/{branch.name}` 未删除: {error}")
     else:
-        lines.append(f"- 已删除远端分支 `origin/{branch}`")
+        lines.append(f"- 已删除远端分支 `origin/{branch.name}`")
     return lines
 
 
@@ -314,15 +368,19 @@ def cleanup_pr(
         raise OSError("PR 模式需要在主分支上使用")
     if not archive_session and not remove_worktree:
         return "未选择归档对话或清理 Worktree。"
-    if branch is None:
-        if number is None:
-            raise ValueError("需要 PR 编号或分支名")
+    verified = None
+    if branch is None or remove_worktree:
+        if number is None or number <= 0:
+            raise ValueError("查询或清理分支需要有效的 PR 编号")
         raw = _gh_json(cwd, ["pr", "view", str(number), "--json", _PR_VIEW_FIELDS])
         if not isinstance(raw, dict):
             raise OSError("无法解析 PR 内容")
-        branch = _text(raw, "headRefName") or None
-        if url is None:
+        if branch is None:
+            branch = _text(raw, "headRefName") or None
+        if url is None or remove_worktree:
             url = _text(raw, "url") or None
+        if remove_worktree and branch:
+            verified = _verified_branch(cwd, number, raw, branch)
     if not branch:
         raise OSError("无法确定 PR 对应的分支")
     if branch in MAIN_BRANCHES:
@@ -361,21 +419,27 @@ def cleanup_pr(
                 lines.append("- 当前会话不归档")
             else:
                 lines.append("- 对应对话已经归档")
-    if remove_worktree:
+    if verified is not None:
         root = Path(_git(cwd, "rev-parse", "--show-toplevel")).resolve()
         if tree is None:
             lines.append(f"- 没有找到分支 `{branch}` 对应的 Worktree")
-            lines.extend(_delete_branch(cwd, branch))
+            lines.extend(_delete_branch(cwd, verified))
         elif tree.resolve() == root:
             lines.append("- 主工作区不是 PR 的 Worktree, 未清理")
         else:
             try:
+                if (
+                    not verified.local
+                    or _git(tree, "symbolic-ref", "HEAD") != verified.ref
+                    or _git(tree, "rev-parse", "HEAD") != verified.oid
+                ):
+                    raise OSError("Worktree 已发生变化")
                 _git(cwd, "worktree", "remove", str(tree), timeout=60)
             except OSError as error:
                 lines.append(f"- 清理 Worktree `{tree}` 失败: {error}")
             else:
                 lines.append(f"- 已清理 Worktree `{tree}`")
-                lines.extend(_delete_branch(cwd, branch))
+                lines.extend(_delete_branch(cwd, verified))
     return "\n".join(lines) if lines else "没有可清理的内容。"
 
 

@@ -87,6 +87,15 @@ type DeliveryMode = Literal["steered", "followed-up", "recovered", "queued", "fo
 type SubagentStreamFactory = Callable[[str, str, str], StreamFn]
 
 
+def _available_name(base: str, reserved: set[str]) -> str:
+    name = base
+    index = 2
+    while name in reserved:
+        name = f"{base}-{index}"
+        index += 1
+    return name
+
+
 class AgentRegistryError(Exception):
     """子代理名字、深度、数量或日志恢复不合规. 一律带违规名与规则, 不吞."""
 
@@ -360,15 +369,22 @@ class AgentRegistry:
     def recover(self, events: Sequence[Event]) -> list[AgentDescriptor]:
         """冷重载: 从父日志恢复派生的描述符, 不重建 Runtime.
 
-        同一日志里重名说明父日志被写坏, 拒绝恢复; Runtime 的重新接线由
-        调用方负责, 本模块不启动 LLM.
+        旧版本的多进程派发可能给不同任务分配同一个名字。按日志顺序给后来的
+        独立会话取别名, 预留全部原名, 不改写历史。
         """
         descriptors = descriptors_from_events(events)
+        reserved = {d.name for d in descriptors}
         seen: set[str] = set()
-        for descriptor in descriptors:
+        paths: set[str] = set()
+        for index, descriptor in enumerate(descriptors):
             if descriptor.name in seen:
-                raise AgentRegistryError(f"父日志里子代理重名: {descriptor.name!r}")
+                if not descriptor.task_id or descriptor.session_path in paths:
+                    raise AgentRegistryError(f"父日志里子代理重名: {descriptor.name!r}")
+                name = _available_name(descriptor.name, reserved)
+                descriptors[index] = replace(descriptor, name=name)
+                reserved.add(name)
             seen.add(descriptor.name)
+            paths.add(descriptor.session_path)
         return descriptors
 
     def _child_session(
@@ -510,6 +526,7 @@ class SubagentManager:
         if not self.management or board is None or not board.enabled:
             raise AgentRegistryError("未开启超管模式")
         board.refresh()
+        self.restore_descriptors()
         planned = board.ready(task_id) if task_id is not None else None
         if planned is not None:
             if task:
@@ -538,12 +555,31 @@ class SubagentManager:
             raise AgentRegistryError(f"模型限流, 请在 {(remaining + 999) // 1000} 秒后重试原任务")
         if not planned and board.active_count >= board.max_tasks:
             raise AgentRegistryError("任务板已满, 请先整理已完成任务")
-        handle = self._restored_handle(descriptor) if descriptor else self._new_worker(parent, name)
+
         item = planned or board.add(subject=_limit_description(task), description=task)
-        target = handle.descriptor.name
-        item = board.claim(task_id=item.id, owner=target, expected_revision=item.revision).task
+        revision = board.revision
+
+        def choose_owner() -> str:
+            # claim 写入之后到 descriptor 追加之前, owner 已经占名。
+            if board.revision != revision:
+                self.restore_descriptors()
+            reserved = set(self._offline)
+            reserved.update(h.descriptor.name for h in self._registry.list())
+            reserved.update(t.owner for t in board.list() if t.owner)
+            return _available_name(f"{self._parent}/{name}", reserved)
+
+        item = board.claim(
+            task_id=item.id,
+            owner=descriptor.name if descriptor else choose_owner,
+            expected_revision=item.revision,
+        ).task
+        target = item.owner
+        assert target is not None
         try:
-            if not descriptor:
+            if descriptor:
+                handle = self._restored_handle(descriptor)
+            else:
+                handle = self._new_worker(parent, target)
                 handle.descriptor = replace(handle.descriptor, task_id=item.id)
                 self._parent_session().append_event(descriptor_event(handle.descriptor, "spawn"))
             self._registry.register(handle)
@@ -557,13 +593,7 @@ class SubagentManager:
         self._start(parent, handle, task)
         return Dispatch(target, item.id, 0, None)
 
-    def _new_worker(self, parent: AgentHandle, name: str) -> AgentHandle:
-        base = f"{self._parent}/{name}"
-        full_name = base
-        index = 2
-        while self._registry.get(full_name) or full_name in self._offline:
-            full_name = f"{base}-{index}"
-            index += 1
+    def _new_worker(self, parent: AgentHandle, full_name: str) -> AgentHandle:
         origin = parent.descriptor
         stream = self._stream_for(full_name, origin.provider, origin.model)
         root = self._parent_session()

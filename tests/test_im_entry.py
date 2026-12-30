@@ -11,8 +11,9 @@ from unittest.mock import patch
 
 import pytest
 
+from agent.permissions import ConfirmationUnavailable
 from agent.session import JsonlBackend
-from ai.message import JsonValue
+from ai.message import JsonValue, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamFn
 from app.im.dispatcher import dispatcher_session_key
@@ -237,7 +238,7 @@ def write_config(tmp_path: Path) -> Path:
             {
                 "lark": {"app_id": "cli_a", "app_secret": "secret"},
                 "source": {
-                    "users": ["ou_user"],
+                    "users": ["ou_user", "ou_other"],
                     "dispatch": {
                         "agent_preset": "default",
                         "provider": "faux",
@@ -297,7 +298,7 @@ def test_entry_end_to_end_message_reply_commands_and_stop(tmp_path: Path) -> Non
             lambda: "你好,这是回复" in http.sent_text(),
             timeout=3.0,
         )
-        record = entry.im_host.sessions.get(dispatcher_session_key("default"))
+        record = entry.im_host.sessions.get(dispatcher_session_key("default", "lark:cli_a|oc_1"))
         assert record is not None
         assert record.chat == "lark:cli_a|oc_1"
         session_files = list((tmp_path / "sessions").rglob(f"{record.session_id}.jsonl"))
@@ -358,7 +359,7 @@ def test_entry_end_to_end_message_reply_commands_and_stop(tmp_path: Path) -> Non
         # /new 重置代际.
         socket.push(event_frame(message_id="om_new", event_id="ev_new", text="/new"))
         await wait_until(lambda: "已开始新会话。" in http.sent_text())
-        updated = entry.im_host.sessions.get(dispatcher_session_key("default"))
+        updated = entry.im_host.sessions.get(dispatcher_session_key("default", "lark:cli_a|oc_1"))
         assert updated is not None
         assert updated.generation == 1
         assert updated.session_id != record.session_id
@@ -378,6 +379,64 @@ def decode_frame_safe(data: bytes) -> Frame | None:
         return decode_frame(data)
     except ValueError:
         return None
+
+
+def test_entry_checks_source_users_before_sending_prompt(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        entry = build_im_entry(
+            make_options(tmp_path),
+            stream_factory=lambda _provider, _model: cast(StreamFn, FauxStream([])),
+            http=EntryHttp(),
+            connector=FakeConnector(),
+        )
+        token = entry.interaction.bind("lark:cli_a|oc_1", None, user_id="ou_outside")
+        try:
+            with pytest.raises(ConfirmationUnavailable):
+                await asyncio.wait_for(entry.interaction.confirm("bash", {}), timeout=1)
+        finally:
+            entry.interaction.reset(token)
+            await entry.stop()
+
+    asyncio.run(scenario())
+
+
+def test_entry_never_replays_another_chat_to_model(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        http = EntryHttp()
+        connector = FakeConnector()
+        stream = FauxStream([FauxStep(text="reply_one"), FauxStep(text="reply_two")])
+        entry = build_im_entry(
+            make_options(tmp_path),
+            stream_factory=lambda _provider, _model: cast(StreamFn, stream),
+            http=http,
+            connector=connector,
+        )
+        await entry.start()
+        try:
+            await wait_until(lambda: bool(connector.sockets))
+            socket = connector.sockets[0]
+            for name, sender in (("one", "ou_user"), ("two", "ou_other")):
+                socket.push(
+                    event_frame(
+                        message_id=f"om_{name}",
+                        event_id=f"ev_{name}",
+                        sender=sender,
+                        text=f"test_{name}",
+                        chat_id=f"oc_{name}",
+                    )
+                )
+                await wait_until(lambda name=name: f"reply_{name}" in http.sent_text(), timeout=3)
+            assert len(stream.requests) == 2
+            second_inputs = [
+                m.original_text for m in stream.requests[1].messages if isinstance(m, UserMessage)
+            ]
+            assert len(second_inputs) == 1
+            assert "test_two" in second_inputs[0]
+            assert "test_one" not in str(stream.requests[1].messages)
+        finally:
+            await entry.stop()
+
+    asyncio.run(scenario())
 
 
 def test_run_im_enters_and_stops_on_event(tmp_path: Path) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from unittest.mock import patch
 
 from app.im import (
     ChatRef,
@@ -146,7 +147,15 @@ def inbound(
     )
 
 
-def test_dispatcher_creates_single_session_delivers_and_preserves_chat(
+def test_dispatcher_keys_separate_sources_threads_and_legacy_history() -> None:
+    key = dispatcher_session_key("s1", "lark:cli_a|g1#thread1")
+    assert key != dispatcher_session_key("s1", "lark:cli_a|g1#thread2")
+    assert key != dispatcher_session_key("s2", "lark:cli_a|g1#thread1")
+    assert key != "im:dispatcher:s1"
+    assert dispatcher_session_key("a:b", "c|d") != dispatcher_session_key("a", "b:c|d")
+
+
+def test_dispatcher_isolates_chats_and_reuses_same_chat(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
@@ -165,7 +174,7 @@ def test_dispatcher_creates_single_session_delivers_and_preserves_chat(
         await host.intake.receive(inbound())
         await host.intake.idle()
 
-        record = host.sessions.get(dispatcher_session_key("s1"))
+        record = host.sessions.get(dispatcher_session_key("s1", "lark:cli_a|c1"))
         assert record is not None
         assert record.owner == "dispatcher"
         assert record.chat == "lark:cli_a|c1"
@@ -185,13 +194,16 @@ def test_dispatcher_creates_single_session_delivers_and_preserves_chat(
         assert state.outcome == ImHandled(by="dispatcher", sessions=(record.session_id,))
         assert host.sessions.trigger(record.session_id) == stored
 
-        # 后续消息来自另一个 chat, 默认 chat 仍保留首次值.
         await host.intake.receive(inbound(message_id="m2", event_id="e2", chat_id="c2"))
         await host.intake.idle()
-        record2 = host.sessions.get(dispatcher_session_key("s1"))
-        assert record2 is not None and record2.chat == "lark:cli_a|c1"
-        agent = agents.live_agents[record.session_id]
-        assert len(agent.accepted) == 2
+        record2 = host.sessions.get(dispatcher_session_key("s1", "lark:cli_a|c2"))
+        assert record2 is not None and record2.chat == "lark:cli_a|c2"
+        assert record.session_id != record2.session_id
+        assert len(agent.accepted) == 1
+        assert len(agents.live_agents[record2.session_id].accepted) == 1
+        await host.intake.receive(inbound(message_id="m3", event_id="e3", chat_id="c1"))
+        await host.intake.idle()
+        assert [d.id for _, d in agent.accepted] == ["lark:cli_a|m1", "lark:cli_a|m3"]
 
         await host.stop()
 
@@ -238,7 +250,7 @@ def test_dispatcher_ignores_addressed_group_and_no_dispatch(tmp_path: Path) -> N
             )
         )
         await host.intake.idle()
-        record = host.sessions.get(dispatcher_session_key("group"))
+        record = host.sessions.get(dispatcher_session_key("group", "lark:cli_a|g1"))
         assert record is not None and record.chat == "lark:cli_a|g1"
         await host.stop()
 
@@ -274,7 +286,7 @@ def test_dispatcher_resets_on_composition_change(tmp_path: Path) -> None:
         host.intake.on_message(dispatcher.handle)
         await host.intake.receive(inbound())
         await host.intake.idle()
-        old = host.sessions.get(dispatcher_session_key("s1"))
+        old = host.sessions.get(dispatcher_session_key("s1", "lark:cli_a|c1"))
         assert old is not None
         assert old.generation == 0
         old_agent = agents.live_agents[old.session_id]
@@ -283,7 +295,7 @@ def test_dispatcher_resets_on_composition_change(tmp_path: Path) -> None:
         host.sources.provide(make_source(dispatch=make_dispatch(model="m2", output="post")))
         await host.intake.receive(inbound(message_id="m2", event_id="e2"))
         await host.intake.idle()
-        new = host.sessions.get(dispatcher_session_key("s1"))
+        new = host.sessions.get(dispatcher_session_key("s1", "lark:cli_a|c1"))
         assert new is not None
         assert new.generation == 1
         assert new.session_id != old.session_id
@@ -348,7 +360,7 @@ def test_commands_stop_new_status_and_passthrough(tmp_path: Path) -> None:
         await sessions.start()
         record = await sessions.ensure(
             ImSessionSpec(
-                key=dispatcher_session_key("s1"),
+                key=dispatcher_session_key("s1", "lark:cli_a|c1"),
                 owner="dispatcher",
                 composition=ImComposition(
                     agent_preset="default",
@@ -382,6 +394,13 @@ def test_commands_stop_new_status_and_passthrough(tmp_path: Path) -> None:
         async def proceed() -> ImOutcome:
             return ImIgnored(reason="passed")
 
+        for name in ("status", "stop", "new"):
+            await commands.handle(make_message(command_name=name, chat_id="c2"), proceed)
+            assert replies[-1] == "当前聊天还没有会话。"
+        assert agent.cancelled == 0
+        assert agents.disposed == []
+        canceled.clear()
+
         stop_event = make_message(command_name="stop")
         outcome = await commands.handle(stop_event, proceed)
         assert outcome == ImHandled(by="commands")
@@ -391,8 +410,11 @@ def test_commands_stop_new_status_and_passthrough(tmp_path: Path) -> None:
         assert (await commands.handle(stop_event, proceed)) == ImHandled(by="commands")
         assert replies[-1] == "当前没有运行中的轮次。"
 
-        status = await commands.handle(make_message(command_name="status"), proceed)
+        with patch.object(sessions, "pending_deliveries", return_value=2) as pending:
+            status = await commands.handle(make_message(command_name="status"), proceed)
+            pending.assert_called_once_with(record.session_id)
         assert status == ImHandled(by="commands")
+        assert "待投递: 2" in replies[-1]
         assert "会话:" in replies[-1]
         assert record.session_id in replies[-1]
         assert "状态: 运行中" in replies[-1]
@@ -403,7 +425,7 @@ def test_commands_stop_new_status_and_passthrough(tmp_path: Path) -> None:
         new_message = make_message(command_name="new")
         await commands.handle(new_message, proceed)
         assert replies[-1] == "已开始新会话。"
-        updated = sessions.get(dispatcher_session_key("s1"))
+        updated = sessions.get(dispatcher_session_key("s1", "lark:cli_a|c1"))
         assert updated is not None and updated.generation == 1
         assert record.session_id in agents.disposed
         assert canceled[-1] == "lark:cli_a|c1"
@@ -434,5 +456,59 @@ def test_commands_stop_new_status_and_passthrough(tmp_path: Path) -> None:
         await commands.handle(missing_event, proceed)
         assert replies[-1] == "当前聊天还没有会话。"
         await sessions.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_recovery_rechecks_chat_scope_and_source_permissions(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    async def scenario() -> None:
+        agents = FakeAgents()
+        host = ImHost(tmp_path, agents=agents, clock=Clock())
+        source = make_source()
+        host.sources.provide(source)
+        await host.start()
+        await host.sessions.when_recovered()
+        dispatcher = ImDispatcher(host.sessions)
+        host.intake.on_message(dispatcher.handle)
+        await host.intake.receive(inbound())
+        await host.intake.idle()
+        chat = "lark:cli_a|c1"
+        record = host.sessions.get(dispatcher_session_key("s1", chat))
+        assert record
+        message = host.store.latest(chat)
+        assert message
+        legacy = await host.sessions.ensure(
+            ImSessionSpec(
+                key="im:dispatcher:s1",
+                owner=record.owner,
+                chat=chat,
+                composition=record.composition,
+                output=record.output,
+                meta=record.meta,
+            )
+        )
+        with patch.object(host.sessions, "admit"):
+            for session in (legacy, record):
+                await host.sessions.deliver(
+                    session.session_id, ImDelivery(id="delayed", messages=(message,))
+                )
+        await host.stop()
+
+        restored = FakeAgents()
+        next_host = ImHost(tmp_path, agents=restored, clock=Clock())
+        withdraw = next_host.sources.provide(replace(source, users=("ou_other",)))
+        await next_host.start()
+        await next_host.sessions.when_recovered()
+        assert restored.opened == []
+        assert next_host.sessions.pending_deliveries() == 2
+        withdraw()
+        next_host.sources.provide(source)
+        next_host.sessions.retry()
+        await next_host.sessions.when_recovered()
+        assert restored.opened == [record.session_id]
+        assert next_host.sessions.pending_deliveries(legacy.session_id) == 1
+        await next_host.stop()
 
     asyncio.run(scenario())

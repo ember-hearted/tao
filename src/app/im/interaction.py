@@ -15,7 +15,8 @@ from ai.message import JsonValue
 
 from .intake import ImMessageEvent, ImNext
 from .lark.decode import LarkCardAction
-from .model import ImHandled, ImOutcome, split_key
+from .model import ImHandled, ImIgnored, ImOutcome, split_key
+from .sources import allows
 
 type PendingKind = Literal["question", "approval"]
 
@@ -43,6 +44,7 @@ class PromptTransport(Protocol):
 @dataclass(frozen=True, slots=True)
 class InteractionContext:
     chat_key: str
+    user_id: str
     reply_to: str | None
 
 
@@ -50,6 +52,7 @@ class InteractionContext:
 class _Pending:
     request_id: str
     chat_key: str
+    user_id: str
     kind: PendingKind
     choices: tuple[PromptChoice, ...]
     future: asyncio.Future[str | None]
@@ -66,19 +69,25 @@ _NO = frozenset({"n", "no", "deny", "deny_all", "拒绝", "否", "不同意"})
 
 
 class ImInteraction:
-    def __init__(self, transport: PromptTransport) -> None:
+    def __init__(self, transport: PromptTransport, *, users: tuple[str, ...] = ()) -> None:
+        self._users = users
         self._transport = transport
         self._by_chat: dict[str, _Pending] = {}
         self._by_id: dict[str, _Pending] = {}
+
+    def set_users(self, users: tuple[str, ...]) -> None:
+        self._users = users
 
     @property
     def enabled(self) -> bool:
         return True
 
     def bind(
-        self, chat_key: str, reply_to: str | None
+        self, chat_key: str, reply_to: str | None, *, user_id: str
     ) -> contextvars.Token[InteractionContext | None]:
-        return _current.set(InteractionContext(chat_key=chat_key, reply_to=reply_to))
+        return _current.set(
+            InteractionContext(chat_key=chat_key, reply_to=reply_to, user_id=user_id)
+        )
 
     def reset(self, token: contextvars.Token[InteractionContext | None]) -> None:
         _current.reset(token)
@@ -124,6 +133,11 @@ class ImInteraction:
         context = _current.get()
         if context is None:
             raise ConfirmationUnavailable("当前 IM 会话没有交互上下文")
+        _, chat_id = split_key(context.chat_key)
+        if not chat_id.strip():
+            raise ConfirmationUnavailable("无法确认 IM 请求所在聊天")
+        if not context.user_id.strip() or not allows(self._users, context.user_id):
+            raise ConfirmationUnavailable("无法确认 IM 请求发起人身份")
         existing = self._by_chat.get(context.chat_key)
         if existing is not None and not existing.future.done():
             raise ConfirmationUnavailable("已有等待回答的请求")
@@ -132,6 +146,7 @@ class ImInteraction:
         pending = _Pending(
             request_id=request_id,
             chat_key=context.chat_key,
+            user_id=context.user_id,
             kind=kind,
             choices=choices,
             future=future,
@@ -179,6 +194,11 @@ class ImInteraction:
         pending = self._by_chat.get(chat_key)
         if pending is None or pending.future.done():
             return await proceed()
+        sender = event.message.sender.id
+        if not sender.strip() or not allows(event.source.users, sender):
+            return ImIgnored(reason="IM 回答者未获授权")
+        if sender != pending.user_id:
+            return await proceed()
         command = event.message.command
         if command is not None and command.name in ("stop", "new"):
             return await proceed()
@@ -220,10 +240,16 @@ class ImInteraction:
         pending = self._by_id.get(request_id)
         if pending is None:
             return _toast("warning", "该操作已失效")
-        if action.chat_id is not None:
-            _, pending_chat = split_key(pending.chat_key)
-            if pending_chat != action.chat_id:
-                return _toast("warning", "该操作不属于当前聊天")
+        if (
+            not action.user_id
+            or action.user_id != pending.user_id
+            or not allows(self._users, action.user_id)
+        ):
+            return _toast("warning", "仅请求发起人可答复")
+        # 飞书话题回调只带父聊天 open_chat_id, 具体话题由唯一 request_id 定位。
+        _, pending_chat = split_key(pending.chat_key)
+        if not action.chat_id or action.chat_id != pending_chat.partition("#")[0]:
+            return _toast("warning", "该操作不属于当前聊天")
         if pending.kind == "approval" and value not in ("allow", "deny", None):
             return _toast("warning", "未知的审批选项")
         if pending.kind == "question" and value is None and not pending.allow_skip:

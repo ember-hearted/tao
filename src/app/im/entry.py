@@ -229,7 +229,7 @@ def build_im_entry(
 
     adapter_box: list[LarkAdapter | None] = [None]
     transport = LarkPromptTransport()
-    interaction = ImInteraction(transport)
+    interaction = ImInteraction(transport, users=source.users)
 
     def runtime_factory(
         record: ImSessionRecord,
@@ -324,11 +324,20 @@ def build_im_entry(
             registry=im_host.sources,
             config_path=config_path,
         )
+        # 首次绑定前的空名单不代表允许旧队列里的所有发送者。
+        im_host.sessions.hold()
+        im_host.intake.hold()
         binder.start_notice()
 
     async def on_inbound(event: ImInboundEvent) -> None:
-        if binder is not None and not event.sender.is_bot:
+        if binder is not None and binder.armed:
+            if event.sender.is_bot or not event.sender.id.strip():
+                return
             await binder.bind(event.sender.id)
+            interaction.set_users(binder.source.users)
+            im_host.sessions.release()
+            await im_host.sessions.when_recovered()
+            im_host.intake.release()
         await im_host.intake.receive(event)
 
     adapter = LarkAdapter(

@@ -8,6 +8,7 @@ import json
 import logging
 from collections import deque
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol, cast
 from xml.sax.saxutils import escape
@@ -15,7 +16,7 @@ from xml.sax.saxutils import escape
 from agent.ask_user import Interaction
 from agent.entry import CustomEntry
 from agent.general import GeneralAgent
-from agent.session import SessionBackend, SessionError, SessionStore
+from agent.session import SessionBackend, SessionStore
 from ai.event import (
     AgentEvent,
     MessageEnd,
@@ -34,7 +35,7 @@ from ..host import AgentHost
 from .activity import ImActivityTracker
 from .interaction import ImInteraction
 from .model import ImActivity, ImDelivery, ImMessage, ImSessionRecord
-from .sessions import ImAgentHost, ImSessionAgent
+from .sessions import DeliveryStart, ImAgentHost, ImSessionAgent
 
 _DELIVERY_KIND = "im/delivery"
 type ImRuntimeFactory = Callable[
@@ -96,11 +97,7 @@ def _join_text(left: str, right: str) -> str:
 
 
 def _has_marker(store: SessionStore, message_id: str) -> bool:
-    try:
-        entries = store.branch()
-    except (OSError, SessionError):
-        return False
-    for entry in entries:
+    for entry in store.branch():
         if (
             isinstance(entry, CustomEntry)
             and entry.custom_kind == _DELIVERY_KIND
@@ -119,7 +116,7 @@ def session_has_delivery(
     backend: SessionBackend,
     message_id: str,
 ) -> bool:
-    if not path.exists():
+    if not backend.exists(path):
         return False
     return _has_marker(SessionStore(path, cwd=cwd, backend=backend), message_id)
 
@@ -156,7 +153,8 @@ class TaoImAgent:
         self._interaction = interaction
         self._output_factory = output_factory
         self._activity = activity
-        self._queue: deque[tuple[str, ImDelivery]] = deque()
+        self._queue: deque[tuple[str, ImDelivery, DeliveryStart | None]] = deque()
+        self._queued: set[str] = set()
         self._task: asyncio.Task[None] | None = None
         self._runtime: GeneralAgent | None = None
         self._abort_tasks: set[asyncio.Task[None]] = set()
@@ -179,15 +177,17 @@ class TaoImAgent:
         task.add_done_callback(self._abort_tasks.discard)
 
     async def accept(self, message_id: str, delivery: ImDelivery) -> None:
+        await self.enqueue(message_id, delivery, None)
+
+    async def enqueue(
+        self, message_id: str, delivery: ImDelivery, on_start: DeliveryStart | None
+    ) -> None:
         if self._closed:
             raise RuntimeError("IM session agent is closed")
-        _record_delivery(
-            self.session_path,
-            cwd=self.record.composition.cwd,
-            backend=self._backend,
-            message_id=message_id,
-        )
-        self._queue.append((message_id, delivery))
+        if message_id in self._queued:
+            return
+        self._queued.add(message_id)
+        self._queue.append((message_id, delivery, on_start))
         if not self._running:
             self._running = True
             self._idle.clear()
@@ -211,15 +211,28 @@ class TaoImAgent:
         if self._abort_tasks:
             await asyncio.gather(*self._abort_tasks, return_exceptions=True)
         self._queue.clear()
+        self._queued.clear()
         self._running = False
         self._idle.set()
 
     async def _worker(self) -> None:
         try:
             while self._queue and not self._closed:
-                message_id, delivery = self._queue.popleft()
+                message_id, delivery, on_start = self._queue.popleft()
                 try:
-                    await self._run_delivery(message_id, delivery)
+                    # 仅在出队时确认。已开始的轮次可能产生外部副作用, 重启后不自动重放。
+                    write_marker = partial(
+                        _record_delivery,
+                        self.session_path,
+                        cwd=self.record.composition.cwd,
+                        backend=self._backend,
+                        message_id=message_id,
+                    )
+                    if on_start is None:
+                        write_marker()
+                    else:
+                        await on_start(write_marker)
+                    await self._run_delivery(delivery)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -227,13 +240,14 @@ class TaoImAgent:
                         "IM session %s turn failed",
                         self.record.session_id,
                     )
+                finally:
+                    self._queued.discard(message_id)
         finally:
             self._running = False
             self._task = None
             self._idle.set()
 
-    async def _run_delivery(self, message_id: str, delivery: ImDelivery) -> None:
-        del message_id
+    async def _run_delivery(self, delivery: ImDelivery) -> None:
         session = SessionStore(
             self.session_path,
             cwd=self.record.composition.cwd,
@@ -248,7 +262,7 @@ class TaoImAgent:
             else self._output_factory(self.record, delivery, trigger)
         )
         token = (
-            self._interaction.bind(trigger.chat.key, trigger.key)
+            self._interaction.bind(trigger.chat.key, trigger.key, user_id=trigger.sender.id)
             if self._interaction is not None and trigger is not None
             else None
         )
@@ -476,7 +490,7 @@ class TaoImAgentHost(ImAgentHost):
         )
 
     async def exists(self, session_id: str) -> bool:
-        return self._path(session_id).exists()
+        return self._backend.exists(self._path(session_id))
 
     async def has_message(self, session_id: str, message_id: str) -> bool:
         agent = self._agents.get(session_id)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from typing import cast
 
 import pytest
@@ -198,7 +199,7 @@ def test_ask_user_options_cards_text_and_skip() -> None:
         with pytest.raises(ConfirmationUnavailable):
             await interaction.ask_user(Question("无上下文"))
 
-        token = interaction.bind("lark:cli_a|c1", "lark:cli_a|om_1")
+        token = interaction.bind("lark:cli_a|c1", "lark:cli_a|om_1", user_id="ou_1")
         try:
             task = asyncio.create_task(
                 interaction.ask_user(
@@ -281,7 +282,7 @@ def test_confirm_text_and_cancel() -> None:
     async def scenario() -> None:
         transport = FakeTransport()
         interaction = ImInteraction(transport)
-        token = interaction.bind("lark:cli_a|c1", None)
+        token = interaction.bind("lark:cli_a|c1", None, user_id="ou_1")
         try:
             task = asyncio.create_task(interaction.confirm("bash", {"command": "ls"}))
             await wait_until(lambda: bool(transport.prompts))
@@ -325,7 +326,7 @@ def test_card_actions_resolve_and_validate() -> None:
     async def scenario() -> None:
         transport = FakeTransport()
         interaction = ImInteraction(transport)
-        token = interaction.bind("lark:cli_a|c1", "lark:cli_a|om_1")
+        token = interaction.bind("lark:cli_a|c1", "lark:cli_a|om_1", user_id="ou_1")
         try:
             task = asyncio.create_task(
                 interaction.ask_user(Question(text="选", options=("A", "B"), recommended="A"))
@@ -387,6 +388,64 @@ def test_card_actions_resolve_and_validate() -> None:
             assert await task == "A"
         finally:
             interaction.reset(token)
+
+    asyncio.run(scenario())
+
+
+def test_thread_approval_requires_initiator_and_chat() -> None:
+    async def scenario() -> None:
+        transport = FakeTransport()
+        users = ("ou_1", "ou_2")
+        interaction = ImInteraction(transport, users=users)
+        token = interaction.bind("lark:cli_a|c1#root", None, user_id="ou_1")
+        try:
+            task = asyncio.create_task(interaction.confirm("bash", {}))
+            await wait_until(lambda: bool(transport.prompts))
+            request_id = transport.prompts[-1][4]
+            valid = choice_action(request_id, "allow")
+            for invalid in (
+                replace(valid, user_id=None),
+                replace(valid, user_id="ou_outside"),
+                replace(valid, user_id="ou_2"),
+                replace(valid, chat_id=None),
+                replace(valid, chat_id="c2"),
+            ):
+                assert_toast(await interaction.on_card_action(invalid), "warning")
+            outsider = event("允许", chat_id="c1#root", chat_type="thread", sender="ou_outside")
+            assert await interaction.on_message(outsider, proceed) == ImIgnored(
+                reason="IM 回答者未获授权"
+            )
+            for text in ("允许", "/skip"):
+                other = event(text, chat_id="c1#root", chat_type="thread", sender="ou_2")
+                other = replace(other, source=replace(other.source, users=users))
+                assert await interaction.on_message(other, proceed) == ImIgnored(reason="passed")
+            wrong_thread = event("允许", chat_id="c1#other", chat_type="thread")
+            assert await interaction.on_message(wrong_thread, proceed) == ImIgnored(reason="passed")
+            assert_toast(await interaction.on_card_action(valid), "info")
+            assert await task is True
+        finally:
+            interaction.cancel_all()
+            interaction.reset(token)
+
+    asyncio.run(scenario())
+
+
+def test_prompt_requires_allowed_initiator() -> None:
+    async def scenario() -> None:
+        transport = FakeTransport()
+        for users, user_id, chat in (
+            ((), "", "c1"),
+            (("ou_1",), "ou_outside", "c1"),
+            (("ou_1",), "ou_1", ""),
+        ):
+            interaction = ImInteraction(transport, users=users)
+            token = interaction.bind(f"lark:cli_a|{chat}", None, user_id=user_id)
+            try:
+                with pytest.raises(ConfirmationUnavailable):
+                    await asyncio.wait_for(interaction.ask_user(Question("问题")), timeout=1)
+            finally:
+                interaction.reset(token)
+        assert transport.prompts == []
 
     asyncio.run(scenario())
 
