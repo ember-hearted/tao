@@ -130,6 +130,14 @@ export async function waitUntil(cdp, expression, timeoutMs, label) {
   throw new Error(`等待超时: ${label}`);
 }
 
+function within(promise, timeoutMs, label) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`等待超时: ${label}`)), timeoutMs);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
 /** 起一个 headless 浏览器, 打开 url, 等到 readyExpression 为真. 用完调 dispose(). */
 export async function launchPage({ url, edgePath, readyExpression, readyTimeoutMs = 10000, extraArgs = [] }) {
   const browser = findBrowser(edgePath);
@@ -151,22 +159,27 @@ export async function launchPage({ url, edgePath, readyExpression, readyTimeoutM
     ],
     { stdio: "ignore", windowsHide: true },
   );
-  const cdp = await connect(await openTarget(await waitForPort(dir)));
-  const loaded = cdp.once("Page.loadEventFired");
-  await cdp.send("Page.enable");
-  await cdp.send("Runtime.enable");
-  await cdp.send("Page.navigate", { url });
-  await loaded;
-  if (readyExpression) {
-    await waitUntil(cdp, readyExpression, readyTimeoutMs, "页面脚本就绪");
-  }
-  return {
-    cdp,
-    async dispose() {
-      cdp.close();
-      edge.kill();
-      await sleep(300);
-      await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
-    },
+  let cdp = null;
+  const dispose = async () => {
+    cdp?.close();
+    edge.kill();
+    await sleep(300);
+    await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
   };
+  try {
+    cdp = await connect(await openTarget(await waitForPort(dir)));
+    const loaded = cdp.once("Page.loadEventFired");
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.navigate", { url });
+    await within(loaded, 15000, "页面加载");
+    if (readyExpression) {
+      await waitUntil(cdp, readyExpression, readyTimeoutMs, "页面脚本就绪");
+    }
+  } catch (error) {
+    // 启动或就绪失败时也要收掉浏览器和连接, 否则子进程与 WebSocket 会挂住事件循环。
+    await dispose();
+    throw error;
+  }
+  return { cdp, dispose };
 }
