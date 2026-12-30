@@ -6143,6 +6143,31 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(saved[-1].source_text, request)
         self.assertEqual(saved[-1].content, "# 步骤\n先做这个.\n\n" + request)
 
+    def test_im_history_shows_original_text_in_messages_navigation_and_snapshot(self) -> None:
+        text = "<示例> &amp;\n" + "正文" * 150
+        envelope = (
+            '<im-chat key="lark:bot|chat" source="default" type="direct" />\n\n'
+            '<im-message seq="1" from="user" time="10">\n'
+            "&lt;示例&gt; &amp;amp;\n" + "正文" * 150 + "\n</im-message>"
+        )
+        message = UserMessage(content=envelope, timestamp=1)
+        normal = SessionStore(self.initial, cwd=str(self.root)).append_message(message)
+        path = self.sessions_dir / ("im-" + "a" * 32 + ".jsonl")
+        store = SessionStore(path, cwd=str(self.root))
+        store.append_custom("im/delivery", {"message_id": "im-one"})
+        entry = store.append_message(message)
+        server = self.start_with_sessions()
+        nav = self.get_json(server, "/api/history")[1]["nav"]
+        self.assertEqual(nav, [{"entry_id": normal.id, "text": envelope[:240]}])
+        history = self.get_json(server, f"/api/history?limit=1&path={quote(str(path))}")[1]
+        self.assertEqual(history["nav"], [{"entry_id": entry.id, "text": text[:240]}])
+        expected = [{"role": "user", "entry_id": entry.id, "text": text, "timestamp": 1}]
+        self.assertEqual(history["messages"], expected)
+        self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": str(path)})[0], 200)
+        snapshot = server.app.client_request({"method": "snapshot"})
+        self.assertEqual(snapshot["messages"], expected)
+        self.assertEqual(server.app.runtime.history().messages[-1], message)
+
     def test_history_projects_mixed_messages_in_order(self) -> None:
         store = SessionStore(str(self.initial), cwd=str(self.root))
         store.append_message(SystemMessage(content="提示", timestamp=0))
