@@ -6,6 +6,10 @@
 
 全屏终端（`tao tui`）已正式支持。ACP（`tao acp`）、执行沙箱（`--sandbox` / `sandbox`）和 IM 为开发中 / 实验性。
 
+`tao im` 按来源和聊天隔离会话，群话题也有独立历史。审批与提问只接受发起人在对应聊天中的答复，配置了 `source.users` 时还会检查允许名单。升级后保留旧的共享会话文件，不自动载入其中的历史或执行其中的待投递消息。
+
+重启时，IM 会按入队顺序恢复未开始的消息，并重新核对来源、聊天、发送者和运行配置。核对失败的消息保留在待投递记录中。为避免重复执行写操作，已经出队确认开始的消息和旧版本已标记接收的消息不会自动重试。
+
 把下面的文件放在工作区 .agents/agents/reports.py。用 `tao run --agent reports` 在终端运行，或用 `tao serve --agent reports` 启动本机 Web 服务。插件目录里的 Python 文件通过 `activate(api)` 注册工具、命令、提示段或循环钩子，写法见 [扩展开发手册](extensions.md)。只加载可信的 Python 代码。
 
 ~~~python
@@ -62,6 +66,8 @@ Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页�
 Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`，创建时把 `/.worktree/` 写入主仓库 `.git/info/exclude`，不改 `.gitignore`，工作区变更里也不会列出它。用设置页「Worktree 位置」、`/settings worktree home` 或设置文件顶层的 `worktree` 可以改到用户目录 `~/.tao-worktrees`，默认值是 `workspace`。已有 Worktree 会话按创建时的位置恢复，切换设置不影响它们。
 
 输入框上方的快捷槽把超管模式与 PR 模式放在一组，人话模式和扩展开关另成一组，中间有分隔。PR 模式只在主分支可用，打开后使用 `pr_list` 获取打开的 PR 并用 Markdown 无序列表显示分支、Worktree 与开发会话，`pr_merge` 合并 PR，`pr_cleanup` 在用户确认后归档对应开发会话并清理 Worktree 与本地、远端分支。PR 模式用 `tao.pr` 会话条目保存开关状态。
+
+清理 Worktree 和分支时必须提供 PR 编号。工具会核对合并状态、仓库、开发分支和合并时的提交。来自 fork 的 PR、无法唯一确认读写地址的 `origin`、已有新提交的分支和带未提交修改的 Worktree 都会保留。仅归档已知分支对应的会话可以离线执行。
 
 自动更新会话标题默认关闭，用设置页开关、`/settings auto_title on` 或设置文件里的 `auto_title` 打开，间隔轮数写在 `auto_title_rounds`（1 到 99，默认 3）。开启后每完成这么多轮对话，用当前模型把整段对话起成一个短标题作为 `session_info` 写回会话，会话列表显示更新后的标题。手动改过文件名的会话仍以文件名为准。
 
