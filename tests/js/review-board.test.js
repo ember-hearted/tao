@@ -58,6 +58,14 @@ async function withBoard(check, fullPage = false) {
   const server = http.createServer((req, res) => {
     if (fullPage) {
       const url = new URL(req.url, 'http://localhost');
+      if (url.pathname === '/api/workspaces') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          can_add: true,
+          workspaces: [{ id: 'main', name: 'main', path: '/repo', open: true, running: false }],
+        }));
+        return;
+      }
       const file = url.pathname === '/' ? 'index.html' : path.basename(url.pathname);
       const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' }[path.extname(file)];
       if (mime) {
