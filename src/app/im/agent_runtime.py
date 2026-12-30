@@ -6,12 +6,13 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from collections import deque
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import Literal, Protocol, cast
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, unescape
 
 from agent.ask_user import Interaction
 from agent.entry import CustomEntry, MessageEntry
@@ -37,7 +38,7 @@ from .interaction import ImInteraction
 from .model import ImActivity, ImDelivery, ImMessage, ImSessionRecord
 from .sessions import DeliveryStart, ImAgentHost, ImSessionAgent
 
-_DELIVERY_KIND = "im/delivery"
+IM_DELIVERY_KIND = "im/delivery"
 type ImRuntimeFactory = Callable[
     [ImSessionRecord, SessionStore, Interaction | None],
     GeneralAgent,
@@ -80,6 +81,35 @@ def format_message(message: ImMessage) -> str:
     return f"<im-message {attrs}>\n{escape(message.text)}\n</im-message>"
 
 
+_CHAT_HEADER = re.compile(
+    r'<im-chat key="[^"<>&\r\n]+" source="[^"<>&\r\n]+" type="(?:direct|group|topic|thread)" />'
+)
+_WRAPPED_MESSAGE = re.compile(
+    r'\n\n<im-message seq="[0-9]+" from="(?:[^"<>&]|&(?:amp|lt|gt|quot);)+" time="[0-9]+"'
+    r'(?: quote="(?:[^"<>&]|&(?:amp|lt|gt);)+")?>\n([^<>]*)\n</im-message>'
+)
+
+
+def delivery_text(text: str) -> str:
+    """仅为历史显示还原完整的 dispatcher 投递。"""
+    header = _CHAT_HEADER.match(text)
+    if header is None:
+        return text
+    pos = header.end()
+    bodies: list[str] = []
+    while pos < len(text):
+        message = _WRAPPED_MESSAGE.match(text, pos)
+        if message is None:
+            return text
+        encoded = message[1]
+        body = unescape(encoded)
+        if escape(body) != encoded:
+            return text
+        bodies.append(body)
+        pos = message.end()
+    return "\n\n".join(bodies) if bodies else text
+
+
 def _assistant_text(message: AssistantMessage) -> str:
     return "\n".join(block.text for block in message.content if isinstance(block, TextContent))
 
@@ -100,7 +130,7 @@ def _has_marker(store: SessionStore, message_id: str) -> bool:
     for entry in store.branch():
         if (
             isinstance(entry, CustomEntry)
-            and entry.custom_kind == _DELIVERY_KIND
+            and entry.custom_kind == IM_DELIVERY_KIND
             and isinstance(entry.data, dict)
         ):
             data = cast(dict[str, object], entry.data)
@@ -167,7 +197,7 @@ def _record_delivery(
     store = SessionStore(path, cwd=cwd, backend=backend)
     if _has_marker(store, message_id):
         return
-    store.append_custom(_DELIVERY_KIND, {"message_id": message_id})
+    store.append_custom(IM_DELIVERY_KIND, {"message_id": message_id})
 
 
 def _record_schedule(store: SessionStore, result: ToolResult, trigger: ImMessage) -> None:
@@ -564,11 +594,13 @@ class TaoImAgentHost(ImAgentHost):
 
 
 __all__ = (
+    "IM_DELIVERY_KIND",
     "ImOutputFactory",
     "ImRuntimeFactory",
     "ImTurnOutput",
     "TaoImAgent",
     "TaoImAgentHost",
+    "delivery_text",
     "format_delivery",
     "format_message",
     "schedule_origin",

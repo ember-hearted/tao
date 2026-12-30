@@ -87,6 +87,7 @@ from ..files import opener
 from ..files.preferences import AppSelection, preferences
 from ..files.reader import PreviewError, RawFile, containing_directory, read_raw, resolve_file
 from ..files.service import FileSource, choices, locate
+from ..im.agent_runtime import IM_DELIVERY_KIND, delivery_text
 from ..pr import created_prs, is_main_branch
 from ..repl import (
     _COMPACT_HELP,
@@ -1535,7 +1536,7 @@ class WebApp:
             commands = [entry.to_dict() for entry in self.commands()]
             messages = _history_messages(
                 view.messages,
-                self._legacy_skill_source,
+                self._history_source(view),
                 entry_ids=view.message_ids,
                 attachments=self._active.attachments,
                 include_skills=include_skills,
@@ -2369,15 +2370,16 @@ class WebApp:
                 raise WebRequestError(400, str(error), code=_CURSOR_GONE) from error
             except SessionError as error:
                 raise WebRequestError(400, str(error)) from error
+            source = self._history_source(view)
             if include_nav:
-                nav = _history_nav(view.messages, view.message_ids, self._legacy_skill_source)
+                nav = _history_nav(view.messages, view.message_ids, source)
             has_more = page.has_more
             cursor = page.cursor
             if current:
                 self._active.restore_file_history(page.view.messages)
             messages = _history_messages(
                 page.view.messages,
-                self._legacy_skill_source,
+                source,
                 entry_ids=page.view.message_ids,
                 attachments=self._active.attachments if current else None,
                 marks=page.view.marks,
@@ -2479,6 +2481,20 @@ class WebApp:
         if registry is not None:
             names.update(registry.commands())
         return names
+
+    def _history_source(self, view: ContextView) -> Callable[[str], str]:
+        if not any(
+            isinstance(entry, CustomEntry) and entry.custom_kind == IM_DELIVERY_KIND
+            for entry in view.entries
+        ):
+            return self._legacy_skill_source
+
+        def source(text: str) -> str:
+            if text.startswith("<im-chat "):
+                return delivery_text(text)
+            return self._legacy_skill_source(text)
+
+        return source
 
     def _legacy_skill_source(self, text: str) -> str:
         catalog = self.runtime.skills
