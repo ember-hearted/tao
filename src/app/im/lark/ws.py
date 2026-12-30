@@ -27,6 +27,7 @@ from .events import (
 )
 from .http import HttpRequest, LarkHttp, parse_json_body
 from .proto import FragmentCache, Frame, FrameType, decode_frame, encode_frame
+from .proxy import resolve_proxy
 
 DEFAULT_PING_INTERVAL_MS = 90_000
 EVENT_ACK: dict[str, JsonValue] = {"code": 200}
@@ -55,8 +56,11 @@ def websocket_proxy(
     *,
     proxies: Mapping[str, str] | None = None,
     bypass: Callable[[str], bool] | None = None,
+    setting: str = "",
 ) -> str | None:
-    """选择系统或环境代理; 把系统报的 socks=HTTP 代理当 HTTP 代理使用."""
+    """选择代理; 没显式给 proxies/bypass 时按 lark.proxy 设置解析."""
+    if proxies is None and bypass is None:
+        return resolve_proxy(url, setting)
     parts = urlsplit(url)
     host = parts.hostname
     if not host:
@@ -68,7 +72,7 @@ def websocket_proxy(
             return None
     except Exception:
         pass
-    values = urllib.request.getproxies() if proxies is None else proxies
+    values: Mapping[str, str] = proxies if proxies is not None else {}
     schemes = (
         ("wss", "https", "http", "socks")
         if parts.scheme in ("wss", "https")
@@ -82,8 +86,9 @@ def websocket_proxy(
 
 
 class DefaultWebSocketConnector:
-    def __init__(self, max_size: int = 1024 * 1024) -> None:
+    def __init__(self, max_size: int = 1024 * 1024, *, proxy_setting: str = "") -> None:
         self._max_size = max_size
+        self._proxy_setting = proxy_setting
 
     async def connect(self, url: str) -> WebSocketLike:
         module_name = "websockets.asyncio.client"
@@ -108,7 +113,7 @@ class DefaultWebSocketConnector:
                 published="no",
             )
         factory = cast(Callable[..., Awaitable[object]], candidate)
-        proxy = websocket_proxy(url)
+        proxy = websocket_proxy(url, setting=self._proxy_setting)
         try:
             connection = await factory(url, max_size=self._max_size, proxy=proxy)
         except TypeError as error:
@@ -223,7 +228,10 @@ class LarkLongConnection:
         self._http = http
         self._on_event = on_event
         self._on_card_action = on_card_action
-        self._connector = connector or DefaultWebSocketConnector(config.ws.max_frame_bytes)
+        self._connector = connector or DefaultWebSocketConnector(
+            config.ws.max_frame_bytes,
+            proxy_setting=config.proxy,
+        )
         self._sleep = sleep
         self._on_status = on_status
         self._fragments = FragmentCache(

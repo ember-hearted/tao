@@ -68,7 +68,7 @@ class LarkAdapter:
         self._on_inbound = on_inbound
         self._on_card_action = on_card_action
         self._clock = clock
-        self._http: LarkHttp = http or UrllibLarkHttp()
+        self._http: LarkHttp = http or UrllibLarkHttp(config.proxy)
         base_url = resolve_base_url(config)
         self.tokens = AccessToken(
             app_id=config.app_id,

@@ -7,6 +7,8 @@ from typing import Literal
 
 from agent.im import ImError
 
+from .proxy import normalize_proxy_setting
+
 type LarkPlatform = Literal["feishu", "lark"]
 
 DEFAULT_BASE_URLS: dict[LarkPlatform, str] = {
@@ -54,6 +56,7 @@ class LarkConfig:
     callbacks: bool = True
     callback_answer_ms: int = 1_500
     allow_at_all: bool | None = None
+    proxy: str = ""
     ws: LarkWsConfig = field(default_factory=LarkWsConfig)
 
     def __post_init__(self) -> None:
@@ -67,6 +70,7 @@ class LarkConfig:
             raise ImError("configuration", "lark.callback_answer_ms 必须在 0 到 2500 之间")
         if self.base_url is not None and not self.base_url.startswith(("http://", "https://")):
             raise ImError("configuration", "lark.base_url 必须是 http(s) 地址")
+        normalize_proxy_setting(self.proxy)
 
     @property
     def bot_id(self) -> str:
