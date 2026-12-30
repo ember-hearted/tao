@@ -327,24 +327,68 @@ def test_render_activity_card_error_fallback_and_placeholders() -> None:
     assert "boom &#60;x>" in error_content
 
 
-def test_render_activity_card_folds_oldest_panels_under_element_limit() -> None:
-    segments = tuple(ImReasoningSegment(text=f"reason-{index}") for index in range(100))
-    activity = make_activity(*segments, status="running")
-    card = render_activity_card(activity)
+def assert_bounded_process(card: dict[str, JsonValue]) -> None:
+    payload = json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode()
+    assert len(payload) <= CARD_PAYLOAD_BYTES
     assert count_tags(card) <= CARD_ELEMENT_LIMIT
-    elements = [cast(dict[str, JsonValue], item) for item in card_elements(card)]
-    assert elements[0]["tag"] == "markdown"
-    content = cast(str, elements[0]["content"])
-    assert "**过程**" in content
-    assert "<text_tag color='neutral'>Step 1</text_tag>" in content
-    assert "思考过程" in content
-    assert "reason-0" in content
-    assert not find_panels(card)
-    serialized = json.dumps(card, ensure_ascii=False)
-    for index in range(100):
-        assert f"reason-{index}" in serialized
+    process = cast(dict[str, JsonValue], card_elements(card)[0])
+    assert process["tag"] == "collapsible_panel"
+    assert all(not panel["expanded"] for panel in find_panels(card))
     ids = collect_ids(card)
     assert len(ids) == len(set(ids))
+
+
+def test_render_activity_card_folds_earlier_steps_under_element_limit() -> None:
+    segments = tuple(ImReasoningSegment(text=f"reason-{i} <&") for i in range(100))
+    card = render_activity_card(make_activity(*segments, ImTextSegment("最终答复")))
+    assert_bounded_process(card)
+    process, history, *recent = find_panels(card)
+    assert "100 步" in panel_title(process)
+    assert "97 步" in panel_title(history)
+    assert "Step 97" in panel_body(history)
+    assert "reason-96 &#60;&#38;" in panel_body(history)
+    assert len(recent) == 3
+    for i, panel in enumerate(recent, 97):
+        assert f"reason-{i}" in panel_body(panel)
+    assert text_contents(card)[-1] == "最终答复"
+
+
+def test_render_activity_card_clips_detail_blocks() -> None:
+    detail = "```\n" + "长" * 1000
+    card = render_activity_card(
+        make_activity(
+            ImReasoningSegment("想" * 1000),
+            ImToolSegment("id", "bash", detail, "done", "结" * 1000),
+        )
+    )
+    assert_bounded_process(card)
+    _, thought, tool = find_panels(card)
+    assert "想" * 600 in panel_body(thought) and "想" * 601 not in panel_body(thought)
+    assert "省略" in panel_body(thought)
+    body = panel_body(tool)
+    assert body.count("````") == 2
+    assert body.rindex("````") < body.index("省略")
+    assert body.count("省略") == 2
+    assert "结" * 600 + "`" in body
+
+
+def test_render_activity_card_keeps_panels_for_long_runs() -> None:
+    segments: list[ImSegment] = []
+    for i in range(40):
+        segments.append(ImReasoningSegment("推理" * 1000))
+        segments.append(ImToolSegment(str(i), "read", "参" * 900, "done", "出" * 900))
+    for n in range(1, len(segments) + 1):
+        card = render_activity_card(make_activity(*segments[:n]))
+        assert_bounded_process(card)
+        assert len(find_panels(card)) >= 2
+    tools = [ImToolSegment(str(i), "read", str(i), "done", "结" * 900) for i in range(150)]
+    for answer in ("答案" * 2000, "答案" * 10000):
+        card = render_activity_card(make_activity(*tools, ImTextSegment(answer), status="done"))
+        assert_bounded_process(card)
+        assert "150 次工具" in panel_title(find_panels(card)[0])
+        assert text_contents(card)[-1].startswith("答案" * 2000)
+        if len(answer) == 4000:
+            assert "149" in panel_body(find_panels(card)[-1])
 
 
 def test_render_activity_card_truncates_largest_markdown_under_byte_limit() -> None:
@@ -499,6 +543,46 @@ def test_activity_stream_patches_and_close_renders_activity_card() -> None:
         assert final.id == "om_1"
         assert len(adapter.patches) == 1
         assert clock.sleeps == [pytest.approx(0.2)]
+
+    asyncio.run(scenario())
+
+
+def test_activity_stream_continues_below_question_even_when_old_patch_fails() -> None:
+    async def scenario() -> None:
+        adapter = FakeStreamAdapter()
+        stream = make_stream(adapter, FakeClock())
+        stream.update(make_activity(ImToolSegment("q", "ask_user", "{}")))
+        await wait_until(lambda: len(adapter.sent) == 1)
+        adapter.fail_patches.append(ConnectionError("old message unavailable"))
+        answered = ImToolSegment("q", "ask_user", "{}", "done", "User answer: 甲")
+        stream.update(make_activity(answered))
+        await wait_until(lambda: len(adapter.sent) == 2)
+        stream.update(make_activity(answered, ImTextSegment("继续输出"), status="done"))
+        final = await stream.close("继续输出")
+        assert final.id == "om_2"
+        assert len(adapter.sent) == 2
+        assert [mid for mid, _ in adapter.patches] == ["om_2"]
+        assert text_contents(adapter.patches[-1][1]) == ["继续输出"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_first_publish_after_answer_does_not_duplicate_reply(streaming: bool) -> None:
+    async def scenario() -> None:
+        adapter = FakeStreamAdapter()
+        stream = LarkActivityStream(cast(LarkAdapter, adapter), "oc_1", streaming=streaming)
+        stream.update(
+            make_activity(
+                ImToolSegment("q", "ask_user", "{}", "done", "User answer: 甲"),
+                ImTextSegment("继续输出"),
+                status="done",
+            )
+        )
+        await stream.close("继续输出")
+        assert len(adapter.sent) == 1
+        assert text_contents(adapter.sent[0][1])[-1] == "继续输出"
+        assert not adapter.patches
 
     asyncio.run(scenario())
 

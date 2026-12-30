@@ -153,15 +153,10 @@ def test_render_prompt_card_buttons_and_skip() -> None:
     content = cast(str, markdown["content"])
     assert "选择 &#60;一项> &#38; 继续" in content
     assert "/skip" in content
-    row = cast(dict[str, JsonValue], elements[1])
-    assert row["tag"] == "column_set"
-    columns = cast(list[JsonValue], row["columns"])
-    assert len(columns) == 3
-    first = cast(dict[str, JsonValue], columns[0])
-    first_button = cast(
-        dict[str, JsonValue],
-        cast(list[JsonValue], first["elements"])[0],
-    )
+    buttons = cast(list[dict[str, JsonValue]], elements[1:])
+    assert len(buttons) == 3
+    assert all(b["tag"] == "button" and b["width"] == "fill" for b in buttons)
+    first_button = buttons[0]
     assert first_button["type"] == "primary"
     assert first_button["text"] == {"tag": "plain_text", "content": "选项 A"}
     behaviors = cast(list[JsonValue], first_button["behaviors"])
@@ -170,10 +165,7 @@ def test_render_prompt_card_buttons_and_skip() -> None:
     assert v4["id"] == "im_choice"
     data = json.loads(cast(str, v4["data"]))
     assert data == {"request_id": "req-1", "value": "A"}
-    skip_button = cast(
-        dict[str, JsonValue],
-        cast(list[JsonValue], cast(dict[str, JsonValue], columns[2])["elements"])[0],
-    )
+    skip_button = buttons[-1]
     skip_behaviors = cast(list[JsonValue], skip_button["behaviors"])
     skip_value = cast(
         dict[str, JsonValue],
@@ -189,6 +181,22 @@ def test_render_prompt_card_buttons_and_skip() -> None:
         cast(dict[str, JsonValue], no_title["body"])["elements"],
     )
     assert len(no_title_elements) == 1
+
+
+def test_four_long_options_keep_full_labels_and_separate_buttons() -> None:
+    labels = [f"方案 <{n}> " + "同样的前缀" * 8 + str(n) for n in range(4)]
+    choices = [(label, label, i == 3) for i, label in enumerate(labels)]
+    card = render_prompt_card("选一个", choices, "req", allow_skip=True)
+    body = cast(dict[str, JsonValue], card["body"])
+    elements = cast(list[dict[str, JsonValue]], body["elements"])
+    buttons = [e for e in elements if e["tag"] == "button"]
+    assert len(buttons) == 5
+    assert all(b["width"] == "fill" for b in buttons)
+    for i, label in enumerate(labels):
+        assert label.replace("<", "&#60;") in str(elements[0]["content"])
+        assert buttons[i]["text"] == {"tag": "plain_text", "content": f"选择 {i + 1}"}
+    assert buttons[3]["type"] == "primary"
+    assert buttons[4]["text"] == {"tag": "plain_text", "content": "跳过"}
 
 
 def test_ask_user_options_cards_text_and_skip() -> None:
@@ -352,11 +360,18 @@ def test_card_actions_resolve_and_validate() -> None:
                 action({"v4": {"id": "im_choice", "data": '{"request_id":"x","value":1}'}})
             )
             assert_toast(non_str, "warning")
+            unknown_choice = await interaction.on_card_action(choice_action(request_id, "C"))
+            assert_toast(unknown_choice, "warning")
+            assert "card" not in unknown_choice
             ok = await interaction.on_card_action(choice_action(request_id, "B"))
             assert_toast(ok, "info")
+            receipt = cast(dict[str, JsonValue], ok["card"])
+            assert receipt["type"] == "raw"
+            assert_receipt(receipt["data"], "已回答", "B")
             assert await task == "B"
             again = await interaction.on_card_action(choice_action(request_id, "B"))
             assert_toast(again, "warning")
+            assert "card" not in again
 
             task = asyncio.create_task(
                 interaction.ask_user(Question(text="选", options=("A", "B"), recommended="A"))
@@ -365,6 +380,7 @@ def test_card_actions_resolve_and_validate() -> None:
             request_id = transport.prompts[-1][4]
             skipped = await interaction.on_card_action(choice_action(request_id, None))
             assert_toast(skipped, "info")
+            assert_receipt(skipped["card"], "已跳过")
             assert await task is None
 
             task = asyncio.create_task(interaction.confirm("bash", {"x": 1}))
@@ -374,6 +390,7 @@ def test_card_actions_resolve_and_validate() -> None:
             assert_toast(unknown, "warning")
             allowed = await interaction.on_card_action(choice_action(request_id, "allow"))
             assert_toast(allowed, "info")
+            assert_receipt(allowed["card"], "已允许")
             assert await task is True
 
             # question 不允许 skip 时 value=None 被拒绝.
@@ -454,6 +471,10 @@ class PromptAdapter:
     def __init__(self) -> None:
         self.texts: list[tuple[str, str, str | None]] = []
         self.cards: list[tuple[str, dict[str, JsonValue], str | None]] = []
+        self.patches: list[tuple[str, dict[str, JsonValue]]] = []
+
+    async def patch_card(self, message_id: str, card: dict[str, JsonValue]) -> None:
+        self.patches.append((message_id, card))
 
     async def send_text(
         self,
@@ -476,6 +497,84 @@ class PromptAdapter:
         return LarkSentMessage(id="om_card", chat_id=chat_id, time=0, raw={})
 
 
+def assert_receipt(card: JsonValue, *expected: str) -> None:
+    raw = json.dumps(card, ensure_ascii=False)
+    assert all(text in raw for text in expected)
+    assert '"button"' not in raw and "behaviors" not in raw and "request_id" not in raw
+
+
+def test_text_answer_and_cancellation_replace_original_prompt() -> None:
+    async def scenario() -> None:
+        adapter = PromptAdapter()
+        interaction = ImInteraction(LarkPromptTransport(adapter))
+        token = interaction.bind("lark:cli_a|c1", None, user_id="ou_1")
+        question = Question("请选择", options=("甲", "乙"), recommended="甲")
+        try:
+            task = asyncio.create_task(interaction.ask_user(question))
+            await wait_until(lambda: bool(adapter.cards))
+            await interaction.on_message(event("2"), proceed)
+            assert await task == "乙"
+            assert adapter.patches[0][0] == "om_card"
+            assert_receipt(adapter.patches[0][1], "请选择", "已回答", "乙")
+
+            task = asyncio.create_task(interaction.ask_user(question))
+            await wait_until(lambda: len(adapter.cards) == 2)
+            interaction.cancel_chat("lark:cli_a|c1")
+            assert await task is None
+            assert_receipt(adapter.patches[1][1], "已失效")
+
+            task = asyncio.create_task(interaction.ask_user(question))
+            await wait_until(lambda: len(adapter.cards) == 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert_receipt(adapter.patches[2][1], "已失效")
+        finally:
+            interaction.reset(token)
+
+    asyncio.run(scenario())
+
+
+def test_button_replaces_card_once_and_failed_text_patch_does_not_lose_answer() -> None:
+    class FailingAdapter(PromptAdapter):
+        async def patch_card(self, message_id: str, card: dict[str, JsonValue]) -> None:
+            await super().patch_card(message_id, card)
+            raise OSError("offline")
+
+    async def scenario() -> None:
+        adapter = FailingAdapter()
+        interaction = ImInteraction(LarkPromptTransport(adapter))
+        token = interaction.bind("lark:cli_a|c1", None, user_id="ou_1")
+        long_option = "很长的选项" * 8
+        question = Question("请选择", options=("甲", long_option), recommended="甲")
+        try:
+            task = asyncio.create_task(interaction.ask_user(question))
+            await wait_until(lambda: bool(adapter.cards))
+            body = cast(dict[str, JsonValue], adapter.cards[0][1]["body"])
+            elements = cast(list[dict[str, JsonValue]], body["elements"])
+            behaviors = cast(list[dict[str, JsonValue]], elements[2]["behaviors"])
+            click = action(behaviors[0]["value"])
+            first = await interaction.on_card_action(click)
+            repeat = await interaction.on_card_action(click)
+            assert_receipt(first["card"], "已回答", long_option)
+            assert_toast(repeat, "warning")
+            assert "card" not in repeat
+            assert await task == long_option
+            assert adapter.patches == []
+
+            task = asyncio.create_task(interaction.ask_user(question))
+            await wait_until(lambda: len(adapter.cards) == 2)
+            await interaction.on_message(event("自定义回复"), proceed)
+            assert await task == "自定义回复"
+            assert len(adapter.patches) == 1
+            assert_receipt(adapter.patches[0][1], "已回答")
+            assert "自定义回复" not in str(adapter.patches[0][1])
+        finally:
+            interaction.reset(token)
+
+    asyncio.run(scenario())
+
+
 def test_lark_prompt_transport_sends_card_or_text() -> None:
     async def scenario() -> None:
         adapter = PromptAdapter()
@@ -496,7 +595,7 @@ def test_lark_prompt_transport_sends_card_or_text() -> None:
         assert reply_to == "om_1"
         body = cast(dict[str, JsonValue], card["body"])
         elements = cast(list[JsonValue], body["elements"])
-        assert len(elements) == 2
+        assert len(elements) == 4
 
         await transport.send_prompt(
             "lark:cli_a|oc_1",

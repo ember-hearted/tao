@@ -12,6 +12,9 @@ from app.im.model import ImActivity, ImReasoningSegment, ImSegment, ImTextSegmen
 
 CARD_ELEMENT_LIMIT = 200
 CARD_PAYLOAD_BYTES = 30_000
+CARD_STEP_WINDOW = 3
+CARD_DETAIL_CHARS = 600
+_HISTORY_STEPS = 12
 
 
 def _escape_plain(chunk: str) -> str:
@@ -126,42 +129,17 @@ def render_prompt_card(
     hint = "点击按钮, 或直接回复文字作答。"
     if allow_skip:
         hint += "也可以发送 /skip 跳过。"
+    numbered = any(len(label) > 12 or "\n" in label for _, label, _ in choices)
+    if numbered:
+        text += "\n\n" + "\n".join(f"{i}. {label}" for i, (_, label, _) in enumerate(choices, 1))
     elements: list[JsonValue] = [
-        {
-            "tag": "markdown",
-            "element_id": element_id,
-            "content": escape_card_markdown(f"{text}\n\n{hint}"),
-            "text_align": "left",
-        }
+        _markdown_element(element_id, escape_card_markdown(f"{text}\n\n{hint}"))
     ]
-    buttons: list[JsonValue] = []
-    for value, label, recommended in choices:
-        buttons.append(
-            _choice_button(
-                label,
-                request_id,
-                value,
-                primary=recommended,
-            )
-        )
+    for i, (value, label, recommended) in enumerate(choices, 1):
+        caption = f"选择 {i}" if numbered else label
+        elements.append(_choice_button(caption, request_id, value, primary=recommended))
     if allow_skip:
-        buttons.append(_choice_button("跳过", request_id, None, primary=False))
-    if buttons:
-        elements.append(
-            {
-                "tag": "column_set",
-                "element_id": f"{element_id}_choices",
-                "flex_mode": "flow",
-                "columns": [
-                    {
-                        "tag": "column",
-                        "width": "auto",
-                        "elements": [button],
-                    }
-                    for button in buttons
-                ],
-            }
-        )
+        elements.append(_choice_button("跳过", request_id, None, primary=False))
     card: dict[str, JsonValue] = {
         "schema": "2.0",
         "config": {"update_multi": True},
@@ -169,6 +147,12 @@ def render_prompt_card(
     }
     if title is not None:
         card["header"] = _card_header(title, template)
+    return card
+
+
+def render_prompt_receipt(text: str, status: str) -> dict[str, JsonValue]:
+    card = render_card(text, title=_clip(status, 80))
+    _enforce_limits(card)
     return card
 
 
@@ -186,6 +170,7 @@ def _choice_button(
     )
     return {
         "tag": "button",
+        "width": "fill",
         "text": _plain_text(label),
         "type": "primary" if primary else "default",
         "behaviors": [
@@ -236,13 +221,22 @@ def _inline_code(text: str) -> str:
     return f"{delimiter}{body}{delimiter}"
 
 
+def _clip_detail(text: str) -> tuple[str, str]:
+    omitted = len(text) - CARD_DETAIL_CHARS
+    if omitted <= 0:
+        return text, ""
+    return text[:CARD_DETAIL_CHARS], f"\n\n<font color='grey'>已省略 {omitted} 字</font>"
+
+
 def _detail_markdown(label: str, text: str) -> str:
+    text, note = _clip_detail(text)
     stripped = text.strip()
+    heading = f"<font color='grey'>{label}</font>"
     if not stripped:
-        return f"<font color='grey'>{label}</font>"
+        return heading + note
     if "\n" not in stripped and "\r" not in stripped:
-        return f"<font color='grey'>{label}</font> {_inline_code(stripped)}"
-    return f"<font color='grey'>{label}</font>\n\n{_fenced_code(text)}"
+        return f"{heading} {_inline_code(stripped)}{note}"
+    return f"{heading}\n\n{_fenced_code(text)}{note}"
 
 
 def _tool_detail(segment: ImToolSegment, element_id: str) -> list[JsonValue]:
@@ -405,12 +399,13 @@ def _reasoning_panel(segment: ImReasoningSegment, element_id: str) -> dict[str, 
     preview = _preview(segment.text)
     suffix = f" · {escape_card_markdown(preview)}" if preview else ""
     title = f"<font color='grey'>思考过程</font>{suffix}"
-    escaped = escape_card_markdown(segment.text)
+    text, note = _clip_detail(segment.text)
+    escaped = escape_card_markdown(text)
     lines = [
         f"*<font color='grey'>{line}</font>*" if line.strip() else line
         for line in escaped.splitlines()
     ]
-    body = "\n".join(lines)
+    body = "\n".join(lines) + note
     return _panel(
         element_id,
         title,
@@ -501,59 +496,65 @@ def _process_title(
     )
 
 
-def _activity_elements(activity: ImActivity) -> list[JsonValue]:
-    indexed = list(enumerate(activity.segments))
-    answer: tuple[int, ImTextSegment] | None = None
-    if indexed and isinstance(indexed[-1][1], ImTextSegment):
-        answer = cast(tuple[int, ImTextSegment], indexed.pop())
-    elements: list[JsonValue] = []
-    if indexed:
-        steps = _step_groups(indexed)
-        tool_count = sum(1 for _, segment in indexed if isinstance(segment, ImToolSegment))
-        preview = _activity_preview(indexed)
-        children: list[JsonValue] = []
-        for number, step in enumerate(steps, 1):
-            children.append(
-                _markdown_element(
-                    f"step{number}_label",
-                    f"<text_tag color='neutral'>Step {number}</text_tag>",
-                    size="notation",
-                )
-            )
-            for index, segment in step:
-                element_id = f"seg{index}"
-                if isinstance(segment, ImReasoningSegment):
-                    children.append(_reasoning_panel(segment, element_id))
-                elif isinstance(segment, ImToolSegment):
-                    children.append(_tool_panel(segment, element_id))
-                else:
-                    children.append(
-                        _markdown_element(
-                            f"{element_id}_text",
-                            escape_card_markdown(segment.text),
-                        )
-                    )
-        status_color = _PROCESS_STATUS[activity.status][0]
-        elements.append(
-            _panel_children(
-                "process",
-                _process_title(activity, steps, tool_count, preview),
-                False,
-                children,
-                title_markdown=True,
-                header_background="grey-50",
-                icon_color=status_color,
-            )
+def _earlier_steps(steps: list[list[tuple[int, ImSegment]]], count: int) -> dict[str, JsonValue]:
+    start = max(0, count - _HISTORY_STEPS)
+    lines = [f"前 {start} 步已省略。完整过程见会话。"] if start else []
+    for i in range(start, count):
+        step = steps[i]
+        summary = _activity_preview(step)
+        first = step[0][1]
+        if not summary and isinstance(first, ImReasoningSegment):
+            summary = _preview(first.text)
+        lines.append(f"Step {i + 1} · {escape_card_markdown(_short(summary, 60))}")
+    return _panel(
+        "history", f"更早步骤 · {count} 步", False, "\n".join(lines), body_size="notation"
+    )
+
+
+def _segment_element(index: int, segment: ImSegment) -> dict[str, JsonValue]:
+    element_id = f"seg{index}"
+    if isinstance(segment, ImReasoningSegment):
+        return _reasoning_panel(segment, element_id)
+    if isinstance(segment, ImToolSegment):
+        return _tool_panel(segment, element_id)
+    text, note = _clip_detail(segment.text)
+    return _markdown_element(f"{element_id}_text", escape_card_markdown(text) + note)
+
+
+def _fill_process(
+    children: list[JsonValue], steps: list[list[tuple[int, ImSegment]]], card: dict[str, JsonValue]
+) -> None:
+    # 从最新片段向前装入完整组件, 预留省略提示和 JSON 逗号的空间。
+    notice = _markdown_element("omitted", "部分过程已省略。完整过程见会话。", size="notation")
+    budget = CARD_PAYLOAD_BYTES - _card_bytes(card) - _card_bytes(notice) - 1
+    tags = CARD_ELEMENT_LIMIT - _count_elements(card) - 1
+    earlier = max(0, len(steps) - CARD_STEP_WINDOW)
+    for number in range(len(steps), earlier, -1):
+        label = _markdown_element(
+            f"step{number}_label",
+            f"<text_tag color='neutral'>Step {number}</text_tag>",
+            size="notation",
         )
-    if answer is not None:
-        elements.append(
-            _markdown_element(
-                "answer",
-                escape_card_markdown(answer[1].text),
-                margin="8px 0px 0px 0px",
-            )
-        )
-    return elements
+        budget -= _card_bytes(label) + 1
+        tags -= 1
+        recent: list[JsonValue] = []
+        for index, segment in reversed(steps[number - 1]):
+            item = _segment_element(index, segment)
+            budget -= _card_bytes(item) + 1
+            tags -= _count_elements(item)
+            if budget < 0 or tags < 0:
+                if recent:
+                    children[:0] = [label, *reversed(recent)]
+                children.insert(0, notice)
+                return
+            recent.append(item)
+        children[:0] = [label, *reversed(recent)]
+    if earlier:
+        history = _earlier_steps(steps, earlier)
+        if _card_bytes(history) <= budget and _count_elements(history) <= tags:
+            children.insert(0, history)
+        else:
+            children.insert(0, notice)
 
 
 def _count_elements(value: object) -> int:
@@ -572,88 +573,6 @@ def _card_bytes(card: dict[str, JsonValue]) -> int:
     return len(json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def _flatten_panel(panel: dict[str, JsonValue]) -> dict[str, JsonValue]:
-    title = ""
-    header = panel.get("header")
-    if isinstance(header, dict):
-        title_obj = header.get("title")
-        if isinstance(title_obj, dict) and isinstance(title_obj.get("content"), str):
-            title = cast(str, title_obj["content"])
-    parts: list[str] = []
-    if title:
-        parts.append(f"**{title}**")
-    children = panel.get("elements")
-    if isinstance(children, list):
-        for child in children:
-            if not isinstance(child, dict):
-                continue
-            if child.get("tag") == "markdown" and isinstance(child.get("content"), str):
-                content = cast(str, child["content"])
-                if content:
-                    parts.append(content)
-            elif child.get("tag") == "collapsible_panel":
-                folded = _flatten_panel(child)
-                content = folded.get("content")
-                if isinstance(content, str) and content:
-                    parts.append(content)
-    element_id = panel.get("element_id")
-    return _markdown_element(
-        element_id if isinstance(element_id, str) else "panel",
-        "\n\n".join(parts),
-    )
-
-
-def _flatten_oldest_panel(elements: list[JsonValue]) -> bool:
-    for index, element in enumerate(elements):
-        if not isinstance(element, dict):
-            continue
-        if element.get("tag") == "collapsible_panel":
-            elements[index] = _flatten_panel(element)
-            return True
-        children = element.get("elements")
-        if isinstance(children, list) and _flatten_oldest_panel(children):
-            return True
-    return False
-
-
-def _markdown_elements(elements: list[JsonValue]) -> list[dict[str, JsonValue]]:
-    found: list[dict[str, JsonValue]] = []
-    for element in elements:
-        if not isinstance(element, dict):
-            continue
-        if element.get("tag") == "markdown":
-            found.append(element)
-            continue
-        children = element.get("elements")
-        if isinstance(children, list):
-            found.extend(_markdown_elements(children))
-    return found
-
-
-def _merge_adjacent_markdown(elements: list[JsonValue]) -> bool:
-    merged: list[JsonValue] = []
-    changed = False
-    for element in elements:
-        last = merged[-1] if merged else None
-        if (
-            isinstance(element, dict)
-            and element.get("tag") == "markdown"
-            and isinstance(last, dict)
-            and last.get("tag") == "markdown"
-        ):
-            left = last.get("content")
-            right = element.get("content")
-            left_text = left if isinstance(left, str) else ""
-            right_text = right if isinstance(right, str) else ""
-            last["content"] = "\n\n".join(part for part in (left_text, right_text) if part)
-            changed = True
-            continue
-        merged.append(element)
-    if changed:
-        elements[:] = merged
-    return changed
-
-
 def _clip(content: str, limit: int) -> str:
     if len(content) <= limit:
         return content
@@ -665,15 +584,13 @@ def _clip(content: str, limit: int) -> str:
 def _enforce_limits(card: dict[str, JsonValue]) -> None:
     body = cast(dict[str, JsonValue], card["body"])
     elements = cast(list[JsonValue], body["elements"])
-    while _count_elements(card) > CARD_ELEMENT_LIMIT and _flatten_oldest_panel(elements):
-        pass
-    while _card_bytes(card) > CARD_PAYLOAD_BYTES and _flatten_oldest_panel(elements):
-        pass
     while _card_bytes(card) > CARD_PAYLOAD_BYTES:
         candidates = [
             element
-            for element in _markdown_elements(elements)
-            if isinstance(element.get("content"), str) and len(cast(str, element["content"])) > 1
+            for element in elements
+            if isinstance(element, dict)
+            and element.get("tag") == "markdown"
+            and len(cast(str, element["content"])) > 1
         ]
         if not candidates:
             break
@@ -690,8 +607,6 @@ def _enforce_limits(card: dict[str, JsonValue]) -> None:
             else:
                 high = middle - 1
         target["content"] = _clip(content, best)
-    while _count_elements(card) > CARD_ELEMENT_LIMIT and _merge_adjacent_markdown(elements):
-        pass
 
 
 def render_activity_card(
@@ -700,7 +615,13 @@ def render_activity_card(
     title: str | None = None,
     fallback: str | None = None,
 ) -> dict[str, JsonValue]:
-    elements = _activity_elements(activity)
+    elements: list[JsonValue] = []
+    indexed = list(enumerate(activity.segments))
+    if indexed and isinstance(answer := indexed[-1][1], ImTextSegment):
+        indexed.pop()
+        elements.append(
+            _markdown_element("answer", escape_card_markdown(answer.text), margin="8px 0px 0px 0px")
+        )
     if not activity.segments:
         if fallback:
             placeholder = fallback
@@ -722,16 +643,37 @@ def render_activity_card(
         "body": {"elements": elements},
     }
     if title is not None:
-        card["header"] = _card_header(title, None)
+        card["header"] = _card_header(_clip(title, 200), None)
+    if indexed:
+        steps = _step_groups(indexed)
+        tool_count = sum(isinstance(segment, ImToolSegment) for _, segment in indexed)
+        preview = _short(_activity_preview(indexed), 100)
+        children: list[JsonValue] = []
+        elements.insert(
+            0,
+            _panel_children(
+                "process",
+                _process_title(activity, steps, tool_count, preview),
+                False,
+                children,
+                title_markdown=True,
+                header_background="grey-50",
+                icon_color=_PROCESS_STATUS[activity.status][0],
+            ),
+        )
+        _fill_process(children, steps, card)
     _enforce_limits(card)
     return card
 
 
 __all__ = (
+    "CARD_DETAIL_CHARS",
     "CARD_ELEMENT_LIMIT",
     "CARD_PAYLOAD_BYTES",
+    "CARD_STEP_WINDOW",
     "escape_card_markdown",
     "render_activity_card",
     "render_card",
     "render_prompt_card",
+    "render_prompt_receipt",
 )

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import ClassVar
 
 from ai.message import JsonValue
 
-from ..model import ImActivity
+from ..model import ImActivity, ImToolSegment
 from .adapter import LarkAdapter, LarkSentMessage
 from .card import render_activity_card, render_card
 
@@ -121,23 +123,9 @@ class LarkCardStream[T]:
                     self._pending = False
                     await self._throttle()
                     self._pending = False
-                    final = self._close_markdown if self._closed else None
-                    card = self._render(self._latest, final)
-                    if self._last_sent_card != card:
-                        await self._send_or_patch(card)
-                        self._last_sent_card = card
-                        self._last_sent_at = self._clock()
+                    await self._publish(self._latest, self._close_markdown)
                 if self._closed:
-                    card = self._render(self._latest, self._close_markdown)
-                    if self._message is None:
-                        await self._send_or_patch(card)
-                        self._last_sent_card = card
-                        self._last_sent_at = self._clock()
-                    elif self._last_sent_card != card:
-                        await self._throttle()
-                        await self._send_or_patch(card)
-                        self._last_sent_card = card
-                        self._last_sent_at = self._clock()
+                    await self._publish(self._latest, self._close_markdown, throttle=True)
                     if self._message is None:
                         raise RuntimeError(
                             f"Lark {self._stream_name} stream ended without a message"
@@ -148,6 +136,18 @@ class LarkCardStream[T]:
             raise
         except BaseException as error:
             self._error = error
+
+    async def _publish(
+        self, payload: T | None, final: str | None, *, throttle: bool = False
+    ) -> None:
+        card = self._render(payload, final)
+        if self._message is not None and self._last_sent_card == card:
+            return
+        if throttle:
+            await self._throttle()
+        await self._send_or_patch(card)
+        self._last_sent_card = card
+        self._last_sent_at = self._clock()
 
     async def _throttle(self) -> None:
         if self._interval <= 0 or self._last_sent_at is None:
@@ -198,6 +198,7 @@ class LarkMessageStream(LarkCardStream[str]):
 
 class LarkActivityStream(LarkCardStream[ImActivity]):
     _stream_name: ClassVar[str] = "activity"
+    _start: int = 0
 
     def update(self, activity: ImActivity) -> None:
         self._record(activity)
@@ -205,7 +206,36 @@ class LarkActivityStream(LarkCardStream[ImActivity]):
     def _render(self, payload: ImActivity | None, final: str | None) -> dict[str, JsonValue]:
         if payload is None:
             return render_card(final or "(无文本回复)", title=self._title)
+        if self._start:
+            payload = replace(payload, segments=payload.segments[self._start :])
         return render_activity_card(payload, title=self._title, fallback=final)
+
+    async def _publish(
+        self, payload: ImActivity | None, final: str | None, *, throttle: bool = False
+    ) -> None:
+        # 回答后从新消息继续, 避免后续输出只出现在问答卡上方的旧消息里。
+        if self._streaming and payload is not None:
+            for i in range(len(payload.segments) - 1, self._start - 1, -1):
+                segment = payload.segments[i]
+                if not isinstance(segment, ImToolSegment) or segment.name != "ask_user":
+                    continue
+                if segment.status != "done":
+                    continue
+                if self._message is not None:
+                    before = replace(
+                        payload, status="done", segments=payload.segments[: i + 1], error=None
+                    )
+                    try:
+                        async with asyncio.timeout(2):
+                            await self._adapter.patch_card(
+                                self._message.id, self._render(before, None)
+                            )
+                    except Exception:
+                        logging.getLogger(__name__).warning("问答前的过程卡更新失败", exc_info=True)
+                    self._message = None
+                self._start = i + 1
+                break
+        await super()._publish(payload, None if self._start else final, throttle=throttle)
 
 
 __all__ = (
