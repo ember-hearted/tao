@@ -142,7 +142,7 @@ class PrCleanupTool:
             },
             "branch": {
                 "type": "string",
-                "description": "PR head branch; read from gh pr view when omitted",
+                "description": "Optional head branch, must match the merged PR for cleanup",
             },
             "archive_session": {
                 "type": "boolean",
