@@ -670,8 +670,10 @@ class TeamBoard:
         self._commit(task, "add")
         return task
 
-    def claim(self, *, task_id: str, owner: str, expected_revision: int) -> TeamClaim:
-        """领取一条任务. 只有 pending 且依赖全部 completed 才能领."""
+    def claim(
+        self, *, task_id: str, owner: str | Callable[[], str], expected_revision: int
+    ) -> TeamClaim:
+        """领取待办叶节点。动态 owner 在任务板版本冲突后按最新状态重新解析。"""
         self._require_enabled()
         task = self._require_task(task_id)
         self._require_revision(task, expected_revision)
@@ -681,10 +683,10 @@ class TeamBoard:
             status="in_progress",
             attempts=task.attempts + 1,
             failure=None,
-            owner=_required_text(owner, "owner"),
+            owner=_required_text(owner() if callable(owner) else owner, "owner"),
             revision=task.revision + 1,
         )
-        self._commit(claimed, "claim")
+        claimed = self._commit(claimed, "claim", choose_owner=owner if callable(owner) else None)
         return TeamClaim(task=claimed, overlaps=self._scope_overlaps(claimed))
 
     def complete(
@@ -808,28 +810,35 @@ class TeamBoard:
                         f"任务 {task.id} 的依赖 {dep!r} 在日志里不存在",
                     )
 
-    def _commit(self, task: TeamTask, op: TeamEventOp) -> None:
+    def _commit(
+        self, task: TeamTask, op: TeamEventOp, *, choose_owner: Callable[[], str] | None = None
+    ) -> TeamTask:
         """先写事件再改内存. 写盘失败时板子保持原样."""
         if task.id in self.queued:
             raise TeamBoardError("WRONG_STATUS", f"{task.id} 正在排队")
         original = self._tasks.get(task.id)
         identity = self._identity
-        for attempt in range(4):
+        retries = 3
+        while True:
             try:
                 self._save({task.id: task}, {**self._tasks, task.id: task}, task_event(task, op))
-                return
+                return task
             except TeamBoardError as error:
                 # 其他任务同时完成时允许重新提交。换人、改任务、切会话后不能代旧 owner 写入。
                 if (
                     error.reason != "STALE_REVISION"
-                    or attempt == 3
+                    or not retries
                     or op not in ("claim", "complete", "release")
                     or self._identity != identity
                     or self._tasks.get(task.id) != original
                 ):
                     raise
+                retries -= 1
                 if op == "claim":
                     self.ready(task.id)
+                    # 其他进程可能刚抢占了同一个子代理名。按最新任务板重新选名。
+                    if choose_owner is not None:
+                        task = replace(task, owner=_required_text(choose_owner(), "owner"))
 
     def _require_enabled(self) -> None:
         if not self._enabled:
