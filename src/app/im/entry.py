@@ -13,18 +13,20 @@ from agent.general import GeneralAgent
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
 from agent.prompt import DEFAULT_PREAMBLE
+from agent.schedule import ScheduledTask
+from agent.schedule.service import SkipDelivery
 from agent.session import JsonlBackend, SessionBackend, SessionStore
 from agent.skills import SkillCatalog
 
 from ..agents import resolve_agent_skills, resolve_profile
-from ..host import AgentHost
+from ..host import AgentHost, schedule_prompt
 from ..repl import StreamFactory, live_stream_factory
 from ..session_layout import scope_session_backend
-from .agent_runtime import ImTurnOutput, TaoImAgentHost
+from .agent_runtime import ImTurnOutput, TaoImAgentHost, schedule_origin
 from .binding import ImFirstBind
 from .commands import ImCommands
 from .discover import format_listings, list_chats, watch_ids
-from .dispatcher import ImDispatcher
+from .dispatcher import ImDispatcher, allows_delivery
 from .entry_config import (
     ImEntryConfig,
     ImEntryDefaults,
@@ -87,6 +89,7 @@ class ImEntry:
         self.interaction = interaction
         self.source = source
         self._started = False
+        self._schedule_task: asyncio.Task[None] | None = None
 
     @property
     def started(self) -> bool:
@@ -104,12 +107,49 @@ class ImEntry:
             finally:
                 await self.im_host.stop()
             raise
+        if self.agent_host.profile.schedule:
+            self._schedule_task = asyncio.create_task(
+                self.agent_host.schedule.run_forever(self._deliver_schedule), name="tao-im-schedule"
+            )
         self._started = True
+
+    async def _deliver_schedule(self, task: ScheduledTask) -> str:
+        path = self.agent_host.im_schedule_path(task)
+        if path is None:
+            raise SkipDelivery
+        sessions = self.im_host.sessions
+        record = sessions.hosted(path.stem)
+        if record is None or record.owner != "dispatcher":
+            raise SkipDelivery
+        store = SessionStore(path, cwd=self.agent_host.cwd, backend=self.agent_host.session_backend)
+        origin = schedule_origin(store, task.id)
+        trigger = (
+            sessions.admitted_trigger(record.session_id, origin)
+            if isinstance(origin, str)
+            else origin
+        )
+        if trigger is None:
+            raise SkipDelivery
+        delivery = ImDelivery(
+            id=f"schedule:{task.id}:{task.scheduled_at}",
+            mode="followup",
+            trigger=trigger,
+            content=schedule_prompt(task),
+        )
+        if not allows_delivery(self.im_host.sources, record, delivery):
+            raise SkipDelivery
+        await sessions.deliver(record.session_id, delivery)
+        return str(path)
 
     async def stop(self) -> None:
         if not self._started:
             return
         self._started = False
+        task, self._schedule_task = self._schedule_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         try:
             await self.adapter.stop()
         finally:
@@ -225,6 +265,7 @@ def build_im_entry(
         thinking=options.thinking,
         stream_factory=factory,
         session_backend=backend,
+        default_schedule_target="session",
     )
 
     adapter_box: list[LarkAdapter | None] = [None]
@@ -293,8 +334,7 @@ def build_im_entry(
         interaction=interaction,
         output_factory=output_factory,
     )
-    root = Path(dispatch.cwd).resolve() / ".tao" / "im"
-    im_host = ImHost(root, agents=agents, config=bundle.host)
+    im_host = ImHost(agent_host.im_root, agents=agents, config=bundle.host)
     agents.bind_activity(im_host.activity)
     im_host.sources.provide(source)
 

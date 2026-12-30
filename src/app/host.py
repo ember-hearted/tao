@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 from agent.ask_user import Interaction
 from agent.general import GeneralAgent
@@ -19,6 +21,7 @@ from agent.im import FileImAdapter, ImMessage, ImService
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
 from agent.schedule import ScheduledTask, ScheduleService
+from agent.schedule.service import SkipDelivery
 from agent.session import (
     JsonlBackend,
     SessionBackend,
@@ -33,6 +36,10 @@ from .agents import build_general_agent
 from .settings import auto_title_config
 
 type StreamFactory = Callable[[str, str], StreamFn]
+
+
+def schedule_prompt(task: ScheduledTask) -> str:
+    return f"[SCHEDULE REMINDER]\nThis is a scheduled message from the user.\n\n{task.prompt}"
 
 
 class AgentHost:
@@ -53,6 +60,7 @@ class AgentHost:
         thinking: str | None = None,
         stream_factory: StreamFactory | None = None,
         session_backend: SessionBackend | None = None,
+        default_schedule_target: Literal["new_once", "session"] = "new_once",
     ) -> None:
         self.profile = profile
         self.session_backend = session_backend or JsonlBackend()
@@ -67,7 +75,9 @@ class AgentHost:
         self.thinking = thinking
         self._stream_factory = stream_factory
         root = Path(cwd).resolve() / ".tao"
-        self.schedule = ScheduleService(root / "schedule.json")
+        self.schedule = ScheduleService(
+            root / "schedule.json", default_tool_target=default_schedule_target
+        )
         self.im_root = root / "im"
         self.im = ImService(self.im_root, session_dir=self.session_backend.directory)
         self.im.register_adapter(FileImAdapter(self.im_root), default=True)
@@ -209,7 +219,27 @@ class AgentHost:
             SessionStore(session_path, cwd=self.cwd, backend=self.session_backend)
         )
 
+    def im_schedule_path(self, task: ScheduledTask) -> Path | None:
+        """IM 文件名带 im-, 工具自动绑定的 header id 只有后面的 32 位。"""
+        target = task.target
+        if target.kind != "session":
+            return None
+        if target.session_path is not None:
+            path = self._resolve_session_path(target.session_path, target.cwd)
+            if path.parent.resolve() == self.session_backend.directory.resolve() and re.fullmatch(
+                r"im-[0-9a-f]{32}\.jsonl", path.name
+            ):
+                return path
+        elif target.session_id and re.fullmatch(r"(?:im-)?[0-9a-f]{32}", target.session_id):
+            ident = target.session_id.removeprefix("im-")
+            path = self.session_backend.directory / f"im-{ident}.jsonl"
+            if self.session_backend.exists(path):
+                return path
+        return None
+
     async def _deliver_schedule(self, task: ScheduledTask) -> str:
+        if self.im_schedule_path(task) is not None:
+            raise SkipDelivery
         target = task.target
         if target.kind == "session":
             if target.session_path is not None:
@@ -220,8 +250,7 @@ class AgentHost:
                 raise RuntimeError("session 目标缺少 session_path 或 session_id")
         else:
             session_path = self._new_session_path(target.cwd, f"schedule-{task.id}")
-        text = f"[SCHEDULE REMINDER]\nThis is a scheduled message from the user.\n\n{task.prompt}"
-        await self._run_turn(session_path, text)
+        await self._run_turn(session_path, schedule_prompt(task))
         return str(session_path)
 
     async def _on_im_message(self, chat: str, message: ImMessage, session_path: str) -> None:
@@ -238,4 +267,4 @@ class AgentHost:
         await self._run_turn(path, text)
 
 
-__all__ = ("AgentHost", "StreamFactory")
+__all__ = ("AgentHost", "StreamFactory", "schedule_prompt")

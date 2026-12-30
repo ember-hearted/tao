@@ -6,6 +6,9 @@ import asyncio
 import base64
 import json
 from collections.abc import Callable
+from contextlib import nullcontext
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -24,8 +27,10 @@ from ai.message import (
 )
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamFn
+from ai.tool import ToolResult, make_result
+from app.host import AgentHost
 from app.im.dispatcher import dispatcher_session_key
-from app.im.entry import ImEntryOptions, build_im_entry, run_im
+from app.im.entry import ImEntry, ImEntryOptions, build_im_entry, run_im
 from app.im.lark.http import HttpRequest, HttpResponse
 from app.im.lark.proto import Frame, FrameType, encode_frame
 
@@ -391,6 +396,157 @@ def decode_frame_safe(data: bytes) -> Frame | None:
         return decode_frame(data)
     except ValueError:
         return None
+
+
+def test_im_only_schedule_defaults_to_current_chat(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        http = EntryHttp()
+        connector = FakeConnector()
+        args: dict[str, JsonValue] = {
+            "title": "巡检",
+            "prompt": "检查部署",
+            "timing": {"kind": "every", "every_seconds": 60},
+        }
+        calls = (
+            ToolCall(id="default", name="schedule_create", arguments=args),
+            ToolCall(
+                id="explicit",
+                name="schedule_create",
+                arguments={**args, "title": "单独执行", "target": {"kind": "new_once"}},
+            ),
+        )
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=calls, stop_reason="toolUse"),
+                FauxStep(text="已设置"),
+                FauxStep(text="巡检完成"),
+            ]
+        )
+        entry = build_im_entry(
+            replace(make_options(tmp_path), approval="allow"),
+            stream_factory=lambda _p, _m: cast(StreamFn, stream),
+            http=http,
+            connector=connector,
+        )
+        schedule = entry.agent_host.schedule
+        now = datetime.now(UTC)
+        schedule._now = lambda: now
+        await entry.start()
+        try:
+            await wait_until(lambda: bool(connector.sockets))
+            connector.sockets[0].push(event_frame(text="每分钟巡检"))
+            await wait_until(lambda: "已设置" in http.sent_text())
+            key = dispatcher_session_key("default", "lark:cli_a|oc_1")
+            record = entry.im_host.sessions.get(key)
+            assert record is not None
+            tasks = {t.title: t for t in schedule.list()}
+            assert tasks["单独执行"].target.kind == "new_once"
+            task = tasks["巡检"]
+            assert task.target.kind == "session"
+            assert task.target.session_id == record.session_id.removeprefix("im-")
+            before = len(http.requests)
+            now += timedelta(seconds=61)
+            await wait_until(lambda: "巡检完成" in http.sent_text(), timeout=4)
+            assert schedule.get(task.id).scheduled_dt > now
+            assert any(r.url.endswith("/om_1/reply") for r in http.requests[before:])
+        finally:
+            await entry.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["live", "restart", "legacy"])
+def test_entry_delivers_scheduled_reminder_to_original_chat(tmp_path: Path, mode: str) -> None:
+    async def scenario() -> None:
+        http = EntryHttp()
+        connector = FakeConnector()
+        call = ToolCall(
+            id="schedule-1",
+            name="schedule_create",
+            arguments={
+                "title": "提醒",
+                "prompt": "检查部署",
+                "timing": {"kind": "after", "after_seconds": 1},
+                "target": {"kind": "session"},
+            },
+        )
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=(call,), stop_reason="toolUse"),
+                FauxStep(text="已设置"),
+                FauxStep(text="收到其他消息"),
+                FauxStep(text="部署检查完成"),
+            ]
+        )
+        options = replace(make_options(tmp_path), approval="allow")
+        now = datetime.now(UTC)
+
+        def factory(_provider: str, _model: str) -> StreamFn:
+            return cast(StreamFn, stream)
+
+        def build() -> ImEntry:
+            entry = build_im_entry(options, stream_factory=factory, http=http, connector=connector)
+            entry.agent_host.schedule._now = lambda: now
+            return entry
+
+        entry = build()
+        web = AgentHost(
+            profile=entry.agent_host.profile,
+            provider="faux",
+            model="faux-1",
+            cwd=str(tmp_path),
+            session_backend=entry.agent_host.session_backend,
+            stream_factory=lambda _p, _m: cast(StreamFn, FauxStream([FauxStep(text="普通任务")])),
+        )
+        web.schedule._now = lambda: now
+        await entry.start()
+        try:
+            await wait_until(lambda: bool(connector.sockets))
+
+            def legacy_result(content: str, **_: object) -> ToolResult:
+                # 旧版只有工具结果正文和 IM 投递收据。
+                return make_result(content)
+
+            legacy = patch("agent.schedule.tools.make_result", legacy_result)
+            with legacy if mode == "legacy" else nullcontext():
+                connector.sockets[0].push(event_frame(text="稍后检查部署"))
+                await wait_until(lambda: "已设置" in http.sent_text())
+            [task] = web.schedule.list()
+            assert task.status == "active"
+            connector.sockets[0].push(
+                event_frame(message_id="later", event_id="ev_later", sender="ou_other")
+            )
+            await wait_until(lambda: "收到其他消息" in http.sent_text())
+            if mode != "live":
+                await entry.stop()
+            other = web.schedule.create(
+                title="普通任务", prompt="检查", timing={"kind": "after", "after_seconds": 2}
+            )
+            web.schedule._now = lambda: now + timedelta(seconds=3)
+            assert await web.schedule.process_due(web._deliver_schedule)
+            assert web.schedule.get(other.id).status == "ended"
+            assert web.schedule.get(task.id).status == "active"
+            now += timedelta(seconds=3)
+            if mode != "live":
+                entry = build()
+                await entry.start()
+            await wait_until(lambda: "部署检查完成" in http.sent_text(), timeout=4)
+            assert len(stream.requests) == 4
+            users = [m for m in stream.requests[-1].messages if isinstance(m, UserMessage)]
+            assert "稍后检查部署" in users[0].original_text
+            assert "[SCHEDULE REMINDER]" in users[-1].original_text
+            assert "检查部署" in users[-1].original_text
+            replies = [r.url for r in http.requests if r.url.endswith("/reply")]
+            assert replies[-1].endswith("/om_1/reply")
+            done = web.schedule.get(task.id)
+            assert done.status == "ended"
+            assert done.last_delivery is not None
+            path = Path(str(done.last_delivery["session_path"]))
+            assert path.name == f"im-{task.target.session_id}.jsonl"
+        finally:
+            await entry.stop()
+
+    asyncio.run(scenario())
 
 
 def test_entry_checks_source_users_before_sending_prompt(tmp_path: Path) -> None:

@@ -8,14 +8,18 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import secrets
 import threading
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
+
+from filelock import FileLock, Timeout
 
 from ai.message import JsonValue
 
@@ -36,6 +40,10 @@ from .model import (
 type Deliver = Callable[[ScheduledTask], Awaitable[str | None]]
 
 
+class SkipDelivery(Exception):
+    """当前宿主不接管此目标, 留给另一个入口。"""
+
+
 def _utc(value: datetime) -> datetime:
     """把注入的时钟结果规范成带 UTC 时区的时刻."""
     if value.tzinfo is None:
@@ -44,7 +52,7 @@ def _utc(value: datetime) -> datetime:
 
 
 class ScheduleService:
-    """一条定时任务库. 单文件 JSON 存储, 读写加进程内锁, 落盘用原子替换."""
+    """一条定时任务库. 单文件 JSON 存储, 写入前持进程锁重读, 落盘用原子替换."""
 
     def __init__(
         self,
@@ -52,8 +60,10 @@ class ScheduleService:
         *,
         now: Callable[[], datetime] | None = None,
         poll_interval: float = 1.0,
+        default_tool_target: Literal["new_once", "session"] = "new_once",
     ) -> None:
         self.path = Path(path)
+        self.default_tool_target = default_tool_target
         self._now = now or utc_now
         self._poll_interval = max(0.01, poll_interval)
         self._lock = threading.RLock()
@@ -61,12 +71,19 @@ class ScheduleService:
         self.last_error: str | None = None
         self._load()
 
+    @contextmanager
+    def _write(self) -> Generator[None]:
+        with self._lock, FileLock(str(self.path) + ".lock", timeout=15):
+            self._load()
+            yield
+
     def _load(self) -> None:
-        if not self.path.exists():
-            return
         try:
             raw: object = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as error:
+        except FileNotFoundError:
+            self._tasks = {}
+            return
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise ScheduleError("invalid_store", f"读不了任务库 {self.path}: {error}") from error
         if not isinstance(raw, dict):
             raise ScheduleError("invalid_store", "任务库顶层必须是对象")
@@ -93,13 +110,18 @@ class ScheduleService:
 
     def get(self, task_id: str) -> ScheduledTask:
         with self._lock:
-            task = self._tasks.get(task_id)
-            if task is None:
-                raise ScheduleError("not_found", f"没有这个定时任务: {task_id}")
-            return task
+            self._load()
+            return self._get(task_id)
+
+    def _get(self, task_id: str) -> ScheduledTask:
+        task = self._tasks.get(task_id)
+        if task is None:
+            raise ScheduleError("not_found", f"没有这个定时任务: {task_id}")
+        return task
 
     def list(self, active: bool | None = None) -> list[ScheduledTask]:
         with self._lock:
+            self._load()
             tasks = list(self._tasks.values())
         if active is not None:
             tasks = [task for task in tasks if (task.status == "active") == active]
@@ -110,13 +132,7 @@ class ScheduleService:
 
     def due(self, now: datetime | None = None) -> list[ScheduledTask]:
         current = _utc(self._now() if now is None else now)
-        with self._lock:
-            tasks = [
-                task
-                for task in self._tasks.values()
-                if task.status == "active" and task.scheduled_dt <= current
-            ]
-        return sorted(tasks, key=lambda task: (task.scheduled_at, task.id))
+        return [task for task in self.list(active=True) if task.scheduled_dt <= current]
 
     def _new_id(self) -> str:
         for _ in range(100):
@@ -146,7 +162,7 @@ class ScheduleService:
             raise ScheduleError("invalid_input", "prompt 不能为空")
         first = parsed_timing.first_occurrence(current)
         stamp = format_instant(current)
-        with self._lock:
+        with self._write():
             task = ScheduledTask(
                 id=self._new_id(),
                 title=clean_title,
@@ -199,8 +215,8 @@ class ScheduleService:
     ) -> ScheduledTask:
         current = _utc(self._now())
         stamp = format_instant(current)
-        with self._lock:
-            task = self.get(task_id)
+        with self._write():
+            task = self._get(task_id)
             clean_title = task.title if title is None else validate_title(title)
             clean_prompt = task.prompt if prompt is None else prompt.strip()
             if not clean_prompt:
@@ -238,8 +254,8 @@ class ScheduleService:
 
     def pause(self, task_id: str) -> ScheduledTask:
         stamp = format_instant(_utc(self._now()))
-        with self._lock:
-            task = self.get(task_id)
+        with self._write():
+            task = self._get(task_id)
             if task.status == "ended":
                 raise ScheduleError("invalid_state", "已结束的任务不能暂停")
             updated = self._rebuild(
@@ -260,8 +276,8 @@ class ScheduleService:
     def resume(self, task_id: str) -> ScheduledTask:
         current = _utc(self._now())
         stamp = format_instant(current)
-        with self._lock:
-            task = self.get(task_id)
+        with self._write():
+            task = self._get(task_id)
             if task.status == "active":
                 return task
             scheduled_at = task.scheduled_dt
@@ -285,8 +301,8 @@ class ScheduleService:
             return updated
 
     def delete(self, task_id: str) -> ScheduledTask:
-        with self._lock:
-            task = self.get(task_id)
+        with self._write():
+            task = self._get(task_id)
             del self._tasks[task_id]
             self._save()
             return task
@@ -302,8 +318,10 @@ class ScheduleService:
         current = _utc(self._now())
         stamp = format_instant(current)
         occurrence_dt = parse_instant(occurrence)
-        with self._lock:
-            task = self.get(task_id)
+        with self._write():
+            task = self._get(task_id)
+            if task.status != "active" or task.scheduled_at != occurrence:
+                return task
             occurred, next_dt = task.timing.next_after_due(occurrence_dt, current)
             status: TaskStatus = "active" if next_dt is not None else "ended"
             target = task.target
@@ -343,27 +361,40 @@ class ScheduleService:
         return max(0.0, min((min(pending) - current).total_seconds(), self._poll_interval))
 
     async def process_due(self, deliver: Deliver) -> bool:
-        """处理一条到期任务; 没有到期任务返回 False."""
-        due = self.due()
-        if not due:
-            return False
-        task = due[0]
-        occurrence = task.scheduled_at
-        try:
-            session_path = await deliver(task)
-        except Exception as error:  # 宿主投递失败: 保留任务, 下一轮重试
-            self.last_error = f"{type(error).__name__}: {error}"
-            return False
-        self.last_error = None
-        self.complete_delivery(task.id, occurrence=occurrence, session_path=session_path)
-        return True
+        """每轮最多成功投递一条。宿主跳过或投递失败的任务不阻塞其他任务。"""
+        for task in self.due():
+            # 模型在投递期间可能编辑任务库, 因此只锁本任务。
+            key = hashlib.sha256(task.id.encode()).hexdigest()
+            lock = FileLock(self.path.parent / ".locks" / f"schedule-{key}.lock", timeout=0)
+            try:
+                lock.acquire()
+            except Timeout:
+                continue
+            try:
+                if self.get(task.id) != task:
+                    continue
+                session_path = await deliver(task)
+                self.complete_delivery(
+                    task.id, occurrence=task.scheduled_at, session_path=session_path
+                )
+                self.last_error = None
+                return True
+            except SkipDelivery:
+                continue
+            except Exception as error:
+                self.last_error = f"{type(error).__name__}: {error}"
+            finally:
+                lock.release()
+        return False
 
     async def run_forever(self, deliver: Deliver) -> None:
         """后台循环: 到期就投递; 投递失败时按轮询间隔重试, 不忙等."""
         while True:
-            worked = await self.process_due(deliver)
-            if worked:
-                continue
+            try:
+                if await self.process_due(deliver):
+                    continue
+            except (OSError, ScheduleError) as error:
+                self.last_error = f"{type(error).__name__}: {error}"
             delay = self._poll_interval if self.last_error is not None else self._delay_until_due()
             await asyncio.sleep(max(0.01, delay))
 
@@ -384,4 +415,4 @@ def _future_occurrence(timing: ScheduleTiming, now: datetime) -> datetime:
     raise ScheduleError("invalid_state", "一次性任务已过期, 请先用 update 换新时间")
 
 
-__all__ = ("Deliver", "ScheduleService")
+__all__ = ("Deliver", "ScheduleService", "SkipDelivery")

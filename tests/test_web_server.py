@@ -725,7 +725,7 @@ class OverviewTest(ServerTest):
             return agent
 
         agent = asyncio.run(prepare())
-        task = schedule.create(
+        task = ScheduleService(schedule.path).create(
             title="巡检",
             prompt="检查部署",
             timing={"kind": "after", "after_seconds": 60},
