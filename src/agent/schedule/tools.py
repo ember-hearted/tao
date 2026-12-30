@@ -123,6 +123,7 @@ class ScheduleCreateTool(_ScheduleTool):
         "Create a scheduled task; when due, deliver prompt as a user message to the target session."
     )
     prompt_snippet: str | None = "schedule_create: create a scheduled task"
+    prompt_guidelines: str | None = None
     read_only: bool = False
     category: ToolCategory = "write"
     execution_mode: Literal["sequential", "parallel"] = "sequential"
