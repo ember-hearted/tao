@@ -18,9 +18,9 @@ from .config import LarkConfig, resolve_base_url
 from .decode import LarkCardAction, decode_message_event, parse_card_action
 from .errors import LarkPlatformError, classify
 from .events import LarkRawEvent, decode_timestamp
-from .http import HttpRequest, LarkHttp, UrllibLarkHttp, parse_json_body
+from .http import LarkHttp, UrllibLarkHttp
 from .post import render_post
-from .token import AccessToken
+from .token import AccessToken, http_token_poster
 from .ws import LarkLongConnection, WebSocketConnector
 
 if TYPE_CHECKING:
@@ -74,7 +74,7 @@ class LarkAdapter:
             app_id=config.app_id,
             app_secret=config.app_secret,
             base_url=base_url,
-            post=self._post_token,
+            post=http_token_poster(self._http),
             now=clock,
         )
         self.api = LarkApi(
@@ -98,16 +98,6 @@ class LarkAdapter:
     @property
     def started(self) -> bool:
         return self._started
-
-    async def _post_token(self, url: str, payload: dict[str, JsonValue]) -> JsonValue:
-        request = HttpRequest(
-            method="POST",
-            url=url,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            body=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
-        )
-        response = await self._http.send(request)
-        return parse_json_body(response.text())
 
     async def start(self) -> None:
         if self._started:

@@ -291,6 +291,13 @@ class LarkApi:
     ) -> dict[str, JsonValue]:
         return await self._answer_object("GET", "/im/v1/messages", params=query)
 
+    async def list_chats(
+        self,
+        *,
+        query: Mapping[str, QueryValue] | None = None,
+    ) -> dict[str, JsonValue]:
+        return await self._answer_object("GET", "/im/v1/chats", params=query)
+
     async def get_chat(
         self,
         chat_id: str,

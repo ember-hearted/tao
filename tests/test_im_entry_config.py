@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 
 import pytest
 
 from agent.im import ImError
-from app.im.entry_config import ImEntryDefaults, load_im_config
+from app.im.entry_config import (
+    ImEntryDefaults,
+    create_im_config_template,
+    load_im_config,
+    load_im_lark_config,
+)
 from app.im.model import DEFAULT_DISPATCHER_PROMPT
 
 
@@ -169,6 +176,133 @@ def test_load_config_null_dispatch_and_absolute_cwd(tmp_path: Path) -> None:
     assert bundle2.source.dispatch.cwd == str(tmp_path.resolve())
 
 
+def test_create_template_with_defaults_is_loadable_after_filling(tmp_path: Path) -> None:
+    path = tmp_path / ".tao" / "im" / "config.json"
+    defaults = ImEntryDefaults(
+        agent_preset="kb",
+        provider="faux",
+        model="faux-1",
+        cwd=str(tmp_path),
+    )
+    created = create_im_config_template(path, defaults=defaults)
+    assert created == path
+    assert path.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["lark"] == {"app_id": "", "app_secret": "", "platform": "feishu"}
+    assert raw["source"]["users"] == []
+    assert raw["source"]["chats"] == []
+    assert raw["source"]["bind"] == "first"
+    assert raw["source"]["dispatch"] == {
+        "agent_preset": "kb",
+        "provider": "faux",
+        "model": "faux-1",
+        "cwd": ".",
+        "output": "lark",
+        "delivery": "steer",
+    }
+    assert create_im_config_template(path, defaults=defaults) == path
+    raw["lark"]["app_id"] = "cli_a"
+    raw["lark"]["app_secret"] = "secret"
+    raw["source"]["users"] = ["ou_user"]
+    write_config(path, raw)
+    bundle = load_im_config(path, defaults=defaults)
+    assert bundle.lark.app_id == "cli_a"
+    assert bundle.source.dispatch is not None
+    assert bundle.source.dispatch.agent_preset == "kb"
+    assert bundle.source.dispatch.cwd == str(tmp_path.resolve())
+
+
+def test_template_cwd_follows_launch_dir(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    create_im_config_template(
+        path,
+        defaults=ImEntryDefaults(provider="faux", model="faux-1", cwd=str(tmp_path / "a")),
+    )
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["lark"]["app_id"] = "cli_a"
+    raw["lark"]["app_secret"] = "secret"
+    write_config(path, raw)
+    for launch in (tmp_path / "a", tmp_path / "b"):
+        launch.mkdir()
+        bundle = load_im_config(
+            path,
+            defaults=ImEntryDefaults(provider="faux", model="faux-1", cwd=str(launch)),
+        )
+        assert bundle.source.dispatch is not None
+        assert bundle.source.dispatch.cwd == str(launch.resolve())
+
+
+def test_empty_whitelist_binds_first_by_default(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "config.json",
+        {"lark": {"app_id": "cli_a", "app_secret": "secret"}, "source": {"users": [], "chats": []}},
+    )
+    bundle = load_im_config(
+        path,
+        defaults=ImEntryDefaults(provider="p", model="m", cwd=str(tmp_path)),
+    )
+    assert bundle.bind == "first"
+    assert bundle.source.users == ()
+    lark = load_im_lark_config(path)
+    assert lark.app_id == "cli_a"
+    assert lark.app_secret == "secret"
+    assert lark.bot_id == "lark:cli_a"
+
+
+def test_load_lark_only_reports_missing_section(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "config.json", {"source": {"users": ["ou_user"]}})
+    with pytest.raises(ValueError, match="缺少 lark 段"):
+        load_im_lark_config(path)
+    blank = write_config(
+        tmp_path / "blank.json",
+        {"lark": {"app_id": "", "app_secret": ""}, "source": {}},
+    )
+    with pytest.raises(ValueError, match=r"lark\.app_id") as exc_info:
+        load_im_lark_config(blank)
+    assert str(blank) in str(exc_info.value)
+    assert "--config" in str(exc_info.value)
+
+
+def test_default_config_path_lives_under_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.im.entry_config import default_im_config_path
+
+    if os.name != "nt":
+        monkeypatch.setenv("HOME", str(tmp_path))
+        assert default_im_config_path() == tmp_path / ".tao" / "im" / "config.json"
+
+
+def test_field_errors_name_the_file_they_came_from(tmp_path: Path) -> None:
+    path = write_config(
+        tmp_path / "config.json",
+        {
+            "lark": {"app_id": "cli_a", "app_secret": "secret"},
+            "source": {"bind": "off", "users": [], "chats": []},
+        },
+    )
+    with pytest.raises(ValueError, match="白名单") as exc_info:
+        load_im_config(path)
+    assert str(path) in str(exc_info.value)
+
+
+def test_missing_sections_name_the_file(tmp_path: Path) -> None:
+    path = write_config(tmp_path / "no_lark.json", {"source": {"users": ["ou_user"]}})
+    with pytest.raises(ValueError, match="缺少 lark 段") as exc_info:
+        load_im_config(path)
+    assert str(path) in str(exc_info.value)
+    other = write_config(
+        tmp_path / "no_source.json",
+        {"lark": {"app_id": "cli_a", "app_secret": "secret"}},
+    )
+    with pytest.raises(ValueError, match="缺少 source 段") as exc_info:
+        load_im_config(other)
+    assert str(other) in str(exc_info.value)
+
+
 def test_config_errors_are_specific(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="找不到"):
         load_im_config(tmp_path / "missing.json")
@@ -240,9 +374,16 @@ def test_config_errors_are_specific(tmp_path: Path) -> None:
     fails(
         {
             "lark": {"app_id": "a", "app_secret": "b"},
-            "source": {},
+            "source": {"bind": "off"},
         },
         "白名单",
+    )
+    fails(
+        {
+            "lark": {"app_id": "a", "app_secret": "b"},
+            "source": {"bind": "anyone"},
+        },
+        "source.bind",
     )
     fails(
         {

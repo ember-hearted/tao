@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import Awaitable, Callable
 from typing import cast
@@ -10,6 +11,7 @@ from typing import cast
 from ai.message import JsonValue
 
 from .errors import LarkApiError, LarkErrorKind, LarkPlatformError, classify
+from .http import HttpRequest, LarkHttp, parse_json_body
 
 TENANT_ACCESS_TOKEN_PATH = "auth/v3/tenant_access_token/internal"
 
@@ -24,6 +26,22 @@ def _as_object(value: JsonValue, what: str) -> dict[str, JsonValue]:
     if not isinstance(value, dict):
         raise LarkPlatformError("retryable", f"{what} 不是对象", published="no")
     return cast(dict[str, JsonValue], value)
+
+
+def http_token_poster(http: LarkHttp) -> TokenPoster:
+    """把 tenant token 请求交给给定 HTTP 传输, 供 adapter 与一次性命令共用."""
+
+    async def post(url: str, payload: dict[str, JsonValue]) -> JsonValue:
+        request = HttpRequest(
+            method="POST",
+            url=url,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            body=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(),
+        )
+        response = await http.send(request)
+        return parse_json_body(response.text())
+
+    return post
 
 
 class AccessToken:
@@ -169,4 +187,9 @@ class AccessToken:
         )
 
 
-__all__ = ("TENANT_ACCESS_TOKEN_PATH", "AccessToken", "TokenPoster")
+__all__ = (
+    "TENANT_ACCESS_TOKEN_PATH",
+    "AccessToken",
+    "TokenPoster",
+    "http_token_poster",
+)

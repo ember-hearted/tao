@@ -127,6 +127,15 @@ class ImSourceRegistry:
     def get(self, source_id: str) -> ImSourceConfig | None:
         return self._provided.get(source_id)
 
+    def replace(self, source: ImSourceConfig) -> None:
+        """换白名单等字段后替换已提供的 source, 不必先 withdraw."""
+        validate_source(source)
+        if source.id not in self._provided:
+            raise ImError("configuration", f"IM source 尚未提供: {source.id}")
+        self._provided[source.id] = source
+        if self._host is not None:
+            self._host.source_changed(source, True)
+
     def list(self) -> list[ImSourceConfig]:
         return list(self._provided.values())
 
