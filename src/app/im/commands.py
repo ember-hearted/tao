@@ -46,9 +46,11 @@ class ImCommands:
 
     def _find_session(self, event: ImMessageEvent) -> ImSessionRecord | None:
         if event.source.dispatch is not None:
-            return self._sessions.get(dispatcher_session_key(event.source.id))
+            return self._sessions.get(
+                dispatcher_session_key(event.source.id, event.message.chat.key)
+            )
         sessions = self._sessions.for_chat(event.message.chat.key)
-        return sessions[0] if sessions else None
+        return next((record for record in sessions if record.owner != "dispatcher"), None)
 
     async def _stop(
         self,
@@ -85,7 +87,7 @@ class ImCommands:
             f"会话: {record.session_id}\n"
             f"代际: {record.generation}\n"
             f"状态: {state}\n"
-            f"待投递: {self._sessions.pending_deliveries()}"
+            f"待投递: {self._sessions.pending_deliveries(record.session_id)}"
         )
 
 

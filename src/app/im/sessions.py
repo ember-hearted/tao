@@ -8,10 +8,10 @@ import json
 import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Protocol, cast
+from typing import Protocol, cast, runtime_checkable
 
 from agent.im import ImError
 from ai.message import JsonValue
@@ -60,6 +60,18 @@ class ImSessionAgent(Protocol):
     async def when_idle(self) -> None: ...
 
 
+type DeliveryStart = Callable[[Callable[[], None]], Awaitable[None]]
+
+
+@runtime_checkable
+class QueuedSessionAgent(Protocol):
+    """内存队列须在真正取得执行权时才确认投递。"""
+
+    async def enqueue(
+        self, message_id: str, delivery: ImDelivery, on_start: DeliveryStart
+    ) -> None: ...
+
+
 class ImAgentHost(Protocol):
     def live(self, session_id: str) -> ImSessionAgent | None: ...
 
@@ -85,12 +97,14 @@ class ImSessionHost:
         root: str | Path,
         *,
         agents: ImAgentHost,
+        allow_delivery: Callable[[ImSessionRecord, ImDelivery], bool] | None = None,
         config: ImConfig,
         clock: Callable[[], int] = _now_ms,
     ) -> None:
         self.root = Path(root)
         self.path = self.root / "sessions.json"
         self.agents = agents
+        self._allow_delivery = allow_delivery
         self.config = config
         self._clock = clock
         self._records: dict[str, ImSessionRecord] = {}
@@ -109,6 +123,8 @@ class ImSessionHost:
         self._reset_listeners: list[Callable[[ImSessionRecord, str], None]] = []
 
     async def start(self) -> None:
+        if self._disposed:
+            self._held = False
         self._disposed = False
         self.root.mkdir(parents=True, exist_ok=True)
         self._records.clear()
@@ -149,7 +165,7 @@ class ImSessionHost:
             "version": 1,
             "sessions": {key: record.to_payload() for key, record in sorted(self._records.items())},
             "deliveries": {
-                key: delivery.to_payload() for key, delivery in sorted(self._deliveries.items())
+                key: delivery.to_payload() for key, delivery in self._deliveries.items()
             },
             "resets": {key: reset.to_payload() for key, reset in sorted(self._resets.items())},
         }
@@ -226,8 +242,12 @@ class ImSessionHost:
     def trigger(self, session_id: str) -> ImMessage | None:
         return self._triggers.get(session_id)
 
-    def pending_deliveries(self) -> int:
-        return sum(1 for stored in self._deliveries.values() if not stored.admitted)
+    def pending_deliveries(self, session_id: str | None = None) -> int:
+        return sum(
+            1
+            for stored in self._deliveries.values()
+            if not stored.admitted and (session_id is None or stored.session == session_id)
+        )
 
     async def ensure(self, spec: ImSessionSpec) -> ImSessionRecord:
         if not spec.key.strip() or not spec.owner.strip():
@@ -360,8 +380,9 @@ class ImSessionHost:
                     "unavailable",
                     f"IM delivery {delivery.id} was discarded by a session reset",
                 )
-            self._deliveries[record_key] = stored
-            self._persist()
+            if record_key not in self._deliveries:
+                self._deliveries[record_key] = stored
+                self._persist()
 
         await self._writes.run(record_intent)
         await self.admit(record.session_id, record_key, fresh=True)
@@ -524,31 +545,54 @@ class ImSessionHost:
                     f"IM session {session_id} has an uncommitted reset; delivery remains pending",
                 )
             delivery = stored.delivery
+
+            def check_access(record: ImSessionRecord) -> None:
+                if self._allow_delivery is not None and not self._allow_delivery(record, delivery):
+                    raise ImError("unavailable", "发送人、聊天或配置与当前 IM 来源不符")
+
+            check_access(current)
             agent = await self.agents.open(current)
             message_id = delivery_message_id(session_id, delivery.id)
-            if delivery.mode != "inject":
-                trigger = delivery.trigger
-                if trigger is None and delivery.messages:
-                    trigger = delivery.messages[-1]
-                if trigger is not None:
-                    self._triggers[session_id] = trigger
-            if fresh or not await self.agents.has_message(session_id, message_id):
-                await agent.accept(message_id, delivery)
-            admitted = StoredDelivery(
-                session=stored.session,
-                delivery=stored.delivery,
-                created_at=stored.created_at,
-                admitted=True,
-            )
 
-            async def mark() -> None:
+            def mark(write_marker: Callable[[], None] | None) -> None:
                 latest = self._resolve(session_id)
-                self._deliveries[record_key] = admitted
-                updated = replace(latest, last_active_at=self._clock())
-                self._records[latest.key] = updated
-                self._persist()
+                check_access(latest)
+                if self._deliveries.get(record_key) is not stored:
+                    raise ImError("unavailable", "IM delivery is no longer pending")
+                self._deliveries[record_key] = replace(stored, admitted=True)
+                self._records[latest.key] = replace(latest, last_active_at=self._clock())
+                persisted = False
+                try:
+                    self._persist()
+                    persisted = True
+                    if write_marker is not None:
+                        write_marker()
+                except Exception:
+                    self._deliveries[record_key] = stored
+                    self._records[latest.key] = latest
+                    if persisted:
+                        self._persist()
+                    raise
+                if delivery.mode != "inject":
+                    trigger = delivery.trigger or (
+                        delivery.messages[-1] if delivery.messages else None
+                    )
+                    if trigger is not None:
+                        self._triggers[session_id] = trigger
 
-            await self._writes.run(mark)
+            async def on_start(write_marker: Callable[[], None] | None = None) -> None:
+                async def commit() -> None:
+                    mark(write_marker)
+
+                await self._writes.run(commit)
+
+            if not fresh and await self.agents.has_message(session_id, message_id):
+                await on_start()
+            elif isinstance(agent, QueuedSessionAgent):
+                await agent.enqueue(message_id, delivery, on_start)
+            else:
+                await agent.accept(message_id, delivery)
+                await on_start()
             if current.ephemeral and delivery.mode != "inject":
                 task = asyncio.create_task(
                     self._dispose_when_idle(session_id, agent),
@@ -603,7 +647,9 @@ class ImSessionHost:
                     )
                 if self._held:
                     return
-            for delivery_key, stored in list(self._deliveries.items()):
+            for delivery_key, stored in sorted(
+                self._deliveries.items(), key=lambda item: item[1].created_at
+            ):
                 if stored.admitted or stored.session in blocked:
                     continue
                 try:

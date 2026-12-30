@@ -179,7 +179,7 @@ def build_im_entry(
 
     adapter_box: list[LarkAdapter | None] = [None]
     transport = LarkPromptTransport()
-    interaction = ImInteraction(transport)
+    interaction = ImInteraction(transport, users=source.users)
 
     def runtime_factory(
         record: ImSessionRecord,
