@@ -23,6 +23,7 @@ import unittest
 import weakref
 import zipfile
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -6790,8 +6791,140 @@ class RunWebTest(ServerTest):
         assert isinstance(rows, list) and isinstance(rows[1], dict)
         self.assertEqual(rows[1]["id"], key)
         self.assertFalse(rows[1]["open"])
+        self.assertEqual(self.get_json(restarted, "/api/history" + query)[0], 404)
+        with (
+            mock.patch.object(
+                restarted.workspaces, "build", wraps=restarted.workspaces.build
+            ) as build,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            requests = [
+                pool.submit(self.post_json, restarted, "/api/workspaces", {"id": key})
+                for _ in range(2)
+            ]
+            for result in requests:
+                self.assertEqual(result.result(timeout=10), (200, {"id": key}))
+            build.assert_called_once_with(other.resolve())
         self.assertEqual(self.post_json(restarted, "/api/workspaces", payload)[1]["id"], key)
         self.assertIn("persist", str(self.get_json(restarted, "/api/history" + query)[1]))
+
+    def test_workspace_visibility_preserves_history_and_open_tabs(self) -> None:
+        api = "/api/workspaces"
+        visibility = api + "/visibility"
+        server = self.interactive_server()
+        other = self.root / "other"
+        other.mkdir()
+        payload = {"path": str(other)}
+        key = self.post_json(server, api, payload)[1]["id"]
+        assert isinstance(key, str)
+        query = f"?workspace={key}"
+        hide = {"id": key, "hidden": True}
+        undo = {"id": key, "hidden": False}
+
+        def listed() -> bool:
+            rows = self.get_json(server, api)[1]["workspaces"]
+            assert isinstance(rows, list)
+            return any(isinstance(row, dict) and row["id"] == key for row in rows)
+
+        events = EventStream(server, f"/api/events?format=tao/v1&workspace={key}")
+        self.addCleanup(events.close)
+        self.post(server, "/api/chat" + query, {"text": "remember me"})
+        events.wait("agent_end")
+        app = server.workspaces.get(key)
+        self.assertEqual(self.post(server, visibility, hide)[0], 200)
+        self.assertFalse(listed())
+        self.assertIs(server.workspaces.get(key), app)
+        self.assertIn("remember me", str(self.get_json(server, "/api/history" + query)[1]))
+        self.stop(server)
+        events.wait_closed()
+
+        server = self.interactive_server()
+        self.assertFalse(listed())
+        with mock.patch.object(server.workspaces, "build") as build:
+            self.assertEqual(self.post(server, visibility, undo)[0], 200)
+            self.assertTrue(listed())
+            self.assertEqual(self.post(server, visibility, hide)[0], 200)
+            build.assert_not_called()
+        # 刷新已打开的页签不会把工作区重新加回列表。
+        self.assertEqual(self.post(server, api, {"id": key})[0], 200)
+        self.assertFalse(listed())
+        self.assertEqual(self.post_json(server, api, payload)[1]["id"], key)
+        self.assertTrue(listed())
+        self.assertIn("remember me", str(self.get_json(server, "/api/history" + query)[1]))
+
+    def test_workspace_visibility_requires_local_registered_project(self) -> None:
+        server = self.interactive_server()
+        api = "/api/workspaces/visibility"
+        other = self.root / "other"
+        other.mkdir()
+        key = self.post_json(server, "/api/workspaces", {"path": str(other)})[1]["id"]
+        hide = {"id": key, "hidden": True}
+        for invalid in (None, "../other", "main", ""):
+            self.assertEqual(self.post(server, api, {**hide, "id": invalid})[0], 400)
+        self.assertEqual(self.post(server, api, {**hide, "hidden": "false"})[0], 400)
+        self.assertEqual(self.post(server, api, {**hide, "id": "0" * 24})[0], 404)
+        for headers in ({"Origin": "https://elsewhere"}, {"Host": "elsewhere"}):
+            self.assertEqual(
+                self.request(server, "POST", api, json.dumps(hide).encode(), headers)[0], 403
+            )
+        other.rename(self.root / "moved")
+        self.assertEqual(self.post(server, api, hide)[0], 200)
+        self.assertEqual(self.post(server, api, hide)[0], 200)
+
+    def test_workspace_restore_requires_an_unchanged_registration(self) -> None:
+        first = self.interactive_server()
+        other = self.root / "other"
+        other.mkdir()
+        key = self.post_json(first, "/api/workspaces", {"path": str(other)})[1]["id"]
+        assert isinstance(key, str)
+        self.stop(first)
+        server = self.interactive_server()
+        api = "/api/workspaces"
+        payload = {"id": key}
+        with mock.patch.object(server.workspaces, "build") as build:
+            for invalid in (None, 123, "", "../other", str(other), "F" * 24):
+                self.assertEqual(self.post(server, api, {"id": invalid})[0], 400)
+            self.assertEqual(self.post(server, api, {"id": "0" * 24})[0], 404)
+            self.assertEqual(self.post(server, api, {**payload, "path": str(other)})[0], 400)
+            body = json.dumps(payload).encode()
+            for headers in ({"Origin": "https://elsewhere"}, {"Host": "elsewhere"}):
+                self.assertEqual(self.request(server, "POST", api, body, headers)[0], 403)
+
+            moved = other.rename(self.root / "moved")
+            rows = self.get_json(server, api)[1]["workspaces"]
+            assert isinstance(rows, list)
+            self.assertIn(str(other), [row["path"] for row in rows if isinstance(row, dict)])
+            self.assertEqual(self.post(server, api, payload)[0], 400)
+            marker = server.workspaces.directory / key / "path.txt"
+            marker.write_text(str(moved), encoding="utf-8")
+            self.assertEqual(self.post(server, api, payload)[0], 404)
+            build.assert_not_called()
+
+    def test_workspace_restore_rejects_redirected_directories_and_markers(self) -> None:
+        first = self.interactive_server()
+        other = self.root / "other"
+        other.mkdir()
+        key = self.post_json(first, "/api/workspaces", {"path": str(other)})[1]["id"]
+        assert isinstance(key, str)
+        self.stop(first)
+        server = self.interactive_server()
+        moved = other.rename(self.root / "moved")
+        try:
+            other.symlink_to(moved, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(str(error))
+        with mock.patch.object(server.workspaces, "build") as build:
+            self.assertEqual(self.post(server, "/api/workspaces", {"id": key})[0], 404)
+            rows = self.get_json(server, "/api/workspaces")[1]["workspaces"]
+            assert isinstance(rows, list)
+            self.assertNotIn(key, [row["id"] for row in rows if isinstance(row, dict)])
+            other.unlink()
+            moved.rename(other)
+            marker = server.workspaces.directory / key / "path.txt"
+            original = marker.rename(self.root / "marker")
+            marker.symlink_to(original)
+            self.assertEqual(self.post(server, "/api/workspaces", {"id": key})[0], 404)
+            build.assert_not_called()
 
     def test_web_question_cannot_approve_writes(self) -> None:
         target = self.root / "approval.txt"
@@ -7483,6 +7616,7 @@ class WorkspacePickTest(ServerTest):
         self.assertIn("未启用多工作区", str(data["error"]))
         picked.assert_not_called()
         self.assertEqual(self.request(server, "GET", "/api/workspaces/pick")[0], 404)
+        self.assertEqual(self.post(server, "/api/workspaces", {"id": "0" * 24})[0], 409)
 
     def test_pick_requires_same_origin_localhost(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
