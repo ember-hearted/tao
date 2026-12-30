@@ -189,8 +189,8 @@ def make_agent_host(
 
 def make_spec(tmp_path: Path, *, output: str = "lark") -> ImSessionSpec:
     return ImSessionSpec(
-        key="im:dispatcher:s1",
-        owner="dispatcher",
+        key="im:runtime:s1",
+        owner="runtime",
         composition=ImComposition(
             agent_preset="kb",
             cwd=str(tmp_path),
@@ -580,5 +580,86 @@ def test_tao_im_agent_cancel_dispose_and_interaction_context(tmp_path: Path) -> 
         await wait_until(lambda: blocking[0].closed)
         await agents2.dispose_all()
         await im_host2.stop()
+
+    asyncio.run(scenario())
+
+
+def test_restart_recovers_only_unstarted_deliveries_in_enqueue_order(tmp_path: Path) -> None:
+    from unittest.mock import Mock
+
+    async def scenario() -> None:
+        host, _ = make_agent_host(tmp_path)
+        blocked = BlockingRuntime()
+        agents = TaoImAgentHost(host, runtime_factory=Mock(return_value=blocked))
+        im = ImHost(tmp_path / "im", agents=agents, clock=Clock())
+        await im.start()
+        await im.sessions.when_recovered()
+        record = await im.sessions.ensure(make_spec(tmp_path))
+        deliveries = [
+            ImDelivery(id=mid, messages=(make_message(message_id=mid, text=mid),))
+            for mid in ("first", "z", "a")
+        ]
+        await im.sessions.deliver(record.session_id, deliveries[0])
+        await asyncio.wait_for(blocked.started.wait(), 2)
+        for delivery in deliveries[1:]:
+            await im.sessions.deliver(record.session_id, delivery)
+        await im.sessions.deliver(record.session_id, deliveries[1])
+        await agents.dispose_all()
+        await im.stop()
+
+        seen: list[str] = []
+
+        def output_factory(record: object, delivery: ImDelivery, trigger: object) -> FakeOutput:
+            seen.append(delivery.id)
+            return FakeOutput()
+
+        restarted = TaoImAgentHost(
+            host,
+            runtime_factory=lambda record, session, interaction: host.build_runtime_with(
+                session, cwd=str(tmp_path), provider="faux", model="faux-1", use_legacy_im=False
+            ),
+            output_factory=output_factory,
+        )
+        recovered = ImHost(tmp_path / "im", agents=restarted, clock=Clock())
+        await recovered.start()
+        await recovered.sessions.when_recovered()
+        agent = restarted.live(record.session_id)
+        assert agent is not None
+        await agent.when_idle()
+        for delivery in deliveries:
+            await recovered.sessions.deliver(record.session_id, delivery)
+        await agent.when_idle()
+        assert seen == ["z", "a"]
+        assert recovered.sessions.pending_deliveries() == 0
+        await restarted.dispose_all()
+        await recovered.stop()
+
+    asyncio.run(scenario())
+
+
+def test_delivery_marker_write_failure_keeps_pending(tmp_path: Path) -> None:
+    from unittest.mock import Mock, patch
+
+    async def scenario() -> None:
+        host, _ = make_agent_host(tmp_path)
+        blocked = BlockingRuntime()
+        agents = TaoImAgentHost(host, runtime_factory=Mock(return_value=blocked))
+        im = ImHost(tmp_path / "im", agents=agents, clock=Clock())
+        await im.start()
+        await im.sessions.when_recovered()
+        record = await im.sessions.ensure(make_spec(tmp_path))
+        delivery = ImDelivery(id="retry", messages=(make_message(),))
+        with patch("app.im.agent_runtime._record_delivery", side_effect=OSError("disk full")):
+            await im.sessions.deliver(record.session_id, delivery)
+            agent = agents.live(record.session_id)
+            assert agent is not None
+            await agent.when_idle()
+        assert not blocked.started.is_set()
+        assert im.sessions.pending_deliveries(record.session_id) == 1
+        await im.sessions.deliver(record.session_id, delivery)
+        await asyncio.wait_for(blocked.started.wait(), 2)
+        assert im.sessions.pending_deliveries(record.session_id) == 0
+        await agents.dispose_all()
+        await im.stop()
 
     asyncio.run(scenario())

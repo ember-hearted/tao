@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
+from unittest.mock import patch
 
 from agent.compaction import (
     CHARS_PER_TOKEN,
@@ -218,6 +219,30 @@ class SessionCompactionTest(unittest.TestCase):
         self.assertEqual(mark.folded, result.count)
         self.assertEqual(mark.tokens_before, result.before)
         self.assertEqual(mark.tokens_after, result.after)
+
+    def test_manual_compaction_start_write_failure_allows_retry(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="旧" * 500, timestamp=1))
+        store.append_message(UserMessage(content="近期", timestamp=2))
+        runtime = Agent(
+            stream=FauxStream([FauxStep(text="摘要"), FauxStep(text="回复")]),
+            provider="faux",
+            model="faux-1",
+            session=store,
+        )
+
+        async def retry() -> None:
+            with (
+                patch.object(store.backend, "append", side_effect=OSError("写入失败")),
+                self.assertRaisesRegex(OSError, "写入失败"),
+            ):
+                await runtime.compact_context()
+            self.assertFalse(runtime.compacting)
+            self.assertEqual([e.type for e in store.events()], ["user/message", "user/message"])
+            self.assertTrue((await runtime.compact_context()).applied)
+            self.assertTrue([event async for event in runtime.run("继续")])
+
+        asyncio.run(retry())
 
     def test_manual_compaction_abort_closes_transaction(self) -> None:
         store = self.store()
