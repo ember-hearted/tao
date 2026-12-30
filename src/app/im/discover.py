@@ -156,7 +156,7 @@ async def list_chats(
     with_members: bool = True,
 ) -> tuple[ImChatListing, ...]:
     """列出机器人所在的群, 可选带每个群的成员 open_id."""
-    api = _client(lark, http or UrllibLarkHttp())
+    api = _client(lark, http or UrllibLarkHttp(lark.proxy))
     listings: list[ImChatListing] = []
     token: str | None = None
     for _ in range(MAX_PAGES):

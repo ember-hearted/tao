@@ -12,6 +12,8 @@ from typing import Protocol, cast
 
 from ai.message import JsonValue
 
+from .proxy import open_request
+
 
 @dataclass(frozen=True, slots=True)
 class HttpRequest:
@@ -39,6 +41,9 @@ class LarkHttp(Protocol):
 class UrllibLarkHttp:
     """默认传输: 在线程里发标准库 HTTP 请求, 把非 2xx 也当作响应返回."""
 
+    def __init__(self, proxy: str = "") -> None:
+        self._proxy = proxy
+
     async def send(self, request: HttpRequest) -> HttpResponse:
         def run() -> HttpResponse:
             req = urllib.request.Request(
@@ -48,7 +53,7 @@ class UrllibLarkHttp:
                 method=request.method,
             )
             try:
-                with urllib.request.urlopen(req, timeout=request.timeout) as response:
+                with open_request(req, timeout=request.timeout, setting=self._proxy) as response:
                     headers = {key.lower(): value for key, value in response.headers.items()}
                     return HttpResponse(
                         status=response.status,

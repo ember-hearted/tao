@@ -178,11 +178,15 @@ def test_http_helpers_and_urllib_transport() -> None:
             return b'{"ok": true}'
 
     request = HttpRequest("GET", "https://example.test/x", {"A": "b"})
-    with patch.object(urllib.request, "urlopen", return_value=FakeUrlResponse()) as urlopen:
+    with patch(
+        "app.im.lark.http.open_request",
+        return_value=FakeUrlResponse(),
+    ) as open_request:
         result = asyncio.run(UrllibLarkHttp().send(request))
     assert result.status == 200
     assert result.body == b'{"ok": true}'
-    assert urlopen.call_args.args[0].get_method() == "GET"
+    assert open_request.call_args.args[0].get_method() == "GET"
+    assert open_request.call_args.kwargs["setting"] == ""
 
     error = urllib.error.HTTPError(
         request.url,
@@ -192,8 +196,8 @@ def test_http_helpers_and_urllib_transport() -> None:
         None,  # type: ignore[arg-type]
     )
     error.read = lambda: b'{"code": 1}'  # type: ignore[method-assign]
-    with patch.object(urllib.request, "urlopen", side_effect=error):
-        failed = asyncio.run(UrllibLarkHttp().send(request))
+    with patch("app.im.lark.http.open_request", side_effect=error):
+        failed = asyncio.run(UrllibLarkHttp(proxy="http://proxy:8080").send(request))
     assert failed.status == 429
     assert failed.body == b'{"code": 1}'
 

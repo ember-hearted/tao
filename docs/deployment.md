@@ -109,6 +109,8 @@ Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`�
 
 `tao im` 的配置路径按 `--config`、`<cwd>/.tao/im/config.json`、`~/.tao/im/config.json` 的顺序取，都没时在末尾的全局路径生成模板。飞书凭据与白名单填在全局那即可在所有工作区复用；项目级只是可选覆盖。首次运行缺配置时只提示填写 `lark.app_id` 和 `lark.app_secret`；没有可用默认模型时还要补 `source.dispatch.provider` 和 `source.dispatch.model`。运行时数据（存储、会话、收据）仍在 `<cwd>/.tao/im`，不跟着配置走。显式传入 `--config` 时文件必须已存在。凭据不要提交，`.tao/` 默认在忽略列表。模板里的 `source.dispatch.cwd` 写成 `"."`，每次启动按启动目录（或 `--cwd`）解析，所以在哪个目录跑 `tao im`，agent 的工作区就在哪；写死绝对路径就固定在那个目录。
 
+`lark.proxy` 控制飞书出网代理。默认 `""` 只认 `HTTPS_PROXY`、`HTTP_PROXY`、`NO_PROXY` 环境变量；`"env"` 同默认；`"system"` 在 Windows 读注册表的 `ProxyEnable`/`ProxyServer`，按 `ProxyOverride` 跳过内网地址，其他平台退回环境变量；`"direct"` 强制直连；`"http://host:port"` 用固定代理。HTTP 请求、长连接和 `--list-chats` 共用这一份设置。行为变化：以前 Windows 上没有环境变量时会隐式读系统注册表代理，现在默认只认环境变量，需要系统代理请显式写 `"system"`。这个设置只管 IM，模型请求仍按自己的传输处理。
+
 `source.bind` 默认就是 `"first"`，白名单留空即可：启动后第一条消息的发送者会被写进配置文件当时的 `source.users`（只改这一个字段，0600 写回），终端打印绑定了谁，之后只认这个 ID，不用改配置也不用重启。代价是先发消息的人取得绑定，所以要用刚建好的机器人立刻自己发一条。想手动维护白名单就写 `"bind": "off"`，此时 `source.users` 与 `source.chats` 至少填一个。
 
 仍然可以手动取 ID。群里用 `tao im --list-chats`：它只读同一份配置的 `lark` 段，不校验白名单，也不驱动 agent，打印机器人所在每个群的 `chat_id`（`oc_` 开头）和成员 open_id（`ou_` 开头），填回 `source.chats` 或 `source.users` 即可；列群需要 `im:chat:readonly` 或 `im:chat`，列成员需要 `im:chat.members:read`，缺成员权限时仍会打印群 ID 并标注原因。只用私聊时跑 `tao im --discover`：它只连长连接，收到首条消息就打印 `chat` 与 `user` 两行后退出，同样不校验白名单、不驱动 agent，然后把 `ou_` 那行填进 `source.users`。私聊不进群列表，这两种方式都不需要先配对。配置字段写错时报错会注明实际读的是哪份文件，换一份用 `--config` 指定。

@@ -32,6 +32,7 @@ _LARK_KEYS = frozenset(
         "callbacks",
         "callback_answer_ms",
         "allow_at_all",
+        "proxy",
         "ws",
     }
 )
@@ -242,6 +243,9 @@ def _parse_lark(value: JsonValue) -> LarkConfig:
     raw_allow = data.get("allow_at_all")
     if raw_allow is not None and not isinstance(raw_allow, bool):
         raise ValueError("lark.allow_at_all 必须是布尔值或 null")
+    raw_proxy = data.get("proxy", "")
+    if not isinstance(raw_proxy, str):
+        raise ValueError("lark.proxy 必须是字符串")
     ws_raw = data.get("ws")
     ws = LarkWsConfig() if ws_raw is None else _parse_ws(ws_raw)
     return LarkConfig(
@@ -258,6 +262,7 @@ def _parse_lark(value: JsonValue) -> LarkConfig:
             1_500,
         ),
         allow_at_all=raw_allow,
+        proxy=raw_proxy.strip(),
         ws=ws,
     )
 
@@ -424,6 +429,7 @@ def create_im_config_template(
             "app_id": "",
             "app_secret": "",
             "platform": "feishu",
+            "proxy": "",
         },
         "source": {
             "id": "default",
