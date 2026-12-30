@@ -173,7 +173,7 @@ def schedule_origin(store: SessionStore, task_id: str) -> ImMessage | str | None
     message_id: JsonValue = None
     for entry in store.branch():
         if isinstance(entry, CustomEntry) and isinstance(entry.data, dict):
-            if entry.custom_kind == _DELIVERY_KIND:
+            if entry.custom_kind == IM_DELIVERY_KIND:
                 message_id = entry.data.get("message_id")
             elif entry.custom_kind == "im/schedule" and entry.data.get("id") == task_id:
                 return ImMessage.from_payload(entry.data.get("trigger"))
