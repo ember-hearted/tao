@@ -985,10 +985,10 @@ class Runtime:
         started = False
         committed = False
         status = "error"
-        if manual and self._session is not None:
-            self._start_compaction()
-            started = True
         try:
+            if manual and self._session is not None:
+                self._start_compaction()
+                started = True
             if custom:
                 outcome = self._custom_summary(plan.prefix)
             else:

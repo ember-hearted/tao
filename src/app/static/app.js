@@ -6918,12 +6918,19 @@ function connectEvents(since) {
   checkStream();
 }
 
+function finishObservedCompaction() {
+  if (!compacting || compactionPending) return;
+  compacting = false;
+  chatEl.querySelector('.msg--compaction[data-state="running"]')?.remove();
+}
+
 function bindEvents() {
   onEvent("client_prompt", ({ text }) => {
     finishTurn();
     delivery(appendUser(text, [], chatEl, true), "sent", "");
   });
   onEvent("agent_start", () => {
+    finishObservedCompaction();
     finishTurn();
     current = createTurn(true);
     setBusy(true);
@@ -7019,6 +7026,7 @@ function bindEvents() {
     if (current && data.stop_reason === "error") current.failed = true;
   });
   onEvent("agent_end", () => {
+    finishObservedCompaction();
     liveEntryBox = null;
     finishTurn();
     setBusy(false);
@@ -7027,11 +7035,12 @@ function bindEvents() {
     loadSessions();
   });
   onEvent("run_error", (data) => {
-    if (data.cancelled) return;
+    if (data.cancelled && (!compacting || compactionPending)) return;
+    finishObservedCompaction();
     liveEntryBox = null;
     if (data.issue && current) setRunIssue(current, data.issue);
     finishTurn(true);
-    if (!data.issue) showToast(data.message || "运行失败", true);
+    if (!data.issue && !data.cancelled) showToast(data.message || "运行失败", true);
     setBusy(false);
     loadSessions();
   });
