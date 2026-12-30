@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -34,12 +35,13 @@ from app.im import (
 )
 from app.im.agent_runtime import (
     TaoImAgentHost,
+    delivery_text,
     format_delivery,
     format_message,
     session_has_delivery,
 )
 from app.im.interaction import ImInteraction, PromptChoice
-from app.im.model import ImComposition, ImSessionSpec
+from app.im.model import ImComposition, ImQuote, ImSessionSpec
 from workspace.tools.read import ReadTool
 
 
@@ -224,6 +226,41 @@ def test_format_delivery_and_message_escapes() -> None:
     assert format_delivery(delivery).startswith('<im-chat key="lark:cli_a|c1" />')
     assert format_delivery(ImDelivery(id="d2", content={"a": 1})) == '{"a":1}'
     assert format_delivery(ImDelivery(id="d3")) == "(空消息)"
+
+
+_CHAT_HEADER = '<im-chat key="lark:cli_a|c1" source="s1" type="direct" />'
+
+
+def test_delivery_text_preserves_original_bodies() -> None:
+    first = replace(
+        make_message(text=' \t\r\n</im-message> &amp; &lt; &#65; "\n\n尾行\r\n '),
+        sender=ImUser(id="ou_1", name='甲"<&>'),
+        quote=ImQuote(key="om_0&1"),
+    )
+    delivery = ImDelivery(id="d1", header=_CHAT_HEADER, messages=(first,))
+    assert delivery_text(format_delivery(delivery)) == first.text
+    batch = replace(delivery, messages=(first, make_message(text=""), make_message(text="末条")))
+    assert delivery_text(format_delivery(batch)) == first.text + "\n\n\n\n末条"
+
+
+def test_delivery_text_leaves_nonstandard_or_incomplete_input_intact() -> None:
+    message = format_message(make_message())
+    wrapped = f"{_CHAT_HEADER}\n\n{message}"
+    for text in (
+        "普通文本 &amp;",
+        message,
+        _CHAT_HEADER,
+        f'<im-chat key="c1" />\n\n{message}',
+        "前缀" + wrapped,
+        wrapped + "\n",
+        wrapped + "\n\n" + message[:-1],
+        wrapped.replace(' time="10"', ""),
+        wrapped.replace("你好", "<nested />"),
+        wrapped.replace("你好", "&external;"),
+        wrapped.replace("你好", "&#65;"),
+        '<!DOCTYPE x [<!ENTITY external SYSTEM "urn:test">]>' + wrapped,
+    ):
+        assert delivery_text(text) == text
 
 
 def test_runtime_with_overrides_and_legacy_im_toggle(tmp_path: Path) -> None:
