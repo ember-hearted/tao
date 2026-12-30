@@ -6,7 +6,7 @@ from typing import Protocol
 
 from ai.message import JsonValue
 
-from ..interaction import PromptChoice
+from ..interaction import PromptChoice, PromptUpdate
 from ..model import split_key
 from .adapter import LarkSentMessage
 from .card import render_prompt_card
@@ -29,6 +29,8 @@ class LarkPromptAdapter(Protocol):
         reply_to: str | None = None,
     ) -> LarkSentMessage: ...
 
+    async def patch_card(self, message_id: str, card: dict[str, JsonValue]) -> None: ...
+
 
 class LarkPromptTransport:
     def __init__(self, adapter: LarkPromptAdapter | None = None) -> None:
@@ -43,7 +45,7 @@ class LarkPromptTransport:
         request_id: str,
         *,
         allow_skip: bool,
-    ) -> None:
+    ) -> PromptUpdate | None:
         adapter = self.adapter
         if adapter is None:
             raise RuntimeError("Lark prompt transport has no adapter")
@@ -55,14 +57,19 @@ class LarkPromptTransport:
                 f"{text}\n\n请直接回复本条消息作答, 或发送 /skip 跳过。",
                 reply_to=reply_id,
             )
-            return
+            return None
         card = render_prompt_card(
             text,
             [(choice.value, choice.label, choice.recommended) for choice in choices],
             request_id,
             allow_skip=allow_skip,
         )
-        await adapter.send_card(chat_id, card, reply_to=reply_id)
+        sent = await adapter.send_card(chat_id, card, reply_to=reply_id)
+
+        async def update(receipt: dict[str, JsonValue]) -> None:
+            await adapter.patch_card(sent.id, receipt)
+
+        return PromptUpdate(sent.id, update)
 
 
 __all__ = ("LarkPromptAdapter", "LarkPromptTransport")

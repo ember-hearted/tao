@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -12,8 +13,15 @@ from unittest.mock import patch
 import pytest
 
 from agent.permissions import ConfirmationUnavailable
-from agent.session import JsonlBackend
-from ai.message import JsonValue, UserMessage
+from agent.session import JsonlBackend, SessionStore
+from ai.message import (
+    AssistantMessage,
+    JsonValue,
+    TextContent,
+    ToolCall,
+    ToolResultMessage,
+    UserMessage,
+)
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamFn
 from app.im.dispatcher import dispatcher_session_key
@@ -195,6 +203,10 @@ def event_frame(
             },
         },
     }
+    return data_frame(event_id, envelope)
+
+
+def data_frame(event_id: str, envelope: dict[str, JsonValue]) -> bytes:
     return encode_frame(
         Frame(
             seq_id=1,
@@ -433,6 +445,164 @@ def test_entry_never_replays_another_chat_to_model(tmp_path: Path) -> None:
             assert len(second_inputs) == 1
             assert "test_two" in second_inputs[0]
             assert "test_one" not in str(stream.requests[1].messages)
+        finally:
+            await entry.stop()
+
+    asyncio.run(scenario())
+
+
+def prompt_button(http: EntryHttp, question: str, label: str) -> tuple[str, JsonValue] | None:
+    for index, post in enumerate(http.message_posts(), 1):
+        raw = post["content"]
+        if not isinstance(raw, str) or question not in raw:
+            continue
+        card = json.loads(raw)
+        for element in card["body"]["elements"]:
+            if element["tag"] == "button" and element["text"]["content"] == label:
+                return f"om_{index}", element["behaviors"][0]["value"]
+    return None
+
+
+def click_frame(event_id: str, message_id: str, value: JsonValue, chat: str | None) -> bytes:
+    context: dict[str, JsonValue] = {"open_message_id": message_id}
+    if chat is not None:
+        context["open_chat_id"] = chat
+    return data_frame(
+        event_id,
+        {
+            "schema": "2.0",
+            "header": {
+                "event_type": "card.action.trigger",
+                "event_id": event_id,
+                "app_id": "cli_a",
+            },
+            "event": {
+                "host": "im_message",
+                "context": context,
+                "operator": {"open_id": "ou_user"},
+                "action": {"tag": "button", "value": value},
+            },
+        },
+    )
+
+
+def test_card_answer_resumes_only_the_original_im_session(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        http = EntryHttp()
+        connector = FakeConnector()
+        streams: list[FauxStream] = []
+
+        def factory(_provider: str, _model: str) -> StreamFn:
+            name = ("one", "two")[len(streams)]
+            call = ToolCall(
+                id=f"ask_{name}",
+                name="ask_user",
+                arguments={
+                    "question": f"颜色_{name}",
+                    "options": ["蓝色", "黄色"],
+                    "recommended": "蓝色",
+                },
+            )
+            stream = FauxStream(
+                [
+                    FauxStep(tool_calls=(call,), stop_reason="toolUse"),
+                    FauxStep(text=f"继续完成_{name}"),
+                ]
+            )
+            streams.append(stream)
+            return cast(StreamFn, stream)
+
+        entry = build_im_entry(
+            make_options(tmp_path), stream_factory=factory, http=http, connector=connector
+        )
+        await entry.start()
+        try:
+            await wait_until(lambda: bool(connector.sockets))
+            socket = connector.sockets[0]
+            socket.push(control_frame("pong"))
+            buttons: list[tuple[str, JsonValue]] = []
+            for name, label in (("one", "黄色"), ("two", "蓝色")):
+                socket.push(
+                    event_frame(
+                        message_id=f"start_{name}",
+                        event_id=f"ev_{name}",
+                        text=f"任务_{name}",
+                        chat_id=f"oc_{name}",
+                    )
+                )
+                await wait_until(
+                    lambda name=name, label=label: (
+                        prompt_button(http, f"颜色_{name}", label) is not None
+                    )
+                )
+                button = prompt_button(http, f"颜色_{name}", label)
+                assert button is not None
+                buttons.append(button)
+            assert [len(s.requests) for s in streams] == [1, 1]
+
+            async def click(key: str, mid: str, value: JsonValue, chat: str | None) -> str:
+                socket.push(click_frame(key, mid, value, chat))
+                async with asyncio.timeout(2):
+                    while True:
+                        for raw in socket.sent:
+                            ack = decode_frame_safe(raw)
+                            if ack and ack.header_dict().get("message_id") == f"frame-{key}":
+                                response = json.loads(
+                                    base64.b64decode(json.loads(ack.payload)["data"])
+                                )
+                                return response["toast"]["type"]
+                        await asyncio.sleep(0.005)
+
+            assert await click("wrong-chat", *buttons[0], "oc_two") == "warning"
+            assert await click("wrong-card", buttons[1][0], buttons[0][1], None) == "warning"
+            assert await click("mismatch", buttons[1][0], buttons[0][1], "oc_one") == "warning"
+            for i, name, answer, chat in ((1, "two", "蓝色", "oc_two"), (0, "one", "黄色", None)):
+                assert await click(name, *buttons[i], chat) == "info"
+                assert await click(f"repeat_{name}", *buttons[i], chat) == "warning"
+                stream = streams[i]
+                await wait_until(lambda stream=stream: len(stream.requests) == 2)
+                if i == 1:
+                    assert len(streams[0].requests) == 1
+                messages = stream.requests[1].messages
+                users = [m for m in messages if isinstance(m, UserMessage)]
+                assert len(users) == 1 and f"任务_{name}" in str(users[0].original_text)
+                (result,) = [m for m in messages if isinstance(m, ToolResultMessage)]
+                assert result.tool_call_id == f"ask_{name}" and not result.is_error
+                assert result.details == {"status": "answered", "answer": answer}
+                assert result.content == [TextContent(text=f"User answer: {answer}")]
+                record = entry.im_host.sessions.get(
+                    dispatcher_session_key("default", f"lark:cli_a|oc_{name}")
+                )
+                assert record is not None
+                agent = entry.agents.live(record.session_id)
+                assert agent is not None
+                await asyncio.wait_for(agent.when_idle(), timeout=3)
+                backend = entry.agent_host.session_backend
+                stored = SessionStore(
+                    backend.directory / f"{record.session_id}.jsonl",
+                    cwd=str(tmp_path),
+                    backend=backend,
+                ).messages()
+                assert [m for m in stored if isinstance(m, ToolResultMessage)] == [result]
+                last = stored[-1]
+                assert isinstance(last, AssistantMessage)
+                assert last.content == [TextContent(text=f"继续完成_{name}")]
+                posts = [
+                    r for r in http.requests if r.method == "POST" and "/im/v1/messages/" in r.url
+                ]
+                replies = [
+                    (n, r) for n, r in enumerate(posts, 1) if r.url.endswith(f"/start_{name}/reply")
+                ]
+                assert len(replies) == 3, "后续输出只更新了提问前的消息"
+                n, continuation = replies[-1]
+                assert buttons[i][0] == f"om_{replies[1][0]}"
+                updates = [
+                    r for r in http.requests if r.method == "PATCH" and r.url.endswith(f"/om_{n}")
+                ]
+                latest = updates[-1] if updates else continuation
+                content = json.loads(latest.body or b"{}")["content"]
+                assert f"继续完成_{name}" in content and "ask_user" not in content
+            assert [len(s.requests) for s in streams] == [2, 2]
         finally:
             await entry.stop()
 

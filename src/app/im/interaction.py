@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import json
+import logging
 import secrets
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol, cast
 
@@ -14,11 +16,18 @@ from agent.permissions import ConfirmationUnavailable
 from ai.message import JsonValue
 
 from .intake import ImMessageEvent, ImNext
+from .lark.card import render_prompt_receipt
 from .lark.decode import LarkCardAction
 from .model import ImHandled, ImIgnored, ImOutcome, split_key
 from .sources import allows
 
 type PendingKind = Literal["question", "approval"]
+
+
+@dataclass(frozen=True, slots=True)
+class PromptUpdate:
+    message_id: str
+    update: Callable[[dict[str, JsonValue]], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +47,7 @@ class PromptTransport(Protocol):
         request_id: str,
         *,
         allow_skip: bool,
-    ) -> None: ...
+    ) -> PromptUpdate | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,9 +63,26 @@ class _Pending:
     chat_key: str
     user_id: str
     kind: PendingKind
+    text: str
     choices: tuple[PromptChoice, ...]
     future: asyncio.Future[str | None]
     allow_skip: bool
+    resolution: Literal["card", "message", "cancelled"] | None = None
+    sent: PromptUpdate | None = None
+
+    def receipt(self) -> dict[str, JsonValue]:
+        if self.resolution == "cancelled" or self.future.cancelled():
+            return render_prompt_receipt(self.text, "已失效")
+        answer = self.future.result()
+        if self.kind == "approval":
+            status = "已允许" if answer == "allow" else "已拒绝"
+        elif answer is None:
+            status = "已跳过"
+        elif any(choice.value == answer for choice in self.choices):
+            status = f"已回答 · {answer}"
+        else:
+            status = "已回答"
+        return render_prompt_receipt(self.text, status)
 
 
 _current: contextvars.ContextVar[InteractionContext | None] = contextvars.ContextVar(
@@ -148,6 +174,7 @@ class ImInteraction:
             chat_key=context.chat_key,
             user_id=context.user_id,
             kind=kind,
+            text=text,
             choices=choices,
             future=future,
             allow_skip=allow_skip,
@@ -155,7 +182,7 @@ class ImInteraction:
         self._by_chat[context.chat_key] = pending
         self._by_id[request_id] = pending
         try:
-            await self._transport.send_prompt(
+            pending.sent = await self._transport.send_prompt(
                 context.chat_key,
                 context.reply_to,
                 text,
@@ -166,6 +193,12 @@ class ImInteraction:
             return await future
         finally:
             self._forget(pending)
+            if pending.sent is not None and pending.resolution != "card":
+                try:
+                    async with asyncio.timeout(2):
+                        await pending.sent.update(pending.receipt())
+                except Exception:
+                    logging.getLogger(__name__).warning("IM 提问卡片更新失败", exc_info=True)
 
     def _forget(self, pending: _Pending) -> None:
         if self._by_chat.get(pending.chat_key) is pending:
@@ -173,19 +206,25 @@ class ImInteraction:
         if self._by_id.get(pending.request_id) is pending:
             self._by_id.pop(pending.request_id, None)
 
-    def _resolve(self, pending: _Pending, value: str | None) -> None:
+    def _resolve(
+        self,
+        pending: _Pending,
+        value: str | None,
+        resolution: Literal["card", "message", "cancelled"] = "message",
+    ) -> None:
         self._forget(pending)
+        pending.resolution = resolution
         if not pending.future.done():
             pending.future.set_result(value)
 
     def cancel_chat(self, chat_key: str) -> None:
         pending = self._by_chat.get(chat_key)
         if pending is not None:
-            self._resolve(pending, None)
+            self._resolve(pending, None, "cancelled")
 
     def cancel_all(self) -> None:
-        for pending in list(self._by_chat.values()):
-            self._resolve(pending, None)
+        for chat_key in list(self._by_chat):
+            self.cancel_chat(chat_key)
 
     async def on_message(self, event: ImMessageEvent, proceed: ImNext) -> ImOutcome:
         if not event.message.addressed:
@@ -238,7 +277,7 @@ class ImInteraction:
             return _toast("warning", "该操作无法识别")
         request_id, value = data
         pending = self._by_id.get(request_id)
-        if pending is None:
+        if pending is None or pending.future.done():
             return _toast("warning", "该操作已失效")
         if (
             not action.user_id
@@ -246,16 +285,31 @@ class ImInteraction:
             or not allows(self._users, action.user_id)
         ):
             return _toast("warning", "仅请求发起人可答复")
-        # 飞书话题回调只带父聊天 open_chat_id, 具体话题由唯一 request_id 定位。
+        # 话题共享父聊天。缺少聊天 ID 时只接受原问题卡片的精确匹配, 不放宽审批。
         _, pending_chat = split_key(pending.chat_key)
-        if not action.chat_id or action.chat_id != pending_chat.partition("#")[0]:
-            return _toast("warning", "该操作不属于当前聊天")
-        if pending.kind == "approval" and value not in ("allow", "deny", None):
-            return _toast("warning", "未知的审批选项")
-        if pending.kind == "question" and value is None and not pending.allow_skip:
-            return _toast("warning", "该问题不能跳过")
-        self._resolve(pending, value)
-        return _toast("info", "已收到")
+        if pending.sent and action.message_id and action.message_id != pending.sent.message_id:
+            return _toast("warning", "该操作不属于当前卡片")
+        if action.chat_id:
+            if action.chat_id != pending_chat.partition("#")[0]:
+                return _toast("warning", "该操作不属于当前聊天")
+        elif (
+            pending.kind != "question"
+            or not pending.sent
+            or action.message_id != pending.sent.message_id
+        ):
+            return _toast("warning", "无法确认该操作所属的聊天")
+        if value is None and not pending.allow_skip:
+            return _toast("warning", "该请求不能跳过")
+        if (
+            value is not None
+            and pending.choices
+            and not any(choice.value == value for choice in pending.choices)
+        ):
+            return _toast("warning", "未知的选项")
+        self._resolve(pending, value, "card")
+        result = _toast("info", "已收到")
+        result["card"] = {"type": "raw", "data": pending.receipt()}
+        return result
 
     @staticmethod
     def _choice_data(action: LarkCardAction) -> tuple[str, str | None] | None:
@@ -302,4 +356,5 @@ __all__ = (
     "InteractionContext",
     "PromptChoice",
     "PromptTransport",
+    "PromptUpdate",
 )
