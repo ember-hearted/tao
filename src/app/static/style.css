@@ -5628,6 +5628,39 @@ summary.compaction__head::-webkit-details-marker {
   color: var(--accent-text);
 }
 
+.workspace-remove {
+  width: 30px;
+  height: 30px;
+  color: var(--muted);
+}
+
+.workspace-remove:hover {
+  color: var(--error);
+  background: var(--error-soft);
+}
+
+#workspace-removed:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border-radius: 8px;
+}
+
+#workspace-removed span {
+  overflow-wrap: anywhere;
+}
+
+#workspace-removed button {
+  flex: none;
+  margin-left: auto;
+  padding: 6px;
+  color: var(--accent-text);
+}
+
 .workspace-empty {
   padding: 28px 8px;
   color: var(--muted);

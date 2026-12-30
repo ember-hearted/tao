@@ -13,6 +13,8 @@ from ai.message import JsonValue
 from .folder_dialog import FolderDialogError, pick_folder
 from .handlers import WebApp, WebRequestError
 
+_HIDDEN = ".web-hidden"
+
 
 class Workspaces:
     def __init__(self, main: WebApp) -> None:
@@ -77,8 +79,41 @@ class Workspaces:
                 "running": key in apps and apps[key].running,
             }
             for key, path in paths.items()
+            if key == "main" or not (self.directory / key / _HIDDEN).exists()
         ]
         return {"workspaces": rows, "can_add": self.build is not None}
+
+    def set_hidden(self, raw: JsonValue, hidden: JsonValue) -> dict[str, JsonValue]:
+        """仅改变列表可见性。保留目录登记, 供其他页签重连和旧会话定位。"""
+        if not isinstance(raw, str) or not re.fullmatch(r"[0-9a-f]{24}", raw):
+            raise WebRequestError(400, "只能移出已添加的工作区")
+        if not isinstance(hidden, bool):
+            raise WebRequestError(400, "hidden 必须为布尔值")
+        with self._creation:
+            if self._closed or self.build is None:
+                raise WebRequestError(409, "此服务未启用多工作区")
+            path = self._registered_path(raw)
+            if path is None or path == workspace_path(self.main.cwd):
+                raise WebRequestError(404, "找不到已添加的工作区")
+            self._write_visibility(self.directory / raw, hidden)
+        return {"hidden": hidden}
+
+    @staticmethod
+    def _write_visibility(directory: Path, hidden: bool) -> None:
+        flag = directory / _HIDDEN
+        try:
+            if directory.resolve() != directory or flag.is_symlink():
+                raise WebRequestError(400, "工作区记录不能是符号链接")
+            if hidden:
+                try:
+                    flag.touch(exist_ok=False)
+                except FileExistsError:
+                    if not flag.is_file():
+                        raise
+            else:
+                flag.unlink(missing_ok=True)
+        except (OSError, RuntimeError) as error:
+            raise WebRequestError(400, "无法更新工作区列表") from error
 
     def restore(self, raw: JsonValue) -> dict[str, JsonValue]:
         if not isinstance(raw, str) or (raw != "main" and not re.fullmatch(r"[0-9a-f]{24}", raw)):
@@ -136,6 +171,9 @@ class Workspaces:
                     self._apps = {**self._apps, key: app}
                 except Exception as error:
                     raise WebRequestError(400, f"无法打开工作区: {error}") from error
+            # 只有用户手动按路径添加才重新列出, 页签按 ID 恢复时保持原样。
+            if expected_id is None:
+                self._write_visibility(directory, False)
         return {"id": key}
 
     def pick(self) -> dict[str, JsonValue]:

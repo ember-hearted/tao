@@ -430,6 +430,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             "/api/interactions/respond",
             "/api/workspaces",
             "/api/workspaces/pick",
+            "/api/workspaces/visibility",
         ):
             host = self.headers.get("Host")
             if self.headers.get_content_type() != "application/json" or not self._same_origin():
@@ -452,14 +453,16 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 ):
                     raise WebRequestError(403, "客户端接口只允许本机连接")
                 return self.app.client_request(payload)
-            if path in ("/api/workspaces", "/api/workspaces/pick"):
+            if path.startswith("/api/workspaces"):
                 if host not in (
                     f"127.0.0.1:{cast(WebServer, self.server).port}",
                     f"localhost:{cast(WebServer, self.server).port}",
                 ):
-                    raise WebRequestError(403, "只能从本机添加工作区")
+                    raise WebRequestError(403, "只能从本机管理工作区")
                 if path == "/api/workspaces/pick":
                     return self.workspaces.pick()
+                if path == "/api/workspaces/visibility":
+                    return self.workspaces.set_hidden(payload.get("id"), payload.get("hidden"))
                 if "id" in payload:
                     if "path" in payload:
                         raise WebRequestError(400, "工作区 id 和 path 只能指定一个")

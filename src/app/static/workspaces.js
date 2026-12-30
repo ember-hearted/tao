@@ -1,7 +1,7 @@
 "use strict";
 
 // URL 决定本页的目标。最近访问记录只在从服务根地址进入时参与选择。
-function createWorkspacePicker({ list, open, pick, icon }) {
+function createWorkspacePicker({ list, open, pick, setHidden, icon }) {
   const dialog = document.getElementById("workspace-dialog");
   const search = document.getElementById("workspace-search");
   const count = document.getElementById("workspace-count");
@@ -9,6 +9,8 @@ function createWorkspacePicker({ list, open, pick, icon }) {
   const form = document.getElementById("workspace-add");
   const path = document.getElementById("workspace-path");
   const browse = document.getElementById("workspace-pick");
+  const removed = document.getElementById("workspace-removed");
+  const undo = removed.querySelector("button");
   const error = document.getElementById("workspace-error");
   let id = new URLSearchParams(location.search).get("workspace");
   let rows = [];
@@ -44,7 +46,8 @@ function createWorkspacePicker({ list, open, pick, icon }) {
     try {
       data = await list();
       const key = storageKey(data);
-      const previous = recent(key);
+      const visible = new Set(data.workspaces.map(item => item.id));
+      const previous = recent(key).filter(item => visible.has(item));
       id ??= previous[0] || "main";
       const target = data.workspaces.find(item => item.id === id);
       if (!target?.open) {
@@ -53,7 +56,7 @@ function createWorkspacePicker({ list, open, pick, icon }) {
         id = restored.id;
       }
       history.replaceState(history.state, "", link(id));
-      if (!reconnect) {
+      if (!reconnect && target) {
         try {
           const next = [id, ...previous.filter(item => item !== id)];
           localStorage.setItem(key, JSON.stringify(next.slice(0, 60)));
@@ -120,6 +123,16 @@ function createWorkspacePicker({ list, open, pick, icon }) {
     detail.append(heading, directory);
     anchor.append(icon("folder"), detail);
     line.append(anchor, newTab(item.id, item.name));
+    if (item.id !== "main") {
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "icon-btn workspace-remove";
+      remove.setAttribute("aria-label", "从列表移出 " + item.name);
+      remove.dataset.tip = "从列表移出，保留历史会话和运行中的任务";
+      remove.append(icon("close"));
+      remove.onclick = () => changeVisibility(item, true);
+      line.append(remove);
+    }
     return line;
   }
 
@@ -138,8 +151,48 @@ function createWorkspacePicker({ list, open, pick, icon }) {
     }
   }
 
+  async function changeVisibility(item, hidden) {
+    showError();
+    const scroll = results.scrollTop;
+    if (undo.disabled) return;
+    const controls = [undo, ...results.querySelectorAll(".workspace-remove")];
+    for (const button of controls) button.disabled = true;
+    try {
+      await setHidden(item.id, hidden);
+      const data = await list();
+      updateRows(data);
+      results.scrollTop = scroll;
+      removed.hidden = !hidden;
+      if (hidden) {
+        removed.querySelector("span").textContent = "已移出「" + item.name + "」，历史会话已保留";
+        undo.onclick = () => changeVisibility(item, false);
+      }
+      search.focus({ preventScroll: true });
+    } catch (cause) {
+      showError(cause.message);
+    } finally {
+      for (const button of controls) button.disabled = false;
+    }
+  }
+
+  function updateRows(data) {
+    form.hidden = !data.can_add;
+    const order = recent(storageKey(data));
+    const names = new Intl.Collator("zh-CN", { numeric: true });
+    function rank(item) {
+      if (item.id === id && item.open) return -3;
+      if (item.running) return -2;
+      const index = order.indexOf(item.id);
+      return index === -1 ? order.length : index;
+    }
+    rows = data.workspaces.slice().sort((a, b) =>
+      rank(a) - rank(b) || names.compare(a.name, b.name));
+    render();
+  }
+
   async function show(data) {
     showError();
+    removed.hidden = true;
     search.value = "";
     rows = [];
     count.textContent = "";
@@ -149,18 +202,7 @@ function createWorkspacePicker({ list, open, pick, icon }) {
     search.focus();
     try {
       data ??= await list();
-      form.hidden = !data.can_add;
-      const order = recent(storageKey(data));
-      const names = new Intl.Collator("zh-CN", { numeric: true });
-      function rank(item) {
-        if (item.id === id && item.open) return -3;
-        if (item.running) return -2;
-        const index = order.indexOf(item.id);
-        return index === -1 ? order.length : index;
-      }
-      rows = data.workspaces.slice().sort((a, b) =>
-        rank(a) - rank(b) || names.compare(a.name, b.name));
-      render();
+      updateRows(data);
       // 过滤时固定搜索框位置, 避免弹窗随结果数量上下跳动。
       results.style.height = results.scrollHeight + "px";
     } catch (cause) {

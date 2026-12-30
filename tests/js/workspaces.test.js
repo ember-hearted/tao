@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 
-test("a cold workspace restores on load and reload, and other history links open in new tabs", async () => {
+test("workspace picker restores tabs, hides and restores entries, and opens new projects separately", async () => {
   const { launchPage, evaluate, waitUntil } = await import("../../scripts/lib/browser.mjs");
   const selected = "a".repeat(24);
   const other = "b".repeat(24);
@@ -21,8 +21,15 @@ test("a cold workspace restores on load and reload, and other history links open
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const json = data => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(data));
+    if (url.pathname === "/api/workspaces/visibility") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const { id, hidden } = JSON.parse(body);
+      workspaces.find(item => item.id === id).hidden = hidden;
+      return json({ hidden });
+    }
     if (url.pathname === "/api/workspaces") {
-      if (req.method === "GET") return json({ can_add: true, workspaces });
+      if (req.method === "GET") return json({ can_add: true, workspaces: workspaces.filter(item => !item.hidden) });
       let body = "";
       for await (const chunk of req) body += chunk;
       const payload = JSON.parse(body);
@@ -104,6 +111,25 @@ test("a cold workspace restores on load and reload, and other history links open
     assert.deepEqual(result, [[origin + "/?workspace=" + other, true]]);
     assert.equal(workspaces[2].open, false);
 
+    await evaluate(page.cdp, 'document.querySelector(".workspace-remove").click()');
+    await waitUntil(page.cdp, 'document.querySelector(".workspace-empty")', 5000, "removed from results");
+    assert.equal(workspaces[2].hidden, true);
+    assert.equal(workspaces[2].open, false);
+    await evaluate(page.cdp, 'document.querySelector("#workspace-removed button").click()');
+    await waitUntil(page.cdp, links + ".length === 1", 5000, "undo restores filtered result");
+    assert.equal(workspaces[2].hidden, false);
+    assert.equal(await evaluate(page.cdp, 'document.querySelector("#workspace-search").value'), "backend");
+    await evaluate(page.cdp, `(() => {
+      const search = document.querySelector("#workspace-search");
+      search.value = "";
+      search.dispatchEvent(new Event("input"));
+    })()`);
+    assert.equal(await evaluate(page.cdp, 'document.querySelectorAll(".workspace-remove").length'), 2);
+    await evaluate(page.cdp, 'document.querySelector("[aria-current=page] ~ .workspace-remove").click()');
+    await waitUntil(page.cdp, links + ".length === 2", 5000, "hide current workspace");
+    assert.equal(workspaces[1].hidden, true);
+    assert.equal(await evaluate(page.cdp, 'document.querySelector("#input").value'), "draft");
+
     const opened = once(server, "added-history", { signal: AbortSignal.timeout(8000) });
     await page.cdp.send("Runtime.evaluate", {
       userGesture: true,
@@ -114,6 +140,15 @@ test("a cold workspace restores on load and reload, and other history links open
     assert.deepEqual(requests.slice(-2), [{ path: "/new project" }, added]);
     assert.equal(await evaluate(page.cdp, "location.href"), origin + "/?workspace=" + selected);
     assert.equal(await evaluate(page.cdp, 'document.querySelector("#input").value'), "draft");
+
+    // 当前页签仍可访问, 但从首页进入时不能按旧记录自动打开被移出的项目。
+    const previous = JSON.stringify([selected, "main"]);
+    await evaluate(page.cdp, `localStorage.setItem("tao.workspaces:/main", '${previous}')`);
+    const returned = page.cdp.once("Page.loadEventFired");
+    await page.cdp.send("Page.navigate", { url: origin + "/" });
+    await returned;
+    await waitUntil(page.cdp, ready, 5000, "skip hidden workspace on home");
+    assert.equal(await evaluate(page.cdp, "location.href"), origin + "/?workspace=main");
   } finally {
     if (page) await page.dispose();
     server.closeAllConnections();

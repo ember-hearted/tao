@@ -6808,6 +6808,69 @@ class RunWebTest(ServerTest):
         self.assertEqual(self.post_json(restarted, "/api/workspaces", payload)[1]["id"], key)
         self.assertIn("persist", str(self.get_json(restarted, "/api/history" + query)[1]))
 
+    def test_workspace_visibility_preserves_history_and_open_tabs(self) -> None:
+        api = "/api/workspaces"
+        visibility = api + "/visibility"
+        server = self.interactive_server()
+        other = self.root / "other"
+        other.mkdir()
+        payload = {"path": str(other)}
+        key = self.post_json(server, api, payload)[1]["id"]
+        assert isinstance(key, str)
+        query = f"?workspace={key}"
+        hide = {"id": key, "hidden": True}
+        undo = {"id": key, "hidden": False}
+
+        def listed() -> bool:
+            rows = self.get_json(server, api)[1]["workspaces"]
+            assert isinstance(rows, list)
+            return any(isinstance(row, dict) and row["id"] == key for row in rows)
+
+        events = EventStream(server, f"/api/events?format=tao/v1&workspace={key}")
+        self.addCleanup(events.close)
+        self.post(server, "/api/chat" + query, {"text": "remember me"})
+        events.wait("agent_end")
+        app = server.workspaces.get(key)
+        self.assertEqual(self.post(server, visibility, hide)[0], 200)
+        self.assertFalse(listed())
+        self.assertIs(server.workspaces.get(key), app)
+        self.assertIn("remember me", str(self.get_json(server, "/api/history" + query)[1]))
+        self.stop(server)
+        events.wait_closed()
+
+        server = self.interactive_server()
+        self.assertFalse(listed())
+        with mock.patch.object(server.workspaces, "build") as build:
+            self.assertEqual(self.post(server, visibility, undo)[0], 200)
+            self.assertTrue(listed())
+            self.assertEqual(self.post(server, visibility, hide)[0], 200)
+            build.assert_not_called()
+        # 刷新已打开的页签不会把工作区重新加回列表。
+        self.assertEqual(self.post(server, api, {"id": key})[0], 200)
+        self.assertFalse(listed())
+        self.assertEqual(self.post_json(server, api, payload)[1]["id"], key)
+        self.assertTrue(listed())
+        self.assertIn("remember me", str(self.get_json(server, "/api/history" + query)[1]))
+
+    def test_workspace_visibility_requires_local_registered_project(self) -> None:
+        server = self.interactive_server()
+        api = "/api/workspaces/visibility"
+        other = self.root / "other"
+        other.mkdir()
+        key = self.post_json(server, "/api/workspaces", {"path": str(other)})[1]["id"]
+        hide = {"id": key, "hidden": True}
+        for invalid in (None, "../other", "main", ""):
+            self.assertEqual(self.post(server, api, {**hide, "id": invalid})[0], 400)
+        self.assertEqual(self.post(server, api, {**hide, "hidden": "false"})[0], 400)
+        self.assertEqual(self.post(server, api, {**hide, "id": "0" * 24})[0], 404)
+        for headers in ({"Origin": "https://elsewhere"}, {"Host": "elsewhere"}):
+            self.assertEqual(
+                self.request(server, "POST", api, json.dumps(hide).encode(), headers)[0], 403
+            )
+        other.rename(self.root / "moved")
+        self.assertEqual(self.post(server, api, hide)[0], 200)
+        self.assertEqual(self.post(server, api, hide)[0], 200)
+
     def test_workspace_restore_requires_an_unchanged_registration(self) -> None:
         first = self.interactive_server()
         other = self.root / "other"

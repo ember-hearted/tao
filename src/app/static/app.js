@@ -3369,6 +3369,7 @@ function onEvent(name, handler) {
 const workspaces = createWorkspacePicker({
   list: () => getJson("/api/workspaces"),
   open: payload => postJson("/api/workspaces", payload),
+  setHidden: (id, hidden) => postJson("/api/workspaces/visibility", { id, hidden }),
   // webkitRelativePath 不提供服务器绝对路径, 目录选择交给本机系统对话框。
   pick: () => postJson("/api/workspaces/pick", {}),
   icon,
