@@ -460,6 +460,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                     raise WebRequestError(403, "只能从本机添加工作区")
                 if path == "/api/workspaces/pick":
                     return self.workspaces.pick()
+                if "id" in payload:
+                    if "path" in payload:
+                        raise WebRequestError(400, "工作区 id 和 path 只能指定一个")
+                    return self.workspaces.restore(payload["id"])
                 return self.workspaces.open(payload.get("path"))
             if path == "/api/interactions/respond":
                 return self.app.respond(payload)
