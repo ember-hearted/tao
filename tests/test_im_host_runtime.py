@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from agent.compaction import CompactionResult
 from agent.im import ImError
 from ai.message import JsonValue
 from app.im import (
@@ -137,6 +138,9 @@ class FakeAgent:
 
     async def when_idle(self) -> None:
         await asyncio.sleep(0)
+
+    async def compact(self) -> CompactionResult:
+        return CompactionResult("empty")
 
 
 class FakeAgents:

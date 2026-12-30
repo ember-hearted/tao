@@ -1,9 +1,10 @@
-"""IM 聊天命令 /stop、/new、/status."""
+"""IM 聊天命令 /stop、/new、/status、/compact."""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
+from ..repl import compact_text
 from .activity import ImActivityTracker
 from .dispatcher import dispatcher_session_key
 from .intake import ImMessageEvent, ImNext
@@ -13,7 +14,7 @@ from .sessions import ImSessionHost
 type CommandReply = Callable[[ImMessageEvent, str], Awaitable[None]]
 type CancelInteraction = Callable[[str], None]
 
-_COMMANDS = frozenset({"stop", "new", "status"})
+_COMMANDS = frozenset({"stop", "new", "status", "compact"})
 
 
 class ImCommands:
@@ -39,6 +40,8 @@ class ImCommands:
             text = await self._stop(event, record)
         elif command.name == "new":
             text = await self._new(event, record)
+        elif command.name == "compact":
+            text = await self._compact(record)
         else:
             text = self._status(event, record)
         await self._reply(event, text)
@@ -77,6 +80,15 @@ class ImCommands:
         if replaced is None:
             return "当前聊天还没有会话。"
         return "已开始新会话。"
+
+    async def _compact(self, record: ImSessionRecord | None) -> str:
+        if record is None:
+            return "当前聊天还没有会话。"
+        try:
+            result = await self._sessions.compact(record.session_id)
+        except Exception as error:
+            return f"压缩失败: {error}"
+        return compact_text(result)
 
     def _status(self, event: ImMessageEvent, record: ImSessionRecord | None) -> str:
         if record is None:

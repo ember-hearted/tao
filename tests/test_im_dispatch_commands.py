@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 from unittest.mock import patch
 
+from agent.compaction import CompactionResult
 from app.im import (
     ChatRef,
     ImActivityTracker,
@@ -49,6 +50,9 @@ class FakeAgent:
         self.running = False
         self.cancelled = 0
         self.accepted: list[tuple[str, ImDelivery]] = []
+        self.compact_calls = 0
+        self.compact_result = CompactionResult("empty")
+        self.compact_error: Exception | None = None
 
     def cancel(self) -> None:
         self.running = False
@@ -59,6 +63,12 @@ class FakeAgent:
 
     async def when_idle(self) -> None:
         await asyncio.sleep(0)
+
+    async def compact(self) -> CompactionResult:
+        self.compact_calls += 1
+        if self.compact_error is not None:
+            raise self.compact_error
+        return self.compact_result
 
 
 class FakeAgents:
@@ -394,7 +404,7 @@ def test_commands_stop_new_status_and_passthrough(tmp_path: Path) -> None:
         async def proceed() -> ImOutcome:
             return ImIgnored(reason="passed")
 
-        for name in ("status", "stop", "new"):
+        for name in ("status", "stop", "new", "compact"):
             await commands.handle(make_message(command_name=name, chat_id="c2"), proceed)
             assert replies[-1] == "当前聊天还没有会话。"
         assert agent.cancelled == 0
@@ -421,6 +431,19 @@ def test_commands_stop_new_status_and_passthrough(tmp_path: Path) -> None:
         tracker.settle(record.session_id, 1, "completed")
         await commands.handle(make_message(command_name="status"), proceed)
         assert "状态: 空闲" in replies[-1]
+
+        agent.compact_result = CompactionResult("model", count=2, before=100, after=40)
+        compact = await commands.handle(make_message(command_name="compact"), proceed)
+        assert compact == ImHandled(by="commands")
+        assert replies[-1] == "已生成模型摘要, 折叠 2 条历史, 估算 100 → 40 tokens"
+        assert agent.compact_calls == 1
+        agent.compact_result = CompactionResult("busy")
+        await commands.handle(make_message(command_name="compact"), proceed)
+        assert replies[-1] == "会话正在运行, 请稍后再压缩"
+        agent.compact_error = RuntimeError("摘要失败")
+        await commands.handle(make_message(command_name="compact"), proceed)
+        assert replies[-1] == "压缩失败: 摘要失败"
+        assert agent.compact_calls == 3
 
         new_message = make_message(command_name="new")
         await commands.handle(new_message, proceed)
