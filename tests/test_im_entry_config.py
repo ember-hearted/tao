@@ -73,6 +73,7 @@ def test_load_full_config_with_overrides(tmp_path: Path) -> None:
         "callbacks": False,
         "callback_answer_ms": 900,
         "allow_at_all": False,
+        "proxy": "system",
         "ws": {
             "retry_times": 0,
             "retry_interval_ms": 20,
@@ -128,6 +129,7 @@ def test_load_full_config_with_overrides(tmp_path: Path) -> None:
     assert bundle.lark.callbacks is False
     assert bundle.lark.callback_answer_ms == 900
     assert bundle.lark.allow_at_all is False
+    assert bundle.lark.proxy == "system"
     assert bundle.lark.ws.retry_times == 0
     assert bundle.lark.ws.max_frame_bytes == 2048
     assert bundle.lark.ws.pong_timeout_ms == 50
@@ -190,7 +192,12 @@ def test_create_template_with_defaults_is_loadable_after_filling(tmp_path: Path)
     if os.name != "nt":
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     raw = json.loads(path.read_text(encoding="utf-8"))
-    assert raw["lark"] == {"app_id": "", "app_secret": "", "platform": "feishu"}
+    assert raw["lark"] == {
+        "app_id": "",
+        "app_secret": "",
+        "platform": "feishu",
+        "proxy": "",
+    }
     assert raw["source"]["users"] == []
     assert raw["source"]["chats"] == []
     assert raw["source"]["bind"] == "first"
@@ -362,6 +369,20 @@ def test_config_errors_are_specific(tmp_path: Path) -> None:
             "source": {"users": ["u"]},
         },
         "callbacks",
+    )
+    fails(
+        {
+            "lark": {"app_id": "a", "app_secret": "b", "proxy": 1},
+            "source": {"users": ["u"]},
+        },
+        "proxy",
+    )
+    fails(
+        {
+            "lark": {"app_id": "a", "app_secret": "b", "proxy": "socks5://p:1"},
+            "source": {"users": ["u"]},
+        },
+        "proxy",
     )
     fails(
         {
