@@ -158,7 +158,7 @@ def test_render_activity_card_groups_process_and_escaping() -> None:
     assert [item["tag"] for item in elements] == ["collapsible_panel", "markdown"]
 
     process = elements[0]
-    assert process["expanded"] is True
+    assert process["expanded"] is False
     title = panel_title(process)
     assert "**过程**" in title
     assert "<text_tag color='blue'>进行中</text_tag>" in title
@@ -198,7 +198,7 @@ def test_render_activity_card_groups_process_and_escaping() -> None:
     assert reasoning_header["icon_position"] == "left"
 
     tool = children[2]
-    assert tool["expanded"] is True
+    assert tool["expanded"] is False
     tool_title = panel_title(tool)
     assert "**工具 bash**" in tool_title
     assert "<font color='blue'>运行中</font>" in tool_title
@@ -241,7 +241,7 @@ def test_render_activity_card_groups_multiple_steps_under_one_main_panel() -> No
     elements = [cast(dict[str, JsonValue], item) for item in card_elements(running)]
     assert len(elements) == 1
     process = elements[0]
-    assert process["expanded"] is True
+    assert process["expanded"] is False
     title = panel_title(process)
     assert "<text_tag color='blue'>进行中</text_tag>" in title
     assert "<font color='grey'>2 步 · 2 次工具" in title
@@ -269,7 +269,7 @@ def test_render_activity_card_groups_multiple_steps_under_one_main_panel() -> No
     assert children[3]["content"] == "<text_tag color='neutral'>Step 2</text_tag>"
     assert children[4]["expanded"] is False
     assert panel_title(children[4]) == ("<font color='grey'>思考过程</font> · 第二段")
-    assert children[5]["expanded"] is True
+    assert children[5]["expanded"] is False
     write_title = panel_title(children[5])
     assert "**工具 write**" in write_title
     assert "<font color='red'>失败</font>" in write_title
@@ -283,7 +283,7 @@ def test_render_activity_card_groups_multiple_steps_under_one_main_panel() -> No
     assert "<font color='grey'>2 步 · 2 次工具" in panel_title(done_process)
     done_children = child_elements(done_process)
     assert done_children[2]["expanded"] is False
-    assert done_children[5]["expanded"] is True
+    assert done_children[5]["expanded"] is False
 
 
 def test_render_activity_card_dynamic_fence_avoids_embedded_backticks() -> None:
@@ -479,7 +479,7 @@ def test_activity_stream_patches_and_close_renders_activity_card() -> None:
         await wait_until(lambda: len(adapter.sent) == 1)
         first = cast(dict[str, JsonValue], card_elements(adapter.sent[0][1])[0])
         assert first["tag"] == "collapsible_panel"
-        assert first["expanded"] is True
+        assert first["expanded"] is False
         assert stream.message_id == "om_1"
 
         done = make_activity(
@@ -535,3 +535,46 @@ def test_activity_stream_edit_window_limit_recalls_and_resends() -> None:
         assert final.id == "om_2"
 
     asyncio.run(scenario())
+
+
+def test_render_activity_card_never_expands_panels() -> None:
+    for status in ("running", "done", "cancelled", "error"):
+        activity = make_activity(
+            ImReasoningSegment(text="想"),
+            ImToolSegment(call_id="c1", name="bash", args='{"command": "ls"}', status="running"),
+            ImToolSegment(call_id="c2", name="read", args='{"path": "a"}', status="done"),
+            ImToolSegment(call_id="c3", name="write", args='{"path": "b"}', status="error"),
+            ImTextSegment(text="答案"),
+            status=status,
+        )
+        card = render_activity_card(activity)
+        panels = find_panels(card)
+        assert panels
+        assert all(panel["expanded"] is False for panel in panels)
+        assert '"expanded":true' not in json.dumps(card, separators=(",", ":"))
+
+
+def test_render_activity_card_preview_skips_reasoning_segments() -> None:
+    only_reasoning = make_activity(
+        ImReasoningSegment(text="Let me check the file first."),
+        ImTextSegment(text="答案"),
+        status="done",
+    )
+    card = render_activity_card(only_reasoning)
+    process = cast(dict[str, JsonValue], card_elements(card)[0])
+    title = panel_title(process)
+    assert "Let me" not in title
+    assert "1 步" in title
+
+    mixed = make_activity(
+        ImReasoningSegment(text="Step one thinking."),
+        ImTextSegment(text="中间正文"),
+        ImReasoningSegment(text="Actually I will read it."),
+        ImTextSegment(text="答案"),
+        status="done",
+    )
+    mixed_card = render_activity_card(mixed)
+    mixed_title = panel_title(cast(dict[str, JsonValue], card_elements(mixed_card)[0]))
+    assert "中间正文" in mixed_title
+    assert "Actually" not in mixed_title
+    assert "Step one" not in mixed_title

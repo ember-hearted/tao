@@ -283,6 +283,8 @@ def _markdown_element(
     return element
 
 
+# 折叠面板一律以 expanded=False 发出. 运行中展开、收尾 PATCH 成收起会在飞书客户端
+# 留下空白块, 不要改回按状态展开.
 def _panel_children(
     element_id: str,
     title: str,
@@ -441,7 +443,7 @@ def _tool_panel(segment: ImToolSegment, element_id: str) -> dict[str, JsonValue]
     return _panel_children(
         element_id,
         title,
-        segment.status != "done",
+        False,
         elements,
         title_markdown=True,
         icon_color=status_color,
@@ -464,12 +466,13 @@ def _step_groups(
 
 
 def _activity_preview(segments: list[tuple[int, ImSegment]]) -> str:
-    if not segments:
-        return ""
-    last = segments[-1][1]
-    if isinstance(last, ImToolSegment):
-        return _tool_title(last)
-    return _preview(last.text)
+    for _, segment in reversed(segments):
+        if isinstance(segment, ImReasoningSegment):
+            continue
+        if isinstance(segment, ImToolSegment):
+            return _tool_title(segment)
+        return _preview(segment.text)
+    return ""
 
 
 _PROCESS_STATUS: dict[str, tuple[str, str]] = {
@@ -535,7 +538,7 @@ def _activity_elements(activity: ImActivity) -> list[JsonValue]:
             _panel_children(
                 "process",
                 _process_title(activity, steps, tool_count, preview),
-                activity.status == "running",
+                False,
                 children,
                 title_markdown=True,
                 header_background="grey-50",
