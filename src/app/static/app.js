@@ -3366,116 +3366,18 @@ function onEvent(name, handler) {
   });
 }
 
-/* 每个页面固定绑定一个工作区，切换不会修改其他标签页的请求目标。 */
-const workspaceId = new URLSearchParams(location.search).get("workspace") ?? "main";
-const workspaceDialog = byId("workspace-dialog");
-const workspaceAdd = byId("workspace-add");
+const workspaces = createWorkspacePicker({
+  list: () => getJson("/api/workspaces"),
+  open: payload => postJson("/api/workspaces", payload),
+  // webkitRelativePath 不提供服务器绝对路径, 目录选择交给本机系统对话框。
+  pick: () => postJson("/api/workspaces/pick", {}),
+  icon,
+});
 
 function apiUrl(path) {
-  if (workspaceId === "main") return path;
-  return path + (path.includes("?") ? "&" : "?") + "workspace=" + encodeURIComponent(workspaceId);
+  if (workspaces.id === "main") return path;
+  return path + (path.includes("?") ? "&" : "?") + "workspace=" + encodeURIComponent(workspaces.id);
 }
-
-function workspaceLink(id) {
-  const url = new URL(location.href);
-  if (id === "main") url.searchParams.delete("workspace");
-  else url.searchParams.set("workspace", id);
-  return url.href;
-}
-
-function workspaceError(message) {
-  byId("workspace-error").textContent = message;
-  byId("workspace-error").hidden = !message;
-}
-
-async function openWorkspace(path) {
-  workspaceError("");
-  try {
-    const result = await postJson("/api/workspaces", { path });
-    if (result.id === workspaceId && initialised) workspaceDialog.close();
-    else if (result.id === workspaceId) location.reload();
-    else location.assign(workspaceLink(result.id));
-  } catch (error) {
-    workspaceError(error.message);
-  }
-}
-
-workspaceAdd.addEventListener("submit", (event) => {
-  event.preventDefault();
-  openWorkspace(byId("workspace-path").value);
-});
-
-// 浏览器 <input webkitdirectory> 只给出 webkitRelativePath, 没有 tao 要的绝对路径.
-// 选择文件夹走本机 POST /api/workspaces/pick, 由操作系统打开文件夹对话框.
-const workspacePick = byId("workspace-pick");
-
-async function pickWorkspaceFolder() {
-  workspaceError("");
-  workspacePick.disabled = true;
-  workspacePick.setAttribute("aria-busy", "true");
-  try {
-    const result = await postJson("/api/workspaces/pick", {});
-    if (result.cancelled || !result.path) return;
-    const path = String(result.path);
-    byId("workspace-path").value = path;
-    await openWorkspace(path);
-  } catch (error) {
-    workspaceError(error.message);
-  } finally {
-    workspacePick.disabled = false;
-    workspacePick.removeAttribute("aria-busy");
-  }
-}
-
-workspacePick.addEventListener("click", () => {
-  pickWorkspaceFolder();
-});
-
-async function showWorkspaces() {
-  workspaceError("");
-  const list = byId("workspace-list");
-  list.replaceChildren();
-  if (!workspaceDialog.open) workspaceDialog.showModal();
-  try {
-    const data = await getJson("/api/workspaces");
-    workspaceAdd.hidden = !data.can_add;
-    for (const item of data.workspaces) {
-      const row = document.createElement("div");
-      const link = document.createElement(item.open ? "a" : "button");
-      if (item.open) link.href = workspaceLink(item.id);
-      else link.onclick = () => openWorkspace(item.path);
-      const name = document.createElement("strong");
-      name.textContent = item.name;
-      const path = document.createElement("small");
-      path.textContent = item.path;
-      if (item.id === workspaceId && item.open) {
-        link.setAttribute("aria-current", "page");
-        link.onclick = (event) => {
-          event.preventDefault();
-          workspaceDialog.close();
-        };
-        name.append(" · 当前");
-      }
-      if (item.running) name.append(" · 运行中");
-      if (!item.open) name.append(" · 重新打开");
-      link.append(name, path);
-      row.append(link);
-      if (item.open) {
-        const tab = document.createElement("a");
-        tab.href = link.href;
-        tab.target = "_blank";
-        tab.rel = "noopener";
-        tab.textContent = "新标签页 ↗";
-        tab.setAttribute("aria-label", "在新标签页打开 " + item.name);
-        row.append(tab);
-      }
-      list.append(row);
-    }
-  } catch (error) {
-    workspaceError(error.message);
-  }
-}
-byId("workspace-switch").onclick = showWorkspaces;
 
 let detailedStats = true;
 try {
@@ -6876,6 +6778,11 @@ function closeActivity(force = false) {
 function checkStream() {
   window.clearTimeout(streamWatchdog);
   if (document.hidden || !source) return;
+  // 服务重启后, 未恢复工作区的 SSE 会返回 404, 浏览器将不再自动重连。
+  if (source.readyState === EventSource.CLOSED && workspaces.id !== "main") {
+    streamWatchdog = window.setTimeout(reconnectWorkspace, 1000, source);
+    return;
+  }
   const remaining = 30000 - (Date.now() - lastFrameAt);
   if (remaining > 0) {
     streamWatchdog = window.setTimeout(checkStream, Math.min(remaining, 30000));
@@ -6909,10 +6816,12 @@ function connectEvents(since) {
     scheduleActivityRefresh(0);
     setConnection(busy ? "busy" : "idle");
   };
-  source.onerror = () => {
+  source.onerror = event => {
+    if (event.currentTarget !== source) return;
     connected = false;
     syncActivityPoll();
     setConnection("offline");
+    if (source.readyState === EventSource.CLOSED) checkStream();
   };
   bindEvents();
   checkStream();
@@ -7378,21 +7287,19 @@ window.addEventListener("beforeunload", () => {
   if (source) source.close();
 });
 
-async function start() {
-  applyCollapse();
-  syncSidebarUi();
-  autoGrow();
-  activityTab = readActivityTab();
-  selectActivityTab(activityTab);
-  syncActivityPin();
-  if (workspaceId !== "main") {
-    const data = await getJson("/api/workspaces");
-    if (!data.workspaces.some(item => item.id === workspaceId && item.open)) {
-      await showWorkspaces();
-      workspaceError("工作区未启动，请重新打开或切换目录。");
-      return;
-    }
-  }
+async function reconnectWorkspace(closed) {
+  if (source !== closed) return;
+  const ready = await workspaces.prepare({ reconnect: true });
+  if (!ready || source !== closed) return;
+  resetChat();
+  setBusy(false);
+  commandsPromise = null;
+  historyCutoff = 0;
+  loadingEvents = null;
+  await loadWorkspace();
+}
+
+async function loadWorkspace() {
   const seq = ++historySeq;
   loadSettingsSummary();
   loadCommands();
@@ -7401,6 +7308,20 @@ async function start() {
   connectEvents(cutoff);
   loadSessions();
   refreshActivity();
+}
+
+async function start() {
+  applyCollapse();
+  syncSidebarUi();
+  autoGrow();
+  activityTab = readActivityTab();
+  selectActivityTab(activityTab);
+  syncActivityPin();
+  shell.inert = true;
+  const ready = await workspaces.prepare();
+  shell.inert = false;
+  if (!ready) return;
+  await loadWorkspace();
   if (activityPinned) openActivity({ focus: false });
   document.addEventListener("visibilitychange", () => {
     window.clearTimeout(activityRefreshTimer);
