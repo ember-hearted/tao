@@ -27,16 +27,41 @@
   }
 
   // Match whole tokens so a rejected URL cannot yield a clickable path suffix.
-  const tokens = /(?:[a-zA-Z][\w+.-]*:\/\/|www\.)[^\s，。；、]+|```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|\[([^\]\n]+)\]\(([^()\s]+)\)|[a-zA-Z]:[\\/][\p{L}\p{N}_.+ /\\~-]*?\.[a-zA-Z]\w{0,15}(?::\d+(?::\d+)?|#L\d+(?:C\d+)?(?:-L?\d+)?)?(?=$|[\s，。；：、！？,;!"'”’）])|[^\s\[\]()（）【】，。；：、！？,;!"'“”‘’]+/gu;
+  const tokens = /[\p{Script=Han}]*((?:[a-zA-Z][\w+.-]*:\/\/|www\.|(?:localhost|127\.0\.0\.1):\d+)[^\s<>"'`，。；、！？：）】“”‘’]*)|```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|\[([^\]\n]+)\]\(([^()\s]+)\)|[a-zA-Z]:[\\/][\p{L}\p{N}_.+ /\\~-]*?\.[a-zA-Z]\w{0,15}(?::\d+(?::\d+)?|#L\d+(?:C\d+)?(?:-L?\d+)?)?(?=$|[\s，。；：、！？,;!"'”’）])|[^\s<>\[\]()（）【】，。；：、！？,;!"'“”‘’`]+/giu;
   const instruction = /^(?:请参见|请查看|请打开|参见|另见|详见|见|查看|打开|修改了?|更新了?)(?=[a-zA-Z_./\\]|[\p{Script=Han}]+\.)/u;
+
+  function webHref(value) {
+    if (/^www\./i.test(value)) value = "https://" + value;
+    if (/^(?:localhost|127\.0\.0\.1):\d+/i.test(value)) value = "http://" + value;
+    if (!/^https?:\/\/[^\s/]\S*$/i.test(value)) return null;
+    try {
+      return new URL(value).href;
+    } catch {
+      return null;
+    }
+  }
 
   function linkText(node, inline) {
     const text = node.data;
-    if (!text.includes(".") && !/readme|license|copying|changelog|file/i.test(text)) return;
+    if (!text.includes(".") && !/readme|license|copying|changelog|file|https?:|localhost:/i.test(text)) return;
     const parts = [];
     let start = 0;
     for (const match of text.matchAll(inline ? /^.+$/g : tokens)) {
-      const [raw, label, target] = match;
+      const [raw, address, label, target] = match;
+      let url = address?.replace(/[.,;:!?]+$/, "");
+      if (url?.endsWith(")") && url.split(")").length > url.split("(").length) url = url.slice(0, -1);
+      const href = webHref(target ?? url ?? raw);
+      if (href) {
+        const link = node.ownerDocument.createElement("a");
+        link.href = href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = label ?? url ?? raw;
+        const index = match.index + (address ? raw.indexOf(address) : 0);
+        parts.push(text.slice(start, index), link);
+        start = index + (url ?? raw).length;
+        continue;
+      }
       const visible = label ?? (inline ? raw : raw.replace(/[.:]$/, "").replace(instruction, ""));
       const ref = parse(target ?? visible);
       if (!ref) continue;

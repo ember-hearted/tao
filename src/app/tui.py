@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import codecs
 import os
 import re
@@ -57,6 +58,7 @@ _HELP = f"""/resume 继续会话 · /model 选择模型 · /help 查看快捷键
 中止   Esc 或 Ctrl+C 中止当前轮次   有排队消息时立即开始下一轮
 浏览   PgUp/PgDn 翻页   Ctrl+Home 回到提问   Ctrl+End 回底
 鼠标   滚轮翻阅对话   点击预览展开或收起   F2 切换文本拖选
+复制   /copy 复制上一条助手回复, 需终端支持 OSC 52
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
 领队   {LEAD_HELP}
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
@@ -114,6 +116,17 @@ _MOUSE_ON = "\x1b[?1000h\x1b[?1006h"
 _MOUSE_OFF = "\x1b[?1006l\x1b[?1000l"
 # 运行中不当作插话发给模型, 由 _submit 直接走命令分派.
 _UNSTEERED_COMMANDS = frozenset({"/settings", "/compact", "/cmd", "/plan", "/commands", "/reload"})
+
+
+def _copy_reply(messages: list[Row]) -> str:
+    for message in reversed(messages):
+        text = message.get("text")
+        if message.get("role") == "assistant" and isinstance(text, str) and text.strip():
+            payload = base64.b64encode(text.encode()).decode("ascii")
+            sys.stdout.write(f"\x1b]52;c;{payload}\x07")
+            sys.stdout.flush()
+            return "已请求终端复制助手回复, 需支持 OSC 52"
+    return "暂无可复制的助手回复"
 
 
 def _reply(client: Client, session: str, pending: Row, text: str) -> None:
@@ -425,6 +438,8 @@ class _Screen:
         if text in ("/help", "/hotkeys"):
             self.panel = Panel(text, _HELP)
             return ""
+        if command == "/copy":
+            return _copy_reply(s.messages) if text == "/copy" else "用法 /copy"
         if text == "/cancel":
             if not s.running and not s.compacting:
                 return "当前没有正在运行的轮次"

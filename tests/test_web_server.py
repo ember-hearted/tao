@@ -33,6 +33,7 @@ from urllib.parse import quote, urlencode
 
 from agent.agents import AgentDescriptor, descriptor_event
 from agent.general import GeneralAgent
+from agent.lead import LeadStore
 from agent.permissions import Permissions
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
@@ -45,6 +46,7 @@ from agent.session import (
     workspace_sessions_dir,
 )
 from agent.team import TeamBoard
+from agent.workspace_note import WorkspaceNotes
 from ai.event import AgentEvent, AgentStart, RunIssue
 from ai.message import (
     AssistantMessage,
@@ -2465,7 +2467,7 @@ class SettingsTest(ServerTest):
         self.assertIs(payload["align_available"], False)
         status, error = self.post_json(server, "/api/settings", {"align": True})
         self.assertEqual(status, 400)
-        self.assertIn("不支持需求对齐", cast(str, error["error"]))
+        self.assertIn("不支持智能对齐", cast(str, error["error"]))
 
 
 class ModelsConfigTest(ServerTest):
@@ -6342,22 +6344,40 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(server.app.runtime.history().messages[-1], message)
 
     def test_alignment_precedes_work_and_survives_history_reload(self) -> None:
-        stream = FauxStream([FauxStep(text="你要检查目录"), FauxStep(text="检查结果")])
+        call = ToolCall(
+            id="align",
+            name="align_request",
+            arguments={
+                "goal": "你想整理下载目录。",
+                "problem": "有些文件可能重复。",
+                "approach": "我先按内容查重。",
+            },
+        )
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="检查结果")]
+        )
         server = self.start_with_sessions(stream=stream)
         self.assertEqual(self.post_json(server, "/api/settings", {"align": True})[0], 200)
         events = EventStream(server)
         self.addCleanup(events.close)
-        status, _ = self.post_json(server, "/api/chat", {"text": "查目录", "interactive": True})
+        status, _ = self.post_json(server, "/api/chat", {"text": "整理下载", "interactive": True})
         self.assertEqual(status, 200)
         events.wait("agent_end")
         message = event_data(events.wait("message_end"))["message"]
         assert isinstance(message, dict)
         self.assertIs(message["alignment"], True)
-        self.assertEqual([r.tool_choice for r in stream.requests], ["none", None])
+        self.assertNotIn("tool_start", events.names())
+        self.assertEqual([r.tool_choice for r in stream.requests], [None, None])
+        self.assertIn("align_request", {t.name for t in stream.requests[0].tools})
+        self.assertNotIn("align_request", {t.name for t in stream.requests[1].tools})
         history = self.get_json(server, "/api/history")[1]["messages"]
         rows = cast(list[dict[str, JsonValue]], history)
-        self.assertEqual([row["text"] for row in rows], ["查目录", "你要检查目录", "检查结果"])
+        self.assertEqual(
+            [row["text"] for row in rows],
+            ["整理下载", "你想整理下载目录。 有些文件可能重复。 我先按内容查重。", "检查结果"],
+        )
         self.assertIs(rows[1]["alignment"], True)
+        self.assertEqual(rows[1]["tool_calls"], [])
         self.assertNotIn("alignment", rows[2])
 
     def test_history_projects_mixed_messages_in_order(self) -> None:
@@ -6812,31 +6832,43 @@ class HistoryTest(SessionTestCase):
 
 
 class WorkspaceSessionTest(SessionTestCase):
-    def test_workspace_note_is_shared_and_versioned(self) -> None:
+    def test_leader_promoted_by_another_client_sees_note_before_first_turn(self) -> None:
+        path = self.write_session(self.initial.name)
         server = self.start_with_sessions()
-        endpoint = "/api/workspaces/note"
-        note = {"status": "等评审", "text": "验证登录\n保留原接口", "revision": 0}
-        status, saved = self.post_json(server, endpoint, note)
-        self.assertEqual((status, saved), (200, {**note, "revision": 1}))
-        self.assertEqual(self.post_json(server, endpoint, note)[0], 409)
-        self.assertEqual(self.post_json(server, endpoint, {**saved, "revision": True})[0], 400)
-        self.assertEqual(self.post_json(server, endpoint, {**saved, "text": "x" * 2001})[0], 400)
-        self.post_json(server, "/api/sessions/new", {})
-        overview = self.get_json(server, "/api/overview?tasks=0")[1]
-        self.assertEqual(cast(dict[str, JsonValue], overview["workspace"])["note"], saved)
-        project = self.root / "other"
-        project.mkdir()
-        key = self.post_json(server, "/api/workspaces", {"path": str(project)})[1]["id"]
-        other = self.get_json(server, f"/api/overview?workspace={key}")[1]
+        notes = WorkspaceNotes(self.sessions_dir)
+        notes.save({"status": "待办", "text": "检查配置", "revision": 0})
+        store = LeadStore(self.sessions_dir)
+        actor = SessionStore(path, cwd=str(self.root)).ensure_id()
+        store.command(actor, {"action": "promote", "path": str(path)})
         self.assertEqual(
-            cast(dict[str, JsonValue], other["workspace"])["note"],
-            {"text": "", "status": "", "revision": 0},
+            self.get_json(server, "/api/lead")[1].get("note"),
+            {"status": "待办", "text": "检查配置"},
         )
+        store.command(actor, {"action": "demote"})
+        self.assertNotIn("note", self.get_json(server, "/api/lead")[1])
+
+    def test_only_leader_board_shows_read_only_workspace_summary(self) -> None:
+        server = self.start_with_sessions()
+        notes = WorkspaceNotes(self.sessions_dir)
+        saved = notes.save({"status": "等评审", "text": "验证登录\n保留原接口", "revision": 0})
+        path = self.get_json(server, "/api/sessions")[1]["current"]
+        self.assertNotIn("note", self.get_json(server, "/api/lead")[1])
+        self.assertEqual(
+            self.post_json(server, "/api/lead", {"action": "promote", "path": path})[0], 200
+        )
+        self.assertEqual(
+            self.get_json(server, "/api/lead")[1]["note"], {"status": "等评审", "text": "验证登录"}
+        )
+        edit = {"status": "已完成", "text": "", "revision": 1}
+        self.assertEqual(self.post(server, "/api/workspaces/note", edit)[0], 404)
+        self.assertEqual(notes.read(), saved)
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        self.assertNotIn("note", self.get_json(server, "/api/lead")[1])
+        overview = self.get_json(server, "/api/overview?tasks=0")[1]
+        self.assertNotIn("note", cast(dict[str, JsonValue], overview["workspace"]))
         listing = self.get_json(server, "/api/workspaces")[1]
         rows = cast(list[dict[str, JsonValue]], listing["workspaces"])
-        self.assertEqual(next(row["note"] for row in rows if row["id"] == "main"), saved)
-        cleared = self.post_json(server, endpoint, {"status": "", "text": "", "revision": 1})
-        self.assertEqual(cleared, (200, {"status": "", "text": "", "revision": 2}))
+        self.assertTrue(rows and all("note" not in row for row in rows))
 
     def test_new_session_lands_in_the_launch_workspace_directory(self) -> None:
         server = self.start_with_sessions(new=True)

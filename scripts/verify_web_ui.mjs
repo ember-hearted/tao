@@ -184,11 +184,12 @@ async function checkMessageActions(cdp, checks) {
       const feedback = failed.querySelector('[role="status"]').textContent;
       const tag = failed.querySelector(".skill-tag")?.textContent;
       offline = false;
-      failed.querySelector("button").click();
-      failed.querySelector("textarea").value = "改后重发";
-      failed.querySelector(".message-edit button:last-child").click();
-      await pause();
+      failed.dataset.entryId = "u1";
+      failed.querySelector('[aria-label="重新编辑"]').click();
+      failed.querySelector(".msg__body").textContent = "改后重发";
       failed.querySelector(".message-actions button:last-child").click();
+      await pause();
+      chatEl.querySelector('.msg--user:last-child [aria-label="重新发送"]').click();
       await pause();
       setBusy(true);
       await submitMessage("甲");
@@ -216,7 +217,7 @@ async function checkMessageActions(cdp, checks) {
     }
   })()`);
   pushCheck(checks, "断网保留用户消息、显示未确认并支持编辑重发和原文重发",
-    result.feedback.includes("未确认") && result.sent.map(x => x.text).join() === "改后重发,用 /skill:demo 测试", JSON.stringify(result));
+    result.feedback.includes("未确认") && result.sent.map(x => x.text).join() === "改后重发,改后重发", JSON.stringify(result));
   pushCheck(checks, "排队消息可编辑、插队和移除", result.queue.includes("乙改") &&
     !result.queue.includes("甲") && result.actions.join() === "promote,edit,remove", JSON.stringify(result));
   pushCheck(checks, "输入和消息区区分技能标签，成功工具隐藏正文",

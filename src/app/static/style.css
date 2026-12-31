@@ -1345,7 +1345,7 @@ svg {
 
 .inject__body[data-fold="collapsed"],
 .msg--agent .text pre[data-fold="collapsed"] {
-  max-height: 190px;
+  max-height: clamp(7lh, 25dvh, 12lh);
   overflow: hidden;
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
   mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
@@ -1404,6 +1404,13 @@ svg {
   line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.msg--user .msg__body[contenteditable] {
+  min-width: min(320px, 60vw);
+  outline: none;
+  border-color: var(--accent-border);
+  box-shadow: var(--focus-ring);
 }
 
 .msg__images {
@@ -1721,6 +1728,7 @@ svg {
   font-size: 16px;
 }
 
+.msg--user .msg__body a,
 .msg--agent .text a {
   color: var(--accent-text);
   text-decoration: underline;
@@ -5452,70 +5460,6 @@ summary.compaction__head::-webkit-details-marker {
   to {
     opacity: 1;
   }
-}
-
-#workspace-note:not([hidden]) {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  min-width: 0;
-  padding: 3px 10px;
-  border-radius: 6px;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-#workspace-note:hover {
-  background: var(--row-hover);
-}
-
-#note-badge {
-  max-width: 45%;
-  flex: none;
-  color: var(--accent-text);
-}
-
-#note-badge, #note-preview {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-#note-states {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-#note-states button {
-  padding: 4px 8px;
-  font-size: 12px;
-}
-#note-title {
-  margin-bottom: 14px;
-  font-size: 17px;
-}
-
-#note-text {
-  height: auto;
-  min-height: 8em;
-  padding: 10px 12px;
-  resize: vertical;
-  font: inherit;
-  line-height: 1.5;
-  min-width: 0;
-}
-
-#note-error {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  max-height: 10em;
-  overflow: auto;
-}
-
-.workspace-row small.workspace-note-preview {
-  direction: ltr;
-  color: var(--accent-text);
 }
 
 #workspace-switch {

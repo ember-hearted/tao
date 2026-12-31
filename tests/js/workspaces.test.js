@@ -17,22 +17,11 @@ test("workspace picker restores tabs, hides and restores entries, and opens new 
     { id: other, name: "app", path: "/backend/app", open: false, running: false },
   ];
   const added = "c".repeat(24);
-  let note = { status: "", text: "", revision: 0 };
   const requests = [];
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const json = data => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(data));
-    if (url.pathname === "/api/overview") return json({ workspace: { name: "app", note } });
-    if (url.pathname === "/api/workspaces/note") {
-      assert.equal(url.searchParams.get("workspace"), selected);
-      let body = "";
-      for await (const chunk of req) body += chunk;
-      const payload = JSON.parse(body);
-      if (payload.revision !== note.revision) return res.writeHead(409).end("{}");
-      note = { ...payload, revision: payload.revision + 1 };
-      workspaces[1].note = note;
-      return json(note);
-    }
+    if (url.pathname === "/api/overview") return json({ workspace: { name: "app" } });
     if (url.pathname === "/api/workspaces/visibility") {
       let body = "";
       for await (const chunk of req) body += chunk;
@@ -110,27 +99,10 @@ test("workspace picker restores tabs, hides and restores entries, and opens new 
     assert.deepEqual(requests.slice(-2), [{ id: selected }, selected]);
     assert.equal(await evaluate(page.cdp, 'document.querySelector("#input").value'), "draft");
 
-    await waitUntil(page.cdp, '!byId("workspace-note").hidden', 5000, "workspace note");
-    await evaluate(page.cdp, 'byId("workspace-note").click()');
-    await evaluate(page.cdp, 'byId("note-states").children[2].click()');
-    assert.equal(await evaluate(page.cdp, 'byId("note-status").value'), "待评审");
-    await evaluate(page.cdp, `(() => {
-      byId("note-status").value = "待联调";
-      byId("note-text").value = "检查登录";
-    })()`);
-    assert.equal(await evaluate(page.cdp, 'byId("note-text").clientHeight > 100'), true);
-    note = { status: "进行中", text: "保留原接口", revision: 1 };
-    await evaluate(page.cdp, 'byId("note-save").click()');
-    await waitUntil(page.cdp, 'byId("note-error").textContent.includes("保留原接口")', 5000, "show concurrent update");
-    assert.equal(await evaluate(page.cdp, 'byId("note-text").value'), "检查登录");
-    await evaluate(page.cdp, 'byId("note-text").value += "\\n保留原接口"; byId("note-save").click()');
-    await waitUntil(page.cdp, '!byId("note-dialog").open', 5000, "save merged note");
-    assert.deepEqual(note, { status: "待联调", text: "检查登录\n保留原接口", revision: 2 });
-    assert.equal(await evaluate(page.cdp, 'byId("note-preview").textContent'), "检查登录");
+    assert.equal(await evaluate(page.cdp, '!!document.querySelector("#workspace-note, #note-dialog")'), false);
     await evaluate(page.cdp, 'document.querySelector("#workspace-switch").click()');
     const links = `[...document.querySelectorAll('#workspace-list a[target="_blank"]')].filter(a => a.getClientRects().length)`;
     await waitUntil(page.cdp, links + ".length === 3", 5000, "new-tab links for all workspaces");
-    assert.equal(await evaluate(page.cdp, 'document.querySelector(".workspace-note-preview").textContent'), "待联调 · 检查登录");
     await evaluate(page.cdp, `(() => {
       const search = document.querySelector("#workspace-search");
       search.value = "backend";

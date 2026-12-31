@@ -270,9 +270,25 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
     assert.equal(user.status, "");
     assert.equal(user.statusDisplay, "none");
     assert.deepEqual(user.buttons, [
+      { label: "复制", tip: "复制", title: null, text: "", icon: "#i-copy", copied: "" },
       { label: "重新编辑", tip: "重新编辑", title: null, text: "", icon: "#i-edit", copied: "" },
       { label: "重新发送", tip: "重新发送", title: null, text: "", icon: "#i-resend", copied: "" },
     ]);
+
+    const copiedUser = await evaluate(page.cdp, `(async () => {
+      const original = copyText;
+      let copied;
+      copyText = async text => { copied = text; return true; };
+      try {
+        const button = chatEl.querySelector('.msg--user button[aria-label="复制"]');
+        button.click();
+        await Promise.resolve();
+        return [copied, button.getAttribute("aria-label")];
+      } finally {
+        copyText = original;
+      }
+    })()`);
+    assert.deepEqual(copiedUser, ["请继续", "已复制"]);
 
     const failed = await evaluate(page.cdp, `(() => {
       resetChat();
@@ -284,7 +300,7 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
     const failedRow = await evaluate(page.cdp, actionSnapshot("#chat .msg--user .message-actions"));
     assert.match(failedRow.status, /未确认/);
     assert.notEqual(failedRow.statusDisplay, "none");
-    assert.equal(failedRow.buttons.length, 2);
+    assert.equal(failedRow.buttons.length, 3);
 
     await evaluate(page.cdp, `(() => {
       resetChat();
@@ -602,5 +618,57 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("消息网址可在新标签页打开，折叠只隐藏足够长的内容", { timeout: 60000 }, async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      readyExpression: "typeof renderHistory === 'function' && typeof source !== 'undefined' && source !== null",
+    });
+    const resize = height => page.cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 1280, height, deviceScaleFactor: 1, mobile: false,
+    });
+    await resize(720);
+    const result = await evaluate(page.cdp, `(() => {
+      resetChat();
+      const fence = String.fromCharCode(96).repeat(3);
+      const code = n => [fence, ...Array(n).fill("line"), fence].join("\\n");
+      renderHistory([
+        {role:"user", text:"打开 https://example.org/path?a=1&b=2。"},
+        {role:"assistant", text:["见 http://localhost:8000，或 [这里](https://example.com)",
+          code(7), code(8), code(11), code(40)].join("\\n\\n")},
+      ]);
+      const links = [...chatEl.querySelectorAll("a")].map(a => [a.href, a.target]);
+      const blocks = [...chatEl.querySelectorAll("pre")];
+      const folded = blocks.map(p => p.scrollHeight > p.clientHeight);
+      const buttons = chatEl.querySelectorAll(".fold-toggle").length;
+      const long = blocks.at(-1);
+      long.nextElementSibling.click();
+      const open = long.clientHeight === long.scrollHeight;
+      long.nextElementSibling.click();
+      return {links, folded, buttons, open, closed: long.clientHeight < long.scrollHeight};
+    })()`);
+    assert.deepEqual(result.links, [
+      ["https://example.org/path?a=1&b=2", "_blank"],
+      ["http://localhost:8000/", "_blank"],
+      ["https://example.com/", "_blank"],
+    ]);
+    assert.deepEqual(result.folded, [false, false, true, true]);
+    assert.equal(result.buttons, 2);
+    assert.ok(result.open && result.closed);
+    await resize(1440);
+    const afterResize = await evaluate(page.cdp, `(async () => {
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return chatEl.querySelectorAll(".fold-toggle").length;
+    })()`);
+    assert.equal(afterResize, 1);
+  } finally {
+    if (page) await page.dispose();
+    await new Promise(resolve => server.close(resolve));
   }
 });

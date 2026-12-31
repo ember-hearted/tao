@@ -13,7 +13,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 
 from agent.agent import Agent, ManualAbort
 from agent.loop import (
@@ -830,7 +830,6 @@ class Runtime:
         *,
         route: tuple[str, str] | None = None,
         system_message: SystemMessage | None = None,
-        phase: Literal["alignment", "final_answer"] | None = None,
     ) -> None:
         provider, model = route or (self._provider, self._model)
         header = RequestHeader(
@@ -838,7 +837,6 @@ class Runtime:
             model=model,
             tools=() if system_message is not None else tuple(sorted(self._available_tools)),
             system_message=system_message,
-            phase=phase,
             reason=reason,
             temperature=self._temperature,
             max_tokens=self._max_tokens,
@@ -1139,11 +1137,7 @@ class Runtime:
             prompt = self._alignment_prompt().strip()
             if not prompt:
                 return None
-            system = SystemMessage(
-                content=prompt, timestamp=self._now_ms(), sections={"tools": None}
-            )
-            self._persist_header("series", system_message=system, phase="alignment")
-            return system
+            return SystemMessage(content=prompt, timestamp=self._now_ms())
 
         async for event in self._agent.run(
             thinking_level=self._thinking_level,

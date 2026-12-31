@@ -53,6 +53,8 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             "lead_message",
             "lead_retry",
             "lead_cancel",
+            "workspace_note_read",
+            "workspace_note_update",
         }
         tasks = app.lead_status()["tasks"]
         assert isinstance(tasks, list) and len(tasks) == 1, stream.requests[-1].messages
@@ -82,7 +84,9 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert app.lead_status()["paused"]
         app.lead_command({"action": "resume", "path": path})
         wait_for_turns(app, stream, 2)
-        assert {"bash", "lead_send", "lead_mailbox"} <= {t.name for t in stream.requests[0].tools}
+        worker_tools = {t.name for t in stream.requests[0].tools}
+        assert {"bash", "lead_send", "lead_mailbox", "workspace_note_read"} <= worker_tools
+        assert "workspace_note_update" not in worker_tools
         assert "dispatch verify:1" in str(stream.requests[0].messages)
         assert "配置正确" in str(stream.requests[1].messages)
         assert "完整证据" not in str(stream.requests[1].messages)

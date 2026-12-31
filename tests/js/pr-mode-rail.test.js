@@ -138,6 +138,14 @@ test("PR mode starts the mode rail before the prompt group separator", { timeout
     })()`);
     assert.deepEqual(overflow.rail, ["pr-mode", "mode-more-wrap", "worktree-mode"]);
     assert.deepEqual(overflow.menu, ["brief-mode", "align-mode"]);
+    const leader = await evaluate(page.cdp, `(() => {
+      byId("main").classList.add("is-leader");
+      layoutModeRail();
+      const align = byId("align-mode");
+      return [align.innerText.trim(), align.checkVisibility(), align.disabled, align.dataset.tip];
+    })()`);
+    assert.deepEqual(leader.slice(0, 3), ["智能对齐", true, false]);
+    assert.match(leader[3], /简单请求直接处理/);
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));

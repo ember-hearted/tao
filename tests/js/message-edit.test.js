@@ -77,11 +77,22 @@ test("重新编辑在原消息处重发并清掉后面的旧回复", { timeout: 
       const requests = [];
       postJson = async (url, body) => { requests.push([url, body]); return { ok: true }; };
       const first = chatEl.querySelector(":scope > .msg--user");
-      first.querySelector('button[aria-label="重新编辑"]').click();
-      const field = first.querySelector(".message-edit textarea");
-      field.value = "改过的问题";
-      const confirm = [...first.querySelectorAll(".message-edit button")].pop();
-      confirm.click();
+      const field = first.querySelector(".msg__body");
+      const edit = () => first.querySelector('button[aria-label="重新编辑"]').click();
+      const key = (key, options) => field.dispatchEvent(new KeyboardEvent("keydown", {
+        key, bubbles: true, cancelable: true, ...options,
+      }));
+      edit();
+      const inline = [field.isContentEditable, document.activeElement === field,
+        first.querySelector("textarea") === null, field.innerText];
+      field.textContent = "不要发送";
+      const multiline = key("Enter", { shiftKey: true });
+      const composing = key("Enter", { isComposing: true });
+      key("Escape");
+      const canceled = [field.isContentEditable, field.innerText, requests.length];
+      edit();
+      field.textContent = "改过的问题";
+      key("Enter");
       await new Promise((resolve) => setTimeout(resolve, 30));
       const edited = {
         requests: [...requests],
@@ -97,8 +108,12 @@ test("重新编辑在原消息处重发并清掉后面的旧回复", { timeout: 
       const resendBox = chatEl.querySelector(":scope > .msg--user");
       resendBox.querySelector('button[aria-label="重新发送"]').click();
       await new Promise((resolve) => setTimeout(resolve, 30));
-      return { edited, resent: requests.at(-1) };
+      return { inline, multiline, composing, canceled, edited, resent: requests.at(-1) };
     })()`);
+    assert.deepEqual(result.inline, [true, true, true, "旧问题"]);
+    assert.equal(result.multiline, true);
+    assert.equal(result.composing, true);
+    assert.deepEqual(result.canceled, [false, "旧问题", 0]);
     assert.deepEqual(result.edited.requests, [
       [
         "/api/chat",

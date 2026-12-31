@@ -6,6 +6,7 @@ function createLeadBoard({
   const $ = id => document.getElementById(id);
   const board = $("lead-board");
   const tasks = $("lead-tasks");
+  const note = $("lead-note");
   const dialog = $("lead-dialog");
   const fields = $("lead-fields");
   const actions = dialog.querySelector(".lead-actions");
@@ -56,6 +57,8 @@ function createLeadBoard({
     const next = sessions().find(row => row.leader && row.path === current())?.path || "";
     if (activePath === next) return;
     activePath = next;
+    note.hidden = true;
+    note.textContent = "";
     if (dialog.open) dialog.close();
     $("main").classList.toggle("is-leader", !!next);
     roleChanged();
@@ -441,6 +444,9 @@ function createLeadBoard({
     updateControls();
     $("lead-flow").setAttribute("aria-pressed", String(!list));
     $("lead-list").setAttribute("aria-pressed", String(list));
+    const summary = snapshot?.leader_path === activePath ? snapshot.note : null;
+    note.textContent = [summary?.status, summary?.text].filter(Boolean).join(" · ");
+    note.hidden = !note.textContent;
     if (!snapshot || snapshot.leader_path !== activePath) {
       $("lead-progress").textContent = "正在加载工作区…";
       tasks.replaceChildren();
