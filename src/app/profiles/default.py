@@ -29,7 +29,6 @@ def build_profile() -> AgentProfile:
             "workspace_note_update": "allow",
             "lead_notify": "allow",
             "lead_review": "allow",
-            "lead_spawn": "allow",
             "lead_ask": "allow",
             "lead_gate": "allow",
             "lead_decide": "allow",

@@ -62,18 +62,6 @@ _MAIL = {
     ),
 }
 _WORKER = {
-    "spawn": (
-        "派发子任务",
-        "Assign a child in a fresh session. Maximum depth two. End your turn to wait.",
-        JsonSchemaObject(
-            properties={
-                "task_id": _TASK_ID,
-                "title": {"type": "string"},
-                "label": {"type": "string"},
-            },
-            required=("task_id", "title"),
-        ),
-    ),
     **_MAIL,
     "ask": (
         "请求决定",
@@ -269,12 +257,10 @@ class LeadTool:
                 raise ValueError("无效的汇报编号")
             item.notice.kind, item.notice.goal, item.notice.key = kind, goal, key
             return {"kind": kind, "goal": goal, "key": key}
-        if self._action in ("ask", "spawn"):
+        if self._action == "ask":
             item = dispatch.get()
             if not item or item.report or item.session_id != actor:
                 raise ValueError("没有有效派工")
-            if self._action == "spawn":
-                return store.spawn(item, params)
             return store.ask(item, params.get("text"))
         if self._action in _MAIL:
             item = dispatch.get()

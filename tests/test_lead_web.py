@@ -1,3 +1,4 @@
+import asyncio
 import time
 from collections.abc import Iterator
 from dataclasses import replace
@@ -5,10 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from agent.agents import AgentRegistryError
 from agent.general import GeneralAgent
+from agent.lead import LeadStore
 from agent.session import JsonlBackend, SessionStore
 from agent.sql_sessions import SQLiteBackend
-from ai.message import JsonValue, ToolCall, Usage, UserMessage
+from ai.message import JsonValue, ToolCall, ToolResultMessage, Usage, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamDone, StreamRequest, TextDelta
 from app.web import ServeOptions, WebApp, WebRequestError
@@ -281,17 +284,62 @@ def test_assign_existing_session_preserves_foreground_and_latest_history(
         app.close()
 
 
+def test_members_cannot_spawn_sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    nested = ToolCall(id="s", name="lead_spawn", arguments={"task_id": "sub", "title": "验证"})
+    fork = ToolCall(id="f", name="subagent", arguments={"task": "复核", "mode": "fork"})
+    stream = FauxStream(
+        [FauxStep(tool_calls=(nested, fork), stop_reason="toolUse")] + [FauxStep(text="完成")] * 4
+    )
+    options = ServeOptions(
+        provider="faux", model="faux-1", cwd=str(tmp_path), session_backend=JsonlBackend(tmp_path)
+    )
+    app = build_app(options, stream=stream)
+    try:
+        leader = app.session_path
+        assert leader
+        app.lead_command({"action": "promote", "path": leader})
+        app.lead_command({"action": "assign", "path": leader, "task_id": "main", "title": "实现"})
+        wait_for_turns(app, stream, 3)
+        names = {t.name for t in stream.requests[0].tools}
+        assert {"lead_ask", "lead_send", "lead_mailbox"} <= names
+        assert names.isdisjoint({"lead_spawn", "lead_assign", "subagent"})
+        assert {
+            m.tool_name
+            for m in stream.requests[1].messages
+            if isinstance(m, ToolResultMessage) and m.is_error
+        } == {"lead_spawn", "subagent"}
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and len(tasks) == 1 and isinstance(tasks[0], dict)
+        app.open_session({"path": str(tasks[0]["session_path"])})
+        app.chat("复核")
+        wait_for_turns(app, stream, 4)
+        assert "subagent" not in {t.name for t in stream.requests[3].tools}
+        assert isinstance(app.runtime, GeneralAgent)
+        manager = app.runtime.subagent_manager
+        with pytest.raises(AgentRegistryError):
+            asyncio.run(manager.spawn_background("派生"))
+        with pytest.raises(AgentRegistryError):
+            manager.dispatch("check", "验证")
+        assert len(manager.list_agents()) == 1
+        app.lead_command({"action": "demote", "path": leader})
+        app.chat("继续")
+        wait_for_turns(app, stream, 5)
+        assert "subagent" in {t.name for t in stream.requests[4].tools}
+    finally:
+        app.close()
+
+
 def test_session_tree_follows_current_leader_and_visible_parents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from tests.test_lead_mail import legacy_parent
+
     monkeypatch.setenv("HOME", str(tmp_path))
     options = ServeOptions(
         provider="faux", model="faux-1", cwd=str(tmp_path), session_backend=JsonlBackend(tmp_path)
     )
-    spawn = ToolCall(id="s", name="lead_spawn", arguments={"task_id": "sub", "title": "验证"})
-    stream = FauxStream(
-        [FauxStep(tool_calls=(spawn,), stop_reason="toolUse")] + [FauxStep(text="完成")] * 6
-    )
+    stream = FauxStream([FauxStep(text="完成")] * 6)
     app = build_app(options, stream=stream)
 
     def parents() -> dict[str, JsonValue]:
@@ -308,7 +356,10 @@ def test_session_tree_follows_current_leader_and_visible_parents(
         assert leader
         state = app.lead_command({"action": "promote", "path": leader})
         app.lead_command({"action": "assign", "path": leader, "task_id": "main", "title": "实现"})
-        wait_for_turns(app, stream, 5)
+        wait_for_turns(app, stream, 2)
+        app.lead_command({"action": "assign", "path": leader, "task_id": "sub", "title": "验证"})
+        wait_for_turns(app, stream, 4)
+        legacy_parent(LeadStore(app.session_backend.directory), "main", "sub")
         tasks = app.lead_status()["tasks"]
         assert isinstance(tasks, list) and len(tasks) == 2
         member, child = tasks

@@ -39,6 +39,7 @@ from ai.tool import Tool
 
 from .entry import Event
 from .extensions import ExtensionRegistry
+from .lead import session_role
 from .loop import ThreadedStream
 from .runtime import Runtime
 from .session import SessionStore
@@ -516,11 +517,18 @@ class SubagentManager:
             self._board.cooldown_until(descriptor.provider, descriptor.model) if self._board else 0,
         )
 
+    @staticmethod
+    def _check_spawn(parent: AgentHandle) -> None:
+        if parent.session and session_role(parent.session) == "worker":
+            raise AgentRegistryError("领队成员不能创建子会话, 请由领队派工")
+
     def dispatch(self, name: str, task: str = "", task_id: str | None = None) -> Dispatch:
         """以任务 ID 绑定独立会话。检查通过后同步预留任务和执行名额。"""
         board = self._board
         if board is None or not board.enabled:
             raise AgentRegistryError("任务板不可用")
+        parent = self._require_parent()
+        self._check_spawn(parent)
         board.refresh()
         self.restore_descriptors()
         planned = board.ready(task_id) if task_id is not None else None
@@ -538,7 +546,6 @@ class SubagentManager:
             raise AgentRegistryError("需要子代理短名和非空任务")
         if max(self._registry.active_count, len(self.running)) >= MAX_ACTIVE:
             raise AgentRegistryError(f"并发已达上限 {MAX_ACTIVE}, 请等待结果后重试")
-        parent = self._require_parent()
         descriptor = next(
             (d for d in self._offline.values() if task_id and d.task_id == task_id), None
         )
@@ -676,6 +683,7 @@ class SubagentManager:
         preset: str | None,
         silent: bool,
     ) -> str:
+        self._check_spawn(parent)
         chosen = name if name is not None else self._auto_name("reviewer" if silent else "scout")
         full_name = f"{self._parent}/{chosen}"
         if full_name in self._offline:

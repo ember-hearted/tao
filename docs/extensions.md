@@ -150,7 +150,9 @@ def activate(api: ExtensionAPI) -> None:
 `cwd`、`session_entries()`、`append_record(kind, data)`、`spawn_subagent(task, *, name=None)`、
 `ask_user(question)` 与 `complete(instructions, prompt)` 来自会话宿主. `Runtime` 没有会话时 `cwd` 退回 `"."`, `session_entries()` 返回空列表, `append_record` 抛 `RuntimeError("当前宿主不支持会话记录写入")`, `spawn_subagent` 抛 `RuntimeError("当前宿主不支持子代理")`, `ask_user` 抛 `RuntimeError("当前宿主不支持向用户提问")`, `complete` 抛 `RuntimeError("当前宿主不支持模型补全")`. 写记录类扩展只在带会话的宿主上有用. 直接构造 `ExtensionDraft()` 且不传宿主时行为相同.
 
-`spawn_subagent` 只有带会话、启用子代理且扩展从路径加载的 `GeneralAgent` 才接入后台子代理管理器, 子代理与父代理共享同一份 profile tools、扩展注册表、技能、权限与沙箱; 传入预加载的 `ExtensionRegistry`、关闭子代理或其它宿主没有这个能力时同样抛 `RuntimeError("当前宿主不支持子代理")`. 接入后的子代理收尾时不向父会话追加完成通知, 也不写任务板.
+`spawn_subagent` 只有带会话、启用子代理且扩展从路径加载的 `GeneralAgent` 才接入后台子代理管理器。传入预加载的 `ExtensionRegistry`、关闭子代理或其它宿主没有这个能力时，调用会抛出 `RuntimeError("当前宿主不支持子代理")`。领队模式下，成员会话不能通过扩展创建子代理。
+
+子代理与父代理共享同一份 profile tools、扩展注册表、技能、权限与沙箱。子代理收尾时不向父会话追加完成通知，也不写任务板。
 
 `ask_user` 与内置 `ask_user` 工具共用同一条前台提问通道, 卡片和终端输出形式相同. 只有带交互通道、从路径加载扩展的 `GeneralAgent` 才接入; `print`、后台定时任务、IM 投递、未声明 `interactive` 的 Web 请求或传入预加载 `ExtensionRegistry` 的 `GeneralAgent` 没有这个能力, 抛 `RuntimeError("当前宿主不支持向用户提问")`. `ask_user` 只提问, 不发起权限审批.
 

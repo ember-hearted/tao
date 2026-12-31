@@ -181,6 +181,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     stream.write("event: lead\ndata: {}\n\n");
     await wait('byId("lead-events").innerText.includes("恢复通过")');
     assert.ok(await run('document.querySelector(".lead-completed .lead-task").innerText.includes("验证 <b>恢复</b>")'));
+    assert.equal(await run('byId("lead-tasks").innerText.includes("工作区 ·")'), false);
     const savedTask = state.tasks.pop();
     const savedEvent = state.events.pop();
     stream.write('event: lead\ndata: {"archive_changed":true}\n\n');
@@ -366,7 +367,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     state.tasks.push(
       { id: "blocked", label: "核对", status: "queued", deps: [failed.id] },
       { id: "confirm", label: "确认", status: "waiting", deps: [] },
-      { id: "sync", label: "同步", status: "running", deps: [] },
+      { id: "sync", label: "同步", status: "running", deps: [task.id] },
       { id: "notify", label: "通知", status: "queued", deps: [release.id] },
       { id: "verify", label: "验证", status: "queued", deps: ["blocked"] },
       { id: "end", label: "收尾", status: "queued", deps: ["notify", release.id] },
@@ -393,6 +394,38 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
       };
     })()`);
     assert.deepEqual(layout, { aligned: true, grouped: true, edges: 8, hitsCard: false });
+    await click("#lead-fit");
+    const failedZone = await bounds(".lead-failures");
+    const doneZone = await bounds(".lead-completed");
+    const leader = await bounds(".lead-root");
+    const work = await run(`[...document.querySelectorAll("#lead-tasks .lead-task:not(.lead-completed .lead-task)")]
+      .map(node => node.getBoundingClientRect().toJSON())`);
+    assert.ok(failedZone.bottom < leader.top && leader.bottom < doneZone.top);
+    assert.equal(failedZone.left, doneZone.left);
+    assert.ok(work.every(rect => rect.left > Math.max(failedZone.right, doneZone.right, leader.right) &&
+      rect.top >= failedZone.top && rect.bottom <= doneZone.bottom));
+    assert.ok(await run('byId("lead-tasks").innerText.includes("工作区 · 7")'));
+    await mouse("mouseMoved", { x: 1, y: 1 });
+    const wireOpacity = '[...document.querySelectorAll("#lead-tasks path")].map(p => Number(getComputedStyle(p).opacity))';
+    const idle = await run(wireOpacity);
+    assert.ok(idle.every(value => value > 0 && value < 1));
+    const card = await run(`[...document.querySelectorAll(".lead-task")]
+      .find(node => node.querySelector("b").textContent === "发布").getBoundingClientRect().toJSON()`);
+    const hover = { x: card.left + card.width / 2, y: card.top + card.height / 2 };
+    await mouse("mouseMoved", hover);
+    const highlighted = `[...document.querySelectorAll(".lead-task")]
+      .filter(node => Number(getComputedStyle(node).opacity) === 1)
+      .map(node => node.querySelector("b").textContent).sort()`;
+    await wait(`(${wireOpacity}).filter(value => value === 1).length === 4`);
+    assert.deepEqual(await run(highlighted), ["核验配置", "复核", "发布", "通知", "收尾"].sort());
+    await mouse("mousePressed", hover, { button: "left", buttons: 1, clickCount: 1 });
+    await mouse("mouseReleased", hover, { button: "left", clickCount: 1 });
+    await wait('byId("lead-dialog").open && byId("lead-fields").innerText.includes("发布")');
+    await mouse("mouseMoved", { x: 1, y: 1 });
+    await click("#lead-dialog .icon-btn");
+    assert.deepEqual(await run(wireOpacity), idle);
+    assert.equal((await run(highlighted)).length, 9);
+    await click("#lead-scale");
     state.tasks.splice(-6);
     await updateTask({});
     const failures = await bounds(".lead-failures");
@@ -413,6 +446,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     assert.equal(await run('document.querySelectorAll("#lead-tasks [data-state=cancelled]").length'), 0);
     await click("#lead-group");
     await wait('byId("lead-group").ariaPressed === "false" && !document.querySelector(".lead-completed")');
+    assert.equal(await run('byId("lead-tasks").innerText.includes("工作区 ·")'), false);
     assert.equal(await run('document.querySelectorAll("#lead-tasks .lead-task[data-state=failed]").length'), 1);
     assert.equal(await run('document.querySelectorAll("#lead-tasks .lead-task[data-state=cancelled]").length'), 1);
     assert.equal(await run('document.querySelectorAll("#lead-tasks path.is-running").length'), 2);

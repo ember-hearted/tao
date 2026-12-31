@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
 from filelock import FileLock, Timeout
@@ -273,6 +273,35 @@ def _report_notice(db: sqlite3.Connection, item: Delivery) -> lead_notice.Notice
 
 
 dispatch: ContextVar[Delivery | None] = ContextVar("dispatch", default=None)
+
+
+type LeadRole = Literal["leader", "worker"] | None
+
+
+def session_role(session: SessionStore) -> LeadRole:
+    item = dispatch.get()
+    if item and not item.report and item.path == session.path:
+        return "worker"
+    if session.header is None:
+        return None
+    store = LeadStore(session.backend.directory)
+    if not store.database.exists():
+        return None
+    actor = session.header.id
+    with store._db() as db:
+        leader = db.execute("SELECT leader FROM role").fetchone()[0]
+        if leader == actor:
+            return "leader"
+        if (
+            leader
+            and db.execute(
+                "SELECT 1 FROM task WHERE session_id=? AND session_path=? "
+                f"AND id IN ({lead_mail.RUN_TASK_IDS})",
+                (actor, str(session.path), lead_mail.run_id(db)),
+            ).fetchone()
+        ):
+            return "worker"
+    return None
 
 
 class LeadStore:
@@ -753,34 +782,6 @@ class LeadStore:
             ).fetchone():
                 raise ValueError("派工或领队已变更")
 
-    def spawn(self, item: Delivery, p: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        key = _text(p.get("task_id"), "task_id", 64)
-        with self.role_lock(), self._db() as db:
-            leader = db.execute("SELECT leader FROM role").fetchone()[0]
-            if (
-                not leader
-                or not db.execute(
-                    "SELECT 1 FROM task WHERE id=? AND session_id=? AND attempts=? AND "
-                    "status='running' AND parent_id IS NULL AND gate_id IS NULL "
-                    "AND EXISTS(SELECT 1 FROM event WHERE task_id=task.id AND kind='start' "
-                    "AND seq>?)",
-                    (item.key, item.session_id, item.attempt, lead_mail.run_id(db)),
-                ).fetchone()
-            ):
-                raise ValueError("派工已失效、等待决定或达到两层深度上限")
-            self._task(
-                db,
-                leader,
-                {
-                    "action": "assign",
-                    "task_id": key,
-                    "title": p.get("title"),
-                    "label": p.get("label"),
-                },
-                parent_id=item.key,
-            )
-            return {"task_id": key, "parent_id": item.key}
-
     @staticmethod
     def _child_done(db: sqlite3.Connection, parent: str | None, key: str, summary: str) -> None:
         if not parent:
@@ -881,7 +882,6 @@ class LeadStore:
         leader: str,
         p: dict[str, JsonValue],
         *,
-        parent_id: str | None = None,
         require_new_reason: bool = False,
     ) -> None:
         action = p.get("action")
@@ -924,25 +924,13 @@ class LeadStore:
             if target is not None and (not isinstance(target, str) or target == leader):
                 raise ValueError("不能向领队自己派工")
             if row:
-                if parent_id and row["parent_id"] != parent_id:
-                    raise ValueError("编号已属于其他任务")
                 if (row["title"], row["requested"], json.loads(row["deps"])) != (
                     title,
                     target,
                     deps,
                 ):
-                    if parent_id:
-                        raise ValueError("该任务编号已用于其他内容")
                     raise _assignment_conflict(row)
                 return
-            if (
-                parent_id
-                and db.execute(
-                    "SELECT count(*) FROM task WHERE parent_id=?", (parent_id,)
-                ).fetchone()[0]
-                >= 8
-            ):
-                raise ValueError("每个任务最多分派 8 项子任务")
             if source is not None:
                 predecessor = db.execute("SELECT * FROM task WHERE id=?", (source,)).fetchone()
                 successor = predecessor["continued_by"]
@@ -986,10 +974,9 @@ class LeadStore:
                 else:
                     raise ValueError("目标必须是工作区内未归档的普通会话")
             db.execute(
-                "INSERT INTO task(id,title,status,session_id,session_path,deps,requested,"
-                "label,parent_id) "
-                "VALUES(?,?,'queued',?,?,?,?,?,?)",
-                (key, title, sid, path, json.dumps(deps), target, label, parent_id),
+                "INSERT INTO task(id,title,status,session_id,session_path,deps,requested,label) "
+                "VALUES(?,?,'queued',?,?,?,?,?)",
+                (key, title, sid, path, json.dumps(deps), target, label),
             )
             _event(db, "assign", "领队分派 · " + label, key)
             return

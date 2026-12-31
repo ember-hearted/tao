@@ -904,6 +904,33 @@ function createLeadBoard({
     return lane;
   }
 
+  function bindFlowHover(graph, node, group) {
+    const seeds = group.map(t => {
+      const entry = { node, up: [], down: [] };
+      graph.set(t.id, entry);
+      return entry;
+    });
+    const related = new Set();
+    node.addEventListener("pointerenter", event => {
+      if (event.pointerType === "touch") return;
+      for (const direction of ["up", "down"]) {
+        const tasks = new Set(seeds);
+        for (const task of tasks) {
+          related.add(task.node);
+          for (const { next, path } of task[direction]) {
+            tasks.add(next);
+            if (path) related.add(path);
+          }
+        }
+      }
+      for (const item of related) item.classList.add("is-related");
+    });
+    node.addEventListener("pointerleave", () => {
+      for (const item of related) item.classList.remove("is-related");
+      related.clear();
+    });
+  }
+
   // 各列按前置任务深度排列。连线始终用节点的实际位置，兼容多行标题和侧栏收放。
   function drawFlow(container, rows, grouped) {
     const root = element("div", "领队", "lead-root");
@@ -938,7 +965,9 @@ function createLeadBoard({
     }
     const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     wires.setAttribute("aria-hidden", "true");
-    const start = element("div", "", "lead-lane");
+    const graph = new Map();
+    for (const t of remaining) bindFlowHover(graph, nodes.get(t.id), [t]);
+    const start = element("div", "", "lead-sources");
     if (failed.length) {
       const summary = button("失败 · " + failed.length, () => {
         collapsed.delete("failed");
@@ -947,6 +976,7 @@ function createLeadBoard({
       }, "lead-failures");
       summary.dataset.tip = "在任务列表查看失败任务";
       start.append(summary);
+      bindFlowHover(graph, summary, failed);
       for (const t of failed) nodes.set(t.id, summary);
     }
     start.append(root);
@@ -955,7 +985,9 @@ function createLeadBoard({
       const items = element("div", "", "lead-completed-items");
       section.append(element("strong", "已完成 · " + completed.length), items);
       for (const t of completed) {
-        items.append(taskNode(t, true));
+        const item = taskNode(t, true);
+        items.append(item);
+        bindFlowHover(graph, item, [t]);
         nodes.set(t.id, section);
       }
       start.append(section);
@@ -964,15 +996,25 @@ function createLeadBoard({
       t, t.deps.length ? [...new Set(t.deps.map(id => nodes.get(id)).filter(Boolean))] : [root],
     ]));
     const ranks = new Map([...start.children].map((node, i) => [node, (i + .5) / start.childElementCount]));
-    container.append(wires, start, ...columns.map(column => flowLane(column, nodes, inputs, ranks)));
+    container.append(wires, start);
+    const lanes = columns.map(column => flowLane(column, nodes, inputs, ranks));
+    if (grouped && lanes.length) {
+      const workspace = element("section", "", "lead-workspace");
+      workspace.append(element("strong", "工作区 · " + remaining.length), ...lanes);
+      container.append(workspace);
+    } else {
+      container.append(...lanes);
+    }
     const style = getComputedStyle(container);
     const gap = parseFloat(style.columnGap);
     const inset = parseFloat(style.paddingTop) / 2;
     const height = container.offsetHeight;
     const curve = (a, b, c, d) => `C${(a + c) / 2} ${b} ${(a + c) / 2} ${d} ${c} ${d}`;
-    for (const [t, sources] of inputs) {
+    const leader = { node: root, up: [] };
+    for (const t of rows) {
       const target = nodes.get(t.id);
-      for (const source of sources) {
+      const paths = new Map();
+      for (const source of inputs.get(t) || []) {
         const path = document.createElementNS(wires.namespaceURI, "path");
         const x = source.offsetLeft + source.offsetWidth, y = source.offsetTop + source.offsetHeight / 2;
         const u = target.offsetLeft, v = target.offsetTop + target.offsetHeight / 2;
@@ -984,6 +1026,17 @@ function createLeadBoard({
         path.setAttribute("d", `M${x} ${y} ${line}`);
         if (t.status === "running") path.classList.add("is-running");
         wires.append(path);
+        paths.set(source, path);
+      }
+      const task = graph.get(t.id);
+      if (!task) continue;
+      if (paths.has(root)) task.up.push({ next: leader, path: paths.get(root) });
+      for (const id of t.deps) {
+        const dep = graph.get(id);
+        if (!dep) continue;
+        const path = paths.get(nodes.get(id));
+        task.up.push({ next: dep, path });
+        dep.down.push({ next: task, path });
       }
     }
   }
