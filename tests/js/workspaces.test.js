@@ -103,6 +103,9 @@ test("workspace picker restores tabs, hides and restores entries, and opens new 
     await evaluate(page.cdp, 'document.querySelector("#workspace-switch").click()');
     const links = `[...document.querySelectorAll('#workspace-list a[target="_blank"]')].filter(a => a.getClientRects().length)`;
     await waitUntil(page.cdp, links + ".length === 3", 5000, "new-tab links for all workspaces");
+    assert.notEqual(await evaluate(page.cdp, "document.activeElement.id"), "workspace-search");
+    await evaluate(page.cdp, 'document.querySelector("#workspace-search").focus()');
+    assert.equal(await evaluate(page.cdp, "document.activeElement.id"), "workspace-search");
     await evaluate(page.cdp, `(() => {
       const search = document.querySelector("#workspace-search");
       search.value = "backend";
