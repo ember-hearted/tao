@@ -17,6 +17,7 @@ from ai.sse import EventRelay
 
 from .agents import resolve_profile
 from .client import Client, ClientError
+from .event_bus import event_bus_factory
 from .print_mode import PrintOptions, run_print
 from .repl import THINKING_LEVELS, ReplOptions, run_repl
 from .settings import (
@@ -334,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     with ExitStack() as stack:
         try:
             config = load_settings()
+            event_bus_factory(config)
             args.approval_locked = args.approval_arg is not None
             args.approval = args.approval_arg or approval_mode(
                 config.get("approval", DEFAULT_APPROVAL)

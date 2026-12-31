@@ -16,8 +16,10 @@ from agent.entry import MessageEntry
 from agent.lead import Delivery, LeadStore, TurnBusy, dispatch, reserve_turn
 from agent.runtime import Runtime
 from agent.session import SessionBackend, SessionStore
-from agent.task_notify import watch_file
 from ai.message import AssistantMessage, TextContent
+
+from .event_bus import event_bus_factory, watch_events
+from .settings import load_settings
 
 _log = logging.getLogger(__name__)
 
@@ -68,25 +70,28 @@ class LeadService:
         self._active: dict[str, asyncio.Task[None]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._timer: asyncio.TimerHandle | None = None
-        self._stop: Callable[[], None] = lambda: None
-        self._fallback = False
+        self._event_factory = event_bus_factory(load_settings())
+        self._watcher: asyncio.Task[None] | None = None
 
     def start(self) -> None:
         if self._loop:
             return
         self._loop = asyncio.get_running_loop()
-        try:
-            self._stop = watch_file(self.store.database, self.notify, sqlite=False)
-        except (ImportError, OSError, RuntimeError):
-            self._fallback = True
+        self._watcher = self._loop.create_task(
+            watch_events(self.store, self._event_factory, lambda: self._revision, self.notify),
+            name="tao-workspace-events",
+        )
         self.notify()
 
     async def stop(self) -> None:
         self._loop = None
-        self._stop()
         if self._timer:
             self._timer.cancel()
+            self._timer = None
         tasks = list(self._active.values())
+        if self._watcher:
+            tasks.append(self._watcher)
+            self._watcher = None
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -109,8 +114,6 @@ class LeadService:
 
     def _tick(self) -> None:
         self._timer = None
-        if self._fallback:
-            self._soon(2)
         try:
             self._schedule()
         except Exception:

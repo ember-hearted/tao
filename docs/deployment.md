@@ -239,6 +239,33 @@ Tao 先共享目录和复制文件，再从新工作树根目录执行 `setup`�
 
 网页设置中的默认 SSE 格式对新连接生效。外部客户端用 `GET /api/events`，显式选择格式可用 `?format=ag-ui` 或 `?format=tao/v1`。内置网页使用后者。重连时 Last-Event-ID 优先于 since。此处提供 AG-UI 事件编码，不是完整的 AG-UI RunAgent HTTP 服务。
 
+### 工作区事件总线
+
+领队升降格、任务状态变化和领队处理消息时，Web、TUI、REPL 和 IM 宿主各自订阅同一份工作区事件。默认使用 SQLite 和本地文件监听，无需额外服务。IM 仍按原私聊的权限和待发记录投递回复。
+
+在 `~/.tao/settings.json` 顶层配置 `event_bus` 和 `event_bus_url`。也可以给各宿主设置环境变量 `TAO_EVENT_BUS` 和 `TAO_EVENT_BUS_URL`，环境变量优先。切换后重启各宿主。远端后端需要安装 `tao-agent[server]`。
+
+| event_bus | event_bus_url 示例 | 订阅方式 |
+| --- | --- | --- |
+| `sqlite`（默认） | 留空 | 监听工作区的 `.lead.sqlite3`，按序号补读 |
+| `postgres` | `${TAO_PG_DSN}` | 建立 LISTEN 后从 `tao_workspace_events` 表补读，NOTIFY 唤醒订阅者 |
+| `redis` | `${TAO_REDIS_URL}` | 每个订阅者用自己的游标 XREAD 同一个 Stream |
+
+例如，使用 PostgreSQL 时，将连接串放在服务进程的 `TAO_PG_DSN` 环境变量中。
+
+~~~json
+{
+  "event_bus": "postgres",
+  "event_bus_url": "${TAO_PG_DSN}"
+}
+~~~
+
+PostgreSQL 账号需有建表和读写权限。Redis 需要允许 EVAL、XADD、XREVRANGE 和 XREAD。Stream 键为 `tao:workspace:<工作区日志 ID>:events`。远端保存工作区日志 ID、序号、事件类型和任务 ID，不复制对话正文。首次切换到空后端时会补齐本地日志。远端断线后宿主从本地日志继续读取，重连后按远端已有序号补发。
+
+事件总线与会话存储 `session_backend`、Web 流式输出中继 `relay` 分开配置。切换事件总线不会迁移任务或 IM 待发记录。派工仍要求各宿主共享同一台机器上的工作区会话目录和文件锁。
+
+在测试实例上设置 `TAO_TEST_PG` 和 `TAO_TEST_REDIS` 后，运行 `uv run --locked --extra server pytest -q --no-cov tests/test_event_bus.py`。用例会写入独立的测试日志，未配置的远端会跳过。
+
 ### 任务板存储和同步
 
 任务树属于根会话。每次变更写一条 `team/task` 事件，批量规划作为一次变更提交。`task_revision` 是最后一条任务事件的序号，单个任务的 `revision` 用于领取和编辑。任务板使用会话的存储配置，无需另设连接。
