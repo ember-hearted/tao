@@ -366,7 +366,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     state.tasks.push(
       { id: "blocked", label: "核对", status: "queued", deps: [failed.id] },
       { id: "confirm", label: "确认", status: "waiting", deps: [] },
-      { id: "sync", label: "同步", status: "running", deps: [] },
+      { id: "sync", label: "同步", status: "running", deps: [task.id] },
       { id: "notify", label: "通知", status: "queued", deps: [release.id] },
       { id: "verify", label: "验证", status: "queued", deps: ["blocked"] },
       { id: "end", label: "收尾", status: "queued", deps: ["notify", release.id] },
@@ -393,6 +393,28 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
       };
     })()`);
     assert.deepEqual(layout, { aligned: true, grouped: true, edges: 8, hitsCard: false });
+    await click("#lead-fit");
+    await mouse("mouseMoved", { x: 1, y: 1 });
+    const wireOpacity = '[...document.querySelectorAll("#lead-tasks path")].map(p => Number(getComputedStyle(p).opacity))';
+    const idle = await run(wireOpacity);
+    assert.ok(idle.every(value => value > 0 && value < 1));
+    const card = await run(`[...document.querySelectorAll(".lead-task")]
+      .find(node => node.querySelector("b").textContent === "发布").getBoundingClientRect().toJSON()`);
+    const hover = { x: card.left + card.width / 2, y: card.top + card.height / 2 };
+    await mouse("mouseMoved", hover);
+    const highlighted = `[...document.querySelectorAll(".lead-task")]
+      .filter(node => Number(getComputedStyle(node).opacity) === 1)
+      .map(node => node.querySelector("b").textContent).sort()`;
+    await wait(`(${wireOpacity}).filter(value => value === 1).length === 4`);
+    assert.deepEqual(await run(highlighted), ["核验配置", "复核", "发布", "通知", "收尾"].sort());
+    await mouse("mousePressed", hover, { button: "left", buttons: 1, clickCount: 1 });
+    await mouse("mouseReleased", hover, { button: "left", clickCount: 1 });
+    await wait('byId("lead-dialog").open && byId("lead-fields").innerText.includes("发布")');
+    await mouse("mouseMoved", { x: 1, y: 1 });
+    await click("#lead-dialog .icon-btn");
+    assert.deepEqual(await run(wireOpacity), idle);
+    assert.equal((await run(highlighted)).length, 9);
+    await click("#lead-scale");
     state.tasks.splice(-6);
     await updateTask({});
     const failures = await bounds(".lead-failures");
