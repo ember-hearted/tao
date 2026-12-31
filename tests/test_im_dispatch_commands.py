@@ -535,3 +535,62 @@ def test_recovery_rechecks_chat_scope_and_source_permissions(tmp_path: Path) -> 
         await next_host.stop()
 
     asyncio.run(scenario())
+
+
+def test_lead_commands_require_explicit_private_sender(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from agent.lead import LeadStore
+    from agent.session import JsonlBackend
+
+    async def scenario() -> None:
+        agents = FakeAgents()
+        sessions = ImSessionHost(tmp_path / "im", agents=agents, config=ImConfig(source_wait_ms=0))  # type: ignore[arg-type]
+        await sessions.start()
+        try:
+            record = await sessions.ensure(
+                ImSessionSpec(
+                    key=dispatcher_session_key("s1", "lark:cli_a|c1"),
+                    owner="dispatcher",
+                    composition=ImComposition(
+                        agent_preset="default", cwd=str(tmp_path), provider="p", model="m"
+                    ),
+                    chat="lark:cli_a|c1",
+                    output="lark",
+                )
+            )
+            answers: list[str] = []
+
+            async def reply(event: ImMessageEvent, text: str) -> None:
+                answers.append(text)
+
+            async def proceed() -> ImOutcome:
+                raise AssertionError("command reached model")
+
+            backend = JsonlBackend(tmp_path / "sessions")
+            commands = ImCommands(sessions, reply, backend=backend)
+            store = LeadStore(backend.directory)
+
+            async def send(text: str, *, allowed: bool = True, group: bool = False) -> None:
+                event = make_message(text=text, chat_type="group" if group else "direct")
+                if allowed:
+                    event = replace(event, source=replace(event.source, lead_users=("ou_1",)))
+                await commands.handle(event, proceed)
+
+            await send("/lead promote", allowed=False)
+            await send("/lead promote", group=True)
+            assert not store.leader_id
+            await send("/lead promote")
+            assert store.leader_id == record.session_id.removeprefix("im-")
+            await send("/new")
+            assert "降格" in answers[-1]
+            await send("/lead send 请验证")
+            await send("/lead send 请验证")
+            item = store.claim("", backend.directory / f"{record.session_id}.jsonl")
+            assert item and item.text == "请验证"
+            await send("/lead demote")
+            assert not store.leader_id
+        finally:
+            await sessions.dispose()
+
+    asyncio.run(scenario())

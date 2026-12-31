@@ -193,6 +193,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status, result)
 
     def _get_api(self, path: str, query: dict[str, list[str]]) -> None:
+        if path == "/api/lead":
+            self._send_json(200, self.app.lead_status())
+            return
         if path == "/api/workspaces":
             self._send_json(200, self.workspaces.listing())
             return
@@ -427,6 +430,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             "/api/files/pick",
             "/api/sessions/open-dir",
             "/api/client",
+            "/api/lead",
             "/api/interactions/respond",
             "/api/workspaces",
             "/api/workspaces/pick",
@@ -446,6 +450,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 if path == "/api/sessions/open-dir":
                     return self.app.open_session_dir(payload)
                 return self.app.open_file(payload)
+            if path == "/api/lead":
+                if not self._local_host(host):
+                    raise WebRequestError(403, "只能在本机管理领队")
+                return self.app.lead_command(payload)
             if path == "/api/client":
                 if (
                     self.client_address[0] != "127.0.0.1"

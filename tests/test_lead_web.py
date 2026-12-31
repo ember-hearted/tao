@@ -1,0 +1,128 @@
+import time
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from agent.general import GeneralAgent
+from agent.session import JsonlBackend, SessionStore
+from ai.message import JsonValue, ToolCall
+from ai.providers.faux import FauxStep, FauxStream
+from app.web import ServeOptions, WebApp
+from app.web.server import build_app
+
+
+def wait_for_turns(app: WebApp, stream: FauxStream, count: int) -> None:
+    deadline = time.monotonic() + 5
+    while app.running or len(stream.requests) < count:
+        assert time.monotonic() < deadline, app.lead_status()
+        time.sleep(0.01)
+
+
+def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    backend = JsonlBackend(tmp_path / "sessions")
+    options = ServeOptions(
+        provider="faux", model="faux-1", cwd=str(tmp_path), session_backend=backend
+    )
+    args: dict[str, JsonValue] = {"task_id": "verify", "title": "请验证配置"}
+    assign = ToolCall(id="t1", name="lead_assign", arguments=args)
+    stream = FauxStream(
+        [FauxStep(tool_calls=(assign,), stop_reason="toolUse"), FauxStep(text="已排队")]
+    )
+    app = build_app(options, stream=stream)
+    path = app.session_path
+    assert path
+    try:
+        app.lead_command({"action": "promote", "path": path})
+        app.lead_command({"action": "pause", "path": path})
+        app.chat("验证配置")
+        wait_for_turns(app, stream, 2)
+        assert {t.name for t in stream.requests[0].tools} == {
+            "lead_status",
+            "lead_assign",
+            "lead_message",
+            "lead_retry",
+            "lead_cancel",
+        }
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and len(tasks) == 1, stream.requests[-1].messages
+        assert app.lead_command({"action": "assign", "path": path, **args})["tasks"] == tasks
+    finally:
+        app.close()
+    stream = FauxStream([FauxStep(text="配置正确"), FauxStep(text="已核验")])
+    app = build_app(replace(options, session_path=path), stream=stream)
+    try:
+        assert app.lead_status()["paused"]
+        app.lead_command({"action": "resume", "path": path})
+        wait_for_turns(app, stream, 2)
+        assert "bash" in {t.name for t in stream.requests[0].tools}
+        assert "配置正确" in str(stream.requests[1].messages)
+        assert "bash" not in {t.name for t in stream.requests[1].tools}
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+        assert tasks[0]["status"] == "completed"
+        member = SessionStore(str(tasks[0]["session_path"]), cwd=str(tmp_path), backend=backend)
+        assert member.ensure_id() == tasks[0]["session_id"]
+        app.lead_command({"action": "demote", "path": path})
+        assert isinstance(app.runtime, GeneralAgent)
+        assert "bash" in app.runtime.tool_names
+        assert "已核验" in str(app.runtime.messages)
+    finally:
+        app.close()
+
+
+def test_assign_existing_session_preserves_foreground_and_latest_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai.message import UserMessage
+    from app.web import WebRequestError
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    opts = ServeOptions(
+        provider="faux",
+        model="faux-1",
+        cwd=str(tmp_path),
+        session_backend=JsonlBackend(tmp_path / "sessions"),
+    )
+    stream = FauxStream(
+        [FauxStep(text=text) for text in ("已有线索", "已复现", "已收到", "收到补充")]
+    )
+    app = build_app(opts, stream=stream)
+    try:
+        worker = app.session_path
+        assert worker
+        app.chat("原始问题")
+        wait_for_turns(app, stream, 1)
+        app.new_session()
+        leader = app.session_path
+        assert leader and leader != worker
+        app.lead_command({"action": "promote", "path": leader})
+        app.lead_command({"action": "pause", "path": leader})
+        app.lead_command(
+            {
+                "action": "assign",
+                "path": leader,
+                "task_id": "inspect",
+                "target": worker,
+                "title": "验证之前的问题",
+            }
+        )
+        for path in (worker, leader):
+            with pytest.raises(WebRequestError):
+                app.archive_session({"path": path}, archived=True)
+        app.new_session()
+        foreground = app.session_path
+        app.lead_command({"action": "resume", "path": leader})
+        wait_for_turns(app, stream, 3)
+        assert "已有线索" in str(stream.requests[1].messages)
+        assert app.session_path == foreground
+        app.open_session({"path": leader})
+        wait_for_turns(app, stream, 3)
+        external = SessionStore(leader, cwd=str(tmp_path), backend=app.session_backend)
+        external.append_message(UserMessage(content="另一个终端刚写入的内容", timestamp=1))
+        app.chat("继续")
+        wait_for_turns(app, stream, 4)
+        assert "另一个终端刚写入的内容" in str(stream.requests[3].messages)
+    finally:
+        app.close()

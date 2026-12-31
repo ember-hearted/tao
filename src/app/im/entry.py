@@ -107,6 +107,8 @@ class ImEntry:
             finally:
                 await self.im_host.stop()
             raise
+        if self.source.lead_users and self.agent_host.approval != "read-only":
+            self.agent_host.lead_service.start()
         if self.agent_host.profile.schedule:
             self._schedule_task = asyncio.create_task(
                 self.agent_host.schedule.run_forever(self._deliver_schedule), name="tao-im-schedule"
@@ -145,6 +147,7 @@ class ImEntry:
         if not self._started:
             return
         self._started = False
+        await self.agent_host.lead_service.stop()
         task, self._schedule_task = self._schedule_task, None
         if task is not None:
             task.cancel()
@@ -351,6 +354,8 @@ def build_im_entry(
         im_host.sessions,
         reply,
         activity=im_host.activity,
+        backend=agent_host.session_backend,
+        read_only=options.approval == "read-only",
         cancel_interaction=interaction.cancel_chat,
     )
     im_host.intake.on_message(commands.handle)

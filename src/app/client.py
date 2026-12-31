@@ -47,6 +47,7 @@ class Snapshot:
     issue: Row | None = None
     tool_progress: list[Row] = field(default_factory=list[Row])
     task_cursor: str = ""
+    leader: bool = False
     compacting: bool = False
     compaction_result: Row | None = None
 
@@ -175,6 +176,7 @@ class Client:
             can_steer="queued" in row,
             can_submit=row.get("can_submit") is True,
             commands=cached.commands if cached else _rows(row.get("commands", [])),
+            leader=row.get("leader") is True,
             compacting=row.get("compacting") is True,
             compaction_result=compaction_result,
         )
@@ -184,6 +186,9 @@ class Client:
 
     def sessions(self) -> list[Row]:
         return _rows(self._call("sessions").get("sessions"))
+
+    def lead(self, session_id: str, action: str) -> Row:
+        return self._call("lead", session_id=session_id, action=action)
 
     def new(self) -> Snapshot:
         return self._snapshot("new")

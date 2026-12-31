@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .entry import Event, SessionHeader
+from .lead import LeadStore
 from .session import SessionFile, sessions_dir
 from .task_store import Project, Rebuild, TaskConflict, TaskSnapshot
 
@@ -112,7 +113,7 @@ class _Database:
     def discard(self, path: Path, *, protect_tasks: bool = False) -> None:
         """删除一个空会话; 只用于自动关闭空会话, 正式会话仍只归档."""
         key = str(path.resolve())
-        with self._transaction() as execute:
+        with LeadStore(self.directory).discard_guard(path), self._transaction() as execute:
             if protect_tasks:
                 execute("UPDATE tao_sessions SET seq=seq WHERE path=?", (key,))
                 if not self._current(execute, key, 0):
@@ -249,7 +250,7 @@ class _Database:
             return bool(row and row[0])
 
     def set_archived(self, path: Path, archived: bool) -> None:
-        with self._transaction() as execute:
+        with LeadStore(self.directory).archive_guard(path), self._transaction() as execute:
             execute(
                 """INSERT INTO tao_session_archive(path,archived) VALUES (?,?)
                     ON CONFLICT(path) DO UPDATE SET archived=excluded.archived""",

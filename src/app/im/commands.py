@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 
+from agent.lead import LeadStore
+from agent.session import SessionBackend, SessionError, SessionStore
+
+from ..commands_lead import change_lead, lead_action, lead_text
 from ..repl import compact_text
 from .activity import ImActivityTracker
 from .dispatcher import dispatcher_session_key
@@ -14,7 +18,7 @@ from .sessions import ImSessionHost
 type CommandReply = Callable[[ImMessageEvent, str], Awaitable[None]]
 type CancelInteraction = Callable[[str], None]
 
-_COMMANDS = frozenset({"stop", "new", "status", "compact"})
+_COMMANDS = frozenset({"stop", "new", "status", "compact", "lead"})
 
 
 class ImCommands:
@@ -23,9 +27,13 @@ class ImCommands:
         sessions: ImSessionHost,
         reply: CommandReply,
         *,
+        backend: SessionBackend | None = None,
+        read_only: bool = False,
         activity: ImActivityTracker | None = None,
         cancel_interaction: CancelInteraction | None = None,
     ) -> None:
+        self._backend = backend
+        self._read_only = read_only
         self._sessions = sessions
         self._reply = reply
         self._activity = activity
@@ -33,10 +41,24 @@ class ImCommands:
 
     async def handle(self, event: ImMessageEvent, proceed: ImNext) -> ImOutcome:
         command = event.message.command
-        if command is None or command.name not in _COMMANDS or not event.message.addressed:
+        if not event.message.addressed:
             return await proceed()
         record = self._find_session(event)
-        if command.name == "stop":
+        is_leader = bool(
+            self._backend
+            and record
+            and LeadStore(self._backend.directory).leader_id
+            == record.session_id.removeprefix("im-")
+        )
+        if is_leader and not self._authorized(event):
+            text = "当前私聊没有领队权限。"
+        elif command is None or command.name not in _COMMANDS:
+            return await proceed()
+        elif command.name == "lead":
+            text = self._lead(event, record, command.raw_input)
+        elif command.name == "new" and is_leader:
+            text = "请先用 /lead demote 将当前领队降格。"
+        elif command.name == "stop":
             text = await self._stop(event, record)
         elif command.name == "new":
             text = await self._new(event, record)
@@ -46,6 +68,47 @@ class ImCommands:
             text = self._status(event, record)
         await self._reply(event, text)
         return ImHandled(by="commands")
+
+    @staticmethod
+    def _authorized(event: ImMessageEvent) -> bool:
+        message = event.message
+        return (
+            message.chat.ref.type == "direct"
+            and message.via == "platform"
+            and not message.sender.self_
+            and not message.sender.is_bot
+            and message.sender.id in event.source.lead_users
+            and message.sender.id in event.source.users
+        )
+
+    def _lead(self, event: ImMessageEvent, record: ImSessionRecord | None, raw: str) -> str:
+        if not self._authorized(event) or not self._backend:
+            return "领队命令仅限获授权用户私聊。"
+        store = LeadStore(self._backend.directory)
+        try:
+            if raw.strip() in ("", "status"):
+                return lead_text("status", store.snapshot())
+            if self._read_only:
+                return "只读模式不允许修改领队或派工。"
+            if raw.startswith("send "):
+                leader = store.leader_id
+                if not leader:
+                    return "工作区暂无领队。"
+                store.command(
+                    leader, {"action": "inbox", "text": raw[5:], "message_id": event.message.key}
+                )
+                return "已加入领队收件箱。"
+            action = lead_action(raw)
+            if not record or record.owner != "dispatcher":
+                return "请先在私聊中建立普通会话。"
+            session = SessionStore(
+                self._backend.directory / f"{record.session_id}.jsonl",
+                cwd=record.composition.cwd,
+                backend=self._backend,
+            )
+            return change_lead(session, action)
+        except (ValueError, OSError, SessionError) as error:
+            return str(error)
 
     def _find_session(self, event: ImMessageEvent) -> ImSessionRecord | None:
         if event.source.dispatch is not None:

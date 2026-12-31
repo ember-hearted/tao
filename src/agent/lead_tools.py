@@ -1,0 +1,139 @@
+"""工作区领队唯一能调用的工具。目标会话只用 ID 寻址。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Literal
+
+from ai.message import JsonValue
+from ai.tool import (
+    ConstrainedSampling,
+    JsonSchemaObject,
+    Tool,
+    ToolCategory,
+    ToolContext,
+    ToolResult,
+    ToolUpdate,
+    make_result,
+)
+
+from .lead import LeadStore
+from .session import SessionStore
+from .session_index import SessionIndex
+from .titles import title_from_entries
+
+_TASK_ID: dict[str, JsonValue] = {
+    "type": "string",
+    "pattern": "^[A-Za-z0-9_-]{1,64}$",
+    "description": "Stable work item key. Keep it unchanged across retries.",
+}
+_TASK = JsonSchemaObject(properties={"task_id": _TASK_ID}, required=("task_id",))
+_ACTIONS = {
+    "status": (
+        "团队进度",
+        "Read workspace tasks, recent events and available session IDs.",
+        JsonSchemaObject(properties={}),
+    ),
+    "assign": (
+        "分派任务",
+        "Queue work with a stable task_id. Omit target for a new session.",
+        JsonSchemaObject(
+            properties={
+                "task_id": _TASK_ID,
+                "title": {"type": "string", "description": "Task, scope and acceptance checks."},
+                "target": {
+                    "type": "string",
+                    "description": "Existing session ID from lead_status.",
+                },
+                "deps": {"type": "array", "items": _TASK_ID},
+            },
+            required=("task_id", "title"),
+        ),
+    ),
+    "message": (
+        "转达消息",
+        "Send a follow-up to the owning session of an existing task.",
+        JsonSchemaObject(
+            properties={"task_id": _TASK_ID, "text": {"type": "string"}},
+            required=("task_id", "text"),
+        ),
+    ),
+    "cancel": ("取消任务", "Cancel one task by ID on user request.", _TASK),
+    "retry": ("重试任务", "Retry an existing task without creating another session.", _TASK),
+}
+
+
+def _sessions(session: SessionStore, actor: str, tasks: JsonValue) -> list[JsonValue]:
+    reserved = {actor}
+    if isinstance(tasks, list):
+        reserved.update(str(row.get("session_id")) for row in tasks if isinstance(row, dict))
+    rows: list[JsonValue] = []
+    for target in SessionIndex(session.backend).members():
+        header = target.header
+        if header is None or header.id in reserved:
+            continue
+        title = title_from_entries(target.entries())
+        rows.append({"id": header.id, "title": title.text if title else None})
+        if len(rows) == 50:
+            break
+    return rows
+
+
+class LeadTool:
+    constrained_sampling: ConstrainedSampling | None = None
+    execution_mode: Literal["sequential", "parallel"] = "sequential"
+    output_schema: JsonValue = None
+    prompt_snippet: str | None = None
+    prompt_guidelines: str | None = None
+
+    def __init__(self, session: SessionStore, action: str) -> None:
+        self._session = session
+        self._action = action
+        self.name = "lead_" + action
+        self.label, self.description, self.parameters = _ACTIONS[action]
+        self.read_only = action == "status"
+        self.category: ToolCategory = "read" if self.read_only else "write"
+
+    def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
+        if not isinstance(args, dict) or args.keys() - self.parameters.properties.keys():
+            raise ValueError(f"{self.name} 参数无效")
+        return args
+
+    def _invoke(self, actor: str, params: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        store = LeadStore(self._session.backend.directory, backend=self._session.backend)
+        if self.read_only:
+            data = store.snapshot()
+            if data["leader_id"] != actor:
+                raise ValueError("当前会话已不是工作区领队")
+            data["sessions"] = _sessions(self._session, actor, data["tasks"])
+        else:
+            data = store.command(actor, {**params, "action": self._action})
+        # 工具返回任务和成员身份即可, 无需暴露宿主会话目录。
+        data.pop("leader_path", None)
+        tasks = data.get("tasks")
+        if isinstance(tasks, list):
+            for task in tasks:
+                if isinstance(task, dict):
+                    task.pop("session_path", None)
+        return data
+
+    async def execute(
+        self,
+        tool_call_id: str,
+        params: dict[str, JsonValue],
+        context: ToolContext,
+        on_update: ToolUpdate | None = None,
+    ) -> ToolResult:
+        actor = context.session_id
+        if not actor or not self._session.header or self._session.header.id != actor:
+            return make_result("领队身份无效", is_error=True)
+        try:
+            data = await asyncio.to_thread(self._invoke, actor, self.prepare_arguments(params))
+        except ValueError as error:
+            return make_result(str(error), is_error=True)
+        return make_result(json.dumps(data, ensure_ascii=False), structured_content=data)
+
+
+def lead_tools(session: SessionStore) -> dict[str, Tool]:
+    return {"lead_" + action: LeadTool(session, action) for action in _ACTIONS}

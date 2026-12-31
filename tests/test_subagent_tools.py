@@ -781,9 +781,8 @@ class BackgroundSpawnTest(SubagentToolsTestCase):
         self.assertEqual(asyncio.run(second()), "lead/reviewer-5")
         self.assertEqual(notices(lead.runtime.messages), [])
 
-    def test_background_spawn_ignores_management_mode(self) -> None:
+    def test_background_spawn_is_silent(self) -> None:
         lead = self.install_lead()
-        self.manager.management = True
         self.child_stream("reviewer", [FauxStep(text="完成")])
 
         async def scenario() -> tuple[str, tuple[AgentInfo, ...]]:

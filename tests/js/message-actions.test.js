@@ -514,7 +514,7 @@ test("message actions drop 已发送 and use labeled svg icons", { timeout: 6000
       }
       return snapshots;
     })()`);
-    const common = ['复制会话 ID', '打开会话文件', '重命名会话'].sort();
+    const common = ['复制会话 ID', '打开会话文件', '重命名会话', '升格为领队'].sort();
     assert.deepEqual(menus, [
       {
         trigger: true,

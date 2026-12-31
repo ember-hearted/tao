@@ -1,0 +1,201 @@
+"""一个工作区只由一个常驻宿主消费派工队列。各客户端独立接收变更通知。"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+from filelock import FileLock, Timeout
+
+from agent.lead import Delivery, LeadStore, TurnBusy, reserve_turn
+from agent.runtime import Runtime
+from agent.session import SessionBackend, SessionStore
+from agent.task_notify import watch_file
+from ai.message import AssistantMessage, TextContent
+
+_log = logging.getLogger(__name__)
+
+
+def result_text(runtime: Runtime) -> str:
+    if runtime.aborted or runtime.error_message:
+        raise ValueError(runtime.error_message or "本次执行已终止")
+    for msg in reversed(runtime.messages):
+        if isinstance(msg, AssistantMessage):
+            return "".join(b.text for b in msg.content if isinstance(b, TextContent))
+    raise ValueError("执行会话没有返回结果")
+
+
+class LeadService:
+    def __init__(
+        self,
+        backend: SessionBackend,
+        deliver: Callable[[Delivery], Awaitable[str]],
+        *,
+        busy: Callable[[Path], bool] = lambda _: False,
+        changed: Callable[[], None] = lambda: None,
+    ) -> None:
+        self.backend = backend
+        self.store = LeadStore(backend.directory, backend=backend)
+        self._deliver = deliver
+        self._busy = busy
+        self._changed = changed
+        self._revision = 0
+        self._owner = FileLock(
+            backend.directory / ".locks" / "dispatcher.lock", timeout=0, thread_local=False
+        )
+        self._active: dict[str, asyncio.Task[None]] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        self._stop: Callable[[], None] = lambda: None
+        self._fallback = False
+
+    def start(self) -> None:
+        if self._loop:
+            return
+        self._loop = asyncio.get_running_loop()
+        try:
+            self._stop = watch_file(self.store.database, self.notify, sqlite=False)
+        except (ImportError, OSError, RuntimeError):
+            self._fallback = True
+        self.notify()
+
+    async def stop(self) -> None:
+        self._loop = None
+        self._stop()
+        if self._timer:
+            self._timer.cancel()
+        tasks = list(self._active.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._owner.release()
+
+    def notify(self) -> None:
+        loop = self._loop
+        if loop and not loop.is_closed():
+            loop.call_soon_threadsafe(self._soon, 0.03)
+
+    def _soon(self, delay: float) -> None:
+        loop = self._loop
+        if not loop:
+            return
+        if self._timer:
+            if self._timer.when() <= loop.time() + delay:
+                return
+            self._timer.cancel()
+        self._timer = loop.call_later(delay, self._tick)
+
+    def _tick(self) -> None:
+        self._timer = None
+        if self._fallback:
+            self._soon(2)
+        try:
+            self._schedule()
+        except Exception:
+            _log.exception("领队调度失败")
+            self._soon(3)
+
+    def _schedule(self) -> None:
+        if not self.store.database.exists():
+            return
+        state = self.store.snapshot()
+        rev = int(str(state["revision"]))
+        if self._revision != rev:
+            self._revision = rev
+            self._changed()
+        if not self._owner.is_locked:
+            if not state["leader_id"]:
+                return
+            try:
+                self._owner.acquire()
+            except Timeout:
+                self._soon(3)
+                return
+            self.store.recover()
+            state = self.store.snapshot()
+        rows = state["tasks"]
+        assert isinstance(rows, list)
+        for row in rows:
+            if isinstance(row, dict) and row["status"] in ("cancelled", "queued"):
+                task = self._active.get(str(row["id"]))
+                if task and not task.done() and not task.cancelling():
+                    task.cancel()
+        if not state["leader_path"]:
+            return
+        if self.store.has_mail():
+            self._launch("", Path(str(state["leader_path"])))
+        if state["paused"]:
+            return
+        complete = {
+            str(r["id"]) for r in rows if isinstance(r, dict) and r["status"] == "completed"
+        }
+        for row in rows:
+            if not isinstance(row, dict) or row["status"] != "queued":
+                continue
+            deps = row["deps"]
+            if not isinstance(deps, list) or not all(d in complete for d in deps):
+                continue
+            if len(self._active) - int("" in self._active) >= 3:
+                return
+            delay = float(str(row["due"])) - time.time()
+            if delay > 0:
+                self._soon(delay)
+                continue
+            path = row["session_path"]
+            self._launch(str(row["id"]), Path(str(path)))
+
+    def _launch(self, key: str, path: Path) -> None:
+        if key in self._active:
+            return
+        if self._busy(path):
+            self._soon(1)
+            return
+        task = asyncio.create_task(self._run(key, path), name="lead-" + key)
+        self._active[key] = task
+
+        def done(task: asyncio.Task[None]) -> None:
+            self._active.pop(key, None)
+            if not task.cancelled() and (error := task.exception()):
+                _log.error("领队投递异常", exc_info=error)
+                self._soon(2)
+            else:
+                self.notify()
+
+        task.add_done_callback(done)
+
+    async def _run(self, key: str, path: Path) -> None:
+        try:
+            with reserve_turn(path):
+                item = self.store.claim(key, path)
+                if item is None:
+                    return
+                try:
+                    if (
+                        path.is_symlink()
+                        or path.resolve().parent != self.backend.directory
+                        or self.backend.is_archived(path)
+                    ):
+                        raise ValueError("目标会话已不可用")
+                    header = SessionStore(path, cwd="", backend=self.backend).header
+                    if header and header.id != item.session_id:
+                        raise ValueError("会话身份已变更")
+                    if not header and (item.report or path.name != f"lead-{item.session_id}.jsonl"):
+                        raise ValueError("找不到原会话")
+                    result = await self._deliver(item)
+                except asyncio.CancelledError:
+                    self.store.finish(item, "执行中断, 请核对结果后重试", error=True)
+                    raise
+                except Exception as exc:
+                    reason = str(exc) or type(exc).__name__
+                    limited = re.search(r"\b429\b|\bTPM\b|rate.limit|限流", reason, re.I)
+                    delay = 30 * item.attempt if limited and item.attempt < 3 else 0
+                    self.store.finish(item, reason, error=True, cooldown=delay)
+                else:
+                    self.store.finish(item, result)
+        except TurnBusy:
+            self._soon(1)
+            await asyncio.sleep(0.5)

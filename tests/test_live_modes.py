@@ -64,12 +64,10 @@ def test_live_switch_preserves_pending_calls_and_refreshes_the_following_request
                 agent.set_model("other", "b")
                 agent.set_stream(new)
                 agent.set_thinking_level("high")
-                agent.set_management(True)
                 agent.set_brief(True)
                 agent.set_quick_action_active("q", True)
                 agent.set_quick_action_active("q", True)
             if event.delta == "看":
-                agent.set_management(False)
                 agent.set_brief(False)
                 agent.set_quick_action_active("q", False)
                 agent.set_thinking_level("low")
@@ -78,8 +76,7 @@ def test_live_switch_preserves_pending_calls_and_refreshes_the_following_request
         assert len(old.requests) == 1 and not notices(old.requests[0].messages)
         first, second = new.requests
         assert first.thinking_level == "high" and second.thinking_level == "low"
-        assert "bash" not in {tool.name for tool in first.tools}
-        assert "dispatch_task" in {tool.name for tool in first.tools}
+        assert "bash" in {tool.name for tool in first.tools}
         assert "bash" in {tool.name for tool in second.tools}
         assert "dispatch_task" not in {tool.name for tool in second.tools}
         assert isinstance(first.messages[0], SystemMessage)
@@ -88,7 +85,6 @@ def test_live_switch_preserves_pending_calls_and_refreshes_the_following_request
         assert "Management mode" not in str(second.messages[0].content)
         changes = "\n".join(notices(first.messages))
         assert "faux/a" in changes and "other/b" in changes
-        assert "bash" in changes and "dispatch_task" in changes
         assert changes.count("短答") == 1
         assert "disabled" in notices(second.messages)[-1]
         assert notices(agent.messages) == notices(second.messages)
@@ -137,41 +133,3 @@ def test_model_notice_tracks_actual_route_across_reopen(tmp_path: Path) -> None:
         await agent.close()
 
     asyncio.run(scenario())
-
-
-def test_disabling_management_during_dispatch_does_not_drop_child(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        dispatch = ToolCall(
-            id="d", name="dispatch_task", arguments={"name": "test", "task": "检查"}
-        )
-        stream = FauxStream(
-            [
-                FauxStep(text="派", tool_calls=(dispatch,), stop_reason="toolUse"),
-                FauxStep(text="收到"),
-            ]
-        )
-        child = FauxStream([FauxStep(text="核验完毕")])
-        agent = GeneralAgent(
-            profile=build_profile(),
-            provider="faux",
-            model="a",
-            stream=stream,
-            stream_factory=lambda _provider, _model: child,
-            session=SessionStore(tmp_path / "s.jsonl", cwd=str(tmp_path)),
-            cwd=str(tmp_path),
-        )
-        agent.set_management(True)
-        async for event in agent.run("核验"):
-            if isinstance(event, MessageUpdate) and event.delta == "派":
-                agent.set_management(False)
-                assert not agent.management
-        assert not agent.error_message
-        await agent.wait_for_idle()
-        assert len(child.requests) == 1
-        assert "bash" in {tool.name for tool in stream.requests[1].tools}
-        assert any(
-            isinstance(m, UserMessage) and "核验完毕" in str(m.content) for m in agent.messages
-        )
-        await agent.close()
-
-    asyncio.run(asyncio.wait_for(scenario(), 5))

@@ -71,6 +71,7 @@ from .entry import (
     entry_from_dict,
     event_to_entry,
 )
+from .lead import LeadStore
 from .task_store import (
     Project,
     Rebuild,
@@ -837,7 +838,7 @@ class JsonlBackend:
 
     def discard(self, path: Path, *, protect_tasks: bool = False) -> None:
         """删除一个空会话; 只用于自动关闭空会话, 正式会话仍只归档."""
-        with _lock_for(path), _writer(path):
+        with LeadStore(self.directory).discard_guard(path), _lock_for(path), _writer(path):
             if protect_tasks and path.is_file() and (header := _read_header_line(path)):
                 source = read_snapshot(path, header.id, self._task_cursor)
                 if task_revision(source):
@@ -857,7 +858,7 @@ class JsonlBackend:
 
     def set_archived(self, path: Path, archived: bool) -> None:
         marker = self._archive_marker(path)
-        with _lock_for(path):
+        with LeadStore(self.directory).archive_guard(path), _lock_for(path):
             if not path.is_file():
                 raise FileNotFoundError(path)
             if self.is_archived(path) == archived:
@@ -1008,6 +1009,14 @@ class SessionStore:
             if candidate not in used:
                 return candidate
         return secrets.token_hex(16)
+
+    def ensure_id(self) -> str:
+        """为未发过消息的会话预留稳定身份。"""
+        with self._lock:
+            self._load()
+            self._ensure_header()
+            assert self._header is not None
+            return self._header.id
 
     def _ensure_header(self) -> None:
         if self._header is not None:

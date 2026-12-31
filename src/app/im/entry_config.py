@@ -60,7 +60,9 @@ _HOST_KEYS = frozenset(
         "source_wait_ms",
     }
 )
-_SOURCE_KEYS = frozenset({"id", "bot", "chats", "users", "writable", "store", "dispatch", "bind"})
+_SOURCE_KEYS = frozenset(
+    {"id", "bot", "chats", "users", "writable", "store", "dispatch", "bind", "lead_users"}
+)
 _DISPATCH_KEYS = frozenset(
     {
         "agent_preset",
@@ -388,6 +390,9 @@ def _parse_source(
     bot = _field_or_default(data, "bot", "source", lark.bot_id)
     chats = _string_list(data, "chats", "source")
     users = _string_list(data, "users", "source")
+    lead_users = _string_list(data, "lead_users", "source")
+    if "*" in lead_users or not set(lead_users).issubset(users):
+        raise ValueError("source.lead_users 必须逐一列入 source.users")
     if not chats and not users and bind != "first":
         raise ValueError(
             "source.bind=off 时 source 需要 chats 或 users 白名单, 避免任意用户驱动本地 agent; "
@@ -407,6 +412,7 @@ def _parse_source(
         bot=bot,
         chats=chats,
         users=users,
+        lead_users=lead_users,
         writable=_optional_bool(data, "writable", "source", True),
         store=store_raw,
         dispatch=dispatch,

@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 
 from agent.general import GeneralAgent
+from agent.permissions import Permissions
 from agent.projection import RequestHeader
 from agent.session import SessionStore
 from ai.event import MessageUpdate
@@ -119,14 +120,12 @@ def test_rewrite_system_is_logged_once_before_answer_and_never_replayed(tmp_path
     asyncio.run(scenario())
 
 
-def test_brief_applies_to_main_agent_only_and_composes_with_management(
+def test_brief_applies_to_main_agent_only(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
         child = FauxStream([FauxStep(text="证据")])
-        dispatch = ToolCall(
-            id="d1", name="dispatch_task", arguments={"name": "audit", "task": "看日志"}
-        )
+        dispatch = ToolCall(id="d1", name="subagent", arguments={"name": "audit", "task": "看日志"})
         parent_stream = FauxStream(
             [
                 FauxStep(tool_calls=(dispatch,), stop_reason="toolUse"),
@@ -139,17 +138,15 @@ def test_brief_applies_to_main_agent_only_and_composes_with_management(
             provider="faux",
             model="faux-1",
             stream=parent_stream,
+            permissions=Permissions(mode="allow"),
             stream_factory=lambda _provider, _model: child,
             cwd=str(tmp_path),
             session=SessionStore(tmp_path / "lead.jsonl", cwd=str(tmp_path)),
         )
-        agent.set_management(True)
         agent.set_brief(True)
         async for _ in agent.run("验收"):
             pass
         first = parent_stream.requests[0]
-        prompt = system_text(first.messages)
-        assert "Management mode" in prompt
         assert all("Brief mode" not in system_text(r.messages) for r in parent_stream.requests[:-1])
         rewrite_prompt = system_text(parent_stream.requests[-1].messages)
         assert "Brief mode" in rewrite_prompt
@@ -157,7 +154,7 @@ def test_brief_applies_to_main_agent_only_and_composes_with_management(
         assert "Output only the rewritten full reply" not in rewrite_prompt
         assert not parent_stream.requests[-1].tools
         assert not agent.error_message
-        assert "dispatch_task" in {tool.name for tool in first.tools}
+        assert "subagent" in {tool.name for tool in first.tools}
         await agent.wait_for_idle()
         assert "Brief mode" not in str(child.requests[-1].messages)
         await agent.close()

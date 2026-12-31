@@ -618,7 +618,8 @@ class StaticTest(ServerTest):
         self.assertEqual(status, 200)
         self.assertIn(b'id="mode-more-wrap"', body)
         self.assertIn(b'id="mode-more-menu"', body)
-        self.assertIn(b'id="management-mode"', body)
+        self.assertNotIn(b'id="management-mode"', body)
+        self.assertIn(b'id="lead-tab"', body)
         self.assertIn(b'id="pr-mode"', body)
         self.assertIn(b'id="mode-rail-sep"', body)
         self.assertIn(b'id="brief-mode"', body)
@@ -7123,157 +7124,6 @@ class RunWebTest(ServerTest):
         self.assertEqual(err.getvalue(), "")
         return self.start_app(KeepOpenServer.instances[0].app)
 
-    def test_management_single_task_actions_and_continue(self) -> None:
-        path = self.root / "sessions" / "lead.jsonl"
-        started = threading.Event()
-        release = threading.Event()
-        calls: list[StreamRequest] = []
-
-        def child(request: StreamRequest) -> Iterator[StreamChunk]:
-            calls.append(request)
-            if len(calls) == 1:
-                raise ProviderError("TPM", status=429, retry_after=60)
-            if len(calls) == 2:
-                started.set()
-                assert release.wait(5)
-            yield from FauxStream([FauxStep(text="ok")])(request)
-
-        dispatch = ToolCall(
-            id="go", name="dispatch_task", arguments={"name": "audit", "task_id": "s5"}
-        )
-        stream = FauxStream(
-            [
-                FauxStep(tool_calls=(dispatch,), stop_reason="toolUse"),
-                FauxStep(text="ok"),
-                FauxStep(text="done"),
-            ]
-        )
-        agent = GeneralAgent(
-            profile=build_profile(),
-            stream=stream,
-            provider="faux",
-            model="faux-1",
-            cwd=str(self.root),
-            session=SessionStore(path, cwd=str(self.root)),
-            stream_factory=lambda _p, _m: child,
-        )
-        agent.set_management(True)
-        agent.team_board.plan(
-            [{"id": "s5", "subject": "验收"}, {"id": "duplicate", "subject": "旧重复项"}]
-        )
-        app = WebApp(
-            agent, provider="faux", model="faux-1", cwd=str(self.root), session_path=str(path)
-        )
-        self.addCleanup(app.close)
-        self.addCleanup(release.set)
-        server = self.start_app(app)
-        self.assertEqual(self.post(server, "/api/chat", {"text": "派单"})[0], 200)
-
-        def until(revision: int) -> dict[str, JsonValue]:
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                _, overview = self.get_json(server, "/api/overview")
-                row = cast(list[dict[str, JsonValue]], overview["tasks"])[0]
-                if row["revision"] == revision and not overview["running"]:
-                    return row
-                time.sleep(0.01)
-            raise AssertionError(f"任务未到修订 {revision}")
-
-        row = until(3)
-        self.assertEqual(row["actions"], ["remove"])
-        endpoint = "/api/tasks/action"
-        base = {
-            "id": "s5",
-            "session_id": agent.session_id,
-            "expected_revision": 3,
-            "action": "retry",
-        }
-        self.assertEqual(self.post(server, endpoint, base)[0], 409)
-        for _ in range(2):
-            self.assertIn("限流", str(self.post_json(server, "/api/chat", {"text": "继续"})[1]))
-        self.assertEqual((len(calls), len(stream.requests)), (1, 2))
-        with mock.patch("time.time", return_value=time.time() + 61):
-            self.assertIn("s5", str(self.post_json(server, "/api/chat", {"text": "继续"})[1]))
-            self.assertTrue(started.wait(2))
-            self.assertEqual(self.post(server, endpoint, base)[0], 409)
-            cancel = {**base, "action": "cancel", "expected_revision": 4}
-            self.assertEqual(self.post(server, endpoint, {**cancel, "session_id": "other"})[0], 409)
-            self.assertEqual(self.post(server, endpoint, cancel)[0], 200)
-            self.assertIn("cancelled", str(until(5)["failure"]))
-            remove = {**base, "id": "duplicate", "action": "remove", "expected_revision": 1}
-            self.assertEqual(self.post(server, endpoint, remove)[0], 200)
-            self.assertEqual(self.post(server, endpoint, remove)[0], 409)
-            self.assertEqual(self.post(server, endpoint, {**base, "expected_revision": 5})[0], 200)
-            self.assertEqual(until(7)["attempts"], 3)
-            self.assertEqual(len(agent.subagent_manager.list_agents()), 2)
-            self.assertEqual(len(agent.team_board.list()), 1)
-
-    def test_management_results_wake_a_new_turn(self) -> None:
-        session_path = self.root / "sessions" / "lead.jsonl"
-        release = threading.Event()
-        child_calls = 0
-
-        def child_stream(request: StreamRequest) -> Iterator[StreamChunk]:
-            nonlocal child_calls
-            child_calls += 1
-            assert release.wait(5)
-            yield from FauxStream([FauxStep(text="evidence-a")])(request)
-
-        dispatch = ToolCall(
-            id="d1", name="dispatch_task", arguments={"name": "ui", "task": "piece-a"}
-        )
-        parent_stream = FauxStream(
-            [
-                FauxStep(tool_calls=(dispatch,), stop_reason="toolUse"),
-                FauxStep(text="已派发"),
-                FauxStep(text="收到结果"),
-            ]
-        )
-        agent = GeneralAgent(
-            profile=build_profile(),
-            stream=parent_stream,
-            provider="faux",
-            model="faux-1",
-            cwd=str(self.root),
-            session=SessionStore(session_path, cwd=str(self.root)),
-            stream_factory=lambda _provider, _model: child_stream,
-        )
-        agent.set_management(True)
-        app = WebApp(
-            agent,
-            provider="faux",
-            model="faux-1",
-            cwd=str(self.root),
-            session_path=str(session_path),
-        )
-        self.addCleanup(app.close)
-        server = self.start_app(app)
-        events = EventStream(server)
-        self.addCleanup(events.close)
-        self.addCleanup(release.set)
-        self.assertEqual(self.post_json(server, "/api/chat", {"text": "验收"})[0], 200)
-        events.wait("agent_end", timeout=3)
-        self.assertFalse(release.is_set())
-        self.assertEqual(len(parent_stream.requests), 2)
-        self.assertNotIn("source=subagent", str(parent_stream.requests[1].messages))
-        self.assertTrue(agent.subagent_manager.running)
-        release.set()
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and events.names().count("agent_end") < 2:
-            time.sleep(0.02)
-        self.assertGreaterEqual(events.names().count("agent_end"), 2)
-        self.assertEqual(len(parent_stream.requests), 3)
-        notices = [
-            message.content
-            for message in parent_stream.requests[2].messages
-            if isinstance(message, UserMessage)
-            and isinstance(message.content, str)
-            and message.content.startswith("source=subagent")
-        ]
-        self.assertEqual(len(notices), 1)
-        self.assertIn("evidence-a", notices[0])
-        self.assertEqual(child_calls, 1)
-
     def test_approval_switch_rebuilds_tools_and_preserves_history(self) -> None:
         from app.settings import load_settings, settings_file
 
@@ -7281,13 +7131,13 @@ class RunWebTest(ServerTest):
         server = self.start_without_credentials(env={})
         url = "/api/settings"
         self.assertEqual(self.post_json(server, url, {})[1]["approval"], "ask")
-        self.assertEqual(self.post_json(server, url, {"management": True})[0], 200)
+        self.assertEqual(self.post_json(server, url, {"management": True})[0], 400)
         path = server.app.session_path
         history = self.get_json(server, "/api/history")[1]["messages"]
         status, data = self.post_json(server, url, {"approval": "read-only"})
         self.assertEqual(status, 200)
-        self.assertFalse(data["management_available"])
-        self.assertFalse(data["management"])
+        self.assertNotIn("management_available", data)
+        self.assertNotIn("management", data)
         self.assertEqual(data["default_approval"], "ask")
         self.assertNotIn("write", cast(GeneralAgent, server.app.runtime).tool_names)
         self.assertNotIn("approval", load_settings())
@@ -7365,20 +7215,21 @@ class RunWebTest(ServerTest):
         for field in ("approval", "default_approval"):
             self.assertEqual(self.post_json(server, "/api/settings", {field: "allow"})[0], 403)
 
-    def test_management_is_per_session_and_child_history_is_read_only(self) -> None:
+    def test_workspace_lead_and_child_history_is_read_only(self) -> None:
         server = self.start_without_credentials(env={})
-        settings = "/api/settings"
-        self.assertIs(self.post_json(server, settings, {})[1]["management"], False)
-        self.assertEqual(self.post_json(server, settings, {"management": "false"})[0], 400)
-        self.assertIs(self.post_json(server, settings, {"management": True})[1]["management"], True)
+        url = "/api/lead"
         path = self.get_json(server, "/api/sessions")[1]["current"]
-        SessionStore(str(path), cwd=str(self.root)).append_message(
-            UserMessage(content="旧问题", timestamp=0)
-        )
+        promote = {"action": "promote", "path": path}
+        status, state = self.post_json(server, url, promote)
+        self.assertEqual(status, 200, state)
+        self.assertEqual(state["leader_path"], path)
         self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
-        self.assertIs(self.post_json(server, settings, {})[1]["management"], False)
+        second = self.get_json(server, "/api/sessions")[1]["current"]
+        self.assertEqual(self.post_json(server, url, {**promote, "path": second})[0], 409)
+        self.assertEqual(self.get_json(server, url)[1]["leader_path"], path)
         self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
-        self.assertIs(self.post_json(server, settings, {})[1]["management"], True)
+        self.assertEqual(self.post_json(server, url, {"action": "demote", "path": path})[0], 200)
+        self.assertIsNone(self.get_json(server, url)[1]["leader_id"])
         for name in ("lead", "../lead.jsonl", "lead/missing"):
             self.assertEqual(self.get_json(server, f"/api/subagents/history?name={name}")[0], 404)
 

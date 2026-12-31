@@ -2681,16 +2681,6 @@ summary.compaction__head::-webkit-details-marker {
   display: none;
 }
 
-.mode-more__sep {
-  height: 1px;
-  margin: 2px 4px;
-  background: var(--line);
-}
-
-.mode-more__sep[hidden] {
-  display: none;
-}
-
 .mode-rail .mode-more__menu button:not([hidden]) {
   display: flex;
   width: 100%;
