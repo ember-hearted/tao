@@ -81,6 +81,19 @@ def test_wake_running_idle_and_leader(tmp_path: Path) -> None:
     assert item and item.session_id == leader and "urgent" in item.text
 
 
+def test_archived_member_cannot_be_woken_by_mail(tmp_path: Path) -> None:
+    store, leader, a, b = team(tmp_path)
+    store.finish(a, "done")
+    assert store.backend
+    store.backend.touch(a.path)
+    store.backend.set_archived(a.path, True)
+    assert store.mail(leader, {})["members"] == [b.key]
+    with pytest.raises(ValueError):
+        store.mail(leader, {"to": "@idle", "text": "继续"})
+    store.backend.set_archived(a.path, False)
+    assert store.mail(leader, {"to": "@idle", "text": "继续"})["recipients"] == 1
+
+
 def test_question_waits_for_matching_decision(tmp_path: Path) -> None:
     store, leader, a, b = team(tmp_path)
     gate = store.ask(a, "用哪种格式?")["gate_id"]

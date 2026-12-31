@@ -50,9 +50,16 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
         if (cmd.action === "promote") Object.assign(state, { leader_id: "a", leader_path: cmd.path });
         if (cmd.action === "demote") Object.assign(state, { leader_id: null, leader_path: null });
         if (cmd.action === "pause" || cmd.action === "resume") state.paused = cmd.action === "pause";
-        if (cmd.action === "assign") state.tasks.push({
-          id: cmd.task_id, title: cmd.title, session_path: cmd.target, status: "running", deps: cmd.deps || [], attempts: 1,
-        });
+        if (cmd.action === "assign") {
+          state.tasks.push({
+            id: cmd.task_id, title: cmd.title, session_path: cmd.target, status: "running", deps: cmd.deps || [], attempts: 1,
+          });
+          rows[0].lead_parent_id = "a";
+          rows.push(
+            { path: "/c.jsonl", id: "c", title: "复查", bytes: 42, lead_parent_id: "b" },
+            { path: "/d.jsonl", id: "d", title: "周报", bytes: 10 },
+          );
+        }
         state.revision++;
       }
       return json(state);
@@ -116,6 +123,17 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     assert.equal(calls[1].target, "/b.jsonl");
     assert.equal(calls[1].path, "/a.jsonl");
     assert.ok(calls[1].task_id);
+    await wait('!!sessionList.querySelector(".session-children .session-children .conv")');
+    await click("#sidebar-toggle");
+    await click(".session-others summary");
+    await wait('!otherSessionsOpen');
+    assert.equal(await run('sessionList.querySelector(".session-others summary").textContent'), "其他会话 · 1");
+    assert.deepEqual(await run('[...sessionList.querySelectorAll(".conv")].filter(el => el.checkVisibility()).map(el => el.dataset.path)'),
+      ["/a.jsonl", "/b.jsonl", "/c.jsonl"]);
+    await run('sessionSearch.value = "复查"; renderSessions()');
+    assert.equal(await run('sessionList.querySelector(".session-group > .conv").dataset.path'), "/c.jsonl");
+    await run('sessionSearch.value = ""; renderSessions()');
+    await click("#sidebar-collapse");
     assert.equal(await run('getComputedStyle(document.querySelector("#lead-tasks path.is-running")).animationName'), "lead-dash");
     await page.cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     assert.equal(await run('getComputedStyle(document.querySelector("#lead-tasks path.is-running")).animationName'), "none");
@@ -124,6 +142,15 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     state.tasks[0].status = "completed";
     state.events.push({ seq: ++state.revision, at: Date.now() / 1000, kind: "completed", text: "恢复通过", task_id: calls[1].task_id });
     stream.write("event: lead\ndata: {}\n\n");
+    await wait('byId("lead-events").innerText.includes("恢复通过")');
+    const savedTask = state.tasks.pop();
+    const savedEvent = state.events.pop();
+    stream.write('event: lead\ndata: {"archive_changed":true}\n\n');
+    await wait('byId("lead-tasks").innerText.includes("还没有团队任务")');
+    assert.equal(await run('byId("lead-events").innerText.includes("恢复通过")'), false);
+    state.tasks.push(savedTask);
+    state.events.push(savedEvent);
+    stream.write('event: lead\ndata: {"archive_changed":true}\n\n');
     await wait('byId("lead-events").innerText.includes("恢复通过")');
     state.leader_usage = { total: 1200, turns: 2, steps: 4 };
     state.tasks[0].usage = { total: 540, turns: 1, steps: 3 };
@@ -351,8 +378,9 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click('#lead-dialog .btn--primary');
     await wait('byId("lead-tab").hidden && byId("lead-board").hidden');
     assert.equal(await run('byId("lead-note").textContent'), "");
-    await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 2');
-    assert.equal(await run('collapsed || !!document.querySelector(".session-others")'), false);
+    await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 4');
+    assert.equal(await run('collapsed || !!document.querySelector(".session-others, .session-children")'), false);
+    assert.equal(await run('sessionList.querySelectorAll(".session-group > .conv").length'), 4);
     assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "demote"]);
   } finally {
     if (page) await page.dispose();

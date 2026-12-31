@@ -7,6 +7,7 @@ import pytest
 
 from agent.general import GeneralAgent
 from agent.session import JsonlBackend, SessionStore
+from agent.sql_sessions import SQLiteBackend
 from ai.message import JsonValue, ToolCall, Usage, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamDone, StreamRequest, TextDelta
@@ -152,6 +153,68 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         app.close()
 
 
+@pytest.mark.parametrize("storage", ["jsonl", "sqlite"])
+def test_new_leader_after_archiving_and_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, storage: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    directory = tmp_path / "sessions"
+    backend = (
+        JsonlBackend(directory)
+        if storage == "jsonl"
+        else SQLiteBackend(tmp_path / "sessions.db", directory=directory)
+    )
+    options = ServeOptions(
+        provider="faux", model="faux-1", cwd=str(tmp_path), session_backend=backend
+    )
+    stream = FauxStream([FauxStep(text="已核对"), FauxStep(text="收到")])
+    app = build_app(options, stream=stream)
+    try:
+        leader = app.session_path
+        assert leader
+        app.lead_command({"action": "promote", "path": leader})
+        app.lead_command(
+            {"action": "assign", "path": leader, "task_id": "check", "title": "核对配置"}
+        )
+        wait_for_turns(app, stream, 2)
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+        worker = str(tasks[0]["session_path"])
+        app.lead_command({"action": "demote", "path": leader})
+        app.archive_session({"path": worker}, archived=True)
+        app.archive_session({"path": leader}, archived=True)
+    finally:
+        app.close()
+
+    stream = FauxStream([FauxStep(text="新结果"), FauxStep(text="收到新结果")])
+    app = build_app(options, stream=stream)
+    try:
+        new_leader = app.session_path
+        assert new_leader and new_leader != leader
+        state = app.lead_command({"action": "promote", "path": new_leader})
+        assert state["tasks"] == []
+        events = state["events"]
+        assert isinstance(events, list) and all(
+            isinstance(e, dict) and not e["task_id"] for e in events
+        )
+        assert app.lead_events(str(state["revision"]), "reports")["events"] == []
+        app.archive_session({"path": worker}, archived=False)
+        assert app.lead_status()["tasks"] == tasks
+        app.archive_session({"path": worker}, archived=True)
+        assert state["paused"] is False
+        app.lead_command(
+            {"action": "assign", "path": new_leader, "task_id": "check", "title": "重新核对"}
+        )
+        wait_for_turns(app, stream, 2)
+        current = app.lead_status()["tasks"]
+        assert isinstance(current, list) and len(current) == 1 and isinstance(current[0], dict)
+        assert current[0]["session_path"] != worker
+        assert current[0]["result"] == "新结果"
+        assert current[0]["attempts"] == 1
+    finally:
+        app.close()
+
+
 def test_assign_existing_session_preserves_foreground_and_latest_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -205,6 +268,63 @@ def test_assign_existing_session_preserves_foreground_and_latest_history(
         app.chat("继续")
         wait_for_turns(app, stream, 4)
         assert "另一个终端刚写入的内容" in str(stream.requests[3].messages)
+    finally:
+        app.close()
+
+
+def test_session_tree_follows_current_leader_and_visible_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    options = ServeOptions(
+        provider="faux", model="faux-1", cwd=str(tmp_path), session_backend=JsonlBackend(tmp_path)
+    )
+    spawn = ToolCall(id="s", name="lead_spawn", arguments={"task_id": "sub", "title": "验证"})
+    stream = FauxStream(
+        [FauxStep(tool_calls=(spawn,), stop_reason="toolUse")] + [FauxStep(text="完成")] * 6
+    )
+    app = build_app(options, stream=stream)
+
+    def parents() -> dict[str, JsonValue]:
+        rows = app.sessions()["sessions"]
+        assert isinstance(rows, list)
+        return {
+            str(row["id"]): row["lead_parent_id"]
+            for row in rows
+            if isinstance(row, dict) and "lead_parent_id" in row
+        }
+
+    try:
+        leader = app.session_path
+        assert leader
+        state = app.lead_command({"action": "promote", "path": leader})
+        app.lead_command({"action": "assign", "path": leader, "task_id": "main", "title": "实现"})
+        wait_for_turns(app, stream, 5)
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and len(tasks) == 2
+        member, child = tasks
+        assert isinstance(member, dict) and isinstance(child, dict)
+        path = str(member["session_path"])
+        parent_id, child_id = str(member["session_id"]), str(child["session_id"])
+        expected = {parent_id: state["leader_id"], child_id: parent_id}
+        assert parents() == expected
+        app.open_session({"path": str(child["session_path"])})
+        assert parents() == expected
+        app.archive_session({"path": path}, archived=True)
+        assert parents() == {child_id: state["leader_id"]}
+        app.archive_session({"path": path}, archived=False)
+        assert parents() == expected
+        app.lead_command({"action": "demote", "path": leader})
+        assert parents() == {}
+        app.new_session()
+        successor = app.session_path
+        assert successor
+        new = app.lead_command({"action": "promote", "path": successor})
+        assert parents() == {}
+        app.lead_command(
+            {"action": "message", "path": successor, "task_id": "main", "text": "继续"}
+        )
+        assert parents() == {parent_id: new["leader_id"]}
     finally:
         app.close()
 

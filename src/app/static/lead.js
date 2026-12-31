@@ -101,7 +101,8 @@ function createLeadBoard({
     }
   }
 
-  async function refresh() {
+  async function refresh(change) {
+    if (change?.archive_changed) feed = null;
     const seq = ++request;
     try {
       const data = await getJson("/api/lead");
