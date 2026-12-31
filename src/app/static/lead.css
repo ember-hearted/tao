@@ -76,8 +76,8 @@
 #lead-usage span + span {border-left:1px solid var(--line);padding-left:10px}
 #lead-usage span:last-child {color:var(--accent-text)}
 #lead-usage span:last-child::after {content:"  ›"}
-.lead-mode {margin-left:auto;color:var(--muted);font-size:12px}
-.lead-mode select {padding:3px 5px;border-radius:6px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;cursor:pointer}
+.lead-mode {display:flex;align-items:center;gap:6px;margin-left:auto;color:var(--muted);font-size:12px}
+.lead-mode .picker {padding:3px 5px;border-radius:6px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;cursor:pointer}
 .lead-work {
   display:flex;align-items:center;gap:8px;width:100%;padding:10px 14px;
   border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--muted);font-size:13px;

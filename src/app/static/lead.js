@@ -1,7 +1,7 @@
 "use strict";
 
 function createLeadBoard({
-  getJson, postJson, showToast, sessions, sessionTitleText, current, switchSession, loadSessions, roleChanged, taskMarkdown, scrollToEnd,
+  getJson, postJson, showToast, sessions, sessionTitleText, current, switchSession, loadSessions, roleChanged, taskMarkdown, scrollToEnd, createPicker,
 }) {
   const $ = id => document.getElementById(id);
   const main = $("main");
@@ -382,10 +382,17 @@ function createLeadBoard({
 
   const mode = $("lead-mode");
   const modeKey = "tao.leadNotifications";
+  const modes = [
+    { value: "quiet", label: "安静" },
+    { value: "standard", label: "标准" },
+    { value: "verbose", label: "详细" },
+  ];
+  let initialMode = "standard";
   try {
     const saved = localStorage.getItem(modeKey);
-    if ([...mode.options].some(option => option.value === saved)) mode.value = saved;
+    if (modes.some(option => option.value === saved)) initialMode = saved;
   } catch {}
+  createPicker(mode)(modes, initialMode);
   mode.onchange = () => {
     try { localStorage.setItem(modeKey, mode.value); } catch {}
     if (updateReportVisibility()) scrollToEnd();

@@ -7472,7 +7472,7 @@ async function start() {
 }
 
 const leadBoard = createLeadBoard({
-  getJson, postJson, showToast, sessionTitleText, switchSession, loadSessions, scrollToEnd,
+  getJson, postJson, showToast, sessionTitleText, switchSession, loadSessions, scrollToEnd, createPicker,
   sessions: () => sessions,
   current: () => viewPath,
   taskMarkdown,

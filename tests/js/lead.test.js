@@ -376,7 +376,13 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click("#lead-list");
     const mail = turn_id => ({ role: "user", lead_mail: [{ ...success, turn_id }] });
     const reply = text => ({ role: "assistant", text });
-    const changeMode = value => run(`byId("lead-mode").value = "${value}"; byId("lead-mode").dispatchEvent(new Event("change"))`);
+    const changeMode = async value => {
+      await click("#lead-mode");
+      await wait('byId("lead-mode-options").checkVisibility()');
+      await click(`#lead-mode-options [data-value="${value}"]`);
+      assert.equal(await run('byId("lead-mode").ariaExpanded'), "false");
+      assert.equal(await run('byId("lead-mode-options").querySelector("[aria-selected=true]").dataset.value'), value);
+    };
     const visible = () => run(`[...chatEl.querySelectorAll(".turn:not([hidden]) .text--answer")].map(node => node.textContent.trim())`);
     state.notices = {
       a: { kind: "silent", show: false },
