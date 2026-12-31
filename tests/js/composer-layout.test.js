@@ -96,3 +96,33 @@ test("composer attachments sit above the textarea and stay compact", { timeout: 
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("narrow composer keeps shortcuts on one line beside the context meter", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      extraArgs: ["--window-size=1400,900"],
+      readyExpression: "typeof source !== 'undefined' && source !== null",
+    });
+    const result = await evaluate(page.cdp, `(() => {
+      syncApproval({ approval: "bypass", session_approval: "inherit", workspace_approval: "bypass" });
+      renderStats({ steps: 1, context_tokens: 18, context_window: 100 });
+      const composer = document.querySelector(".composer__inner");
+      composer.style.width = "556px";
+      const lineHeight = parseFloat(getComputedStyle(composerHint).lineHeight);
+      return {
+        lines: Math.round(composerHint.offsetHeight / lineHeight),
+        meterVisible: byId("context-meter").offsetWidth > 0,
+        sendFits: sendEl.getBoundingClientRect().right <= composer.getBoundingClientRect().right,
+      };
+    })()`);
+    assert.deepEqual(result, { lines: 1, meterVisible: true, sendFits: true });
+  } finally {
+    if (page) await page.dispose();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

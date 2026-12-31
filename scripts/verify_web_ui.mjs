@@ -1575,8 +1575,8 @@ async function checkApproval(cdp, checks) {
     };
   })()`);
   pushCheck(checks, "审批选择位于消息输入区下方左侧且无分割线", geometry.separate && geometry.borderless);
-  pushCheck(checks, "输入提示合并为一行", geometry.placeholder === "输入消息" &&
-    geometry.hint.includes("Enter 发送") && geometry.hint.includes("Shift+Enter 换行"), JSON.stringify(geometry));
+  pushCheck(checks, "输入框提示命令，底部提示发送和换行", geometry.placeholder === "输入消息，按 / 查看命令" &&
+    geometry.hint === "Enter 发送 · Shift+Enter 换行", JSON.stringify(geometry));
   pushCheck(checks, "长文本可滚动且隐藏滚动条", geometry.scrollable);
   if (await run("approvalLocked")) return;
   const initial = await run("currentApproval");

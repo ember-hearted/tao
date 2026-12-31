@@ -542,7 +542,7 @@ class StaticTest(ServerTest):
         self.assertNotIn(b'id="models-panel"', body)
         self.assertNotIn(b'id="models-provider"', body)
         self.assertNotIn(b'id="models-list"', body)
-        self.assertIn('placeholder="输入消息"'.encode(), body)
+        self.assertIn('placeholder="输入消息\uff0c按 / 查看命令"'.encode(), body)
         self.assertNotIn(b'id="session-title"', body)
         self.assertNotIn(b'id="mode-team"', body)
 
