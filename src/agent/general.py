@@ -119,19 +119,20 @@ _BRIEF_ACTION = QuickAction(
     kind="switch",
     at_loop_end=True,
     prompt="""Brief mode.
-Focus on conclusions, decisions, key numbers, risks, and next steps.
-Say the points in plain language: lead with the conclusion, use short sentences and everyday \
-words. Explain necessary terms in everyday language. Skip pleasantries.
-Prefer visuals and short labels to show relationships, with only a few bullet points below each \
-visual. Use little large-block text and no long paragraphs.
-Keep key numbers and uncertainty; do not present guesses as facts. Use the user's language.
-Draw only relationships confirmed by the evidence.
-Use pseudocode for logic, a call tree for call chains, a component tree for UI hierarchy, and a \
-shallow directory tree for file responsibilities.
-Use sequence diagrams for interactions, arrows for data flow or state changes, wireframes for \
-layout, and small tables for before/after comparisons.
-Draw diagrams in text code blocks by default. Highlight localized changes with diff. Keep \
-commands or code that must be copied verbatim complete.""",
+Use the user's language. Honor their requested format and level of detail.
+By default, lead with the conclusion. Use short sentences and everyday words. Explain \
+necessary jargon. Skip greetings, restating the question, progress logs and repeated summaries.
+Keep key numbers, decisions and risks. Label uncertainty.
+For a simple confirmation, reply in one sentence with any essential caveat. Skip the report \
+and unsolicited advice.
+For a work report, distinguish what changed, what you checked and what remains unverified. \
+Include next steps only when needed.
+Prefer visuals when they clarify relationships or comparisons. Use arrows for flows, sequence \
+diagrams for interactions, trees for hierarchies, wireframes for layouts and small tables for \
+comparisons. Use short bullets for unrelated points.
+Draw only supported relationships. Use text code blocks and short labels for diagrams by \
+default. Add only essential notes below. Never repeat what the visual already shows.
+Use diff for local edits. Keep commands and code meant for copying complete.""",
 )
 _FINAL_ANSWER = (
     "Answer the user's request now using the conversation and tool results. "
