@@ -74,6 +74,7 @@ test("workspace picker restores tabs, hides and restores entries, and opens new 
     });
     await waitUntil(page.cdp, ready, 5000, "first load");
     assert.deepEqual(requests, [{ id: selected }, selected]);
+    assert.notEqual(await evaluate(page.cdp, "document.activeElement.id"), "session-search");
     workspaces[1].open = false;
     const loaded = page.cdp.once("Page.loadEventFired");
     await page.cdp.send("Page.reload");
@@ -103,6 +104,9 @@ test("workspace picker restores tabs, hides and restores entries, and opens new 
     await evaluate(page.cdp, 'document.querySelector("#workspace-switch").click()');
     const links = `[...document.querySelectorAll('#workspace-list a[target="_blank"]')].filter(a => a.getClientRects().length)`;
     await waitUntil(page.cdp, links + ".length === 3", 5000, "new-tab links for all workspaces");
+    assert.notEqual(await evaluate(page.cdp, "document.activeElement.id"), "workspace-search");
+    await evaluate(page.cdp, 'document.querySelector("#workspace-search").focus()');
+    assert.equal(await evaluate(page.cdp, "document.activeElement.id"), "workspace-search");
     await evaluate(page.cdp, `(() => {
       const search = document.querySelector("#workspace-search");
       search.value = "backend";

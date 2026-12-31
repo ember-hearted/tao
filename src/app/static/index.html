@@ -442,6 +442,10 @@
           </div>
           <div id="lead-events"></div>
         </section>
+        <button id="lead-chat-toggle" type="button" aria-controls="thread-scroll composer"
+          aria-expanded="true" aria-label="收起会话" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>
+        </button>
         <section id="review-board" aria-label="评审工作台" hidden>
           <div class="rv-wrap">
             <div class="rv-bar">
@@ -481,7 +485,7 @@
           </div>
         </nav>
 
-        <footer class="composer">
+        <footer class="composer" id="composer">
           <div class="composer__inner">
             <button class="scroll-bottom hidden" id="scroll-bottom" type="button" aria-label="回到底部" data-tip="回到底部">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-arrow-down" /></svg>
@@ -621,7 +625,7 @@
       </form>
       <div class="field workspace-search">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search" /></svg>
-        <input id="workspace-search" type="search" autofocus aria-label="搜索工作区" aria-controls="workspace-list"
+        <input id="workspace-search" type="search" aria-label="搜索工作区" aria-controls="workspace-list"
           autocomplete="off" spellcheck="false" placeholder="搜索名称或路径" />
       </div>
       <nav id="workspace-list" aria-label="切换工作区"></nav>

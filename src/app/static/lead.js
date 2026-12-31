@@ -4,7 +4,9 @@ function createLeadBoard({
   getJson, postJson, showToast, sessions, sessionTitleText, current, switchSession, loadSessions, roleChanged, taskMarkdown,
 }) {
   const $ = id => document.getElementById(id);
+  const main = $("main");
   const board = $("lead-board");
+  const chatToggle = $("lead-chat-toggle");
   const tasks = $("lead-tasks");
   const note = $("lead-note");
   const dialog = $("lead-dialog");
@@ -17,6 +19,7 @@ function createLeadBoard({
   const labels = { mail: "消息", waiting: "等待决定", queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消" };
   let snapshot = null;
   let activePath = "";
+  let chatCollapsed = false;
   let list = false;
   let filter = "all";
   let request = 0;
@@ -46,10 +49,24 @@ function createLeadBoard({
     return el;
   }
 
+  function narrow() {
+    return main.clientWidth <= 1000;
+  }
+
+  function updateChat() {
+    const folded = !board.hidden && (chatCollapsed || narrow());
+    main.classList.toggle("lead-chat-folded", folded);
+    chatToggle.hidden = board.hidden;
+    chatToggle.setAttribute("aria-expanded", String(!folded));
+    chatToggle.dataset.tip = folded ? "展开会话" : "收起会话";
+    chatToggle.setAttribute("aria-label", chatToggle.dataset.tip);
+  }
+
   function toggle(open) {
     if (!open) stopDrag();
     board.hidden = !open;
-    $("main").classList.toggle("leading", open);
+    main.classList.toggle("leading", open);
+    updateChat();
     $("lead-tab").setAttribute("aria-pressed", String(open));
     $("chat-tab").setAttribute("aria-pressed", String(!open));
     if (open) render();
@@ -65,7 +82,7 @@ function createLeadBoard({
     events.scrollTop = 0;
     viewport = null;
     if (dialog.open) dialog.close();
-    $("main").classList.toggle("is-leader", !!next);
+    main.classList.toggle("is-leader", !!next);
     roleChanged();
     $("lead-tab").hidden = !next;
     $("review-tab").hidden = !!next;
@@ -812,6 +829,7 @@ function createLeadBoard({
   }
 
   new ResizeObserver(sizeFlow).observe(space);
+  new ResizeObserver(updateChat).observe(main);
   // 窄屏切换会改变节点宽度和列间距，需要重算连线。
   window.matchMedia("(max-width:1000px)").addEventListener("change", () => {
     if (!board.hidden && !list) render();
@@ -819,6 +837,15 @@ function createLeadBoard({
 
   $("lead-tab").onclick = () => toggle(true);
   $("chat-tab").addEventListener("click", () => { if (activePath) toggle(false); });
+  chatToggle.onclick = () => {
+    if (narrow()) {
+      toggle(false);
+      $("chat-tab").focus({ preventScroll: true });
+      return;
+    }
+    chatCollapsed = !chatCollapsed;
+    updateChat();
+  };
   function changeView(showList) {
     if (list === showList) return;
     list = showList;

@@ -86,6 +86,19 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     const mouse = (type, point, options) => page.cdp.send("Input.dispatchMouseEvent", { type, ...point, ...options });
     const wheel = (point, deltaY) => mouse("mouseWheel", point, { deltaX: 0, deltaY });
     const bounds = selector => run('document.querySelector(' + JSON.stringify(selector) + ').getBoundingClientRect().toJSON()');
+    const resize = width => page.cdp.send("Emulation.setDeviceMetricsOverride", {
+      width, height: 800, deviceScaleFactor: 1, mobile: false,
+    });
+    const toggleChat = async () => {
+      const rect = await bounds("#lead-chat-toggle");
+      const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      await mouse("mousePressed", point, { button: "left", buttons: 1, clickCount: 1 });
+      await mouse("mouseReleased", point, { button: "left", clickCount: 1 });
+    };
+    const chatExpanded = 'byId("lead-chat-toggle").ariaExpanded === "true" && ' +
+      'byId("lead-board").checkVisibility() && byId("input").checkVisibility()';
+    const folded = 'byId("lead-chat-toggle").ariaExpanded === "false" && byId("lead-chat-toggle").checkVisibility() && ' +
+      '!byId("input").checkVisibility() && !byId("thread-scroll").checkVisibility()';
     const action = text => run('[...document.querySelectorAll(".lead-actions button")].find(b => b.textContent === ' + JSON.stringify(text) + ').click()');
     const lead = '[data-path="/a.jsonl"] ';
     await wait('connected && sessions.length === 2');
@@ -116,6 +129,26 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await run('sessionSearch.value = ""; renderSessions()');
     await click("#sidebar-collapse");
     await run('byId("input").value = "保留领队草稿"');
+    await resize(1200);
+    await wait('byId("main").clientWidth === 1200 && ' + chatExpanded);
+    const splitWidth = (await bounds("#lead-board")).width;
+    await toggleChat();
+    await wait(folded);
+    assert.ok((await bounds("#lead-board")).width > splitWidth + 300);
+    assert.ok((await bounds("#lead-chat-toggle")).right >= 1170);
+    await resize(800);
+    await wait('byId("main").clientWidth === 800 && ' + folded);
+    await resize(1200);
+    await run("leadBoard.refresh()");
+    await wait('byId("main").clientWidth === 1200 && ' + folded);
+    await toggleChat();
+    await wait(chatExpanded);
+    await click("#sidebar-toggle");
+    await wait(folded);
+    await click("#sidebar-collapse");
+    await wait(chatExpanded);
+    await resize(1366);
+    assert.equal(await run('byId("input").value'), "保留领队草稿");
     await click('#lead-add');
     await click('#lead-dialog input[value="/b.jsonl"]');
     await run('byId("lead-goal").value = "验证 <b>恢复</b>"');
@@ -397,6 +430,11 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await run('leadBoard.refresh()');
     await wait(fits);
     await click("#lead-list");
+    await wait(folded);
+    await toggleChat();
+    await wait('byId("input").checkVisibility() && !byId("lead-chat-toggle").checkVisibility()');
+    await click('#lead-tab');
+    await wait(folded);
     await click('#chat-tab');
     assert.equal(await run('byId("input").checkVisibility()'), true);
     await click('#lead-tab');
@@ -411,6 +449,8 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click(lead + '[aria-label="降格为普通会话"]');
     await click('#lead-dialog .btn--primary');
     await wait('byId("lead-tab").hidden && byId("lead-board").hidden');
+    assert.equal(await run('byId("lead-chat-toggle").checkVisibility()'), false);
+    assert.equal(await run('byId("input").checkVisibility()'), true);
     assert.equal(await run('byId("lead-note").textContent'), "");
     await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 4');
     assert.equal(await run('collapsed || !!document.querySelector(".session-others, .session-children")'), false);

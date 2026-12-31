@@ -10,6 +10,19 @@
 .leading .thread {width:100%}
 .leading > .composer {grid-area:3/2;min-width:0;padding-inline:16px}
 .leading > .message-nav {display:none}
+.stage.lead-chat-folded {grid-template-columns:minmax(0,1fr)}
+.lead-chat-folded > .stage__body,.lead-chat-folded > .composer {display:none}
+.lead-chat-folded #lead-board:not([hidden]) {border-right:none;padding-right:36px}
+#lead-chat-toggle {
+  grid-area:2/1/4/2;place-self:center end;z-index:3;
+  display:grid;place-items:center;width:28px;height:48px;
+  color:var(--muted);background:var(--surface);border:1px solid var(--line-strong);
+  border-radius:10px;box-shadow:var(--shadow-composer);
+}
+#lead-chat-toggle[aria-expanded=true] {transform:translateX(50%)}
+#lead-chat-toggle[aria-expanded=false] {border-radius:10px 0 0 10px;border-right:none}
+#lead-chat-toggle:is(:hover,:focus-visible) {color:var(--accent-text);background:var(--surface-2)}
+#lead-chat-toggle .icon {transform:rotate(-90deg)}
 .is-leader .width-handle, .is-leader #pr-mode, .is-leader #worktree-mode, .is-leader #plan-dock {display:none}
 #lead-board:not([hidden]) {
   grid-area:2/1/4/2;
@@ -126,15 +139,13 @@ button.lead-event:hover {background:var(--row-hover)}
 #lead-fields fieldset label:hover {background:var(--row-hover)}
 .lead-actions {justify-content:end;margin-top:18px}
 @media(max-width:1000px){
-  .stage.leading {display:flex}
   .lead-bar,.lead-bar > div {gap:2px}
   #lead-zoom {right:7px;bottom:7px}
   #lead-zoom button {min-height:32px;min-width:32px}
   .lead-bar button {padding-inline:6px}
   #lead-tasks {gap:18px;padding:10px}
   .lead-task {width:130px}
-  .leading > .stage__body,.leading > .composer {display:none}
-  #lead-board:not([hidden]) {flex:1;border-right:none;padding:14px 10px}
+  #lead-board:not([hidden]) {padding:14px 10px}
 }
 #lead-board .lead-bar h3 {margin:0}
 #lead-filter button {padding:5px 7px}
