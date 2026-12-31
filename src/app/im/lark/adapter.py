@@ -12,12 +12,13 @@ from typing import TYPE_CHECKING, Literal
 from ai.message import JsonValue
 
 from ..intake import ImInboundEvent
+from ..model import ChatRef
 from .card import render_card
 from .client import LarkApi
 from .config import LarkConfig, resolve_base_url
-from .decode import LarkCardAction, decode_message_event, parse_card_action
+from .decode import LarkCardAction, decode_menu_event, decode_message_event, parse_card_action
 from .errors import LarkPlatformError, classify
-from .events import LarkRawEvent, decode_timestamp
+from .events import BOT_MENU_EVENT, LarkRawEvent, decode_timestamp
 from .http import LarkHttp, UrllibLarkHttp
 from .post import render_post
 from .token import AccessToken, http_token_poster
@@ -59,6 +60,7 @@ class LarkAdapter:
         on_inbound: InboundHandler,
         *,
         on_card_action: CardActionHandler | None = None,
+        direct_chat: Callable[[str], ChatRef | None] | None = None,
         http: LarkHttp | None = None,
         connector: WebSocketConnector | None = None,
         clock: Callable[[], int] = _now_ms,
@@ -66,6 +68,7 @@ class LarkAdapter:
     ) -> None:
         self.config = config
         self._on_inbound = on_inbound
+        self._direct_chat = direct_chat
         self._on_card_action = on_card_action
         self._clock = clock
         self._http: LarkHttp = http or UrllibLarkHttp(config.proxy)
@@ -131,12 +134,23 @@ class LarkAdapter:
     async def _handle_event(self, raw: LarkRawEvent) -> None:
         if self.self_id is None:
             raise RuntimeError("LarkAdapter is not initialized")
-        event = decode_message_event(
-            raw,
-            bot_id=self.config.bot_id,
-            self_id=self.self_id,
-            now=self._clock(),
-        )
+        if raw.header.event_type == BOT_MENU_EVENT:
+            if self._direct_chat is None:
+                return
+            event = decode_menu_event(
+                raw,
+                bot_id=self.config.bot_id,
+                self_id=self.self_id,
+                now=self._clock(),
+                direct_chat=self._direct_chat,
+            )
+        else:
+            event = decode_message_event(
+                raw,
+                bot_id=self.config.bot_id,
+                self_id=self.self_id,
+                now=self._clock(),
+            )
         if event is not None:
             await self._on_inbound(event)
 

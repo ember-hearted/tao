@@ -619,7 +619,15 @@ def prompt_button(http: EntryHttp, question: str, label: str) -> tuple[str, Json
     return None
 
 
-def click_frame(event_id: str, message_id: str, value: JsonValue, chat: str | None) -> bytes:
+def click_frame(
+    event_id: str,
+    message_id: str,
+    value: JsonValue,
+    chat: str | None,
+    *,
+    user: str = "ou_user",
+    form: JsonValue = None,
+) -> bytes:
     context: dict[str, JsonValue] = {"open_message_id": message_id}
     if chat is not None:
         context["open_chat_id"] = chat
@@ -635,11 +643,182 @@ def click_frame(event_id: str, message_id: str, value: JsonValue, chat: str | No
             "event": {
                 "host": "im_message",
                 "context": context,
-                "operator": {"open_id": "ou_user"},
-                "action": {"tag": "button", "value": value},
+                "operator": {"open_id": user},
+                "action": {"tag": "button", "value": value, "form_value": form},
             },
         },
     )
+
+
+async def toast(socket: FakeSocket, key: str) -> str:
+    async with asyncio.timeout(2):
+        while True:
+            for raw in socket.sent:
+                ack = decode_frame_safe(raw)
+                if ack and ack.header_dict().get("message_id") == f"frame-{key}":
+                    response = json.loads(base64.b64decode(json.loads(ack.payload)["data"]))
+                    return response["toast"]["type"]
+            await asyncio.sleep(0.005)
+
+
+def menu_frame(event_id: str, key: str, user: str = "ou_user") -> bytes:
+    return data_frame(
+        event_id,
+        {
+            "schema": "2.0",
+            "header": {
+                "event_type": "application.bot.menu_v6",
+                "event_id": event_id,
+                "app_id": "cli_a",
+            },
+            "event": {
+                "operator": {"operator_id": {"open_id": user}},
+                "event_key": key,
+                "timestamp": 1700000000000,
+            },
+        },
+    )
+
+
+def test_lark_menu_compacts_original_chat_after_restart(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        http = EntryHttp()
+        connector = FakeConnector()
+        options = make_options(tmp_path)
+        stream = FauxStream([FauxStep(text=text) for text in ("初次回答", "第二次回答", "摘要")])
+
+        def build() -> ImEntry:
+            return build_im_entry(
+                options,
+                stream_factory=lambda _p, _m: cast(StreamFn, stream),
+                http=http,
+                connector=connector,
+            )
+
+        entry = build()
+        await entry.start()
+        try:
+            await wait_until(lambda: bool(connector.sockets))
+            socket = connector.sockets[0]
+            socket.push(control_frame("pong"))
+            socket.push(event_frame(text="旧" * 500))
+            await wait_until(lambda: "初次回答" in http.sent_text())
+            socket.push(event_frame(event_id="next", message_id="om_next", text="近期"))
+            await wait_until(lambda: "第二次回答" in http.sent_text())
+        finally:
+            await entry.stop()
+
+        entry = build()
+        await entry.start()
+        try:
+            await wait_until(lambda: len(connector.sockets) == 2)
+            socket = connector.sockets[-1]
+            socket.push(control_frame("pong"))
+            socket.push(menu_frame("compress", "compact"))
+            await wait_until(lambda: "已生成模型摘要" in http.sent_text())
+            record = entry.im_host.sessions.get(
+                dispatcher_session_key("default", "lark:cli_a|oc_1")
+            )
+            assert record is not None
+            backend = entry.agent_host.session_backend
+            store = SessionStore(
+                backend.directory / f"{record.session_id}.jsonl",
+                cwd=str(tmp_path),
+                backend=backend,
+            )
+            assert len(store.history().marks) == 1
+            socket.push(menu_frame("idle", "steer"))
+            await wait_until(lambda: "请直接发送消息" in http.sent_text())
+            assert len(stream.requests) == 3
+        finally:
+            await entry.stop()
+
+    asyncio.run(scenario())
+
+
+def test_lark_menu_controls_running_private_chat(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        http = EntryHttp()
+        connector = FakeConnector()
+        stream = FauxStream(
+            [
+                FauxStep(
+                    tool_calls=(
+                        ToolCall(
+                            id=f"ask_{i}",
+                            name="ask_user",
+                            arguments={
+                                "question": f"问题{i}",
+                                "options": ["蓝色", "黄色"],
+                                "recommended": "蓝色",
+                            },
+                        ),
+                    ),
+                    stop_reason="toolUse",
+                )
+                for i in range(2)
+            ]
+        )
+        entry = build_im_entry(
+            make_options(tmp_path),
+            stream_factory=lambda _p, _m: cast(StreamFn, stream),
+            http=http,
+            connector=connector,
+        )
+        await entry.start()
+        try:
+            await wait_until(lambda: bool(connector.sockets))
+            socket = connector.sockets[0]
+            socket.push(control_frame("pong"))
+            socket.push(event_frame())
+            await wait_until(lambda: prompt_button(http, "问题0", "蓝色") is not None)
+            socket.push(menu_frame("foreign", "stop", "ou_other"))
+            socket.push(menu_frame("unknown", "new"))
+            socket.push(menu_frame("compact", "compact"))
+            socket.push(menu_frame("compact", "compact"))
+            await wait_until(lambda: "请稍后再压缩" in http.sent_text())
+            assert http.message_posts()[-1]["receive_id"] == "oc_1"
+            socket.push(menu_frame("steer", "steer"))
+            await wait_until(lambda: "tao_steer" in http.sent_text())
+            posts = http.message_posts()
+            card = json.loads(str(posts[-1]["content"]))
+            form = card["body"]["elements"][0]
+            field, button = form["elements"]
+            assert form["tag"] == "form" and field["tag"] == "input"
+            assert button["form_action_type"] == "submit"
+            value = button["behaviors"][0]["value"]
+            mid = f"om_{len(posts)}"
+
+            async def submit(key: str, text: str, user: str = "ou_user", chat: str = "oc_1") -> str:
+                socket.push(
+                    click_frame(key, mid, value, chat, user=user, form={field["name"]: text})
+                )
+                return await toast(socket, key)
+
+            assert await submit("wrong", "错误", user="ou_other") == "warning"
+            assert await submit("elsewhere", "跨聊天", chat="oc_2") == "warning"
+            assert await submit("empty", " ") == "warning"
+            assert await submit("send", "先检查日志") == "success"
+            assert await submit("again", "重复") == "warning"
+            assert len(stream.requests) == 1
+            socket.push(event_frame(message_id="om_answer", event_id="answer", text="蓝色"))
+            await wait_until(lambda: prompt_button(http, "问题1", "蓝色") is not None)
+            messages = stream.requests[1].messages
+            assert "先检查日志" in str(messages[-1])
+            assert any(
+                isinstance(m, ToolResultMessage)
+                and m.details == {"status": "answered", "answer": "蓝色"}
+                for m in messages
+            )
+            socket.push(menu_frame("stop", "stop"))
+            await wait_until(lambda: "已停止当前轮次" in http.sent_text())
+            assert http.sent_text().count("请稍后再压缩") == 1
+            assert "已开始新会话" not in http.sent_text()
+            assert len(stream.requests) == 2
+        finally:
+            await entry.stop()
+
+    asyncio.run(scenario())
 
 
 def test_card_answer_resumes_only_the_original_im_session(tmp_path: Path) -> None:
@@ -698,16 +877,7 @@ def test_card_answer_resumes_only_the_original_im_session(tmp_path: Path) -> Non
 
             async def click(key: str, mid: str, value: JsonValue, chat: str | None) -> str:
                 socket.push(click_frame(key, mid, value, chat))
-                async with asyncio.timeout(2):
-                    while True:
-                        for raw in socket.sent:
-                            ack = decode_frame_safe(raw)
-                            if ack and ack.header_dict().get("message_id") == f"frame-{key}":
-                                response = json.loads(
-                                    base64.b64decode(json.loads(ack.payload)["data"])
-                                )
-                                return response["toast"]["type"]
-                        await asyncio.sleep(0.005)
+                return await toast(socket, key)
 
             assert await click("wrong-chat", *buttons[0], "oc_two") == "warning"
             assert await click("wrong-card", buttons[1][0], buttons[0][1], None) == "warning"

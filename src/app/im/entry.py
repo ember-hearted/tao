@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 
 from agent.ask_user import Interaction
@@ -41,6 +42,7 @@ from .intake import ImInboundEvent, ImMessageEvent
 from .interaction import ImInteraction
 from .lark.adapter import LarkAdapter
 from .lark.http import LarkHttp
+from .lark.menu import LarkMenu, is_menu
 from .lark.prompt import LarkPromptTransport
 from .lark.ws import WebSocketConnector
 from .model import ImDelivery, ImMessage, ImSessionRecord, ImSourceConfig, split_key
@@ -316,7 +318,7 @@ def build_im_entry(
         if prompt:
             base_system = options.system.strip() or profile.system.strip() or DEFAULT_PREAMBLE
             system_text = f"{base_system}\n\n{prompt}"
-        return agent_host.build_runtime_with(
+        runtime = agent_host.build_runtime_with(
             session,
             profile=profile,
             provider=composition.provider,
@@ -327,6 +329,9 @@ def build_im_entry(
             interaction=channel,
             use_legacy_im=False,
         )
+
+        menu.runtimes[record.session_id] = runtime
+        return runtime
 
     def output_factory(
         record: ImSessionRecord,
@@ -359,7 +364,9 @@ def build_im_entry(
             raise RuntimeError("Lark adapter is not ready")
         _, chat_id = split_key(event.message.chat.key)
         _, message_id = split_key(event.message.key)
-        await adapter.send_text(chat_id, text, reply_to=message_id)
+        await adapter.send_text(
+            chat_id, text, reply_to=None if is_menu(event.message.content) else message_id
+        )
 
     dispatcher = ImDispatcher(im_host.sessions)
     commands = ImCommands(
@@ -371,8 +378,6 @@ def build_im_entry(
         cancel_interaction=interaction.cancel_chat,
     )
     im_host.intake.on_message(commands.handle)
-    im_host.intake.on_message(interaction.on_message)
-    im_host.intake.on_message(dispatcher.handle)
 
     binder: ImFirstBind | None = None
     if bundle.bind == "first" and not source.users:
@@ -388,7 +393,7 @@ def build_im_entry(
 
     async def on_inbound(event: ImInboundEvent) -> None:
         if binder is not None and binder.armed:
-            if event.sender.is_bot or not event.sender.id.strip():
+            if is_menu(event.content) or event.sender.is_bot or not event.sender.id.strip():
                 return
             await binder.bind(event.sender.id)
             interaction.set_users(binder.source.users)
@@ -397,13 +402,18 @@ def build_im_entry(
             im_host.intake.release()
         await im_host.intake.receive(event)
 
+    menu = LarkMenu(im_host, bundle.lark.bot_id, source.id, interaction.on_card_action)
     adapter = LarkAdapter(
         bundle.lark,
         on_inbound=on_inbound,
-        on_card_action=interaction.on_card_action,
+        direct_chat=menu.direct_chat,
+        on_card_action=menu.on_card_action,
         http=http,
         connector=connector,
     )
+    im_host.intake.on_message(partial(menu.handle, adapter))
+    im_host.intake.on_message(interaction.on_message)
+    im_host.intake.on_message(dispatcher.handle)
     adapter_box[0] = adapter
     transport.adapter = adapter
     return ImEntry(

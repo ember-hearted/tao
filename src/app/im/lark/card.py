@@ -666,6 +666,27 @@ def render_activity_card(
     return card
 
 
+def render_steer_card() -> dict[str, JsonValue]:
+    field: dict[str, JsonValue] = {
+        "tag": "input",
+        "name": "message",
+        "required": True,
+        "placeholder": _plain_text("输入要补充给当前任务的消息"),
+    }
+    submit: dict[str, JsonValue] = {
+        "tag": "button",
+        "name": "submit",
+        "text": _plain_text("插队"),
+        "type": "primary",
+        "form_action_type": "submit",
+        "behaviors": [{"type": "callback", "value": {"action": "tao_steer"}}],
+    }
+    return {
+        "schema": "2.0",
+        "body": {"elements": [{"tag": "form", "name": "steer", "elements": [field, submit]}]},
+    }
+
+
 __all__ = (
     "CARD_DETAIL_CHARS",
     "CARD_ELEMENT_LIMIT",
@@ -676,4 +697,5 @@ __all__ = (
     "render_card",
     "render_prompt_card",
     "render_prompt_receipt",
+    "render_steer_card",
 )
