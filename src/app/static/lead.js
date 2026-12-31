@@ -543,10 +543,12 @@ function createLeadBoard({
       actions.prepend(button("返回", () => detail(t), "btn"));
       evidence.focus();
     }, "btn"));
-    if (active) actions.prepend(button("取消任务", () => {
+    if (active || t.status === "failed") actions.prepend(button("取消任务", () => {
       openForm("取消任务", "确认取消", () => ({ ...target, action: "cancel" }));
       panelTask = { task: t, key };
-      fields.append(element("strong", short(t)), element("p", "停止后不会撤销已经完成的操作。"));
+      fields.append(element("strong", short(t)), element("p", t.status === "failed"
+        ? "任务将移到「已取消」，保留失败回报和执行历史。未结束的子任务也会取消，依赖本任务的后续任务不会自动启动。"
+        : "停止后不会撤销已经完成的操作。"));
       actions.prepend(button("返回", () => detail(t), "btn"));
     }, "btn btn--ghost"));
     if (["failed", "cancelled"].includes(t.status)) {
@@ -753,10 +755,10 @@ function createLeadBoard({
   canvas.addEventListener("pointerdown", event => {
     if (zoomBar.hidden || drag || !event.isPrimary || event.button > 2) return;
     if (event.button === 0 && event.target.closest(".lead-completed-items")) return;
-    const onTask = event.button === 0 && event.target.closest(".lead-task");
-    if (onTask && event.pointerType !== "touch") return;
+    const onButton = event.button === 0 && event.target.closest("button");
+    if (onButton && event.pointerType !== "touch") return;
     drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
-    if (!onTask) {
+    if (!onButton) {
       event.preventDefault();
       canvas.setPointerCapture(event.pointerId);
     }
@@ -770,7 +772,7 @@ function createLeadBoard({
   }
 
   canvas.addEventListener("focusin", event => {
-    if (zoomBar.hidden || !event.target.matches(".lead-task:focus-visible")) return;
+    if (zoomBar.hidden || !event.target.matches("button:focus-visible")) return;
     const frame = canvas.getBoundingClientRect();
     const node = event.target.getBoundingClientRect();
     const height = graphHeight();
@@ -869,8 +871,12 @@ function createLeadBoard({
   // 各列按前置任务深度排列。连线始终用节点的实际位置，兼容多行标题和侧栏收放。
   function drawFlow(container, rows, grouped) {
     const root = element("div", "领队", "lead-root");
-    const completed = grouped ? rows.filter(t => t.status === "completed") : [];
-    const remaining = grouped ? rows.filter(t => t.status !== "completed") : rows;
+    const completed = [], failed = [], remaining = [];
+    for (const t of rows) {
+      if (grouped && t.status === "completed") completed.push(t);
+      else if (grouped && t.status === "failed") failed.push(t);
+      else if (!grouped || t.status !== "cancelled") remaining.push(t);
+    }
     const nodes = new Map(remaining.map(t => [t.id, taskNode(t)]));
     const depths = new Map();
     const columns = [];
@@ -897,6 +903,16 @@ function createLeadBoard({
     const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     wires.setAttribute("aria-hidden", "true");
     const start = element("div", "", "lead-lane");
+    if (failed.length) {
+      const summary = button("失败 · " + failed.length, () => {
+        collapsed.delete("failed");
+        changeView(true);
+        tasks.querySelector(".lead-task[data-state=failed]").focus();
+      }, "lead-failures");
+      summary.dataset.tip = "在任务列表查看失败任务";
+      start.append(summary);
+      for (const t of failed) nodes.set(t.id, summary);
+    }
     start.append(root);
     if (completed.length) {
       const section = element("section", "", "lead-completed");
@@ -912,7 +928,7 @@ function createLeadBoard({
     for (const t of remaining) {
       const target = nodes.get(t.id);
       const sources = new Set(t.deps.map(id => nodes.get(id)).filter(Boolean));
-      if (!sources.size) sources.add(root);
+      if (!t.deps.length) sources.add(root);
       for (const source of sources) {
         const path = document.createElementNS(wires.namespaceURI, "path");
         const x = source.offsetLeft + source.offsetWidth, y = source.offsetTop + source.offsetHeight / 2;

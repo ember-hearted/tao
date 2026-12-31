@@ -9,15 +9,15 @@ from ai.message import JsonValue
 LEAD_HELP = (
     "/lead 进入领队 · /lead status 查看团队 · /lead promote 升格 · "
     "/lead mail 查看收件箱 · /lead demote 降格 · /lead pause 暂停派工 · /lead resume 恢复派工 · "
-    "/lead group 归纳已完成任务 · /lead ungroup 取消归纳"
+    "/lead group 归纳已结束任务 · /lead ungroup 取消归纳"
 )
 _RESULT = {
     "promote": "当前会话已升格为工作区领队",
     "demote": "当前会话已降格为普通会话",
     "pause": "已暂停派工",
     "resume": "已恢复派工",
-    "group": "流转图已开启「归纳已完成」",
-    "ungroup": "流转图已关闭「归纳已完成」",
+    "group": "流转图已开启「归纳已结束」",
+    "ungroup": "流转图已关闭「归纳已结束」",
 }
 _STATUS = {
     "waiting": "等待决定",
@@ -54,7 +54,7 @@ def lead_text(action: str, state: dict[str, JsonValue]) -> str:
         return "工作区暂无领队, 输入 /lead promote 将当前会话升格"
     dispatch = "暂停派工" if state.get("paused") else "正常调度"
     grouping = "已开启" if state.get("group_completed", True) else "已关闭"
-    lines = [f"工作区领队 {state['leader_id']} · {dispatch} · 「归纳已完成」{grouping}"]
+    lines = [f"工作区领队 {state['leader_id']} · {dispatch} · 「归纳已结束」{grouping}"]
     tasks = state.get("tasks")
     if isinstance(tasks, list):
         for item in tasks:

@@ -55,7 +55,7 @@
 }
 #lead-board .btn {padding:6px 10px;min-height:32px;font-size:12px}
 .lead-bar {justify-content:space-between;margin:14px 0 10px}
-.lead-bar button,#lead-zoom button,.lead-root {padding:5px 10px;border-radius:7px;font-size:12px;color:var(--muted)}
+.lead-bar button,#lead-zoom button,.lead-root,.lead-failures {padding:5px 10px;border-radius:7px;font-size:12px;color:var(--muted)}
 .lead-bar button:is(:hover,[aria-pressed=true]),#lead-zoom button:is(:hover,[aria-pressed=true]) {background:var(--surface-2);color:var(--ink)}
 #lead-group[aria-pressed=true] {color:var(--ok);background:var(--ok-soft)}
 .session-children {margin:0;padding:0 0 0 18px;list-style:none}
@@ -125,9 +125,12 @@
 }
 @keyframes lead-dash {to {stroke-dashoffset:-18}}
 .lead-lane {display:grid;gap:14px}
-.lead-root {justify-self:end;color:var(--accent-text);font-weight:600;background:var(--accent-soft);border:1px solid var(--accent-border)}
-.lead-root:has(+ .lead-completed) {position:relative}
-.lead-root:has(+ .lead-completed)::after {content:"";position:absolute;left:50%;top:calc(100% + 1px);height:14px;border-left:1px solid var(--line-strong)}
+.lead-failures {justify-self:end;color:var(--error);background:var(--error-soft);border:1px solid currentColor}
+.lead-failures:hover {background:var(--surface-2)}
+.lead-root {position:relative;justify-self:end;color:var(--accent-text);font-weight:600;background:var(--accent-soft);border:1px solid var(--accent-border)}
+.lead-failures + .lead-root::before,.lead-root:has(+ .lead-completed)::after {content:"";position:absolute;left:50%;height:14px;border-left:1px solid var(--line-strong)}
+.lead-failures + .lead-root::before {bottom:calc(100% + 1px)}
+.lead-root:has(+ .lead-completed)::after {top:calc(100% + 1px)}
 .lead-completed {padding:6px;border:1px solid var(--ok);border-radius:12px;background:var(--ok-soft)}
 .lead-completed strong {display:block;padding:3px 6px 6px;font-size:12px;color:var(--ok)}
 .lead-completed-items {display:grid;gap:3px;max-height:152px;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}

@@ -693,7 +693,7 @@ class LeadStore:
                     if db.execute(
                         "UPDATE role SET group_completed=? WHERE group_completed!=?", (group, group)
                     ).rowcount:
-                        _event(db, str(action), "归纳已完成任务" if group else "取消归纳已完成任务")
+                        _event(db, str(action), "归纳已结束任务" if group else "取消归纳已结束任务")
                 elif action == "inbox":
                     key = "im-" + _text(payload.get("message_id"), "message_id", 512)
                     text = _text(payload.get("text"), "text")
@@ -1027,7 +1027,7 @@ class LeadStore:
                 ("领队答复(不授予权限): " + text, key),
             )
             _event(db, "decide", _preview(text), key)
-        elif action == "cancel" and row["status"] in ("running", "queued", "waiting"):
+        elif action == "cancel" and row["status"] in ("running", "queued", "waiting", "failed"):
             db.execute(
                 "UPDATE task SET status='cancelled',gate_id=NULL,question=NULL,"
                 "verification_input=NULL,pending='' "
@@ -1040,8 +1040,11 @@ class LeadStore:
                 "WHERE parent_id=? AND status IN ('queued','running','waiting')",
                 (key,),
             )
-            self._child_done(db, row["parent_id"], key, "已取消")
-            _event(db, "cancel", "已请求停止任务", key)
+            if row["status"] == "failed":
+                _event(db, "cancel", "已取消失败任务", key)
+            else:
+                self._child_done(db, row["parent_id"], key, "已取消")
+                _event(db, "cancel", "已请求停止任务", key)
         elif action == "retry" and row["status"] in ("failed", "cancelled"):
             db.execute("UPDATE task SET status='queued',due=0 WHERE id=?", (key,))
             _event(db, "retry", "等待原会话重试", key)
