@@ -143,10 +143,10 @@ def test_read_project_version_rejects_missing_fields(tmp_path: Path) -> None:
 
 def test_repository_version_matches_reset_line() -> None:
     version = read_project_version(REPO_ROOT / "pyproject.toml")
-    assert version == "0.1.14"
+    assert version == "0.2.0rc1"
     release = resolve_release(None, REPO_ROOT / "pyproject.toml")
-    assert release.tag == "v0.1.14"
-    assert release.prerelease is False
+    assert release.tag == "v0.2.0rc1"
+    assert release.prerelease is True
 
 
 def test_cli_check_and_dry_run(tmp_path: Path) -> None:
