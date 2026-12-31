@@ -41,6 +41,9 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         app.chat("验证配置")
         wait_for_turns(app, stream, 2)
         assert {t.name for t in stream.requests[0].tools} == {
+            "lead_send",
+            "lead_ack",
+            "lead_mailbox",
             "lead_status",
             "lead_read_report",
             "lead_assign",
@@ -76,7 +79,8 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert app.lead_status()["paused"]
         app.lead_command({"action": "resume", "path": path})
         wait_for_turns(app, stream, 2)
-        assert "bash" in {t.name for t in stream.requests[0].tools}
+        assert {"bash", "lead_send", "lead_mailbox"} <= {t.name for t in stream.requests[0].tools}
+        assert "dispatch verify:1" in str(stream.requests[0].messages)
         assert "配置正确" in str(stream.requests[1].messages)
         assert "完整证据" not in str(stream.requests[1].messages)
         assert "Report only new conclusions" in str(stream.requests[1].messages)

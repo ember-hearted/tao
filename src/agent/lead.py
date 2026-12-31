@@ -204,6 +204,9 @@ class Delivery:
         return self.text
 
 
+dispatch: ContextVar[Delivery | None] = ContextVar("dispatch", default=None)
+
+
 class LeadStore:
     def __init__(self, directory: Path, *, backend: SessionBackend | None = None) -> None:
         self.backend = backend
@@ -523,6 +526,17 @@ class LeadStore:
             if key == "":
                 if lpath != str(path):
                     return None
+                incoming = lead_mail.take(db, leader)
+                if incoming:
+                    return Delivery(
+                        uuid4().hex,
+                        leader,
+                        path,
+                        incoming,
+                        0,
+                        True,
+                        display="团队收件箱 · lead_mailbox",
+                    )
                 messages = db.execute(
                     "SELECT i.id,i.text,r.task_id,r.attempt,r.legacy,e.kind,"
                     "e.text preview,t.label,t.session_id "
@@ -589,6 +603,7 @@ class LeadStore:
                 "WHERE id=?",
                 (str(path), key),
             )
+            incoming = lead_mail.take(db, row["session_id"])
             _event(db, "start", "执行会话已接单", key)
             db.execute("UPDATE task SET pending='' WHERE id=?", (key,))
         from .session import SessionError
@@ -609,7 +624,7 @@ class LeadStore:
         title = f"领队分配的任务 {key}: {row['title']}"
         if row["attempts"]:
             title = "继续原任务。先核对已有结果, 不要重复已完成的操作。\n" + title
-        prompt = "\n".join([title, *context, row["pending"]]).strip()
+        prompt = "\n".join([title, *context, row["pending"], incoming]).strip()
         return Delivery(
             key,
             row["session_id"],
@@ -650,7 +665,7 @@ class LeadStore:
             if not row:
                 return
             status = "failed" if error else "completed"
-            if cooldown or (row[0] and not error):
+            if cooldown or (not error and (row[0] or lead_mail.waiting(db, item.session_id))):
                 status = "queued"
             preview = _preview(result)
             pending = (item.pending + "\n" + row[0]).strip() if error else row[0]
@@ -716,6 +731,9 @@ class LeadStore:
 
     def has_mail(self) -> bool:
         with self._db() as db:
+            leader = db.execute("SELECT leader FROM role").fetchone()[0]
+            if leader and lead_mail.waiting(db, leader):
+                return True
             return (
                 db.execute(
                     "SELECT 1 FROM inbox JOIN role USING(leader) WHERE state='queued' LIMIT 1"

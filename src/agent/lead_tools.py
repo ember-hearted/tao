@@ -18,7 +18,7 @@ from ai.tool import (
     make_result,
 )
 
-from .lead import LeadStore
+from .lead import LeadStore, dispatch
 from .session import SessionStore
 from .session_index import SessionIndex
 from .titles import title_from_entries
@@ -29,7 +29,38 @@ _TASK_ID: dict[str, JsonValue] = {
     "description": "Stable work item key. Keep it unchanged across retries.",
 }
 _TASK = JsonSchemaObject(properties={"task_id": _TASK_ID}, required=("task_id",))
+_MAIL = {
+    "mailbox": (
+        "团队收件箱",
+        "Peek unread mail and current task addresses. Use all for history. Never poll.",
+        JsonSchemaObject(properties={"all": {"type": "boolean"}, "offset": {"type": "integer"}}),
+    ),
+    "ack": (
+        "确认收件",
+        "Acknowledge one received message.",
+        JsonSchemaObject(properties={"ack": {"type": "string"}}, required=("ack",)),
+    ),
+    "send": (
+        "成员通信",
+        "Send data to task, session, task:attempt, @leader, @idle, @all, "
+        "@type:worker, @worktree or run:id. Never send approvals.",
+        JsonSchemaObject(
+            properties={
+                "to": {"type": "string"},
+                "text": {"type": "string"},
+                "reply_to": {"type": "string"},
+                "priority": {"type": "string", "enum": ["urgent", "high", "normal"]},
+                "kind": {
+                    "type": "string",
+                    "enum": ["status", "question", "heartbeat", "escalation"],
+                },
+            },
+            required=("to", "text"),
+        ),
+    ),
+}
 _ACTIONS = {
+    **_MAIL,
     "status": (
         "团队进度",
         "Read workspace tasks, recent events and available session IDs.",
@@ -107,7 +138,7 @@ class LeadTool:
         self._action = action
         self.name = "lead_" + action
         self.label, self.description, self.parameters = _ACTIONS[action]
-        self.read_only = action in ("status", "read_report")
+        self.read_only = action in ("status", "read_report", "mailbox")
         self.category: ToolCategory = "read" if self.read_only else "write"
 
     def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
@@ -117,6 +148,11 @@ class LeadTool:
 
     def _invoke(self, actor: str, params: dict[str, JsonValue]) -> dict[str, JsonValue]:
         store = LeadStore(self._session.backend.directory, backend=self._session.backend)
+        if self._action in _MAIL:
+            item = dispatch.get()
+            return store.mail(
+                actor, params, attempt=item.attempt if item and item.session_id == actor else None
+            )
         if self._action == "read_report":
             return store.read_report(actor, params.get("report_id"), params.get("offset", 0))
         if self.read_only:
@@ -152,5 +188,7 @@ class LeadTool:
         return make_result(json.dumps(data, ensure_ascii=False), structured_content=data)
 
 
-def lead_tools(session: SessionStore) -> dict[str, Tool]:
-    return {"lead_" + action: LeadTool(session, action) for action in _ACTIONS}
+def lead_tools(session: SessionStore, *, worker: bool = False) -> dict[str, Tool]:
+    return {
+        "lead_" + action: LeadTool(session, action) for action in (_MAIL if worker else _ACTIONS)
+    }
