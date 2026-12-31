@@ -363,6 +363,38 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await run("leadBoard.refresh()");
     assert.equal(await run('document.querySelectorAll("#lead-tasks .lead-task[data-state=failed]").length'), 0);
     assert.equal(await run('document.querySelector(".lead-failures").innerText'), "失败 · 2");
+    state.tasks.push(
+      { id: "blocked", label: "核对", status: "queued", deps: [failed.id] },
+      { id: "confirm", label: "确认", status: "waiting", deps: [] },
+      { id: "sync", label: "同步", status: "running", deps: [] },
+      { id: "notify", label: "通知", status: "queued", deps: [release.id] },
+      { id: "verify", label: "验证", status: "queued", deps: ["blocked"] },
+      { id: "end", label: "收尾", status: "queued", deps: ["notify", release.id] },
+    );
+    await updateTask({});
+    const layout = await run(`(() => {
+      const cards = [...document.querySelectorAll("#lead-tasks .lead-task:not(.lead-completed .lead-task)")];
+      const top = title => cards.find(c => c.querySelector("b").textContent === title).offsetTop;
+      const paths = [...document.querySelectorAll("#lead-tasks path")];
+      const hitsCard = paths.some(path => {
+        const length = path.getTotalLength();
+        for (let i = 1; i < length; i += 4) {
+          const { x, y } = path.getPointAtLength(i);
+          if (cards.some(c => x > c.offsetLeft + 1 && x < c.offsetLeft + c.offsetWidth - 1 &&
+            y > c.offsetTop + 1 && y < c.offsetTop + c.offsetHeight - 1)) return true;
+        }
+        return false;
+      });
+      return {
+        aligned: top("核对") < top("发布") && top("验证") < top("通知"),
+        grouped: cards.filter(c => c.dataset.state === "running").every(c => c.parentElement ===
+          document.querySelector('[role="group"][aria-label="执行中 · 2"]')),
+        edges: paths.length, hitsCard,
+      };
+    })()`);
+    assert.deepEqual(layout, { aligned: true, grouped: true, edges: 8, hitsCard: false });
+    state.tasks.splice(-6);
+    await updateTask({});
     const failures = await bounds(".lead-failures");
     const point = { x: failures.left + failures.width / 2, y: failures.top + failures.height / 2 };
     await mouse("mousePressed", point, { button: "left", buttons: 1, clickCount: 1 });
