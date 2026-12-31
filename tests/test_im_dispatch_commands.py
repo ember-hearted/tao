@@ -582,6 +582,19 @@ def test_lead_commands_require_explicit_private_sender(tmp_path: Path) -> None:
             assert not store.leader_id
             await send("/lead promote")
             assert store.leader_id == record.session_id.removeprefix("im-")
+            await send("/lead ungroup", allowed=False)
+            await send("/lead ungroup", group=True)
+            assert store.snapshot()["group_completed"] is True
+            await send("/lead ungroup")
+            assert "归纳" in answers[-1]
+            ungrouped = store.snapshot()
+            assert ungrouped["group_completed"] is False
+            await send("/lead ungroup")
+            assert store.snapshot()["revision"] == ungrouped["revision"]
+            await send("/lead group")
+            assert store.snapshot()["group_completed"] is True
+            await send("/lead status")
+            assert "归纳" in answers[-1]
             await send("/new")
             assert "降格" in answers[-1]
             await send("/lead send 请验证")

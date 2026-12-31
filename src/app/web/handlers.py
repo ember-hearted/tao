@@ -1263,6 +1263,8 @@ class WebApp:
             "message",
             "pause",
             "resume",
+            "group",
+            "ungroup",
         ):
             raise WebRequestError(400, "不支持的领队操作")
         current = path == self._session_file()
@@ -1885,7 +1887,7 @@ class WebApp:
                 return self._lead.store.recent_mail(session.client_id)
             if action == "status":
                 return self.lead_status()
-            if action not in ("promote", "demote", "resume", "pause"):
+            if action not in ("promote", "demote", "resume", "pause", "group", "ungroup"):
                 raise WebRequestError(400, "不支持的领队操作")
             return self._change_lead({"action": action, "path": self.session_path})
         if method == "models":

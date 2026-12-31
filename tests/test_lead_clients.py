@@ -44,6 +44,10 @@ def test_tui_switches_to_existing_leader_without_chat(tmp_path: Path) -> None:
         submit("/lead")
         assert screen.snapshot.session_id == original
         submit("/lead pause")
+        submit("/lead ungroup")
+        assert app.lead_status()["group_completed"] is False
+        submit("/lead group")
+        assert app.lead_status()["group_completed"] is True
         submit("/lead status")
         assert screen.panel and "暂停" in screen.panel.text
         screen.key(client, "\x1b", 24)
