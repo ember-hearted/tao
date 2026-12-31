@@ -46,6 +46,7 @@ function createLeadBoard({
   }
 
   function toggle(open) {
+    if (!open) stopDrag();
     board.hidden = !open;
     $("main").classList.toggle("leading", open);
     $("lead-tab").setAttribute("aria-pressed", String(open));
@@ -59,6 +60,9 @@ function createLeadBoard({
     activePath = next;
     note.hidden = true;
     note.textContent = "";
+    feed = null;
+    events.scrollTop = 0;
+    viewport = null;
     if (dialog.open) dialog.close();
     $("main").classList.toggle("is-leader", !!next);
     roleChanged();
@@ -90,6 +94,9 @@ function createLeadBoard({
           panelTask.goal.focus();
           panelTask.goal.setSelectionRange(goal.selectionStart, goal.selectionEnd);
         }
+      } else {
+        const usage = fields.querySelector(".lead-member-usage");
+        if (usage) usage.textContent = usageText(next.usage);
       }
     }
   }
@@ -348,6 +355,46 @@ function createLeadBoard({
     return card;
   }
 
+  const number = value => value == null ? "—" : value.toLocaleString("zh-CN");
+  const usageText = usage => usage
+    ? number(usage.total) + " Token · " + number(usage.turns) + " 轮 · " + number(usage.steps) + " 步"
+    : "用量暂不可用";
+
+  function renderUsage(showBreakdown = dialog.open && !!fields.querySelector(".lead-breakdown")) {
+    const rows = [snapshot.leader_usage, ...snapshot.tasks.map(t => t.usage)];
+    const total = { total: 0, turns: 0, steps: 0 };
+    for (const row of rows) {
+      if (!row) continue;
+      for (const key of Object.keys(total)) total[key] += row[key];
+    }
+    const partial = rows.some(row => !row);
+    const summary = $("lead-usage");
+    summary.hidden = false;
+    summary.textContent = (partial ? "已统计 " : "合计 ") + usageText(total) + "　用量明细";
+    if (!showBreakdown) return;
+    const table = element("table", null, "lead-breakdown");
+    const heading = table.createTHead().insertRow();
+    for (const title of ["成员 / 任务", "Token", "轮数", "步数"]) heading.append(element("th", title));
+    const body = table.createTBody();
+    function addRow(label, usage, task) {
+      const tr = body.insertRow();
+      const name = tr.insertCell();
+      name.textContent = label;
+      if (task) name.append(element("small", short(task)));
+      for (const key of ["total", "turns", "steps"]) tr.insertCell().textContent = number(usage?.[key]);
+    }
+    addRow(partial ? "已统计" : "合计", total);
+    addRow("领队", snapshot.leader_usage);
+    for (const task of snapshot.tasks) addRow(member(task), task.usage, task);
+    fields.replaceChildren(element("p", "领队从本次升格起统计，成员累计各次执行。每轮可包含多次模型调用，每次调用计一步。" +
+      (partial ? " 缺失的记录显示为 —，未计入合计。" : "")), table);
+  }
+
+  $("lead-usage").onclick = () => {
+    openForm("用量明细", "");
+    renderUsage(true);
+  };
+
   function detail(t) {
     const target = { path: activePath, task_id: t.id, expected_status: t.status, expected_attempts: t.attempts };
     const key = draftKey(activePath, t.id);
@@ -358,7 +405,7 @@ function createLeadBoard({
     fields.append(element("strong", short(t)), element("p", labels[t.status] + " · 尝试 " + t.attempts + " 次 · " + t.id));
     if (t.parent_id) fields.append(element("p", "父任务 · " + t.parent_id));
     if (t.question) fields.append(element("p", "待决定 · " + t.question));
-    if (t.session_id) fields.append(element("p", member(t)));
+    if (t.session_id) fields.append(element("p", member(t)), element("p", usageText(t.usage), "lead-member-usage"));
     if (t.result && !active && !t.legacy) fields.append(element("div", t.result, "lead-summary"));
     loadText("完整任务描述", { action: "read_task", task_id: t.id });
     if (t.deps.length) disclosure("前置依赖", body => {
@@ -393,6 +440,12 @@ function createLeadBoard({
     node.dataset.state = t.status;
     node.append(element("span", marks[t.status] + " " + labels[t.status]), element("b", short(t)),
       element("small", t.attempts ? member(t) + " · 第 " + t.attempts + " 次" : "待接单"));
+    if (t.usage) {
+      const stats = element("small", null, "lead-task-usage");
+      stats.append(element("span", number(t.usage.total) + " Token"),
+        element("span", number(t.usage.turns) + "轮 · " + number(t.usage.steps) + "步"));
+      node.append(stats);
+    }
     return node;
   }
 
@@ -429,16 +482,202 @@ function createLeadBoard({
     return line;
   }
 
-  function renderEvents() {
-    const events = $("lead-events");
-    const top = events.scrollTop;
-    const byId = new Map(snapshot.tasks.map(t => [t.id, t]));
-    const rows = snapshot.events.filter(e => filter === "all" ||
-      (filter === "errors" ? ["failed", "report_error"].includes(e.kind) : e.report_id));
-    events.replaceChildren(...rows.map(event => eventRow(event, byId.get(event.task_id))));
-    if (!rows.length) events.append(element("p", filter === "all" ? "等待任务交接与执行回报" : "暂无匹配消息", "lead-empty"));
-    events.scrollTop = top;
+  const events = $("lead-events");
+  let feed = null;
+
+  function matchesFilter(event) {
+    return filter === "all" || (filter === "errors"
+      ? ["failed", "report_error"].includes(event.kind) : !!event.report_id);
   }
+
+  function appendEvents(rows) {
+    const byId = new Map(snapshot.tasks.map(t => [t.id, t]));
+    for (const event of rows) {
+      const row = eventRow(event, byId.get(event.task_id));
+      row.dataset.seq = event.seq;
+      events.append(row);
+    }
+    if (feed.before != null) {
+      const more = button("加载更早消息", loadMore, "lead-more");
+      events.append(more);
+      observer.observe(more);
+    } else if (!events.childElementCount) {
+      events.append(element("p", filter === "all" ? "等待任务交接与执行回报" : "暂无匹配消息", "lead-empty"));
+    }
+  }
+
+  async function loadMore() {
+    const page = feed;
+    const more = events.querySelector(".lead-more");
+    if (!more || more.disabled || page?.before == null) return;
+    observer.unobserve(more);
+    more.disabled = true;
+    more.textContent = "正在加载…";
+    try {
+      const data = await getJson("/api/lead/events?before=" + page.before + "&filter=" + filter);
+      if (feed !== page) return;
+      page.paged = true;
+      page.before = data.next_before;
+      page.rows.push(...data.events);
+      more.remove();
+      appendEvents(data.events);
+    } catch {
+      more.disabled = false;
+      more.textContent = "加载失败，点击重试";
+    }
+  }
+
+  const observer = new IntersectionObserver(entries => {
+    if (entries.some(entry => entry.isIntersecting && entry.target.isConnected)) loadMore();
+  }, { root: events, rootMargin: "0px 0px 80px" });
+
+  function renderEvents() {
+    const top = events.scrollTop;
+    if (feed?.revision === snapshot.revision) return;
+    const rows = snapshot.events.filter(matchesFilter);
+    let before = snapshot.next_before;
+    const keepHistory = feed && (feed.paged || top > 0) && before != null && feed.revision >= before;
+    // 新快照覆盖最近一页，保留已加载的连续历史。断线跨页时从新游标续读。
+    if (keepHistory) {
+      rows.push(...feed.rows.filter(event => event.seq < before));
+      before = feed.before;
+    }
+    const anchor = top > 0 && [...events.children].find(row => row.offsetTop >= top);
+    const offset = anchor && anchor.offsetTop - top;
+    feed = { rows, before, revision: snapshot.revision, paged: keepHistory && feed.paged };
+    observer.disconnect();
+    events.replaceChildren();
+    appendEvents(rows);
+    const same = anchor && [...events.children].find(row => row.dataset.seq === anchor.dataset.seq);
+    events.scrollTop = same ? same.offsetTop - offset : top;
+  }
+
+  const canvas = $("lead-canvas");
+  const space = canvas.parentElement;
+  const zoomBar = $("lead-zoom");
+  let viewport = null;
+  let drag = null;
+
+  function paintFlow() {
+    const { x, y, scale, mode } = viewport;
+    tasks.style.transform = `translate(${x}px,${y}px) scale(${scale})`;
+    $("lead-scale").textContent = scale < .01 ? "<1%" : Math.round(scale * 100) + "%";
+    $("lead-fit").setAttribute("aria-pressed", String(mode === "fit"));
+    $("lead-out").disabled = scale <= 0.05;
+    $("lead-in").disabled = scale >= 3;
+  }
+
+  function graphHeight() {
+    return Math.max(1, zoomBar.offsetTop - 4);
+  }
+
+  function resetFlow(mode) {
+    const width = tasks.offsetWidth, height = tasks.offsetHeight;
+    const available = graphHeight();
+    const scale = mode === "fit" ? Math.min(1, canvas.clientWidth / width, available / height) : 1;
+    const x = Math.max(0, (canvas.clientWidth - width * scale) / 2);
+    const y = Math.max(0, (available - height * scale) / 2);
+    viewport = { x, y, scale, mode };
+    paintFlow();
+  }
+
+  function sizeFlow() {
+    if (board.hidden) return;
+    const flow = !!tasks.querySelector("svg");
+    zoomBar.hidden = !flow;
+    space.classList.toggle("is-flow", flow);
+    if (!flow) {
+      stopDrag();
+      tasks.style.transform = "";
+    } else if (viewport?.mode === "manual") paintFlow();
+    else resetFlow(viewport?.mode ?? "original");
+  }
+
+  function zoom(factor, anchorX = canvas.clientWidth / 2, anchorY = graphHeight() / 2) {
+    const floor = Math.min(.05, viewport.scale);
+    const scale = Math.min(3, Math.max(floor, viewport.scale * factor));
+    if (scale === viewport.scale) return;
+    const ratio = scale / viewport.scale;
+    const x = anchorX - (anchorX - viewport.x) * ratio;
+    const y = anchorY - (anchorY - viewport.y) * ratio;
+    viewport = { x, y, scale, mode: "manual" };
+    paintFlow();
+  }
+
+  $("lead-out").onclick = () => zoom(1 / 1.25);
+  $("lead-in").onclick = () => zoom(1.25);
+  $("lead-scale").onclick = () => resetFlow("original");
+  $("lead-fit").onclick = () => resetFlow("fit");
+
+  canvas.addEventListener("wheel", event => {
+    if (zoomBar.hidden || !event.deltaY) return;
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+    const delta = Math.max(-240, Math.min(240, event.deltaY * unit));
+    const frame = canvas.getBoundingClientRect();
+    zoom(Math.exp(-delta * .002), event.clientX - frame.left, event.clientY - frame.top);
+  }, { passive: false });
+
+  canvas.addEventListener("contextmenu", event => {
+    if (!zoomBar.hidden) event.preventDefault();
+  });
+
+  canvas.addEventListener("pointerdown", event => {
+    if (zoomBar.hidden || drag || !event.isPrimary || event.button > 2) return;
+    const onTask = event.button === 0 && event.target.closest(".lead-task");
+    if (onTask && event.pointerType !== "touch") return;
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    if (!onTask) {
+      event.preventDefault();
+      canvas.setPointerCapture(event.pointerId);
+    }
+  });
+
+  function pan(dx, dy) {
+    viewport.x += dx;
+    viewport.y += dy;
+    viewport.mode = "manual";
+    paintFlow();
+  }
+
+  canvas.addEventListener("focusin", event => {
+    if (zoomBar.hidden || !event.target.matches(".lead-task:focus-visible")) return;
+    const frame = canvas.getBoundingClientRect();
+    const node = event.target.getBoundingClientRect();
+    const height = graphHeight();
+    if (node.left < frame.left || node.right > frame.right || node.top < frame.top || node.bottom > frame.top + height) {
+      pan(frame.left + (frame.width - node.width) / 2 - node.left,
+          frame.top + (height - node.height) / 2 - node.top);
+    }
+  });
+
+  canvas.addEventListener("pointermove", event => {
+    if (drag?.id !== event.pointerId) return;
+    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    if (!canvas.hasPointerCapture(drag.id)) {
+      if (Math.hypot(dx, dy) < 5) return;
+      canvas.setPointerCapture(drag.id);
+    }
+    canvas.classList.add("is-dragging");
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    pan(dx, dy);
+  });
+
+  function stopDrag() {
+    if (!drag) return;
+    if (canvas.hasPointerCapture(drag.id)) canvas.releasePointerCapture(drag.id);
+    canvas.classList.remove("is-dragging");
+    drag = null;
+  }
+
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    canvas.addEventListener(type, event => {
+      if (type === "lostpointercapture" && event.target !== canvas) return;
+      if (event.pointerId === drag?.id) stopDrag();
+    });
+  }
+  window.addEventListener("blur", stopDrag);
 
   function render() {
     updateControls();
@@ -450,7 +689,11 @@ function createLeadBoard({
     if (!snapshot || snapshot.leader_path !== activePath) {
       $("lead-progress").textContent = "正在加载工作区…";
       tasks.replaceChildren();
-      $("lead-events").replaceChildren();
+      $("lead-usage").hidden = true;
+      sizeFlow();
+      feed = null;
+      observer.disconnect();
+      events.replaceChildren();
       return;
     }
     const rows = snapshot.tasks;
@@ -463,7 +706,7 @@ function createLeadBoard({
       count("failed") + " 失败",
       count("completed") + " / " + rows.length + " 完成",
     ].join(" · ");
-    const space = tasks.parentElement;
+    renderUsage();
     const { scrollTop, scrollLeft } = space;
     tasks.replaceChildren();
     tasks.classList.toggle("is-list", list);
@@ -474,6 +717,7 @@ function createLeadBoard({
     } else {
       drawFlow(tasks, rows, taskNode);
     }
+    sizeFlow();
     space.scrollTo(scrollLeft, scrollTop);
     renderEvents();
   }
@@ -482,8 +726,9 @@ function createLeadBoard({
     choice.onclick = () => {
       filter = choice.dataset.filter;
       for (const item of $("lead-filter").children) item.setAttribute("aria-pressed", String(item === choice));
-      $("lead-events").scrollTop = 0;
-      if (snapshot) renderEvents();
+      feed = null;
+      events.scrollTop = 0;
+      if (snapshot?.leader_path === activePath) renderEvents();
     };
   }
 
@@ -532,14 +777,22 @@ function createLeadBoard({
     }
   }
 
-  new ResizeObserver(() => {
+  new ResizeObserver(sizeFlow).observe(space);
+  // 窄屏切换会改变节点宽度和列间距，需要重算连线。
+  window.matchMedia("(max-width:1000px)").addEventListener("change", () => {
     if (!board.hidden && !list) render();
-  }).observe(board.querySelector(".lead-space"));
+  });
 
   $("lead-tab").onclick = () => toggle(true);
   $("chat-tab").addEventListener("click", () => { if (activePath) toggle(false); });
-  $("lead-flow").onclick = () => { list = false; render(); };
-  $("lead-list").onclick = () => { list = true; render(); };
+  function changeView(showList) {
+    if (list === showList) return;
+    list = showList;
+    space.scrollTo(0, 0);
+    render();
+  }
+  $("lead-flow").onclick = () => changeView(false);
+  $("lead-list").onclick = () => changeView(true);
   $("lead-refresh").onclick = refresh;
   dialog.querySelector(".icon-btn").onclick = () => dialog.close();
   dialog.onclose = () => {

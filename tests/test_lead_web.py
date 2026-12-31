@@ -7,7 +7,7 @@ import pytest
 
 from agent.general import GeneralAgent
 from agent.session import JsonlBackend, SessionStore
-from ai.message import JsonValue, ToolCall, UserMessage
+from ai.message import JsonValue, ToolCall, Usage, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamDone, StreamRequest, TextDelta
 from app.web import ServeOptions, WebApp, WebRequestError
@@ -56,7 +56,9 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
             "workspace_note_read",
             "workspace_note_update",
         }
-        tasks = app.lead_status()["tasks"]
+        status = app.lead_status()
+        assert status["leader_usage"] == {"total": 0, "turns": 1, "steps": 2}
+        tasks = status["tasks"]
         assert isinstance(tasks, list) and len(tasks) == 1, stream.requests[-1].messages
         assert app.lead_command({"action": "assign", "path": path, **args})["tasks"] == tasks
     finally:
@@ -68,7 +70,7 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
                 if isinstance(chunk, StreamDone):
                     for i in range(0, len(chunk.content), 512):
                         yield TextDelta(text=chunk.content[i : i + 512])
-                    yield chunk
+                    yield replace(chunk, usage=Usage(input=12, output=4, cache_read=8))
 
     result = "**配置正确**\n" + "验证" * 10000 + "完整证据"
     stream = ChunkedResponse(
@@ -95,6 +97,8 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         tasks = app.lead_status()["tasks"]
         assert isinstance(tasks, list) and isinstance(tasks[0], dict)
         assert tasks[0]["status"] == "completed"
+        assert tasks[0]["usage"] == {"total": 24, "turns": 1, "steps": 1}
+        assert app.lead_status()["leader_usage"] == {"total": 24, "turns": 2, "steps": 3}
         assert "title" not in tasks[0]
         spec = app.lead_command({"path": path, "action": "read_task", "task_id": "verify"})
         assert spec["text"] == args["title"]
@@ -190,6 +194,9 @@ def test_assign_existing_session_preserves_foreground_and_latest_history(
         app.lead_command({"action": "resume", "path": leader})
         wait_for_turns(app, stream, 3)
         assert "已有线索" in str(stream.requests[1].messages)
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+        assert tasks[0]["usage"] == {"total": 0, "turns": 1, "steps": 1}
         assert app.session_path == foreground
         app.open_session({"path": leader})
         wait_for_turns(app, stream, 3)
@@ -256,6 +263,9 @@ def test_worker_question_resumes_once_after_human_decision(
         with pytest.raises(WebRequestError):
             app.lead_command(answer)
         wait_for_turns(app, stream, 5)
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+        assert tasks[0]["usage"] == {"total": 0, "turns": 2, "steps": 3}
         assert "使用 JSON" in str(stream.requests[3].messages)
         assert "已按要求生成" in str(stream.requests[4].messages)
     finally:

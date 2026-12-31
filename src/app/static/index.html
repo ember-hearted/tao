@@ -405,24 +405,29 @@
 
         <section id="lead-board" aria-labelledby="lead-heading" hidden>
           <div class="lead-heading">
-            <div>
-              <h2 id="lead-heading">领队工作台</h2>
-              <p id="lead-progress" role="status"></p>
-            </div>
+            <h2 id="lead-heading">领队工作台</h2>
             <button id="lead-pause" type="button" class="btn" disabled>暂停派工</button>
             <button id="lead-add" type="button" class="btn btn--primary" disabled>分派任务</button>
           </div>
+          <p id="lead-progress" role="status"></p>
+          <button id="lead-usage" type="button" aria-haspopup="dialog" hidden></button>
           <p id="lead-note" aria-label="工作区进展" hidden></p>
           <p id="lead-error" role="alert" hidden></p>
           <div class="lead-bar">
             <div role="group" aria-label="任务视图">
-              <button id="lead-flow" type="button" aria-pressed="true">流转图</button>
+              <button id="lead-flow" type="button" aria-pressed="true" data-tip="按住右键拖动画布，滚轮缩放指针所在位置">流转图</button>
               <button id="lead-list" type="button" aria-pressed="false">任务列表</button>
             </div>
             <button type="button" id="lead-refresh">刷新</button>
           </div>
           <div class="lead-space">
-            <div id="lead-tasks"></div>
+            <div id="lead-zoom" role="group" aria-label="流转图缩放" hidden>
+              <button type="button" id="lead-out" aria-label="缩小">−</button>
+              <button type="button" id="lead-scale" aria-label="恢复原始大小" data-tip="恢复原始大小">100%</button>
+              <button type="button" id="lead-in" aria-label="放大">+</button>
+              <button type="button" id="lead-fit" aria-pressed="false">适应窗口</button>
+            </div>
+            <div id="lead-canvas"><div id="lead-tasks"></div></div>
           </div>
           <div class="lead-bar">
             <h3>消息流</h3>

@@ -16,6 +16,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     { path: "/b.jsonl", id: "b", name: "b.jsonl", title: "测试", bytes: 123 },
     { path: "/a.jsonl", id: "a", name: "a.jsonl", title: "项目统筹", bytes: 40 },
   ];
+  const older = [];
   let stream;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -25,6 +26,12 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
       current: rows[1].path,
       sessions: rows.map(row => ({ ...row, leader: row.path === state.leader_path })),
     });
+    if (url.pathname === "/api/lead/events") {
+      const filter = url.searchParams.get("filter");
+      const before = Number(url.searchParams.get("before"));
+      const rest = older.filter(e => e.seq < before && (filter === "all" || (filter === "reports" ? e.report_id : e.kind === "failed")));
+      return json({ events: rest.slice(0, 30), next_before: rest.length > 30 ? rest[29].seq : null });
+    }
     if (url.pathname === "/api/lead") {
       if (req.method === "POST") {
         let body = "";
@@ -68,6 +75,9 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     const run = expr => evaluate(page.cdp, expr);
     const wait = expr => waitUntil(page.cdp, expr, 5000, expr);
     const click = selector => run('document.querySelector(' + JSON.stringify(selector) + ').click()');
+    const mouse = (type, point, options) => page.cdp.send("Input.dispatchMouseEvent", { type, ...point, ...options });
+    const wheel = (point, deltaY) => mouse("mouseWheel", point, { deltaX: 0, deltaY });
+    const bounds = selector => run('document.querySelector(' + JSON.stringify(selector) + ').getBoundingClientRect().toJSON()');
     const action = text => run('[...document.querySelectorAll(".lead-actions button")].find(b => b.textContent === ' + JSON.stringify(text) + ').click()');
     const lead = '[data-path="/a.jsonl"] ';
     await wait('connected && sessions.length === 2');
@@ -86,6 +96,17 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     assert.equal(await run('!!sessionList.querySelector(".conv:first-child [aria-label=升格为领队]")'), false);
     assert.equal(await run('!!sessionList.querySelector(\'[data-path="/a.jsonl"] [aria-label=归档会话]\')'), false);
     assert.equal(await run('byId("input").checkVisibility()'), true);
+    assert.equal(await run('shell.classList.contains("is-collapsed") && sidebar.inert'), true);
+    await click("#sidebar-toggle");
+    assert.equal(await run('document.querySelector(".session-others").open'), false);
+    await click(".session-others summary");
+    await wait('otherSessionsOpen');
+    await run("loadSessions()");
+    assert.equal(await run('document.querySelector(".session-others").open'), true);
+    await run('sessionSearch.value = "测试"; renderSessions()');
+    assert.equal(await run('sessionList.querySelector(".conv").dataset.path'), "/b.jsonl");
+    await run('sessionSearch.value = ""; renderSessions()');
+    await click("#sidebar-collapse");
     await run('byId("input").value = "保留领队草稿"');
     await click('#lead-add');
     await click('#lead-dialog input[value="/b.jsonl"]');
@@ -104,7 +125,48 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     state.events.push({ seq: ++state.revision, at: Date.now() / 1000, kind: "completed", text: "恢复通过", task_id: calls[1].task_id });
     stream.write("event: lead\ndata: {}\n\n");
     await wait('byId("lead-events").innerText.includes("恢复通过")');
+    state.leader_usage = { total: 1200, turns: 2, steps: 4 };
+    state.tasks[0].usage = { total: 540, turns: 1, steps: 3 };
+    await run("leadBoard.refresh()");
+    assert.match(await run('byId("lead-usage").textContent'), /1,740 Token · 3 轮 · 7 步/);
+    await click("#lead-usage");
+    assert.equal(await run('document.querySelector(".lead-breakdown tbody tr:last-child").cells[1].textContent'), "540");
+    await click("#lead-dialog .icon-btn");
+    const frame = await bounds(".lead-space");
+    const controls = await bounds("#lead-zoom");
+    assert.ok(controls.right < frame.right && controls.right > frame.right - 20);
+    assert.ok(controls.bottom < frame.bottom && controls.bottom > frame.bottom - 20);
+    assert.ok((await bounds("#lead-refresh")).bottom <= frame.top);
+    const first = await bounds(".lead-task");
+    const cursor = { x: Math.round(first.left + first.width * .75), y: Math.round(first.top + first.height * .3) };
+    await wheel(cursor, -120);
+    await wait('parseInt(byId("lead-scale").textContent) > 100');
+    const enlarged = await bounds(".lead-task");
+    assert.ok(enlarged.width > first.width);
+    assert.ok(Math.abs(enlarged.left + enlarged.width * .75 - cursor.x) < 1);
+    assert.ok(Math.abs(enlarged.top + enlarged.height * .3 - cursor.y) < 1);
+
+    const end = { x: cursor.x - 85, y: cursor.y + 40 };
+    await mouse("mousePressed", cursor, { button: "right", buttons: 2, clickCount: 1 });
+    await mouse("mouseMoved", end, { button: "right", buttons: 2 });
+    await mouse("mouseReleased", end, { button: "right", clickCount: 1 });
+    await mouse("mouseMoved", cursor);
+    await run("leadBoard.refresh()");
+    const moved = await bounds(".lead-task");
+    assert.deepEqual(await bounds("#lead-zoom"), controls);
+    assert.ok(Math.abs(moved.left - enlarged.left + 85) < 1);
+    assert.ok(Math.abs(moved.top - enlarged.top - 40) < 1);
+    assert.equal(await run('byId("lead-dialog").open'), false);
+    await mouse("mousePressed", end, { button: "left", buttons: 1, clickCount: 1 });
+    await mouse("mouseReleased", end, { button: "left", clickCount: 1 });
+    await wait('byId("lead-dialog").open');
+    await click("#lead-dialog .icon-btn");
+    await wheel(end, 120);
+    await wait('document.querySelector(".lead-task").getBoundingClientRect().width < ' + enlarged.width);
+    await click("#lead-fit");
+    assert.ok(Math.abs((await bounds(".lead-task")).left - first.left) < 1);
     await click('#lead-list');
+    assert.equal(await run('byId("lead-zoom").checkVisibility()'), false);
     assert.ok(await run('byId("lead-tasks").innerText.includes("已完成")'));
     assert.equal(await run('byId("input").value'), "保留领队草稿");
     assert.equal(await run('document.querySelector(".width-handle").checkVisibility()'), false);
@@ -214,9 +276,66 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click('.is-list .lead-task');
     assert.equal(await run('byId("lead-goal").value'), "只属于第一项");
     await click('#lead-dialog .icon-btn');
+    assert.ok(await run('document.querySelector(".lead-space").scrollHeight > document.querySelector(".lead-space").clientHeight'));
+    const listArea = await bounds(".lead-space");
+    await wheel({ x: listArea.left + 40, y: listArea.top + 40 }, 120);
+    await wait('document.querySelector(".lead-space").scrollTop > 0');
+    await click("#lead-flow");
+    assert.ok(Math.abs((await bounds(".lead-space")).height - listArea.height) < 1);
+    await click("#lead-scale");
+    await click("#lead-out");
+    assert.equal(await run('byId("lead-scale").innerText'), "80%");
+    await click("#lead-fit");
+    const fits = `(() => {
+      const frame = document.querySelector(".lead-space").getBoundingClientRect();
+      const bar = byId("lead-zoom").getBoundingClientRect();
+      if (bar.bottom > frame.bottom || bar.top < frame.top || bar.right > frame.right) return false;
+      return [...document.querySelectorAll(".lead-root, .lead-task")].every(node => {
+        const r = node.getBoundingClientRect();
+        return r.top >= frame.top && r.bottom <= bar.top && r.left >= frame.left && r.right <= frame.right;
+      });
+    })()`;
+    await wait(fits);
+    assert.ok((await bounds(".lead-task")).width < first.width / 4);
+    await click("#lead-scale");
+    await click("#lead-in");
+    assert.equal(await run('byId("lead-scale").innerText'), "125%");
+    const message = seq => ({ seq, at: Date.now() / 1000, kind: "start", text: "消息 " + seq, task_id: task.id });
+    state.events = Array.from({ length: 30 }, (_, i) => message(150 - i));
+    state.next_before = 121;
+    state.revision = 150;
+    older.push(...Array.from({ length: 120 }, (_, i) => message(120 - i)));
+    Object.assign(older[105], failure);
+    await run("leadBoard.refresh()");
+    await click('#lead-filter [data-filter="all"]');
+    const heights = '[document.querySelector(".lead-space").clientHeight, byId("lead-events").clientHeight]';
+    const split = await run(heights);
+    assert.equal(await run('byId("lead-events").querySelectorAll(".lead-event").length'), 30);
+    const feedArea = await bounds("#lead-events");
+    await wheel({ x: feedArea.left + 40, y: feedArea.top + 40 }, 120);
+    await wait('byId("lead-events").scrollTop > 0');
+    await run('byId("lead-events").scrollTop = 99999');
+    await wait('byId("lead-events").querySelectorAll(".lead-event").length === 60');
+    const top = await run('byId("lead-events").scrollTop');
+    older.unshift(state.events.pop());
+    state.next_before++;
+    state.events.unshift(message(++state.revision));
+    await run("leadBoard.refresh()");
+    assert.equal(await run('byId("lead-events").querySelectorAll(".lead-event").length'), 61);
+    assert.ok(await run('byId("lead-events").scrollTop') > top);
+    await click('#lead-filter [data-filter="reports"]');
+    await wait('byId("lead-events").innerText.includes("第一轮缺少配置")');
+    assert.equal(await run('byId("lead-events").children.length'), 1);
+    assert.deepEqual(await run(heights), split);
+    assert.equal(await run('byId("lead-scale").innerText'), "125%");
+    for (let i = 1; i < 5; i++) state.tasks[i].deps = [state.tasks[i - 1].id];
+    await updateTask({});
+    await click("#lead-fit");
     await page.cdp.send("Emulation.setDeviceMetricsOverride", { width: 360, height: 720, deviceScaleFactor: 1, mobile: true });
     state.note = { status: "", text: "验收".repeat(300) };
     await run('leadBoard.refresh()');
+    await wait(fits);
+    await click("#lead-list");
     await click('#chat-tab');
     assert.equal(await run('byId("input").checkVisibility()'), true);
     await click('#lead-tab');
@@ -233,6 +352,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await wait('byId("lead-tab").hidden && byId("lead-board").hidden');
     assert.equal(await run('byId("lead-note").textContent'), "");
     await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 2');
+    assert.equal(await run('collapsed || !!document.querySelector(".session-others")'), false);
     assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "demote"]);
   } finally {
     if (page) await page.dispose();

@@ -7499,6 +7499,12 @@ class RunWebTest(ServerTest):
         second = self.get_json(server, "/api/sessions")[1]["current"]
         self.assertEqual(self.post_json(server, url, {**promote, "path": second})[0], 409)
         self.assertEqual(self.get_json(server, url)[1]["leader_path"], path)
+        for query in ("before=-1", "before=x", "before=2&filter=invalid"):
+            self.assertEqual(self.get_json(server, f"{url}/events?{query}")[0], 400)
+        page = self.get_json(server, f"{url}/events?before=2")[1]
+        events = page["events"]
+        assert isinstance(events, list) and isinstance(events[0], dict)
+        self.assertEqual(events[0]["kind"], "promote")
         self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
         self.assertEqual(self.post_json(server, url, {"action": "demote", "path": path})[0], 200)
         self.assertIsNone(self.get_json(server, url)[1]["leader_id"])

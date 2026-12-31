@@ -198,6 +198,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/lead":
             self._send_json(200, self.app.lead_status())
             return
+        if path == "/api/lead/events":
+            page = self.app.lead_events(_first(query, "before"), _first(query, "filter") or "all")
+            self._send_json(200, page)
+            return
         if path == "/api/workspaces":
             self._send_json(200, self.workspaces.listing())
             return

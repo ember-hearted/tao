@@ -180,6 +180,21 @@ def test_report_history_survives_retry_and_separates_im(tmp_path: Path) -> None:
     assert isinstance(events, list)
     ids = [e["report_id"] for e in events if isinstance(e, dict) and e["report_id"]]
     assert ids[1] == report["report_id"]
+    head = restarted.snapshot(event_limit=2)
+    before = head["next_before"]
+    assert isinstance(before, int)
+    reports = restarted.event_page(before, "reports", 1)
+    assert reports["events"] == [
+        next(e for e in events if isinstance(e, dict) and e["report_id"] == ids[0])
+    ]
+    cursor = reports["next_before"]
+    assert isinstance(cursor, int)
+    errors = restarted.event_page(cursor, "errors", 1)
+    assert errors == restarted.event_page(cursor, "reports", 1)
+    assert errors["next_before"] is None
+    assert errors["events"] == [
+        next(e for e in events if isinstance(e, dict) and e["report_id"] == ids[1])
+    ]
     assert restarted.read_report(actor, ids[0])["text"] == "通过"
     reader = lead_tools(session)["lead_read_report"]
     context = ToolContext(cwd=str(tmp_path), signal=ManualAbort(), session_id=actor)
