@@ -13,6 +13,7 @@ import inspect
 import io
 import logging
 import re
+import sqlite3
 import threading
 import time
 from collections import deque
@@ -56,6 +57,7 @@ from agent.skills import SkillCatalog
 from agent.task_notify import watch_tasks
 from agent.team import TeamBoardError
 from agent.titles import normalize_title, title_from_entries
+from agent.workspace_note import NoteConflict, WorkspaceNotes
 from ai.event import MessageEnd, ToolExecutionEnd
 from ai.message import (
     AssistantMessage,
@@ -1249,6 +1251,16 @@ class WebApp:
                 self._background.pop(path)
                 await self._retire(session)
 
+    def save_workspace_note(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        try:
+            return WorkspaceNotes(self._sessions_dir).save(payload).payload()
+        except NoteConflict as error:
+            raise WebRequestError(409, str(error)) from error
+        except ValueError as error:
+            raise WebRequestError(400, str(error)) from error
+        except (OSError, sqlite3.Error) as error:
+            raise WebRequestError(503, "无法保存工作区便签") from error
+
     def overview(self, *, tasks: bool = True) -> dict[str, JsonValue]:
         """当前会话的运行现场: 子代理, 定时任务, 任务树."""
         return self._submit(self._overview(tasks=tasks))
@@ -2022,6 +2034,7 @@ class WebApp:
             "pending_interaction": self._active.pending(),
             "issue": self._active.events.issue,
             "workspace": {
+                "note": WorkspaceNotes(self._sessions_dir).snapshot(),
                 "name": workspace.name or str(workspace),
                 "path": str(workspace),
             },

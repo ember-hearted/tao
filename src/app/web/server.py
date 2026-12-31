@@ -434,6 +434,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             "/api/interactions/respond",
             "/api/workspaces",
             "/api/workspaces/pick",
+            "/api/workspaces/note",
             "/api/workspaces/visibility",
         ):
             host = self.headers.get("Host")
@@ -469,6 +470,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                     raise WebRequestError(403, "只能从本机管理工作区")
                 if path == "/api/workspaces/pick":
                     return self.workspaces.pick()
+                if path == "/api/workspaces/note":
+                    return self.app.save_workspace_note(payload)
                 if path == "/api/workspaces/visibility":
                     return self.workspaces.set_hidden(payload.get("id"), payload.get("hidden"))
                 if "id" in payload:

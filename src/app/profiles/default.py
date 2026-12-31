@@ -16,6 +16,7 @@ def build_profile() -> AgentProfile:
     return AgentProfile(
         name="default",
         description="通用工作区: 读写文件, 执行命令与搜索内容.",
+        workspace_notes=True,
         approvals={
             "read": "allow",
             "ls": "allow",
@@ -24,6 +25,8 @@ def build_profile() -> AgentProfile:
             "skill": "allow",
             "job_list": "allow",
             "job_output": "allow",
+            "workspace_note_read": "allow",
+            "workspace_note_update": "allow",
             "lead_status": "allow",
             "lead_read_report": "allow",
             "lead_assign": "allow",

@@ -75,6 +75,7 @@ from .schedule import (
 from .session import SessionBackend, SessionStore
 from .skills import SkillCatalog
 from .team import TeamBoard, TeamTask
+from .workspace_note import WorkspaceNotes, WorkspaceNoteTool
 
 # 按 (provider, model) 造子代理用的流; 不给时由子代理管理器走默认供应商.
 type StreamFor = Callable[[str, str], StreamFn]
@@ -254,6 +255,10 @@ class GeneralAgent(Runtime):
         if policy is not None and any(getattr(t, "supports_background", False) for t in candidates):
             for name in ("job_list", "job_output", "job_kill"):
                 _add_tool(generic, JobTool(self.jobs, name))
+        if session is not None and profile.workspace_notes:
+            notes = WorkspaceNotes(session.backend.directory)
+            _add_tool(generic, WorkspaceNoteTool(notes, read_only=True))
+            _add_tool(generic, WorkspaceNoteTool(notes, read_only=False))
         if profile.subagents:
             for tool in (
                 SubagentTool(manager),
