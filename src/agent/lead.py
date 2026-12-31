@@ -182,6 +182,13 @@ def turn_guard(path: Path) -> Generator[None]:
 
 
 @dataclass(frozen=True)
+class WorkspaceEvent:
+    sequence: int
+    kind: str
+    task_id: str = ""
+
+
+@dataclass(frozen=True)
 class Delivery:
     key: str
     session_id: str
@@ -389,6 +396,28 @@ class LeadStore:
             "events": [dict(row) for row in rows[:limit]],
             "next_before": rows[limit - 1]["seq"] if len(rows) > limit else None,
         }
+
+    def event_scope(self) -> str:
+        with self._db(init=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS event_scope(id TEXT PRIMARY KEY)")
+            row = db.execute("SELECT id FROM event_scope").fetchone()
+            if row:
+                return str(row[0])
+            ident = uuid4().hex
+            db.execute("INSERT INTO event_scope VALUES(?)", (ident,))
+            return ident
+
+    def events_after(self, sequence: int) -> list[WorkspaceEvent]:
+        if not self.database.exists():
+            return []
+        with self._db() as db:
+            return [
+                WorkspaceEvent(seq, kind, task_id or "")
+                for seq, kind, task_id in db.execute(
+                    "SELECT seq,kind,task_id FROM event WHERE seq>? ORDER BY seq LIMIT 256",
+                    (sequence,),
+                )
+            ]
 
     def event_page(self, before: int, category: str, limit: int) -> dict[str, JsonValue]:
         if not self.database.exists():
