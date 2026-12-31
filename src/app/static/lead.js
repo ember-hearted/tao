@@ -46,6 +46,7 @@ function createLeadBoard({
   }
 
   function toggle(open) {
+    if (!open) stopDrag();
     board.hidden = !open;
     $("main").classList.toggle("leading", open);
     $("lead-tab").setAttribute("aria-pressed", String(open));
@@ -61,8 +62,7 @@ function createLeadBoard({
     note.textContent = "";
     feed = null;
     events.scrollTop = 0;
-    scale = 1;
-    fit = false;
+    viewport = null;
     if (dialog.open) dialog.close();
     $("main").classList.toggle("is-leader", !!next);
     roleChanged();
@@ -554,43 +554,123 @@ function createLeadBoard({
 
   const canvas = $("lead-canvas");
   const space = canvas.parentElement;
-  let scale = 1;
-  let fit = false;
+  let viewport = null;
+  let drag = null;
+
+  function paintFlow() {
+    const { x, y, scale, mode } = viewport;
+    tasks.style.transform = `translate(${x}px,${y}px) scale(${scale})`;
+    $("lead-scale").textContent = scale < .01 ? "<1%" : Math.round(scale * 100) + "%";
+    $("lead-fit").setAttribute("aria-pressed", String(mode === "fit"));
+    $("lead-out").disabled = scale <= 0.05;
+    $("lead-in").disabled = scale >= 3;
+  }
+
+  function resetFlow(mode) {
+    const width = tasks.offsetWidth, height = tasks.offsetHeight;
+    const scale = mode === "fit" ? Math.min(1, canvas.clientWidth / width, canvas.clientHeight / height) : 1;
+    const x = Math.max(0, (canvas.clientWidth - width * scale) / 2);
+    const y = Math.max(0, (canvas.clientHeight - height * scale) / 2);
+    viewport = { x, y, scale, mode };
+    paintFlow();
+  }
 
   function sizeFlow() {
     if (board.hidden) return;
     const flow = !!tasks.querySelector("svg");
     $("lead-zoom").hidden = !flow;
+    space.classList.toggle("is-flow", flow);
     if (!flow) {
-      canvas.style.width = canvas.style.height = tasks.style.transform = "";
-      return;
+      stopDrag();
+      tasks.style.transform = "";
+    } else if (viewport?.mode === "manual") paintFlow();
+    else resetFlow(viewport?.mode ?? "original");
+  }
+
+  function zoom(factor, anchorX = canvas.clientWidth / 2, anchorY = canvas.clientHeight / 2) {
+    const floor = Math.min(.05, viewport.scale);
+    const scale = Math.min(3, Math.max(floor, viewport.scale * factor));
+    if (scale === viewport.scale) return;
+    const ratio = scale / viewport.scale;
+    const x = anchorX - (anchorX - viewport.x) * ratio;
+    const y = anchorY - (anchorY - viewport.y) * ratio;
+    viewport = { x, y, scale, mode: "manual" };
+    paintFlow();
+  }
+
+  $("lead-out").onclick = () => zoom(1 / 1.25);
+  $("lead-in").onclick = () => zoom(1.25);
+  $("lead-scale").onclick = () => resetFlow("original");
+  $("lead-fit").onclick = () => resetFlow("fit");
+
+  canvas.addEventListener("wheel", event => {
+    if ($("lead-zoom").hidden || !event.deltaY) return;
+    event.preventDefault();
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+    const delta = Math.max(-240, Math.min(240, event.deltaY * unit));
+    const frame = canvas.getBoundingClientRect();
+    zoom(Math.exp(-delta * .002), event.clientX - frame.left, event.clientY - frame.top);
+  }, { passive: false });
+
+  canvas.addEventListener("contextmenu", event => {
+    if (!$("lead-zoom").hidden) event.preventDefault();
+  });
+
+  canvas.addEventListener("pointerdown", event => {
+    if ($("lead-zoom").hidden || drag || !event.isPrimary || event.button > 2) return;
+    const onTask = event.button === 0 && event.target.closest(".lead-task");
+    if (onTask && event.pointerType !== "touch") return;
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+    if (!onTask) {
+      event.preventDefault();
+      canvas.setPointerCapture(event.pointerId);
     }
-    const width = tasks.offsetWidth, height = tasks.offsetHeight;
-    if (fit) scale = Math.min(1, space.clientWidth / width, space.clientHeight / height);
-    tasks.style.transform = "scale(" + scale + ")";
-    canvas.style.width = width * scale + "px";
-    canvas.style.height = height * scale + "px";
-    $("lead-scale").textContent = Math.max(1, Math.round(scale * 100)) + "%";
-    $("lead-fit").setAttribute("aria-pressed", String(fit));
-    $("lead-out").disabled = scale <= 0.05;
-    $("lead-in").disabled = scale >= 3;
+  });
+
+  function pan(dx, dy) {
+    viewport.x += dx;
+    viewport.y += dy;
+    viewport.mode = "manual";
+    paintFlow();
   }
 
-  function zoom(next, auto = false) {
-    const frame = space.getBoundingClientRect();
-    const graph = canvas.getBoundingClientRect();
-    const x = (frame.left + frame.width / 2 - graph.left) / scale;
-    const y = (frame.top + frame.height / 2 - graph.top) / scale;
-    fit = auto;
-    scale = Math.min(3, Math.max(.05, next));
-    sizeFlow();
-    space.scrollTo(x * scale - space.clientWidth / 2, y * scale - space.clientHeight / 2);
+  canvas.addEventListener("focusin", event => {
+    if ($("lead-zoom").hidden || !event.target.matches(".lead-task:focus-visible")) return;
+    const frame = canvas.getBoundingClientRect();
+    const node = event.target.getBoundingClientRect();
+    if (node.left < frame.left || node.right > frame.right || node.top < frame.top || node.bottom > frame.bottom) {
+      pan(frame.left + (frame.width - node.width) / 2 - node.left,
+          frame.top + (frame.height - node.height) / 2 - node.top);
+    }
+  });
+
+  canvas.addEventListener("pointermove", event => {
+    if (drag?.id !== event.pointerId) return;
+    const dx = event.clientX - drag.x, dy = event.clientY - drag.y;
+    if (!canvas.hasPointerCapture(drag.id)) {
+      if (Math.hypot(dx, dy) < 5) return;
+      canvas.setPointerCapture(drag.id);
+    }
+    canvas.classList.add("is-dragging");
+    drag.x = event.clientX;
+    drag.y = event.clientY;
+    pan(dx, dy);
+  });
+
+  function stopDrag() {
+    if (!drag) return;
+    if (canvas.hasPointerCapture(drag.id)) canvas.releasePointerCapture(drag.id);
+    canvas.classList.remove("is-dragging");
+    drag = null;
   }
 
-  $("lead-out").onclick = () => zoom(scale / 1.25);
-  $("lead-in").onclick = () => zoom(scale * 1.25);
-  $("lead-scale").onclick = () => zoom(1);
-  $("lead-fit").onclick = () => zoom(1, true);
+  for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    canvas.addEventListener(type, event => {
+      if (type === "lostpointercapture" && event.target !== canvas) return;
+      if (event.pointerId === drag?.id) stopDrag();
+    });
+  }
+  window.addEventListener("blur", stopDrag);
 
   function render() {
     updateControls();
@@ -602,7 +682,8 @@ function createLeadBoard({
     if (!snapshot || snapshot.leader_path !== activePath) {
       $("lead-progress").textContent = "正在加载工作区…";
       tasks.replaceChildren();
-      $("lead-usage").hidden = $("lead-zoom").hidden = true;
+      $("lead-usage").hidden = true;
+      sizeFlow();
       feed = null;
       observer.disconnect();
       events.replaceChildren();
