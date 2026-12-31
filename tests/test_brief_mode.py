@@ -54,7 +54,11 @@ def test_brief_styles_only_the_final_request_when_enabled(tmp_path: Path) -> Non
         assert ordinary.tool_choice == "required"
         prompt = system_text(answer.messages)
         assert "Brief mode" in prompt and "lead with the conclusion" in prompt
-        assert "Prefer visuals" in prompt and "Use little large-block text" in prompt
+        assert "requested format and level of detail" in prompt
+        assert "one sentence with any essential caveat" in prompt
+        assert "Prefer visuals when they clarify" in prompt
+        assert "what the visual already shows" in prompt
+        assert "what remains unverified" in prompt
         assert "Answer the user's request now" in prompt
         assert [m.content for m in answer.messages if m.role == "user"] == ["默认", "开启"]
         assert answer.messages[-1].role == "toolResult"
