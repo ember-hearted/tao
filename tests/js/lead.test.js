@@ -132,6 +132,11 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click("#lead-usage");
     assert.equal(await run('document.querySelector(".lead-breakdown tbody tr:last-child").cells[1].textContent'), "540");
     await click("#lead-dialog .icon-btn");
+    const frame = await bounds(".lead-space");
+    const controls = await bounds("#lead-zoom");
+    assert.ok(controls.right < frame.right && controls.right > frame.right - 20);
+    assert.ok(controls.bottom < frame.bottom && controls.bottom > frame.bottom - 20);
+    assert.ok((await bounds("#lead-refresh")).bottom <= frame.top);
     const first = await bounds(".lead-task");
     const cursor = { x: Math.round(first.left + first.width * .75), y: Math.round(first.top + first.height * .3) };
     await wheel(cursor, -120);
@@ -148,6 +153,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await mouse("mouseMoved", cursor);
     await run("leadBoard.refresh()");
     const moved = await bounds(".lead-task");
+    assert.deepEqual(await bounds("#lead-zoom"), controls);
     assert.ok(Math.abs(moved.left - enlarged.left + 85) < 1);
     assert.ok(Math.abs(moved.top - enlarged.top - 40) < 1);
     assert.equal(await run('byId("lead-dialog").open'), false);
@@ -160,6 +166,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click("#lead-fit");
     assert.ok(Math.abs((await bounds(".lead-task")).left - first.left) < 1);
     await click('#lead-list');
+    assert.equal(await run('byId("lead-zoom").checkVisibility()'), false);
     assert.ok(await run('byId("lead-tasks").innerText.includes("已完成")'));
     assert.equal(await run('byId("input").value'), "保留领队草稿");
     assert.equal(await run('document.querySelector(".width-handle").checkVisibility()'), false);
@@ -281,9 +288,11 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click("#lead-fit");
     const fits = `(() => {
       const frame = document.querySelector(".lead-space").getBoundingClientRect();
+      const bar = byId("lead-zoom").getBoundingClientRect();
+      if (bar.bottom > frame.bottom || bar.top < frame.top || bar.right > frame.right) return false;
       return [...document.querySelectorAll(".lead-root, .lead-task")].every(node => {
         const r = node.getBoundingClientRect();
-        return r.top >= frame.top && r.bottom <= frame.bottom && r.left >= frame.left && r.right <= frame.right;
+        return r.top >= frame.top && r.bottom <= bar.top && r.left >= frame.left && r.right <= frame.right;
       });
     })()`;
     await wait(fits);

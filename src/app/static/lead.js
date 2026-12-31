@@ -554,6 +554,7 @@ function createLeadBoard({
 
   const canvas = $("lead-canvas");
   const space = canvas.parentElement;
+  const zoomBar = $("lead-zoom");
   let viewport = null;
   let drag = null;
 
@@ -566,11 +567,16 @@ function createLeadBoard({
     $("lead-in").disabled = scale >= 3;
   }
 
+  function graphHeight() {
+    return Math.max(1, zoomBar.offsetTop - 4);
+  }
+
   function resetFlow(mode) {
     const width = tasks.offsetWidth, height = tasks.offsetHeight;
-    const scale = mode === "fit" ? Math.min(1, canvas.clientWidth / width, canvas.clientHeight / height) : 1;
+    const available = graphHeight();
+    const scale = mode === "fit" ? Math.min(1, canvas.clientWidth / width, available / height) : 1;
     const x = Math.max(0, (canvas.clientWidth - width * scale) / 2);
-    const y = Math.max(0, (canvas.clientHeight - height * scale) / 2);
+    const y = Math.max(0, (available - height * scale) / 2);
     viewport = { x, y, scale, mode };
     paintFlow();
   }
@@ -578,7 +584,7 @@ function createLeadBoard({
   function sizeFlow() {
     if (board.hidden) return;
     const flow = !!tasks.querySelector("svg");
-    $("lead-zoom").hidden = !flow;
+    zoomBar.hidden = !flow;
     space.classList.toggle("is-flow", flow);
     if (!flow) {
       stopDrag();
@@ -587,7 +593,7 @@ function createLeadBoard({
     else resetFlow(viewport?.mode ?? "original");
   }
 
-  function zoom(factor, anchorX = canvas.clientWidth / 2, anchorY = canvas.clientHeight / 2) {
+  function zoom(factor, anchorX = canvas.clientWidth / 2, anchorY = graphHeight() / 2) {
     const floor = Math.min(.05, viewport.scale);
     const scale = Math.min(3, Math.max(floor, viewport.scale * factor));
     if (scale === viewport.scale) return;
@@ -604,7 +610,7 @@ function createLeadBoard({
   $("lead-fit").onclick = () => resetFlow("fit");
 
   canvas.addEventListener("wheel", event => {
-    if ($("lead-zoom").hidden || !event.deltaY) return;
+    if (zoomBar.hidden || !event.deltaY) return;
     event.preventDefault();
     const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
     const delta = Math.max(-240, Math.min(240, event.deltaY * unit));
@@ -613,11 +619,11 @@ function createLeadBoard({
   }, { passive: false });
 
   canvas.addEventListener("contextmenu", event => {
-    if (!$("lead-zoom").hidden) event.preventDefault();
+    if (!zoomBar.hidden) event.preventDefault();
   });
 
   canvas.addEventListener("pointerdown", event => {
-    if ($("lead-zoom").hidden || drag || !event.isPrimary || event.button > 2) return;
+    if (zoomBar.hidden || drag || !event.isPrimary || event.button > 2) return;
     const onTask = event.button === 0 && event.target.closest(".lead-task");
     if (onTask && event.pointerType !== "touch") return;
     drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
@@ -635,12 +641,13 @@ function createLeadBoard({
   }
 
   canvas.addEventListener("focusin", event => {
-    if ($("lead-zoom").hidden || !event.target.matches(".lead-task:focus-visible")) return;
+    if (zoomBar.hidden || !event.target.matches(".lead-task:focus-visible")) return;
     const frame = canvas.getBoundingClientRect();
     const node = event.target.getBoundingClientRect();
-    if (node.left < frame.left || node.right > frame.right || node.top < frame.top || node.bottom > frame.bottom) {
+    const height = graphHeight();
+    if (node.left < frame.left || node.right > frame.right || node.top < frame.top || node.bottom > frame.top + height) {
       pan(frame.left + (frame.width - node.width) / 2 - node.left,
-          frame.top + (frame.height - node.height) / 2 - node.top);
+          frame.top + (height - node.height) / 2 - node.top);
     }
   });
 

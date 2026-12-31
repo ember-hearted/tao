@@ -418,17 +418,15 @@
               <button id="lead-flow" type="button" aria-pressed="true" data-tip="按住右键拖动画布，滚轮缩放指针所在位置">流转图</button>
               <button id="lead-list" type="button" aria-pressed="false">任务列表</button>
             </div>
-            <div>
-              <div id="lead-zoom" role="group" aria-label="流转图缩放" hidden>
-                <button type="button" id="lead-out" aria-label="缩小">−</button>
-                <button type="button" id="lead-scale" aria-label="恢复原始大小" data-tip="恢复原始大小">100%</button>
-                <button type="button" id="lead-in" aria-label="放大">+</button>
-                <button type="button" id="lead-fit" aria-pressed="false">适应窗口</button>
-              </div>
-              <button type="button" id="lead-refresh">刷新</button>
-            </div>
+            <button type="button" id="lead-refresh">刷新</button>
           </div>
           <div class="lead-space">
+            <div id="lead-zoom" role="group" aria-label="流转图缩放" hidden>
+              <button type="button" id="lead-out" aria-label="缩小">−</button>
+              <button type="button" id="lead-scale" aria-label="恢复原始大小" data-tip="恢复原始大小">100%</button>
+              <button type="button" id="lead-in" aria-label="放大">+</button>
+              <button type="button" id="lead-fit" aria-pressed="false">适应窗口</button>
+            </div>
             <div id="lead-canvas"><div id="lead-tasks"></div></div>
           </div>
           <div class="lead-bar">

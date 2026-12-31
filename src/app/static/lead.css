@@ -42,8 +42,8 @@
 }
 #lead-board .btn {padding:6px 10px;min-height:32px;font-size:12px}
 .lead-bar {justify-content:space-between;margin:14px 0 10px}
-.lead-bar button,.lead-root {padding:5px 10px;border-radius:7px;font-size:12px;color:var(--muted)}
-.lead-bar button:hover,.lead-bar button[aria-pressed=true] {background:var(--surface-2);color:var(--ink)}
+.lead-bar button,#lead-zoom button,.lead-root {padding:5px 10px;border-radius:7px;font-size:12px;color:var(--muted)}
+.lead-bar button:is(:hover,[aria-pressed=true]),#lead-zoom button:is(:hover,[aria-pressed=true]) {background:var(--surface-2);color:var(--ink)}
 .session-others summary {margin:10px 0;padding:7px 8px;cursor:pointer;font-size:12px;color:var(--muted);border-radius:7px}
 .session-others summary:hover,#lead-usage:hover {color:var(--ink);background:var(--row-hover)}
 #lead-usage {align-self:start;font-size:12px;padding:4px 0;color:var(--accent-text);font-variant-numeric:tabular-nums;text-align:left}
@@ -53,14 +53,21 @@
 .lead-breakdown :is(td,th):first-child {text-align:left;width:42%}
 .lead-breakdown :is(td,th):nth-child(2) {width:28%}
 .lead-breakdown small {display:block;color:var(--muted)}
-#lead-zoom {border-inline:1px solid var(--line);padding-inline:4px}
+#lead-zoom {
+  position:absolute;right:10px;bottom:10px;z-index:1;
+  display:flex;align-items:center;gap:2px;padding:3px;
+  border:1px solid var(--line);border-radius:10px;
+  background:var(--surface);box-shadow:var(--shadow-composer);
+}
+#lead-zoom #lead-fit {margin-left:3px}
+#lead-zoom #lead-fit[aria-pressed=true] {background:var(--accent-soft);color:var(--accent-text)}
 #lead-zoom button {min-width:26px;padding-inline:6px;font-variant-numeric:tabular-nums}
 #lead-zoom #lead-scale {min-width:48px}
 #lead-zoom :is(#lead-in,#lead-out) {font-size:16px;line-height:1}
 #lead-zoom button:disabled {opacity:.4}
 .lead-space {display:flex;flex:3 0 162px;overflow:auto;border:1px solid var(--line);border-radius:12px;background:radial-gradient(var(--line-strong) .8px,transparent .85px) 0 0/16px 16px,var(--bg)}
 #lead-canvas {flex:none;margin:auto;overflow:clip}
-.lead-space.is-flow {min-height:0;overflow:clip}
+.lead-space.is-flow {position:relative;isolation:isolate;min-height:0;overflow:clip}
 .is-flow #lead-canvas {width:100%;margin:0;cursor:grab;touch-action:none;user-select:none}
 #lead-canvas.is-dragging,.is-dragging .lead-task {cursor:grabbing}
 #lead-canvas:has(.is-list) {width:100%;margin:0;align-self:flex-start}
@@ -105,7 +112,8 @@ button.lead-event:hover {background:var(--row-hover)}
 @media(max-width:1000px){
   .stage.leading {display:flex}
   .lead-bar,.lead-bar > div {gap:2px}
-  #lead-zoom button {padding-inline:3px}
+  #lead-zoom {right:7px;bottom:7px}
+  #lead-zoom button {min-height:32px;min-width:32px}
   .lead-bar button {padding-inline:6px}
   #lead-tasks {gap:18px;padding:10px}
   .lead-task {width:130px}
