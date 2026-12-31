@@ -571,8 +571,12 @@ def test_lead_commands_require_explicit_private_sender(tmp_path: Path) -> None:
             commands = ImCommands(sessions, reply, backend=backend)
             store = LeadStore(backend.directory)
 
-            async def send(text: str, *, allowed: bool = True, group: bool = False) -> None:
-                event = make_message(text=text, chat_type="group" if group else "direct")
+            async def send(
+                text: str, *, allowed: bool = True, group: bool = False, chat: str = "c1"
+            ) -> None:
+                event = make_message(
+                    text=text, chat_id=chat, chat_type="group" if group else "direct"
+                )
                 if allowed:
                     event = replace(event, source=replace(event.source, lead_users=("ou_1",)))
                 await commands.handle(event, proceed)
@@ -595,6 +599,25 @@ def test_lead_commands_require_explicit_private_sender(tmp_path: Path) -> None:
             assert store.snapshot()["group_completed"] is True
             await send("/lead status")
             assert "归纳" in answers[-1]
+            await send("/lead notify")
+            assert "领队通知为安静" in answers[-1]
+            await send("/lead notify standard")
+            assert "领队通知为标准" in answers[-1]
+            await send("/lead notify quiet", allowed=False)
+            assert "没有领队权限" in answers[-1]
+            await send("/lead notify quiet", chat="c2")
+            assert "已绑定领队" in answers[-1]
+            await send("/lead notify unknown")
+            assert "用法" in answers[-1]
+            writable = commands
+            commands = ImCommands(sessions, reply, backend=backend, read_only=True)
+            await send("/lead notify quiet")
+            assert "只读" in answers[-1]
+            await send("/lead notify")
+            assert "领队通知为标准" in answers[-1]
+            commands = writable
+            await send("/lead notify 详细")
+            assert "领队通知为详细" in answers[-1]
             await send("/new")
             assert "降格" in answers[-1]
             await send("/lead send 请验证")
