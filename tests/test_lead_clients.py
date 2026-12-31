@@ -47,6 +47,9 @@ def test_tui_switches_to_existing_leader_without_chat(tmp_path: Path) -> None:
         submit("/lead status")
         assert screen.panel and "暂停" in screen.panel.text
         screen.key(client, "\x1b", 24)
+        submit("/lead mail")
+        assert screen.panel and "暂无团队消息" in screen.panel.text
+        screen.key(client, "\x1b", 24)
         submit("/lead resume")
         submit("/lead demote")
         assert not screen.snapshot.leader

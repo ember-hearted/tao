@@ -8,7 +8,7 @@ from ai.message import JsonValue
 
 LEAD_HELP = (
     "/lead 进入领队 · /lead status 查看团队 · /lead promote 升格 · "
-    "/lead demote 降格 · /lead pause 暂停派工 · /lead resume 恢复派工"
+    "/lead mail 查看收件箱 · /lead demote 降格 · /lead pause 暂停派工 · /lead resume 恢复派工"
 )
 _RESULT = {
     "promote": "当前会话已升格为工作区领队",
@@ -28,12 +28,21 @@ _STATUS = {
 
 def lead_action(raw: str) -> str:
     action = raw.strip() or "enter"
-    if action not in (*_RESULT, "enter", "status"):
+    if action not in (*_RESULT, "enter", "status", "mail"):
         raise ValueError(LEAD_HELP)
     return action
 
 
 def lead_text(action: str, state: dict[str, JsonValue]) -> str:
+    if action == "mail":
+        rows = state.get("messages")
+        if not isinstance(rows, list) or not rows:
+            return "本轮暂无团队消息"
+        return "\n\n".join(
+            f"{row['sender']} · {row['priority']} · {row['kind']}\n{row['body']}"
+            for row in rows
+            if isinstance(row, dict)
+        )
     if state.get("pending_action") == action:
         return "本轮结束后切换领队身份"
     if action in _RESULT:

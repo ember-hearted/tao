@@ -19,6 +19,7 @@ from ai.tool import (
 )
 
 from .lead import LeadStore, dispatch
+from .lead_review import review
 from .session import SessionStore
 from .session_index import SessionIndex
 from .titles import title_from_entries
@@ -60,6 +61,18 @@ _MAIL = {
     ),
 }
 _WORKER = {
+    "spawn": (
+        "派发子任务",
+        "Assign a child in a fresh session. Maximum depth two. End your turn to wait.",
+        JsonSchemaObject(
+            properties={
+                "task_id": _TASK_ID,
+                "title": {"type": "string"},
+                "label": {"type": "string"},
+            },
+            required=("task_id", "title"),
+        ),
+    ),
     **_MAIL,
     "ask": (
         "请求决定",
@@ -68,6 +81,18 @@ _WORKER = {
     ),
 }
 _ACTIONS = {
+    "review": (
+        "检查成员审批",
+        "Inspect a request. Deny with reason or allow once only if explicitly delegated.",
+        JsonSchemaObject(
+            properties={
+                "request_id": {"type": "string"},
+                "decision": {"type": "string", "enum": ["inspect", "deny", "allow_once"]},
+                "reason": {"type": "string"},
+            },
+            required=("request_id",),
+        ),
+    ),
     "gate": (
         "等待决定",
         "Hold a queued task or pause at the next turn boundary.",
@@ -178,10 +203,12 @@ class LeadTool:
 
     def _invoke(self, actor: str, params: dict[str, JsonValue]) -> dict[str, JsonValue]:
         store = LeadStore(self._session.backend.directory, backend=self._session.backend)
-        if self._action == "ask":
+        if self._action in ("ask", "spawn"):
             item = dispatch.get()
             if not item or item.report or item.session_id != actor:
                 raise ValueError("没有有效派工")
+            if self._action == "spawn":
+                return store.spawn(item, params)
             return store.ask(item, params.get("text"))
         if self._action in _MAIL:
             item = dispatch.get()
@@ -217,7 +244,11 @@ class LeadTool:
         if not actor or not self._session.header or self._session.header.id != actor:
             return make_result("领队身份无效", is_error=True)
         try:
-            data = await asyncio.to_thread(self._invoke, actor, self.prepare_arguments(params))
+            args = self.prepare_arguments(params)
+            if self._action == "review":
+                data = review(LeadStore(self._session.backend.directory), actor, args)
+            else:
+                data = await asyncio.to_thread(self._invoke, actor, args)
         except ValueError as error:
             return make_result(str(error), is_error=True)
         return make_result(json.dumps(data, ensure_ascii=False), structured_content=data)

@@ -41,6 +41,7 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         app.chat("验证配置")
         wait_for_turns(app, stream, 2)
         assert {t.name for t in stream.requests[0].tools} == {
+            "lead_review",
             "lead_gate",
             "lead_decide",
             "lead_send",
@@ -193,5 +194,58 @@ def test_assign_existing_session_preserves_foreground_and_latest_history(
         app.chat("继续")
         wait_for_turns(app, stream, 4)
         assert "另一个终端刚写入的内容" in str(stream.requests[3].messages)
+    finally:
+        app.close()
+
+
+def test_worker_question_resumes_once_after_human_decision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    stream = FauxStream(
+        [
+            FauxStep(
+                tool_calls=(ToolCall(id="q", name="lead_ask", arguments={"text": "请确认格式"}),),
+                stop_reason="toolUse",
+            ),
+            FauxStep(text="等待决定"),
+            FauxStep(text="需要确认格式"),
+            FauxStep(text="已按要求生成"),
+            FauxStep(text="已核验"),
+        ]
+    )
+    app = build_app(
+        ServeOptions(
+            provider="faux",
+            model="faux-1",
+            cwd=str(tmp_path),
+            session_backend=JsonlBackend(tmp_path / "sessions"),
+        ),
+        stream=stream,
+    )
+    try:
+        path = app.session_path
+        assert path
+        app.lead_command({"action": "promote", "path": path})
+        app.lead_command({"action": "assign", "path": path, "task_id": "format", "title": "导出"})
+        wait_for_turns(app, stream, 3)
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+        task = tasks[0]
+        assert task["status"] == "waiting" and task["question"] == "请确认格式"
+        assert "请确认格式" in str(stream.requests[2].messages)
+        answer: dict[str, JsonValue] = {
+            "path": path,
+            "action": "decide",
+            "task_id": "format",
+            "text": "使用 JSON",
+            "gate_id": task["gate_id"],
+        }
+        app.lead_command(answer)
+        with pytest.raises(WebRequestError):
+            app.lead_command(answer)
+        wait_for_turns(app, stream, 5)
+        assert "使用 JSON" in str(stream.requests[3].messages)
+        assert "已按要求生成" in str(stream.requests[4].messages)
     finally:
         app.close()

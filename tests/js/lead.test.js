@@ -162,6 +162,15 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click('.is-list .lead-task');
     assert.equal(await run('byId("lead-goal").value'), "");
     await click('#lead-dialog .icon-btn');
+    await updateTask({ status: "waiting", gate_id: "ask1", question: "选择格式" });
+    await click('.is-list .lead-task[data-state=waiting]');
+    assert.equal(await run('byId("lead-fields").textContent.includes("选择格式")'), true);
+    await run('byId("lead-goal").value = "JSON"');
+    await action("答复成员");
+    await wait('!byId("lead-dialog").open');
+    assert.deepEqual(calls.at(-1), { path: "/a.jsonl", task_id: task.id, action: "decide",
+      text: "JSON", gate_id: "ask1", expected_status: "waiting", expected_attempts: 4 });
+    await updateTask({ status: "completed", gate_id: null, question: null });
     await click('#lead-filter [data-filter="errors"]');
     assert.equal(await run('byId("lead-events").children.length'), 1);
     await click('.lead-event[data-state=failed]');
@@ -214,7 +223,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click('#lead-dialog .btn--primary');
     await wait('byId("lead-tab").hidden && byId("lead-board").hidden');
     await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 2');
-    assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "demote"]);
+    assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "demote"]);
   } finally {
     if (page) await page.dispose();
     server.closeAllConnections();

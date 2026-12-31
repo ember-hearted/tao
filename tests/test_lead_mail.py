@@ -4,6 +4,7 @@ import pytest
 
 from agent.lead import Delivery, LeadStore
 from agent.session import JsonlBackend, SessionStore
+from ai.message import JsonValue
 
 
 def team(root: Path) -> tuple[LeadStore, str, Delivery, Delivery]:
@@ -124,3 +125,75 @@ def test_retry_mail_and_worktree_isolation(tmp_path: Path) -> None:
     store.command(leader, {"action": "retry", "task_id": "two"})
     retry = store.claim("two", b.path)
     assert retry and "must survive" in retry.text
+
+
+def test_nested_assignment_depth_cancel_and_join(tmp_path: Path) -> None:
+    store, leader, a, b = team(tmp_path)
+
+    def child(parent: Delivery, key: str) -> Delivery:
+        store.spawn(parent, {"task_id": key, "title": "verify"})
+        rows = store.snapshot()["tasks"]
+        assert isinstance(rows, list) and isinstance(rows[-1], dict)
+        item = store.claim(key, Path(str(rows[-1]["session_path"])))
+        assert item
+        return item
+
+    c = child(a, "child")
+    with pytest.raises(ValueError):
+        store.spawn(c, {"task_id": "grandchild", "title": "verify"})
+    store.finish(a, "waiting")
+    assert not store.claim("one", a.path)
+    store.finish(c, "child result")
+    resumed = store.claim("one", a.path)
+    assert resumed and "child result" in resumed.text
+    d = child(resumed, "child2")
+    store.command(leader, {"action": "cancel", "task_id": a.key})
+    store.finish(d, "stale")
+    assert not store.has_work(d.path)
+    with pytest.raises(ValueError):
+        store.spawn(b, {"task_id": "child", "title": "verify"})
+
+
+def test_permission_escalation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from agent.lead import dispatch
+    from agent.lead_review import review
+    from agent.permissions import ConfirmationUnavailable
+    from app.web.interactions import WebInteraction
+
+    store, leader, a, b = team(tmp_path)
+
+    async def exercise() -> None:
+        interaction = WebInteraction()
+        dispatch.set(a)
+        for allow in (False, True):
+            monkeypatch.setenv("TAO_LEAD_APPROVAL_TOOLS", "write" if allow else "")
+            future = asyncio.create_task(interaction.confirm("write", {"path": "local"}))
+            await asyncio.sleep(0)
+            pending = interaction.pending
+            assert pending
+            ident = pending.id
+            params: dict[str, JsonValue] = {
+                "request_id": ident,
+                "decision": "allow_once",
+                "reason": "reviewed",
+            }
+            with pytest.raises(ValueError):
+                review(store, b.session_id, params)
+            if allow:
+                assert review(store, leader, {"request_id": ident})["arguments"] == {
+                    "path": "local"
+                }
+                review(store, leader, params)
+                assert await future
+            else:
+                with pytest.raises(ValueError):
+                    review(store, leader, params)
+                review(store, leader, {**params, "decision": "deny"})
+                with pytest.raises(ConfirmationUnavailable, match="reviewed"):
+                    await future
+            with pytest.raises(ValueError):
+                review(store, leader, params)
+
+    asyncio.run(exercise())

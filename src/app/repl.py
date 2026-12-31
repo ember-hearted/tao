@@ -726,6 +726,8 @@ async def _lead_command(
         raise ValueError("当前环境不支持领队")
     backend = options.session_backend
     store = LeadStore(backend.directory)
+    if action == "mail":
+        return runtime, lead_text(action, store.recent_mail(runtime.session_id or ""))
     if action == "status":
         return runtime, lead_text(action, store.snapshot())
     if action == "enter":

@@ -27,6 +27,8 @@ def build_profile() -> AgentProfile:
             "job_output": "allow",
             "workspace_note_read": "allow",
             "workspace_note_update": "allow",
+            "lead_review": "allow",
+            "lead_spawn": "allow",
             "lead_ask": "allow",
             "lead_gate": "allow",
             "lead_decide": "allow",

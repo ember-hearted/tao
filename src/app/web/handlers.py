@@ -1846,6 +1846,8 @@ class WebApp:
             session = detached
         if method == "lead":
             action = payload.get("action")
+            if action == "mail":
+                return self._lead.store.recent_mail(session.client_id)
             if action == "status":
                 return self.lead_status()
             if action not in ("promote", "demote", "resume", "pause"):

@@ -118,7 +118,7 @@ function createLeadBoard({
     error.hidden = true;
     try {
       const data = await postJson("/api/lead", body);
-      if (body.action === "message") {
+      if (body.action === "message" || body.action === "decide") {
         const key = draftKey(body.path, body.task_id);
         if (panelTask?.key === key && panelTask.goal?.value.trim() === body.text) panelTask.goal.value = "";
         if (drafts.get(key)?.trim() === body.text) drafts.delete(key);
@@ -237,6 +237,7 @@ function createLeadBoard({
   const marks = { mail: "✉", waiting: "?", completed: "✓", failed: "!", cancelled: "−", running: "●", queued: "○", assign: "→" };
   const short = t => t.label || Array.from(t.title || t.id).slice(0, 25).join("");
   const member = t => {
+    if (t.kind === "mail") return t.label || "团队消息";
     const row = sessions().find(s => (t.session_id && s.id === t.session_id) || (t.session_path && s.path === t.session_path));
     return row && !row.name?.startsWith("lead-") ? sessionTitleText(row) : "成员 " + (t.task_id || t.id);
   };
@@ -348,10 +349,11 @@ function createLeadBoard({
     const target = { path: activePath, task_id: t.id, expected_status: t.status, expected_attempts: t.attempts };
     const key = draftKey(activePath, t.id);
     const active = ["queued", "running", "waiting"].includes(t.status);
-    const canSend = active || t.status === "completed";
+    const canSend = (active && (t.status !== "waiting" || !!t.gate_id)) || t.status === "completed";
     openForm("任务详情", t.gate_id ? "答复成员" : canSend ? "发送补充" : "", canSend ? () => ({ ...target, action: t.gate_id ? "decide" : "message", gate_id: t.gate_id, text: goal.value.trim() }) : null);
     dialog.classList.add("lead-panel");
     fields.append(element("strong", short(t)), element("p", labels[t.status] + " · 尝试 " + t.attempts + " 次 · " + t.id));
+    if (t.parent_id) fields.append(element("p", "父任务 · " + t.parent_id));
     if (t.question) fields.append(element("p", "待决定 · " + t.question));
     if (t.session_id) fields.append(element("p", member(t)));
     if (t.result && !active && !t.legacy) fields.append(element("div", t.result, "lead-summary"));

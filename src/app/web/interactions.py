@@ -7,6 +7,8 @@ import secrets
 from dataclasses import dataclass
 
 from agent.ask_user import Question
+from agent.lead import dispatch
+from agent.lead_review import escalate
 from agent.permissions import ConfirmationUnavailable
 from ai.message import JsonValue
 
@@ -67,7 +69,9 @@ class WebInteraction:
         self.pending: Pending | None = None
 
     async def _wait(self, request: Question | Approval) -> str | None:
-        if not self.enabled:
+        item = dispatch.get()
+        worker = item and not item.report and isinstance(request, Approval)
+        if not self.enabled and not worker:
             raise ConfirmationUnavailable("当前外壳没有确认通道")
         if self.pending is not None:
             raise RuntimeError("已有等待回答的请求")
@@ -76,6 +80,12 @@ class WebInteraction:
         )
         self.pending = pending
         try:
+            if worker and item and isinstance(request, Approval):
+                with escalate(item, pending.id, request.tool, request.arguments, pending.answer):
+                    answer = await pending.answer
+                    if answer and answer.startswith("deny:"):
+                        raise ConfirmationUnavailable("领队拒绝: " + answer[5:])
+                    return answer
             return await pending.answer
         finally:
             self.pending = None
