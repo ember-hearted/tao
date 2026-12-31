@@ -398,6 +398,22 @@ def test_stopped_and_unpaired_tools() -> None:
     assert "read · 已中止" in visible and "后台任务列表 · 无结果" in visible
 
 
+def test_alignment_stays_visible_with_process_folded() -> None:
+    snapshot = replace(
+        _EMPTY,
+        messages=[
+            {"role": "user", "text": "排查"},
+            {"role": "assistant", "alignment": True, "text": "你想定位错误", "thinking": "分析"},
+            {"role": "assistant", "text": "具体过程"},
+            {"role": "assistant", "text": "最终正文"},
+        ],
+    )
+    text = _view(snapshot)
+    assert text.index("你想定位错误") < text.index("最终正文")
+    assert "▸ 已完成" in text and "分析" not in text
+    assert _view(snapshot, thinking=True).count("你想定位错误") == 1
+
+
 def test_process_folds_intermediate_prose_and_keeps_answer_visible() -> None:
     snapshot = replace(
         _EMPTY,

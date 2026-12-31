@@ -1684,6 +1684,14 @@ svg {
      pre code、工具输出、思考区与用户气泡各自显式保留原始空白. */
 }
 
+.msg--agent .text--alignment {
+  color: var(--muted);
+  border-left: 2px solid var(--line);
+  padding-left: 10px;
+  margin-block: 4px;
+  font-size: 14px;
+}
+
 .msg--agent[data-streaming="true"] .text:empty::after {
   color: var(--muted);
   font: 12px/1.5 var(--font-mono);
