@@ -193,7 +193,7 @@ class MessageEntry(EntryBase):
     kind: Literal["message"] = "message"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["message"] = self.message.to_dict()
         return data
@@ -219,7 +219,7 @@ class ModelChangeEntry(EntryBase):
     kind: Literal["model_change"] = "model_change"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["provider"] = self.provider
         data["model_id"] = self.model_id
@@ -245,7 +245,7 @@ class ThinkingLevelChangeEntry(EntryBase):
     kind: Literal["thinking_level_change"] = "thinking_level_change"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["thinking_level"] = self.thinking_level
         return data
@@ -271,7 +271,7 @@ class UsageEntry(EntryBase):
     kind: Literal["usage"] = "usage"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["usage_kind"] = self.usage_kind
         data["provider"] = self.provider
@@ -315,7 +315,7 @@ class CompactionEntry(EntryBase):
     kind: Literal["compaction"] = "compaction"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["summary"] = self.summary
         data["first_kept_entry_id"] = self.first_kept_entry_id
@@ -361,7 +361,7 @@ class BranchSummaryEntry(EntryBase):
     kind: Literal["branch_summary"] = "branch_summary"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["from_id"] = self.from_id
         data["summary"] = self.summary
@@ -394,7 +394,7 @@ class CustomEntry(EntryBase):
     kind: Literal["custom"] = "custom"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["custom_kind"] = self.custom_kind
         data["data"] = self.data
@@ -423,7 +423,7 @@ class CustomMessageEntry(EntryBase):
     kind: Literal["custom_message"] = "custom_message"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["custom_kind"] = self.custom_kind
         data["content"] = self.content
@@ -457,7 +457,7 @@ class ContextEditEntry(EntryBase):
     kind: Literal["context_edit"] = "context_edit"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["target_id"] = self.target_id
         data["replacement"] = self.replacement
@@ -484,7 +484,7 @@ class LabelEntry(EntryBase):
     kind: Literal["label"] = "label"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["target_id"] = self.target_id
         data["label"] = self.label
@@ -510,7 +510,7 @@ class SessionInfoEntry(EntryBase):
     kind: Literal["session_info"] = "session_info"
 
     def to_dict(self) -> dict[str, JsonValue]:
-        data = super().to_dict()
+        data = EntryBase.to_dict(self)
         data["kind"] = self.kind
         data["name"] = self.name
         return data
