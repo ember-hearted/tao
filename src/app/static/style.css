@@ -4467,6 +4467,19 @@ summary.compaction__head::-webkit-details-marker {
   flex-direction: column;
 }
 
+.schedule-history {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+.schedule-history summary {
+  cursor: pointer;
+  color: var(--ink);
+}
+
+.schedule-history p { margin: 6px 0; }
+
 .schedule-group {
   padding: 4px 10px 0;
   color: var(--muted);

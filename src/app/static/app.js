@@ -5813,7 +5813,7 @@ function timingSummary(timing) {
     return "每 " + activityDuration(timing.every_seconds);
   }
   if (timing.kind === "cron") {
-    return "Cron " + activityText(timing.expression);
+    return ["Cron", activityText(timing.expression), activityText(timing.timezone)].filter(Boolean).join(" ");
   }
   return activityText(timing.kind, "未知规则");
 }
@@ -6003,15 +6003,13 @@ function renderSchedule(data) {
       status === "active"
         ? "下次 " + activityDateTime(task.scheduled_at)
         : status === "paused"
-          ? "暂停于 " + activityDateTime(task.scheduled_at)
+          ? "原定 " + activityDateTime(task.scheduled_at)
           : "结束于 " + activityDateTime(task.scheduled_at);
     const timingText = timingSummary(task.timing);
-    const delivery = last
-      ? scheduleTargetLabel(task.target, data.session_id) +
-        " · 最近投递 " +
-        activityDateTime(last.delivered_at)
-      : scheduleTargetLabel(task.target, data.session_id) + " · 尚未投递";
-    return activityRow({
+    const history = Array.isArray(task.history) ? task.history.slice().reverse() : [];
+    const target = scheduleTargetLabel(task.target, data.session_id);
+    const delivery = target + (last ? " · 最近投递 " + activityDateTime(last.delivered_at) : " · 尚未投递");
+    const row = activityRow({
       mark: status === "paused" ? "paused" : status === "ended" ? "completed" : "active",
       title: activityText(task.title, "未命名任务"),
       tag: meta[0],
@@ -6026,6 +6024,19 @@ function renderSchedule(data) {
         { className: "panel-row__meta", text: delivery, title: delivery },
       ],
     });
+    if (history.length) {
+      const log = document.createElement(history.length > 1 ? "details" : "div");
+      log.className = "schedule-history";
+      history.forEach((run, index) => {
+        const line = document.createElement(index === 0 && history.length > 1 ? "summary" : "p");
+        const status = run.status === "skipped_precheck" ? "跳过（前置检查未通过）"
+          : run.status === "failed" ? "投递失败" : "已投递";
+        line.textContent = [status, activityText(run.reason), activityDateTime(run.recorded_at)].filter(Boolean).join(" · ");
+        log.append(line);
+      });
+      row.querySelector(".panel-row__main").append(log);
+    }
+    return row;
   };
   const appendGroup = (label, rows) => {
     if (!rows.length) return;

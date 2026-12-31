@@ -202,6 +202,32 @@ JSONL 使用进程锁，SQL 使用事务。两个进程同时领取同一任务�
 
 MCP 支持 stdio、streamable-http 或 http、sse 和兼容 ws。HTTP 和 SSE 支持 headers。命令行用 `--no-mcp` 禁用。MCP 工具名为 `服务器名.工具名`，按执行类审批。宿主可以用 `with McpServers(config) as servers:` 管理连接，传给 `GeneralAgent(..., mcp=servers)`。通过 `servers.clients[name]` 调用 list_resources、list_resource_templates、read_resource、list_prompts 和 get_prompt。远端资源和提示不会自动拼入系统提示。
 
+## 定时任务前置检查
+
+用 `schedule_create` 创建任务。下面的任务先保持暂停，启用后每个工作日北京时间 9 点检查工作区根目录里的 `pending` 文件。
+
+```json
+{
+  "title": "工作日巡检",
+  "prompt": "处理待办事项",
+  "timing": {"kind": "cron", "expression": "@weekdays", "timezone": "Asia/Shanghai"},
+  "paused": true,
+  "precheck": {"command": "test -f pending", "timeout_seconds": 10}
+}
+```
+
+在宿主用户的 `~/.tao/prechecks.json` 中按工作区绝对路径列出允许后台执行的完整 Bash 命令。把示例路径换成工作区的真实路径。只授权你信任的检查命令，避免执行仓库中可被替换的脚本。任务和命令会保存在工作区的 `.tao/schedule.json`，不要写入密钥。
+
+```json
+{"/home/me/project": ["test -f pending"]}
+```
+
+宿主还会检查当前代理是否提供 Bash、审批规则是否允许无人值守执行，以及沙箱是否可用。需要人工确认时会跳过本次投递。用 `schedule_edit` 的 `resume` 启用任务，`update` 可替换前置检查或传入 `"precheck": null` 移除检查。
+
+- 仅定时触发时运行检查。退出码为 0 才投递，非零、超时、未获授权或执行异常均跳过，不创建会话。默认超时 10 秒，允许 1 至 300 秒。
+- 跳过后一次性任务结束，重复任务正常推进。投递失败则保留原定时点重试。Web 活动面板的定时任务和 `schedule_view` 显示最近 20 条记录。状态为 `delivered`、`failed` 或 `skipped_precheck`，跳过时记录原因，不保存检查命令输出。
+- `cron` 支持五字段表达式和 `@hourly`（整点）、`@daily`（零点）、`@weekdays`（周一至周五 9 点）、`@weekly`（周日零点）、`@monthly`（每月 1 日零点）。`timezone` 使用系统时区库中的 IANA 名称，省略时使用宿主本地时区。夏令时跳过缺失的分钟，回拨时相同的当地时间只触发第一次。
+
 ## 工具等待和后台任务
 
 在 `~/.tao/settings.json` 的顶层加入 `tools`。以下是默认值，时间按秒计算。CLI 的 `--timeout` 只用于模型请求。
