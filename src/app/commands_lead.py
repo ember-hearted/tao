@@ -63,11 +63,13 @@ def lead_text(action: str, state: dict[str, JsonValue]) -> str:
     return "\n".join(lines)
 
 
-def change_lead(session: SessionStore, action: str) -> str:
+def change_lead(session: SessionStore, action: str, *, im_origin: str | None = None) -> str:
     path = session.path.resolve()
     backend = session.backend
     if path.parent != backend.directory.resolve() or backend.is_archived(path):
         raise ValueError("请选择当前工作区内未归档的会话")
     store = LeadStore(backend.directory, backend=backend)
-    state = store.command(session.ensure_id(), {"action": action, "path": str(path)})
+    state = store.command(
+        session.ensure_id(), {"action": action, "path": str(path)}, im_origin=im_origin
+    )
     return lead_text(action, state)

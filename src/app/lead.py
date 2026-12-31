@@ -60,7 +60,7 @@ class LeadService:
         self.store = LeadStore(backend.directory, backend=backend)
         self._deliver = deliver
         self._busy = busy
-        self._changed = changed
+        self.changed = changed
         self._revision = 0
         self._owner = FileLock(
             backend.directory / ".locks" / "dispatcher.lock", timeout=0, thread_local=False
@@ -124,7 +124,7 @@ class LeadService:
         rev = int(str(state["revision"]))
         if self._revision != rev:
             self._revision = rev
-            self._changed()
+            self.changed()
         if not self._owner.is_locked:
             if not state["leader_id"]:
                 return

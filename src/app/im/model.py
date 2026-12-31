@@ -302,6 +302,17 @@ class ImMessageDraft:
 class ImMessage(ImMessageDraft):
     seq: int
 
+    def origin(self) -> dict[str, JsonValue]:
+        return ImMessage(
+            key=self.key,
+            chat=self.chat,
+            sender=self.sender,
+            seq=self.seq,
+            text="",
+            time=self.time,
+            via=self.via,
+        ).to_payload()
+
     def to_payload(self) -> dict[str, JsonValue]:
         payload = super().to_payload()
         payload["seq"] = self.seq
