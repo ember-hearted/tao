@@ -286,3 +286,9 @@ GeneralAgent 中的 Bash 等待超过 yield_timeout 时返回 job_id 和已有�
 - Pi 的 read.ts 和 bash.ts 使用行窗口和尾部截断。DSH 的 tool-fs 要求正整数并原子覆盖。tao 保留 Pi 的续读提示，拒绝小数行号，write 在同目录同步临时文件后原子替换。Codex CLI 的沙箱和审批分开配置，tao 的审批也不等同于进程沙箱。
 - `tests/test_storage.py` 验证会话重开、派生、并发序号和目录操作。设置 TAO_TEST_PG 指向独立测试库可运行 PostgreSQL 用例。
 - `tests/test_relay.py` 验证重放与草稿。设置 TAO_TEST_REDIS 可运行 Redis 用例。用 `uv run --extra server pytest tests/test_mcp_network.py` 验证 HTTP 与 SSE 回环调用。
+
+### 后台会话休眠
+
+Web 和接入同一服务的客户端共用前台会话。切走时已空闲的普通会话仍直接释放。需要继续工作的后台会话连续空闲 15 分钟会释放运行时。可在服务启动前设置环境变量 `TAO_SESSION_IDLE_MINUTES` 为正数。无效值使用默认值。
+
+轮次、工具、排队消息、审批、提问、评审、压缩、后台作业、未完成的团队任务或子代理仍在运行时，空闲计时重新开始。前台和无法确认持久化身份的会话不会休眠。会话列表中 `sleeping` 为真表示运行时已释放。重新打开会沿用模型和思考档位，恢复失败则提示并打开独立新会话，旧记录仍留在历史里。
