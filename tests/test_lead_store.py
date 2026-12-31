@@ -33,6 +33,35 @@ def test_lead_election_and_handover(tmp_path: Path) -> None:
     assert store.leader_id == other.ensure_id()
 
 
+def test_im_replies_belong_to_one_promotion(tmp_path: Path) -> None:
+    store = LeadStore(tmp_path)
+    leader = "a" * 32
+    path = tmp_path / f"im-{leader}.jsonl"
+    promote: dict[str, JsonValue] = {"action": "promote", "path": str(path)}
+
+    def reply(key: str) -> None:
+        store.command(leader, {"action": "inbox", "message_id": key, "text": "进度"})
+        item = store.claim("", path)
+        assert item
+        store.finish(item, "答复", entry_id=key)
+
+    store.command(leader, {**promote, "im_origin": "forged"})
+    reply("web")
+    assert not store.pending_im_reply()
+    store.command(leader, promote, im_origin="original")
+    reply("first")
+    store.command(leader, promote, im_origin="other")
+    reply("second")
+    assert store.pending_im_reply() == (leader, "original", "first")
+    store.ack_im_reply("first")
+    assert store.pending_im_reply() == (leader, "original", "second")
+    store.command(leader, {"action": "demote"})
+    store.command(leader, promote, im_origin="next")
+    assert not store.pending_im_reply()
+    reply("third")
+    assert store.pending_im_reply() == (leader, "next", "third")
+
+
 def test_archived_id_reuse_keeps_handover_dependencies_and_reports(tmp_path: Path) -> None:
     backend = JsonlBackend(tmp_path)
     store = LeadStore(tmp_path)

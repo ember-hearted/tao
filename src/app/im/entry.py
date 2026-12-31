@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
+from filelock import FileLock, Timeout
+
 from agent.ask_user import Interaction
+from agent.entry import MessageEntry
 from agent.general import GeneralAgent
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
@@ -18,13 +23,14 @@ from agent.schedule import ScheduledTask
 from agent.schedule.service import SkipDelivery
 from agent.session import JsonlBackend, SessionBackend, SessionStore
 from agent.skills import SkillCatalog
+from ai.message import AssistantMessage
 
 from ..agents import resolve_agent_skills, resolve_profile
 from ..host import AgentHost, schedule_prompt
 from ..repl import StreamFactory, live_stream_factory
 from ..session_layout import scope_session_backend
 from ..settings import DEFAULT_APPROVAL
-from .agent_runtime import ImTurnOutput, TaoImAgentHost, schedule_origin
+from .agent_runtime import ImTurnOutput, TaoImAgentHost, assistant_text, schedule_origin
 from .binding import ImFirstBind
 from .commands import ImCommands
 from .discover import format_listings, list_chats, watch_ids
@@ -41,11 +47,14 @@ from .host import ImHost
 from .intake import ImInboundEvent, ImMessageEvent
 from .interaction import ImInteraction
 from .lark.adapter import LarkAdapter
+from .lark.errors import classify
 from .lark.http import LarkHttp
 from .lark.menu import LarkMenu, is_menu
 from .lark.prompt import LarkPromptTransport
 from .lark.ws import WebSocketConnector
 from .model import ImDelivery, ImMessage, ImSessionRecord, ImSourceConfig, split_key
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -94,6 +103,8 @@ class ImEntry:
         self.interaction = interaction
         self.source = source
         self._started = False
+        self._replies_ready = asyncio.Event()
+        self._reply_task: asyncio.Task[None] | None = None
         self._schedule_task: asyncio.Task[None] | None = None
 
     @property
@@ -113,12 +124,83 @@ class ImEntry:
                 await self.im_host.stop()
             raise
         if self.source.lead_users and self.agent_host.effective_approval() != "read-only":
+            self.agent_host.lead_service.changed = self._replies_ready.set
             self.agent_host.lead_service.start()
+            self._replies_ready.set()
+            self._reply_task = asyncio.create_task(
+                self._send_lead_replies(), name="tao-im-lead-replies"
+            )
         if self.agent_host.profile.schedule:
             self._schedule_task = asyncio.create_task(
                 self.agent_host.schedule.run_forever(self._deliver_schedule), name="tao-im-schedule"
             )
         self._started = True
+
+    def _lead_chat(self, leader: str, origin: str) -> str | None:
+        record = self.im_host.sessions.hosted(f"im-{leader}")
+        if not record or record.owner != "dispatcher" or record.output != "lark":
+            return None
+        trigger = ImMessage.from_payload(json.loads(origin))
+        source = self.im_host.sources.get(trigger.chat.source)
+        bot, chat_id = split_key(trigger.chat.key)
+        if not source or not source.writable or bot != self.config.lark.bot_id:
+            return None
+        if not self.commands.lead_authorized(ImMessageEvent(message=trigger, source=source)):
+            return None
+        delivery = ImDelivery(id=trigger.key, mode="followup", trigger=trigger)
+        if not allows_delivery(self.im_host.sources, record, delivery):
+            return None
+        return chat_id
+
+    def _lead_text(self, leader: str, entry_id: str) -> str:
+        backend = self.agent_host.session_backend
+        path = backend.directory / f"im-{leader}.jsonl"
+        if path.is_symlink() or backend.is_archived(path) or not backend.exists(path):
+            return ""
+        session = SessionStore(path, cwd=self.agent_host.cwd, backend=backend)
+        if not session.header or session.header.id != leader:
+            return ""
+        entry = session.get_entry(entry_id)
+        if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage):
+            return assistant_text(entry.message)
+        return ""
+
+    async def _drain_lead_replies(self) -> None:
+        store = self.agent_host.lead_service.store
+        while pending := store.pending_im_reply():
+            leader, origin, entry_id = pending
+            chat_id = self._lead_chat(leader, origin)
+            if not chat_id:
+                return
+            text = self._lead_text(leader, entry_id)
+            if text:
+                try:
+                    await self.adapter.send_markdown(chat_id, text, uuid=f"{leader}-{entry_id}")
+                except Exception as error:
+                    failure = classify(error)
+                    if failure.retryable:
+                        raise
+                    _log.warning("飞书拒绝领队回复 %s: %s", entry_id, failure.kind)
+            store.ack_im_reply(entry_id)
+
+    async def _send_lead_replies(self) -> None:
+        store = self.agent_host.lead_service.store
+        lock = FileLock(store.directory / ".locks" / "im-replies.lock", timeout=0)
+        while True:
+            await self._replies_ready.wait()
+            self._replies_ready.clear()
+            if not store.database.exists():
+                continue
+            try:
+                with lock:
+                    await self._drain_lead_replies()
+                continue
+            except Timeout:
+                pass
+            except Exception:
+                _log.exception("领队回复投递失败")
+            await asyncio.sleep(self.config.host.retry_interval_ms / 1000)
+            self._replies_ready.set()
 
     def _prepare_schedule(self, task: ScheduledTask) -> tuple[Path, str, ImDelivery]:
         path = self.agent_host.im_schedule_path(task)
@@ -161,6 +243,10 @@ class ImEntry:
             return
         self._started = False
         await self.agent_host.lead_service.stop()
+        if self._reply_task:
+            self._reply_task.cancel()
+            await asyncio.gather(self._reply_task, return_exceptions=True)
+            self._reply_task = None
         task, self._schedule_task = self._schedule_task, None
         if task is not None:
             task.cancel()

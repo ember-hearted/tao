@@ -111,7 +111,7 @@ def delivery_text(text: str) -> str:
     return "\n\n".join(bodies) if bodies else text
 
 
-def _assistant_text(message: AssistantMessage) -> str:
+def assistant_text(message: AssistantMessage) -> str:
     return "\n".join(block.text for block in message.content if isinstance(block, TextContent))
 
 
@@ -205,17 +205,8 @@ def _record_schedule(store: SessionStore, result: ToolResult, trigger: ImMessage
     if result.is_error or not isinstance(result.details, dict):
         return
     # 定时任务可能晚于 IM 收据过期。只保留原发起人的路由和鉴权信息。
-    origin = ImMessage(
-        key=trigger.key,
-        chat=trigger.chat,
-        sender=trigger.sender,
-        seq=trigger.seq,
-        text="",
-        time=trigger.time,
-        via=trigger.via,
-    )
     store.append_custom(
-        "im/schedule", {"id": result.details.get("id"), "trigger": origin.to_payload()}
+        "im/schedule", {"id": result.details.get("id"), "trigger": trigger.origin()}
     )
 
 
@@ -505,7 +496,7 @@ class TaoImAgent:
                 self._publish_activity(output)
         elif isinstance(event, MessageEnd):
             if isinstance(event.message, AssistantMessage):
-                text = _assistant_text(event.message)
+                text = assistant_text(event.message)
                 if text.strip():
                     done_text = _join_text(done_text, text)
                     if activity is not None and not current_text:

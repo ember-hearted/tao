@@ -92,7 +92,9 @@ Web 可以在生成摘要期间点停止。取消或上下文发生变化时，�
 - 成员可用 `lead_spawn` 分派最多 8 项子任务。只允许两层执行成员。子任务全部结束后，宿主将摘要送回父任务。取消父任务也会停止未完成的子任务。
 - Web 宿主将待审批的工具名称和请求编号通知领队。默认由用户在执行会话中审批，领队可用 `lead_review` 拒绝并注明原因。在服务启动前将环境变量 `TAO_LEAD_APPROVAL_TOOLS` 设为用英文逗号分隔的工具名，可向同一宿主的领队开放这些工具的参数和单次批准权限。只列出愿意交给模型审批的工具。审批超时或宿主退出后请求失效，普通消息不能批准工具。
 
-飞书私聊默认不开放领队命令。要启用，请把具体用户 ID 同时列入 `source.users` 和 `source.lead_users`，后者不接受通配符。先建立私聊会话，再使用升降格和暂停恢复命令。`/lead` 和 `/lead status` 返回状态，`/lead send 内容` 向工作区领队投递消息并确认入队，后续答复留在领队会话中。群聊、机器人和首次自动绑定均不授予领队权限。
+飞书私聊默认不开放领队命令。要启用，请把具体用户 ID 同时列入 `source.users` 和 `source.lead_users`，后者不接受通配符。先建立私聊会话，再使用升降格和暂停恢复命令。`/lead` 和 `/lead status` 返回状态，`/lead send 内容` 向工作区领队投递消息并确认入队。群聊、机器人和首次自动绑定均不授予领队权限。
+
+在可发消息的飞书私聊中执行 `/lead promote` 后，领队处理成员回报或收件箱消息时生成的答复会发回这条私聊。其他私聊使用 `/lead send` 只会收到入队确认。IM 离线时，Web 调度产生的答复会等到 IM 启动并重新核对权限后发送。降格会解除绑定并清除待发答复。旧版已升格的领队可在原私聊再执行一次 `/lead promote`，从此接收新答复。
 
 ## 审批模式
 
@@ -236,6 +238,33 @@ Tao 先共享目录和复制文件，再从新工作树根目录执行 `setup`�
 `--relay redis --redis-url ... --redis-prefix ...` 选择 Redis。每个独立事件源使用不同前缀。Stream 用 XADD 保存最近的帧，Hash 保存当前消息的文本和思考草稿。消息结束时清除，异常退出时一小时过期。Redis 不代替会话库，也不负责协调多进程对同一会话的写入。
 
 网页设置中的默认 SSE 格式对新连接生效。外部客户端用 `GET /api/events`，显式选择格式可用 `?format=ag-ui` 或 `?format=tao/v1`。内置网页使用后者。重连时 Last-Event-ID 优先于 since。此处提供 AG-UI 事件编码，不是完整的 AG-UI RunAgent HTTP 服务。
+
+### 工作区事件总线
+
+领队升降格、任务状态变化和领队处理消息时，Web、TUI、REPL 和 IM 宿主各自订阅同一份工作区事件。默认使用 SQLite 和本地文件监听，无需额外服务。IM 仍按原私聊的权限和待发记录投递回复。
+
+在 `~/.tao/settings.json` 顶层配置 `event_bus` 和 `event_bus_url`。也可以给各宿主设置环境变量 `TAO_EVENT_BUS` 和 `TAO_EVENT_BUS_URL`，环境变量优先。切换后重启各宿主。远端后端需要安装 `tao-agent[server]`。
+
+| event_bus | event_bus_url 示例 | 订阅方式 |
+| --- | --- | --- |
+| `sqlite`（默认） | 留空 | 监听工作区的 `.lead.sqlite3`，按序号补读 |
+| `postgres` | `${TAO_PG_DSN}` | 建立 LISTEN 后从 `tao_workspace_events` 表补读，NOTIFY 唤醒订阅者 |
+| `redis` | `${TAO_REDIS_URL}` | 每个订阅者用自己的游标 XREAD 同一个 Stream |
+
+例如，使用 PostgreSQL 时，将连接串放在服务进程的 `TAO_PG_DSN` 环境变量中。
+
+~~~json
+{
+  "event_bus": "postgres",
+  "event_bus_url": "${TAO_PG_DSN}"
+}
+~~~
+
+PostgreSQL 账号需有建表和读写权限。Redis 需要允许 EVAL、XADD、XREVRANGE 和 XREAD。Stream 键为 `tao:workspace:<工作区日志 ID>:events`。远端保存工作区日志 ID、序号、事件类型和任务 ID，不复制对话正文。首次切换到空后端时会补齐本地日志。远端断线后宿主从本地日志继续读取，重连后按远端已有序号补发。
+
+事件总线与会话存储 `session_backend`、Web 流式输出中继 `relay` 分开配置。切换事件总线不会迁移任务或 IM 待发记录。派工仍要求各宿主共享同一台机器上的工作区会话目录和文件锁。
+
+在测试实例上设置 `TAO_TEST_PG` 和 `TAO_TEST_REDIS` 后，运行 `uv run --locked --extra server pytest -q --no-cov tests/test_event_bus.py`。用例会写入独立的测试日志，未配置的远端会跳过。
 
 ### 任务板存储和同步
 

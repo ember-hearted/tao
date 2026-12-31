@@ -398,6 +398,122 @@ def decode_frame_safe(data: bytes) -> Frame | None:
         return None
 
 
+@pytest.mark.parametrize("owner", ["im", "web", "web_live", "revoked", "retry"])
+def test_im_leader_receives_background_reply(tmp_path: Path, owner: str) -> None:
+    from app.web import ServeOptions
+    from app.web.server import build_app
+
+    class LeaderHttp(EntryHttp):
+        attempts: list[dict[str, JsonValue]]
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.attempts = []
+
+        async def send(self, request: HttpRequest) -> HttpResponse:
+            if "领队最终答复".encode() in (request.body or b""):
+                self.attempts.append(json.loads(request.body or b"{}"))
+                if owner == "retry" and len(self.attempts) == 1:
+                    return json_response({"code": 230020, "msg": "rate limited"})
+            return await super().send(request)
+
+    async def scenario() -> None:
+        http = LeaderHttp()
+        connector = FakeConnector()
+        options = replace(make_options(tmp_path), approval="allow")
+        assert options.config_path
+        config = json.loads(options.config_path.read_text(encoding="utf-8"))
+        config["source"]["lead_users"] = ["ou_user"]
+        config["host"] = {"retry_interval_ms": 25}
+        options.config_path.write_text(json.dumps(config), encoding="utf-8")
+        assign = ToolCall(
+            id="job", name="lead_assign", arguments={"task_id": "check", "title": "检查配置"}
+        )
+        stream = FauxStream(
+            [
+                FauxStep(text="已就绪"),
+                FauxStep(tool_calls=(assign,), stop_reason="toolUse"),
+                FauxStep(text="已派工"),
+                FauxStep(text="成员内部记录"),
+                FauxStep(text="领队最终答复"),
+            ]
+        )
+
+        def build() -> ImEntry:
+            return build_im_entry(
+                options,
+                stream_factory=lambda _p, _m: cast(StreamFn, stream),
+                http=http,
+                connector=connector,
+            )
+
+        entry = build()
+        await entry.start()
+        web = None
+        try:
+            await wait_until(lambda: bool(connector.sockets))
+            socket = connector.sockets[0]
+            socket.push(event_frame(text="准备"))
+            await wait_until(lambda: "已就绪" in http.sent_text())
+            socket.push(event_frame(message_id="om_promote", event_id="ev_p", text="/lead promote"))
+            await wait_until(lambda: "已升格" in http.sent_text())
+            store = entry.agent_host.lead_service.store
+            leader = store.leader_id
+            assert leader
+            store.command(leader, {"action": "pause"})
+            socket.push(event_frame(message_id="om_job", event_id="ev_j", text="检查配置"))
+            await wait_until(lambda: "已派工" in http.sent_text())
+            if owner in ("web", "web_live", "revoked"):
+                await entry.stop()
+                web = build_app(
+                    ServeOptions(
+                        provider="faux",
+                        model="faux-1",
+                        cwd=str(tmp_path),
+                        session_backend=options.session_backend,
+                    ),
+                    stream=stream,
+                )
+                if owner == "web_live":
+                    await wait_until(lambda: web._lead._owner.is_locked)
+                    entry = build()
+                    await entry.start()
+            store.command(leader, {"action": "resume"})
+            await wait_until(lambda: "领队已处理消息" in str(store.snapshot()["events"]), timeout=5)
+            path = Path(str(store.snapshot()["leader_path"]))
+            log = SessionStore(path, cwd=str(tmp_path), backend=entry.agent_host.session_backend)
+            assert "领队最终答复" in str(log.history_messages())
+            if owner in ("web", "revoked"):
+                assert store.pending_im_reply()
+                if owner == "revoked":
+                    config["source"]["lead_users"] = ["ou_other"]
+                    options.config_path.write_text(json.dumps(config), encoding="utf-8")
+                entry = build()
+                await entry.start()
+            if owner == "revoked":
+                await wait_until(lambda: len(connector.sockets) == 2)
+                connector.sockets[-1].push(
+                    event_frame(message_id="om_status", event_id="ev_s", text="/lead status")
+                )
+                await wait_until(lambda: "没有领队权限" in http.sent_text())
+                assert not http.attempts
+                return
+            await wait_until(lambda: "领队最终答复" in http.sent_text(), timeout=3)
+            await wait_until(lambda: store.pending_im_reply() is None)
+            assert len(http.attempts) == (2 if owner == "retry" else 1)
+            assert http.attempts[0]["receive_id"] == "oc_1"
+            assert http.attempts[0]["uuid"] == http.attempts[-1]["uuid"]
+            assert http.sent_text().count("领队最终答复") == 1
+            assert "成员内部记录" not in http.sent_text()
+            assert len(stream.requests) == 5
+        finally:
+            await entry.stop()
+            if web:
+                web.close()
+
+    asyncio.run(scenario())
+
+
 def test_im_only_schedule_defaults_to_current_chat(tmp_path: Path) -> None:
     async def scenario() -> None:
         http = EntryHttp()

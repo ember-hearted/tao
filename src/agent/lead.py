@@ -29,7 +29,7 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS role(
  slot INTEGER PRIMARY KEY CHECK(slot=1), leader TEXT, path TEXT, paused INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO role VALUES(1,NULL,NULL,0);
+INSERT OR IGNORE INTO role(slot,leader,path,paused) VALUES(1,NULL,NULL,0);
 CREATE TABLE IF NOT EXISTS task(
  id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, session_id TEXT UNIQUE,
  session_path TEXT, deps TEXT, attempts INTEGER DEFAULT 0, result TEXT DEFAULT '',
@@ -182,6 +182,13 @@ def turn_guard(path: Path) -> Generator[None]:
 
 
 @dataclass(frozen=True)
+class WorkspaceEvent:
+    sequence: int
+    kind: str
+    task_id: str = ""
+
+
+@dataclass(frozen=True)
 class Delivery:
     key: str
     session_id: str
@@ -247,6 +254,11 @@ class LeadStore:
                     "SELECT 1 FROM pragma_table_info('task') WHERE name='parent_id'"
                 ).fetchone():
                     db.execute("ALTER TABLE task ADD COLUMN parent_id TEXT")
+                if not db.execute(
+                    "SELECT 1 FROM pragma_table_info('role') WHERE name='im_origin'"
+                ).fetchone():
+                    db.execute("ALTER TABLE role ADD COLUMN im_origin TEXT")
+                    db.execute("CREATE TABLE im_reply(entry_id TEXT PRIMARY KEY)")
                 yield db
 
     @property
@@ -385,6 +397,28 @@ class LeadStore:
             "next_before": rows[limit - 1]["seq"] if len(rows) > limit else None,
         }
 
+    def event_scope(self) -> str:
+        with self._db(init=True) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS event_scope(id TEXT PRIMARY KEY)")
+            row = db.execute("SELECT id FROM event_scope").fetchone()
+            if row:
+                return str(row[0])
+            ident = uuid4().hex
+            db.execute("INSERT INTO event_scope VALUES(?)", (ident,))
+            return ident
+
+    def events_after(self, sequence: int) -> list[WorkspaceEvent]:
+        if not self.database.exists():
+            return []
+        with self._db() as db:
+            return [
+                WorkspaceEvent(seq, kind, task_id or "")
+                for seq, kind, task_id in db.execute(
+                    "SELECT seq,kind,task_id FROM event WHERE seq>? ORDER BY seq LIMIT 256",
+                    (sequence,),
+                )
+            ]
+
     def event_page(self, before: int, category: str, limit: int) -> dict[str, JsonValue]:
         if not self.database.exists():
             return {"events": [], "next_before": None}
@@ -483,7 +517,9 @@ class LeadStore:
     def role_lock(self) -> FileLock:
         return FileLock(self.directory / ".locks" / "lead-role.lock", timeout=5)
 
-    def command(self, actor_id: str, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    def command(
+        self, actor_id: str, payload: dict[str, JsonValue], *, im_origin: str | None = None
+    ) -> dict[str, JsonValue]:
         action = payload.get("action")
         if not actor_id:
             raise ValueError("会话尚未初始化")
@@ -513,6 +549,11 @@ class LeadStore:
                         db.execute("UPDATE role SET paused=0")
                     db.execute("UPDATE role SET leader=?,path=?", (actor_id, str(path)))
                     _event(db, "promote", "会话已升格为工作区领队")
+                if im_origin and path.name == f"im-{actor_id}.jsonl":
+                    db.execute(
+                        "UPDATE role SET im_origin=? WHERE path=? AND im_origin IS NULL",
+                        (im_origin, str(path)),
+                    )
         else:
             if not self.database.exists():
                 raise ValueError("当前工作区没有领队")
@@ -522,7 +563,8 @@ class LeadStore:
                     raise ValueError("只有当前工作区领队可以执行此操作")
                 if action == "demote":
                     with turn_guard(Path(path)):
-                        db.execute("UPDATE role SET leader=NULL,path=NULL,paused=1")
+                        db.execute("UPDATE role SET leader=NULL,path=NULL,paused=1,im_origin=NULL")
+                        db.execute("DELETE FROM im_reply")
                         db.execute("UPDATE inbox SET state='retired' WHERE state='queued'")
                         _event(db, "demote", "领队已降格, 新派工已暂停")
                 elif action in ("pause", "resume"):
@@ -540,6 +582,20 @@ class LeadStore:
                 else:
                     self._task(db, actor_id, payload)
         return self.snapshot()
+
+    def pending_im_reply(self) -> tuple[str, str, str] | None:
+        if not self.database.exists():
+            return None
+        with self._db() as db:
+            row = db.execute(
+                "SELECT leader,im_origin,entry_id FROM role CROSS JOIN im_reply "
+                "WHERE im_origin IS NOT NULL ORDER BY im_reply.rowid LIMIT 1"
+            ).fetchone()
+            return (row[0], row[1], row[2]) if row else None
+
+    def ack_im_reply(self, entry_id: str) -> None:
+        with self._db() as db:
+            db.execute("DELETE FROM im_reply WHERE entry_id=?", (entry_id,))
 
     def check_review(self, actor: str, item: Delivery) -> None:
         with self._db() as db:
@@ -928,6 +984,12 @@ class LeadStore:
                     "UPDATE inbox SET state=? WHERE state=?",
                     ("failed" if error else "done", item.key),
                 )
+                if not error and entry_id and result.strip():
+                    db.execute(
+                        "INSERT OR IGNORE INTO im_reply(entry_id) SELECT ? FROM role "
+                        "WHERE leader=? AND path=? AND im_origin IS NOT NULL",
+                        (entry_id, item.session_id, str(item.path)),
+                    )
                 _event(
                     db,
                     "report_error" if error else "received",

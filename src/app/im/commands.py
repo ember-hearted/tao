@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 
 from agent.lead import LeadStore
@@ -50,7 +51,7 @@ class ImCommands:
             and LeadStore(self._backend.directory).leader_id
             == record.session_id.removeprefix("im-")
         )
-        if is_leader and not self._authorized(event):
+        if is_leader and not self.lead_authorized(event):
             text = "当前私聊没有领队权限。"
         elif command is None or command.name not in _COMMANDS:
             return await proceed()
@@ -70,7 +71,7 @@ class ImCommands:
         return ImHandled(by="commands")
 
     @staticmethod
-    def _authorized(event: ImMessageEvent) -> bool:
+    def lead_authorized(event: ImMessageEvent) -> bool:
         message = event.message
         return (
             message.chat.ref.type == "direct"
@@ -82,7 +83,7 @@ class ImCommands:
         )
 
     def _lead(self, event: ImMessageEvent, record: ImSessionRecord | None, raw: str) -> str:
-        if not self._authorized(event) or not self._backend:
+        if not self.lead_authorized(event) or not self._backend:
             return "领队命令仅限获授权用户私聊。"
         store = LeadStore(self._backend.directory, backend=self._backend)
         try:
@@ -106,7 +107,10 @@ class ImCommands:
                 cwd=record.composition.cwd,
                 backend=self._backend,
             )
-            return change_lead(session, action)
+            origin = None
+            if action == "promote" and record.output == "lark" and event.source.writable:
+                origin = json.dumps(event.message.origin())
+            return change_lead(session, action, im_origin=origin)
         except (ValueError, OSError, SessionError) as error:
             return str(error)
 
