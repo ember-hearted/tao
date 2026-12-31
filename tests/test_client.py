@@ -201,7 +201,11 @@ def test_terminal_session_catalog_stats_and_fork(tmp_path: Path) -> None:
         client = Client(server.url)
         start = client.snapshot()
         session = start.session_id
-        assert (start.provider, start.model, start.approval) == ("faux", "faux-1", "ask")
+        assert (start.provider, start.model, start.approval) == (
+            "faux",
+            "faux-1",
+            "workspace-write",
+        )
         assert start.can_steer
         assert any(item["name"] == "/compact" for item in start.commands)
         assert "tai-test/deepseek-v4.1-flash-1017" in client.models(session)
@@ -426,6 +430,7 @@ def test_web_approval_answered_once_from_another_client(tmp_path: Path) -> None:
         [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")]
     )
     with serve(tmp_path, stream) as server:
+        web(server, "settings", {"default_approval": "ask"})
         web(server, "chat", {"text": "write", "interactive": True})
         client = Client(server.url)
         deadline = monotonic() + 3
@@ -562,6 +567,30 @@ def test_clients_do_not_connect_to_remote_or_unselected_workspaces(tmp_path: Pat
             Client(server.url).load("../other.jsonl")
 
 
+def test_restored_workspace_approval_blocks_writes_outside_workspace(tmp_path: Path) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    target = tmp_path / "outside.txt"
+    steps = [FauxStep(text="ready")]
+    for name in ("blocked", "allowed"):
+        call = ToolCall(id=name, name="write", arguments={"path": str(target), "content": name})
+        steps.extend([FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")])
+    with serve(root, FauxStream(steps)) as server:
+        client = Client(server.url)
+        first = client.snapshot().session_id
+        web(server, "settings", {"approval": "workspace-write"})
+        assert list(client.events(client.start(first, "first")))[-1].type == "done"
+        second = client.new().session_id
+        web(server, "settings", {"approval": "bypass"})
+        web(server, "settings", {"default_approval": "bypass"})
+        assert client.load(first).approval == "workspace-write"
+        assert list(client.events(client.start(first, "write")))[-1].type == "done"
+        assert not target.exists()
+        assert client.load(second).approval == "bypass"
+        assert list(client.events(client.start(second, "write")))[-1].type == "done"
+        assert target.read_text() == "allowed"
+
+
 def test_background_turn_keeps_its_own_approval_events_and_configuration(tmp_path: Path) -> None:
     def write(name: str) -> FauxStep:
         call = ToolCall(id=name, name="write", arguments={"path": name, "content": name})
@@ -576,6 +605,7 @@ def test_background_turn_keeps_its_own_approval_events_and_configuration(tmp_pat
         ]
     )
     with serve(tmp_path, stream) as server:
+        web(server, "settings", {"default_approval": "ask"})
         client = Client(server.url)
         first = client.snapshot().session_id
         one = client.start(first, "first prompt")
@@ -622,6 +652,9 @@ def test_background_turn_keeps_its_own_approval_events_and_configuration(tmp_pat
         assert [m["text"] for m in restored.messages if m["role"] == "user"] == ["first prompt"]
         assert restored.messages[-1]["text"] == "first reply"
         assert web(server, "settings", {})["approval"] == "read-only"
+        client.new()
+        assert client.load(second).approval == "ask"
+        assert client.load(first).approval == "read-only"
 
 
 def test_tui_can_expand_skill_context_without_replacing_user_text(tmp_path: Path) -> None:
@@ -675,12 +708,38 @@ def test_completed_turn_is_readable_after_more_session_switches(tmp_path: Path) 
         assert not client.snapshot().messages
 
 
+def test_pending_inheritance_follows_latest_parent_without_pinning_it(tmp_path: Path) -> None:
+    call = ToolCall(id="w", name="write", arguments={"path": "approval.txt", "content": "x"})
+    stream = FauxStream(
+        [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")]
+    )
+    with serve(tmp_path, stream) as server:
+        client = Client(server.url)
+        first = client.snapshot().session_id
+        web(server, "settings", {"approval": "ask"})
+        events = client.events(client.start(first, "write"))
+        request = next(event.data for event in events if event.type == "interaction")
+        web(server, "settings", {"workspace_approval": "bypass"})
+        pending = web(server, "settings", {"approval": "inherit"})
+        assert pending["approval"] == "ask" and pending["pending_approval"] == "bypass"
+        client.new()
+        web(server, "settings", {"workspace_approval": "read-only"})
+        client.respond(first, str(request["request_id"]), "deny")
+        assert list(events)[-1].type == "done"
+        assert client.load(first).approval == "read-only"
+        assert client.snapshot().session_approval == "inherit"
+        result = web(server, "settings", {"workspace_approval": "inherit"})
+        assert result["approval"] == "workspace-write"
+        assert not (tmp_path / "approval.txt").exists()
+
+
 def test_deferred_approval_waits_for_background_job(tmp_path: Path) -> None:
     call = ToolCall(id="w", name="write", arguments={"path": "proof.txt", "content": "ok"})
     stream = FauxStream(
         [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")]
     )
     with serve(tmp_path, stream) as server:
+        web(server, "settings", {"default_approval": "ask"})
         client = Client(server.url)
         session = client.snapshot().session_id
         events = client.events(client.start(session, "first"))

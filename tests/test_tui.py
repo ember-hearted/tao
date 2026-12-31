@@ -926,6 +926,25 @@ def test_approval_picker_lists_primary_modes_and_hides_legacy_values() -> None:
     assert service.requests == [("existing", "/settings approval auto-review")]
 
 
+def test_approval_picker_distinguishes_inherited_and_explicit_workspace_write() -> None:
+    snapshot = replace(
+        IDLE,
+        approval="workspace-write",
+        session_approval="workspace-write",
+        workspace_approval="inherit",
+        default_approval="workspace-write",
+    )
+    service = Interactive(snapshot)
+    screen = _Screen(snapshot)
+    screen._submit(service, "/approval")
+    frame = screen.frame(90, 12)
+    assert "继承工作区 · workspace-write" in frame
+    assert "> workspace-write" in frame and "ask" not in frame
+    for key in ("up", "up", "\r"):
+        screen.key(service, key, 12)
+    assert service.requests == [("existing", "/settings approval inherit")]
+
+
 def test_approval_picker_hides_auto_review_unless_enabled_or_current() -> None:
     hidden = Interactive(replace(IDLE, approval="ask", auto_review=False))
     screen = _Screen(hidden.current)

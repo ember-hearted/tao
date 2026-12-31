@@ -34,7 +34,7 @@ from .agents import (
 from .credentials import credentials_env
 from .host import AgentHost
 from .session_layout import scope_session_backend
-from .settings import auto_title_config
+from .settings import DEFAULT_APPROVAL, auto_title_config, initial_approvals
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -51,7 +51,8 @@ class PrintOptions:
     cwd: str = "."
     system: str = ""
     # 写与执行的审批方式. 打印模式没有确认通道, ask 会拒绝调用.
-    approval: ApprovalMode = "ask"
+    approval: ApprovalMode = DEFAULT_APPROVAL
+    approval_locked: bool = False
     sandbox: bool = False
     extensions: tuple[str, ...] = ()
     # 已加载的技能目录, 技能根目录序列, 或 None 表示按默认根发现.
@@ -164,6 +165,14 @@ async def run_print(
     options = replace(options, session_backend=backend)
     profile = resolve_profile(options.agent, options.cwd)
     skills = resolve_agent_skills(profile, options.skills, cwd=options.cwd)
+    session = SessionStore(options.session_path, cwd=options.cwd, backend=backend)
+    defaults, override = initial_approvals(
+        options.cwd,
+        session,
+        options.approval,
+        locked=options.approval_locked,
+        resume=options.session_path is not None,
+    )
     host = AgentHost(
         session_backend=options.session_backend,
         profile=profile,
@@ -171,13 +180,13 @@ async def run_print(
         model=options.model,
         cwd=options.cwd,
         system=options.system,
-        approval=options.approval,
+        approval=defaults.global_mode,
+        approval_locked=options.approval_locked,
         sandbox=options.sandbox,
         extensions=options.extensions,
         skills=skills,
         thinking=options.thinking,
     )
-    session = SessionStore(options.session_path, cwd=options.cwd, backend=options.session_backend)
     enabled, rounds = auto_title_config()
     runtime = build_general_agent(
         profile=profile,
@@ -186,7 +195,7 @@ async def run_print(
         model=options.model,
         cwd=options.cwd,
         system=options.system,
-        approval=options.approval,
+        approval=override or defaults.effective,
         sandbox=options.sandbox,
         extensions=options.extensions,
         skills=skills,

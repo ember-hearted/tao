@@ -4252,7 +4252,10 @@ class SessionsTest(SessionTestCase):
         else:
             self.fail("后台会话未按时休眠")
         self.assertIs(app.runtime, foreground)
+        app.update_settings({"workspace_approval": "read-only"})
         app.open_session({"path": str(self.initial)})
+        self.assertEqual(app.settings()["session_approval"], "inherit")
+        self.assertEqual(app.runtime.approval_mode, "read-only")
         self.assertIsNot(app.runtime, original)
         self.assertEqual(app.runtime.session_id, original.session_id)
         self.assertEqual(app.runtime.thinking_level, "high")
@@ -4818,6 +4821,7 @@ class SessionsTest(SessionTestCase):
             [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="完成")]
         )
         server = self.start_with_sessions(stream=stream)
+        server.app.update_settings({"approval": "ask"})
         status, snapshot = self.post_json(server, "/api/client", {"method": "snapshot"})
         self.assertEqual(status, 200)
         session_id = cast(str, snapshot["session_id"])
@@ -4932,6 +4936,107 @@ class SessionsTest(SessionTestCase):
         self.assertIs(runtime.skills, catalog)
         self.assertEqual((server.app.provider, server.app.model), ("faux", "faux-1"))
         self.assertIn("/demo", [entry.name for entry in server.app.commands()])
+
+    def test_approval_follows_session_across_switch_reload_and_restart(self) -> None:
+        self.write_session(self.initial.name)
+        server = self.start_with_sessions()
+        app = server.app
+        app.update_settings({"default_approval": "bypass"})
+        app.update_settings({"approval": "workspace-write"})
+        second = cast(str, app.new_session()["current"])
+        self.assertEqual(app.runtime.approval_mode, "bypass")
+        app.update_settings({"approval": "bypass"})
+        SessionStore(second, cwd=str(self.root)).append_message(
+            UserMessage(content="B", timestamp=0)
+        )
+
+        app.open_session({"path": str(self.initial)})
+        self.assertEqual(app.runtime.approval_mode, "workspace-write")
+        self.assertEqual(app.settings()["default_approval"], "bypass")
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "/reload"})[0], 200)
+        self.assertEqual(app.runtime.approval_mode, "workspace-write")
+        app.update_settings({"default_approval": "ask"})
+        app.open_session({"path": second})
+        self.assertEqual(app.runtime.approval_mode, "bypass")
+        app.open_session({"path": str(self.initial)})
+        self.assertEqual(app.runtime.approval_mode, "workspace-write")
+
+        reopened = self.start_with_sessions(path=Path(second)).app
+        self.assertEqual(reopened.runtime.approval_mode, "bypass")
+        self.assertEqual(reopened.settings()["default_approval"], "ask")
+        reopened.new_session()
+        self.assertEqual(reopened.runtime.approval_mode, "ask")
+        reopened.open_session({"path": str(self.initial)})
+        self.assertEqual(reopened.runtime.approval_mode, "workspace-write")
+
+    def test_stale_approval_cannot_modify_another_session(self) -> None:
+        self.write_session(self.initial.name)
+        server = self.start_with_sessions()
+        first = server.app.history()["file_session"]
+        change = {"session_id": first, "approval": "workspace-write"}
+        self.assertEqual(self.post_json(server, "/api/settings", change)[0], 200)
+        server.app.new_session()
+        change["approval"] = "bypass"
+        self.assertEqual(self.post_json(server, "/api/settings", change)[0], 409)
+        self.assertEqual(server.app.runtime.approval_mode, "workspace-write")
+        server.app.open_session({"path": str(self.initial)})
+        self.assertEqual(server.app.runtime.approval_mode, "workspace-write")
+
+    def test_new_draft_and_copy_do_not_inherit_bypass(self) -> None:
+        app = self.start_with_sessions().app
+        app.update_settings({"approval": "bypass"})
+        self.assertEqual(app.new_session()["current"], str(self.initial))
+        self.assertEqual(app.runtime.approval_mode, "workspace-write")
+        self.write_session(self.initial.name)
+        app.update_settings({"approval": "bypass"})
+        copy = self.sessions_dir / "copy.jsonl"
+        shutil.copyfile(self.initial, copy)
+        app.open_session({"path": str(copy)})
+        self.assertEqual(app.runtime.approval_mode, "workspace-write")
+
+    def test_approval_save_failure_preserves_current_tools_and_mode(self) -> None:
+        self.write_session(self.initial.name)
+        server = self.start_with_sessions()
+        server.app.update_settings({"approval": "read-only"})
+        with mock.patch("app.web.handlers.save_session_approval", side_effect=OSError("disk full")):
+            status, _ = self.post_json(server, "/api/settings", {"approval": "bypass"})
+        self.assertEqual(status, 400)
+        self.assertNotIn("write", cast(GeneralAgent, server.app.runtime).tool_names)
+        self.assertEqual(self.start_with_sessions().app.runtime.approval_mode, "read-only")
+
+    def test_startup_reusing_empty_draft_does_not_restore_bypass(self) -> None:
+        app = self.start_with_sessions().app
+        app.update_settings({"approval": "bypass"})
+        app.close()
+        fresh = build_app(
+            ServeOptions(provider="faux", model="faux-1", cwd=str(self.root)),
+            stream=FauxStream([]),
+        )
+        self.addCleanup(fresh.close)
+        self.assertEqual(fresh.session_path, str(self.initial))
+        self.assertEqual(fresh.runtime.approval_mode, "workspace-write")
+
+    def test_locked_approval_overrides_saved_session_without_replacing_it(self) -> None:
+        self.write_session(self.initial.name)
+        app = self.start_with_sessions().app
+        app.update_settings({"approval": "bypass"})
+        locked = build_app(
+            ServeOptions(
+                provider="faux",
+                model="faux-1",
+                cwd=str(self.root),
+                session_path=str(self.initial),
+                approval="read-only",
+                approval_locked=True,
+            ),
+            stream=FauxStream([]),
+        )
+        self.addCleanup(locked.close)
+        self.assertEqual(locked.runtime.approval_mode, "read-only")
+        locked.new_session()
+        locked.open_session({"path": str(self.initial)})
+        self.assertNotIn("bash", cast(GeneralAgent, locked.runtime).tool_names)
+        self.assertEqual(self.start_with_sessions().app.runtime.approval_mode, "bypass")
 
     def test_new_reuses_empty_current_session(self) -> None:
         server = self.start_with_sessions()
@@ -6804,7 +6909,7 @@ class RunWebTest(ServerTest):
     def interactive_server(self, *batches: tuple[ToolCall, ...]) -> WebServer:
         steps = [FauxStep(tool_calls=calls, stop_reason="toolUse") for calls in batches]
         stream = FauxStream([*steps, FauxStep(text="done")])
-        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root), approval="ask")
         with mock.patch("app.web.server.WebServer", KeepOpenServer):
             self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
         return self.start_app(KeepOpenServer.instances[-1].app)
@@ -6877,6 +6982,29 @@ class RunWebTest(ServerTest):
                 )[0],
                 400,
             )
+
+    def test_open_workspaces_receive_global_changes_without_losing_overrides(self) -> None:
+        server = self.interactive_server()
+        other = self.root / "other"
+        other.mkdir()
+        key = self.post_json(server, "/api/workspaces", {"path": str(other)})[1]["id"]
+        url = f"/api/settings?workspace={key}"
+        events = EventStream(server, f"/api/events?format=tao/v1&workspace={key}")
+        self.addCleanup(events.close)
+        settings = "/api/settings"
+        self.assertEqual(
+            self.post_json(server, settings, {"default_approval": "read-only"})[0], 200
+        )
+        events.wait("settings_changed")
+        self.assertEqual(self.get_json(server, url)[1]["approval"], "read-only")
+        update = {"workspace_approval": "workspace-write"}
+        self.assertEqual(self.post_json(server, url, update)[0], 200)
+        self.assertEqual(self.post_json(server, settings, {"default_approval": "bypass"})[0], 200)
+        self.assertEqual(self.get_json(server, url)[1]["approval"], "workspace-write")
+        self.assertEqual(self.get_json(server, settings)[1]["approval"], "bypass")
+        self.assertEqual(
+            self.post_json(server, url, {"workspace_approval": "inherit"})[1]["approval"], "bypass"
+        )
 
     def test_workspace_validation_and_reopen(self) -> None:
         server = self.interactive_server()
@@ -7113,7 +7241,7 @@ class RunWebTest(ServerTest):
         stream = FauxStream(
             [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")]
         )
-        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root), approval="ask")
         with mock.patch("app.web.server.WebServer", KeepOpenServer):
             self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
         server = self.start_app(KeepOpenServer.instances[-1].app)
@@ -7147,7 +7275,7 @@ class RunWebTest(ServerTest):
                 FauxStep(text="done"),
             ]
         )
-        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root), approval="ask")
         with mock.patch("app.web.server.WebServer", KeepOpenServer):
             self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
         server = self.start_app(KeepOpenServer.instances[-1].app)
@@ -7218,7 +7346,7 @@ class RunWebTest(ServerTest):
         settings_file().write_text('{"database":"private"}', encoding="utf-8")
         server = self.start_without_credentials(env={})
         url = "/api/settings"
-        self.assertEqual(self.post_json(server, url, {})[1]["approval"], "ask")
+        self.assertEqual(self.post_json(server, url, {})[1]["approval"], "workspace-write")
         self.assertEqual(self.post_json(server, url, {"management": True})[0], 400)
         path = server.app.session_path
         history = self.get_json(server, "/api/history")[1]["messages"]
@@ -7226,7 +7354,7 @@ class RunWebTest(ServerTest):
         self.assertEqual(status, 200)
         self.assertNotIn("management_available", data)
         self.assertNotIn("management", data)
-        self.assertEqual(data["default_approval"], "ask")
+        self.assertEqual(data["default_approval"], "workspace-write")
         self.assertNotIn("write", cast(GeneralAgent, server.app.runtime).tool_names)
         self.assertNotIn("approval", load_settings())
         self.assertEqual(self.post_json(server, url, {"approval": "allow"})[0], 200)
@@ -7671,7 +7799,7 @@ class CliTest(unittest.TestCase):
             provider="faux", model="faux-1", session_path="x.jsonl"
         ).repl_options()
         self.assertEqual(options.session_path, "x.jsonl")
-        self.assertEqual(options.approval, "ask")
+        self.assertEqual(options.approval, "workspace-write")
 
     def test_serve_options_keep_read_only(self) -> None:
         options = ServeOptions(provider="faux", model="faux-1", approval="read-only").repl_options()

@@ -63,19 +63,24 @@ from .session_layout import SessionIndex, scope_session_backend
 from .settings import (
     APPROVAL_USAGE,
     APPROVAL_WARNING,
+    DEFAULT_APPROVAL,
     DEFAULT_AUTO_TITLE_ROUNDS,
     DEFAULT_WORKTREE_MODE,
     WORKTREE_USAGE,
+    ApprovalDefaults,
     approval_mode,
+    approval_override,
     auto_review_choice,
     auto_review_config,
     auto_title_choice,
     auto_title_config,
+    initial_approvals,
     output_language_choice,
     output_language_config,
     parse_auto_title_rounds,
     sandbox_choice,
     save_defaults,
+    save_session_approval,
     worktree_choice,
     worktree_config,
 )
@@ -135,9 +140,10 @@ _HELP = (
     "                      换思考档位, 下一次模型请求生效\n"
     "  /settings model <provider>/<model>\n"
     "                      换模型, 下一次模型请求生效\n"
-    f"  /settings approval {APPROVAL_USAGE}\n"
+    f"  /settings approval {APPROVAL_USAGE} 或 inherit\n"
+    "  /settings workspace_approval <模式|inherit>   /settings default_approval <模式>\n"
     f"                      {APPROVAL_WARNING}\n"
-    "                      兼容 ask (默认)、allow; 旧值 full-access、\n"
+    "                      默认 workspace-write, 兼容 ask、allow; 旧值 full-access、\n"
     "                      danger-full-access 并入 bypass\n"
     "  /settings auto_review <on|off>\n"
     "                      显示自动审批档位, 默认隐藏\n"
@@ -191,7 +197,7 @@ class _Settings:
     provider: str
     model: str
     factory: StreamFactory | None = None
-    approval: ApprovalMode = "ask"
+    approval: ApprovalMode = DEFAULT_APPROVAL
     sandbox: bool = False
     session_path: str | None = None
     stream: StreamFn | None = None
@@ -203,6 +209,8 @@ class _Settings:
     pending_sandbox: bool | None = None
     pending_lead: str | None = None
     pending_approval: ApprovalMode | None = None
+    approval_override: ApprovalMode | None = None
+    defaults: ApprovalDefaults = field(default_factory=ApprovalDefaults)
     auto_title: bool = False
     auto_title_rounds: int = DEFAULT_AUTO_TITLE_ROUNDS
     worktree: str = DEFAULT_WORKTREE_MODE
@@ -227,7 +235,7 @@ class ReplOptions:
     system: str = ""
     # 思考档位. None 表示不指定, 由供应商默认值决定.
     thinking: str | None = None
-    approval: ApprovalMode = "ask"
+    approval: ApprovalMode = DEFAULT_APPROVAL
     approval_locked: bool = False
     sandbox: bool = False
     extensions: tuple[str, ...] = ()
@@ -440,6 +448,9 @@ def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
     auto_review = "开" if settings.auto_review else "关"
     out.write(
         f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n"
+        f"default_approval: {settings.defaults.global_mode}\n"
+        f"workspace_approval: {settings.defaults.workspace or 'inherit'}\n"
+        f"session_approval: {settings.approval_override or 'inherit'}\n"
         f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
         f"auto_title_rounds: {settings.auto_title_rounds}\nworktree: {settings.worktree}\n"
         f"auto_review: {auto_review}\n"
@@ -530,8 +541,6 @@ async def _apply_pending_runtime(runtime: Runtime, settings: _Settings) -> Runti
     if settings.pending_approval is not None:
         settings.approval = settings.pending_approval
         settings.pending_approval = None
-        if settings.host is not None:
-            settings.host.approval = settings.approval
     if settings.pending_sandbox is not None:
         settings.sandbox = settings.pending_sandbox
         settings.pending_sandbox = None
@@ -563,33 +572,42 @@ async def _handle_settings(
     if name == "model":
         _change_model(runtime, settings, argument, out, err)
         return runtime
-    if name == "approval":
-        if settings.options and settings.options.approval_locked:
+    if name in {"approval", "workspace_approval", "default_approval"}:
+        options = settings.options
+        if options is None or settings.session_path is None or options.approval_locked:
             err.write("审批模式已由启动配置锁定\n")
             err.flush()
             return runtime
         try:
-            mode = approval_mode(argument)
-        except ValueError:
-            err.write(f"用法: /settings approval {APPROVAL_USAGE}。{APPROVAL_WARNING}\n")
-            err.flush()
-            return runtime
-        try:
-            save_defaults(approval=mode)
-        except (OSError, ValueError) as error:
+            if name == "approval":
+                override = approval_override(argument)
+                store = SessionStore(
+                    settings.session_path, cwd=options.cwd, backend=options.session_backend
+                )
+                save_session_approval(options.cwd, store, override)
+                settings.approval_override = override
+            else:
+                if name == "workspace_approval":
+                    save_defaults(workspace_approval=(options.cwd, approval_override(argument)))
+                else:
+                    save_defaults(approval=approval_mode(argument))
+                settings.defaults = ApprovalDefaults.load(
+                    options.cwd, settings.defaults.global_mode
+                )
+        except (OSError, SessionError, ValueError) as error:
             err.write(f"{error}\n")
             err.flush()
             return runtime
-        if running:
+        mode = settings.approval_override or settings.defaults.effective
+        if running and mode != settings.approval:
             settings.pending_approval = mode
             out.write(f"approval: {mode} (待生效)\n")
-            out.flush()
-            return runtime
-        settings.approval = mode
-        if settings.host is not None:
-            settings.host.approval = mode
-        runtime = await _rebuild_runtime(runtime, settings)
-        out.write(f"approval: {mode}\n")
+        else:
+            settings.pending_approval = None
+            if settings.approval != mode:
+                settings.approval = mode
+                runtime = await _rebuild_runtime(runtime, settings)
+            out.write(f"approval: {mode}\n")
         out.flush()
         return runtime
     if name == "sandbox":
@@ -1118,13 +1136,23 @@ async def run_repl(
     backend, _root = scope_session_backend(options.session_backend, options.cwd)
     options = replace(options, session_backend=backend)
     session_path = _session_path(options)
-    options = replace(options, session_path=session_path)
+    session = SessionStore(session_path, cwd=options.cwd, backend=backend)
+    defaults, override = initial_approvals(
+        options.cwd,
+        session,
+        options.approval,
+        locked=options.approval_locked,
+        resume=options.session_path is not None or options.continue_latest,
+    )
+    options = replace(options, session_path=session_path, approval=override or defaults.effective)
     enabled, rounds = auto_title_config()
     settings = _Settings(
         provider=options.provider,
         model=options.model,
         factory=factory,
         approval=options.approval,
+        defaults=defaults,
+        approval_override=override,
         sandbox=options.sandbox,
         session_path=session_path,
         stream=stream,
@@ -1145,7 +1173,8 @@ async def run_repl(
         model=options.model,
         cwd=options.cwd,
         system=options.system,
-        approval=options.approval,
+        approval=defaults.global_mode,
+        approval_locked=options.approval_locked,
         sandbox=options.sandbox,
         extensions=options.extensions,
         skills=skills,
@@ -1165,6 +1194,7 @@ async def run_repl(
         im=host.im,
         profile=profile,
         resolved_skills=skills,
+        session=session,
     )
     write_extension_errors(runtime, err)
     pump = _InputPump(input_fn)

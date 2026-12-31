@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -15,12 +16,14 @@ from agent.mcp import McpServer
 from agent.permissions import PRIMARY_MODES, ApprovalMode, normalize_approval
 from agent.profile import AgentProfile
 from agent.prompt import OUTPUT_LANGUAGE_DEFAULT, OUTPUT_LANGUAGES
-from agent.session import JsonlBackend, SessionBackend
+from agent.session import JsonlBackend, SessionBackend, SessionStore, workspace_key, workspace_path
 from agent.sql_sessions import PostgresBackend, SQLiteBackend
 from ai.redis_relay import RedisRelay
 from ai.sse import EventRelay
 from workspace.tools.bash import BashTool
 
+DEFAULT_APPROVAL: ApprovalMode = "workspace-write"
+_SETTINGS_LOCK = threading.Lock()
 APPROVAL_USAGE = "<" + "|".join(PRIMARY_MODES) + ">"
 APPROVAL_WARNING = "bypass 跳过审批; auto-review 由 AI 审批, 高危操作仍询问用户, 但可能误放行。"
 
@@ -48,7 +51,8 @@ class SettingSpec:
 
 # Web 设置弹窗与 TUI /settings 共用这一份清单. 新增设置先加到这里, 再接到各界面.
 UI_SETTINGS: tuple[SettingSpec, ...] = (
-    SettingSpec("approval", "默认审批模式", "select", ("web", "tui"), "ask"),
+    SettingSpec("approval", "全局默认审批模式", "select", ("web", "tui"), DEFAULT_APPROVAL),
+    SettingSpec("workspace_approval", "工作区审批模式", "select", ("web", "tui"), "inherit"),
     SettingSpec("auto_review", "显示自动审批档位", "toggle", ("web", "tui"), False),
     SettingSpec("sandbox", "执行沙箱 (实验性)", "toggle", ("web", "tui"), False),
     SettingSpec("auto_title", "自动更新会话标题", "toggle", ("web", "tui"), False),
@@ -97,6 +101,30 @@ def approval_mode(value: object) -> ApprovalMode:
     if mode is None:
         raise ValueError(f"审批模式应为 {APPROVAL_USAGE}。{APPROVAL_WARNING}")
     return mode
+
+
+def approval_override(value: object) -> ApprovalMode | None:
+    return None if value == "inherit" else approval_mode(value)
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalDefaults:
+    global_mode: ApprovalMode = DEFAULT_APPROVAL
+    workspace: ApprovalMode | None = None
+
+    @property
+    def effective(self) -> ApprovalMode:
+        return self.workspace or self.global_mode
+
+    @classmethod
+    def load(cls, cwd: str, fallback: ApprovalMode = DEFAULT_APPROVAL) -> ApprovalDefaults:
+        config = load_settings()
+        overrides = _object(config.get("workspace_approvals", {}), "workspace_approvals")
+        key = workspace_key(workspace_path(cwd))
+        return cls(
+            approval_mode(config.get("approval", fallback)),
+            approval_override(overrides.get(key, "inherit")),
+        )
 
 
 def sandbox_flag(value: object) -> bool:
@@ -259,6 +287,7 @@ def save_defaults(
     *,
     wire: str | None = None,
     approval: ApprovalMode | None = None,
+    workspace_approval: tuple[str, ApprovalMode | None] | None = None,
     sandbox: bool | None = None,
     auto_title: bool | None = None,
     auto_title_rounds: int | None = None,
@@ -267,26 +296,42 @@ def save_defaults(
     auto_review: bool | None = None,
     file_viewer: Mapping[str, object] | None = None,
 ) -> None:
-    data = load_settings()
-    if file_viewer is not None:
-        data["file_viewer"] = dict(file_viewer)
-    if wire is not None:
-        data["format"] = wire
-    if approval is not None:
-        data["approval"] = approval
-    if sandbox is not None:
-        data["sandbox"] = sandbox_flag(sandbox)
-    if auto_title is not None:
-        data["auto_title"] = auto_title_flag(auto_title)
-    if auto_title_rounds is not None:
-        data["auto_title_rounds"] = parse_auto_title_rounds(auto_title_rounds)
-    if worktree is not None:
-        data["worktree"] = worktree_mode(worktree)
-    if output_language is not None:
-        data["output_language"] = output_language_mode(output_language)
-    if auto_review is not None:
-        data["auto_review"] = auto_review_flag(auto_review)
-    path = settings_file()
+    with _SETTINGS_LOCK:
+        data = load_settings()
+        if workspace_approval is not None:
+            cwd, mode = workspace_approval
+            key = workspace_key(workspace_path(cwd))
+            overrides = _object(data.get("workspace_approvals", {}), "workspace_approvals")
+            if mode is None:
+                overrides.pop(key, None)
+            else:
+                overrides[key] = mode
+            if overrides:
+                data["workspace_approvals"] = overrides
+            else:
+                data.pop("workspace_approvals", None)
+        if file_viewer is not None:
+            data["file_viewer"] = dict(file_viewer)
+        if wire is not None:
+            data["format"] = wire
+        if approval is not None:
+            data["approval"] = approval
+        if sandbox is not None:
+            data["sandbox"] = sandbox_flag(sandbox)
+        if auto_title is not None:
+            data["auto_title"] = auto_title_flag(auto_title)
+        if auto_title_rounds is not None:
+            data["auto_title_rounds"] = parse_auto_title_rounds(auto_title_rounds)
+        if worktree is not None:
+            data["worktree"] = worktree_mode(worktree)
+        if output_language is not None:
+            data["output_language"] = output_language_mode(output_language)
+        if auto_review is not None:
+            data["auto_review"] = auto_review_flag(auto_review)
+        _write_settings(settings_file(), data)
+
+
+def _write_settings(path: Path, data: Mapping[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent)
     try:
@@ -296,6 +341,54 @@ def save_defaults(
         os.replace(tmp, path)
     finally:
         Path(tmp).unlink(missing_ok=True)
+
+
+def _approval_file(cwd: str, path: Path) -> Path:
+    root = settings_file().parent / "approvals" / workspace_key(workspace_path(cwd))
+    return root / f"{workspace_key(path.resolve())}.json"
+
+
+def clear_session_approval(cwd: str, path: Path) -> None:
+    _approval_file(cwd, path).unlink(missing_ok=True)
+
+
+def session_approval(cwd: str, store: SessionStore) -> ApprovalMode | None:
+    """审批只信任用户目录。分支、复制到其他路径的日志和新草稿不继承授权。"""
+    header = store.header
+    if header is None:
+        return None
+    path = _approval_file(cwd, store.path)
+    try:
+        data = _object(json.loads(path.read_text(encoding="utf-8")), str(path))
+    except FileNotFoundError:
+        return None
+    if data.get("id") != header.id or data.get("at") != header.at or data.get("cwd") != header.cwd:
+        return None
+    return approval_mode(data.get("approval"))
+
+
+def save_session_approval(cwd: str, store: SessionStore, mode: ApprovalMode | None) -> None:
+    if mode is None:
+        clear_session_approval(cwd, store.path)
+        return
+    header = store.ensure_header()
+    _write_settings(
+        _approval_file(cwd, store.path),
+        {"id": header.id, "at": header.at, "cwd": header.cwd, "approval": mode},
+    )
+
+
+def initial_approvals(
+    cwd: str, store: SessionStore, fallback: ApprovalMode, *, locked: bool, resume: bool
+) -> tuple[ApprovalDefaults, ApprovalMode | None]:
+    if locked:
+        return ApprovalDefaults(fallback), None
+    defaults = ApprovalDefaults.load(cwd, fallback)
+    if resume:
+        return defaults, session_approval(cwd, store)
+    if store.header is not None:
+        clear_session_approval(cwd, store.path)
+    return defaults, None
 
 
 def session_backend(kind: str, directory: str | None, database: str | None) -> SessionBackend:

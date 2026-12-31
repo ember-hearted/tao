@@ -45,7 +45,7 @@ profile = AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_
 
 默认的 `ContextMode.FULL` 沿用当前分支的完整上下文，已有压缩检查点仍然生效。这个模式不填 `window_size`。滑窗模式必须填正整数，单位为用户轮数。模型的 `context_window` 以 token 计，仍用于自动压缩。
 
-`--system` 覆盖业务提示。GeneralAgent 和应用默认 `ask`，未声明的工具需要确认。内置 default 显式允许 read、ls、grep、find 和 skill。REPL 和内置 Web 页面可以逐次确认。外部 API 客户端按[交互协议](internals/ask-user.md)显式启用。print、后台任务和未启用交互的请求会拒绝需确认的调用。按名 deny 始终生效。read-only 禁止写入和执行。不要把未加鉴权的 Web 服务直接暴露到公网。
+`--system` 覆盖业务提示。直接构造 GeneralAgent 时默认使用 `ask`。Tao 应用的全局默认值为 `workspace-write`。内置 default 显式允许 read、ls、grep、find 和 skill。REPL 和内置 Web 页面可以逐次确认。外部 API 客户端按[交互协议](internals/ask-user.md)显式启用。print、后台任务和未启用交互的请求会拒绝需确认的调用。按名 deny 始终生效。read-only 禁止写入和执行。不要把未加鉴权的 Web 服务直接暴露到公网。
 
 ### 历史压缩
 
@@ -89,11 +89,23 @@ Web 可以在生成摘要期间点停止。取消或上下文发生变化时，�
 
 ## 审批模式
 
-按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。支持 `read-only`、`workspace-write`、`bypass`、`auto-review`，旧值 `full-access`、`danger-full-access` 并入 `bypass`。显式指定 `--approval` 会锁定审批模式。服务器部署可用 `--approval read-only` 固定只读。
+Tao 先检查启动参数 `--approval`。显式指定后，所有工作区和会话都锁定在该模式，已保存的设置保留。未锁定时，按会话、工作区、全局的顺序取第一个明确设置的值。全局未配置时用 **工作区放行**（`workspace-write`）。
 
-TUI 用 `/approval`，行式终端用 `/settings approval workspace-write`。行式终端会同时保存默认值。运行中可以提交变更，审批和沙箱等本轮结束再重建，Web 和 TUI 还会等待后台作业和子代理结束。待答的审批必须单独回应。模型与思考档位的生效时机见[运行时切换](providers.md#运行时切换)。
+| 范围 | Web 操作 | TUI 和行式终端示例 |
+| --- | --- | --- |
+| 全局 | 设置 → 常规 → 全局默认审批模式 | `/settings default_approval workspace-write` |
+| 当前工作区 | 设置 → 常规 → 当前工作区审批模式 | `/settings workspace_approval read-only` |
+| 当前会话 | 输入框下方的审批选择器 | `/settings approval workspace-write` |
 
-Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、自动审批档位显示、SSE 格式、执行沙箱和 Worktree 位置到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。`workspace-write` 工作区内完全放行，工作区外读取允许，非读取操作直接拒绝。`bypass` 跳过审批。`auto-review` 由 AI 审批，仅高危操作询问用户，可能误放行且会额外调用模型；设置 `auto_review` 默认关闭，关闭时选择器不显示这一档，已有会话继续生效。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱为实验性，默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
+新会话和分支继承工作区设置。工作区和会话选择 **继承** 后跟随上级变化。终端用 `/settings workspace_approval inherit` 或 `/settings approval inherit` 恢复继承。TUI 也可用 `/approval` 选择会话权限。明确选定某个档位后，即使它和上级相同，也会保留这次选择。
+
+`~/.tao/settings.json` 的 `approval` 保存全局模式，`workspace_approvals` 按工作区目录标识保存各工作区的设置。会话单独选择的模式保存在本机 `~/.tao/approvals/`，切换会话或重启后续跑时恢复。复制会话日志到其他路径不会带上原来的授权。已有的 `ask`、`allow` 配置继续生效。旧值 `full-access`、`danger-full-access` 并入 `bypass`。
+
+运行中提交的审批和沙箱变更在本轮结束后生效。Web 和 TUI 还会等待后台作业和子代理结束。待答的审批必须单独回应。`/plan` 只允许查看信息、提问和更新会话计划，执行计划时仍按会话权限审批。模型与思考档位的生效时机见[运行时切换](providers.md#运行时切换)。
+
+在 Web 设置的「常规」页还可以设置自动审批档位显示、SSE 格式、执行沙箱和 Worktree 位置。「模型」页管理完整模型配置。沙箱开关会同时更新当前会话和后台宿主。
+
+只读模式不提供管理派单。`workspace-write` 工作区内完全放行，工作区外读取允许，非读取操作直接拒绝。`bypass` 跳过审批。`auto-review` 由 AI 审批，仅高危操作询问用户，可能误放行且会额外调用模型；设置 `auto_review` 默认关闭，关闭时选择器不显示这一档，已有会话继续生效。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱为实验性，默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
 
 沙箱执行器按平台选择：Linux 用 `bubblewrap`；macOS 用系统自带 `sandbox-exec` 的 Seatbelt 配置，允许读取，写入只限工作区与临时目录；Windows 用 WSL 里的 `bubblewrap`，需要盘符路径和可用的 WSL。找不到执行器时命令被拒绝，不退回不受限执行。只读沙箱以只读方式绑定工作区与临时目录。
 
@@ -186,7 +198,7 @@ Tao 先共享目录和复制文件，再从新工作树根目录执行 `setup`�
 
 ~~~json
 {
-  "approval": "ask",
+  "approval": "workspace-write",
   "session_backend": "postgres",
   "database": "${TAO_PG_DSN}",
   "relay": "redis",

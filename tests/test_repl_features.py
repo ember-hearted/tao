@@ -580,7 +580,9 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(
             out,
-            "provider: faux\nmodel: faux-1\nthinking: medium\napproval: ask\nsandbox: 关\n"
+            "provider: faux\nmodel: faux-1\nthinking: medium\n"
+            "default_approval: ask\nworkspace_approval: inherit\nsession_approval: inherit\n"
+            "approval: ask\nsandbox: 关\n"
             "auto_title: 关\nauto_title_rounds: 3\nworktree: workspace\n"
             "auto_review: 关\noutput_language: auto\n",
         )
@@ -800,6 +802,34 @@ class ReplFeaturesTest(unittest.TestCase):
         self.assertIn("sandbox: 关 (待生效: 开)", out)
         self.assertIn("write", {tool.name for tool in stream.requests[1].tools})
 
+    def test_session_approval_does_not_change_workspace_or_global(self) -> None:
+        path = self.root / "a.jsonl"
+        opts = self.options(session_path=str(path))
+        code, _, err, _ = self.execute(
+            opts,
+            [
+                "/settings default_approval workspace-write",
+                "/settings workspace_approval read-only",
+                "/settings approval bypass",
+                "/quit",
+            ],
+            FauxStream([]),
+        )
+        self.assertEqual(code, 0, err)
+        _, out, _, _ = self.execute(opts, ["/settings", "/quit"], FauxStream([]))
+        self.assertIn("session_approval: bypass", out)
+        _, out, _, _ = self.execute(
+            replace(opts, session_path=None, new_session=True),
+            ["/settings", "/quit"],
+            FauxStream([]),
+        )
+        self.assertIn("default_approval: workspace-write", out)
+        self.assertIn("workspace_approval: read-only", out)
+        self.assertIn("session_approval: inherit", out)
+        self.assertIn("\napproval: read-only", out)
+        _, out, _, _ = self.execute(opts, ["/settings approval inherit", "/quit"], FauxStream([]))
+        self.assertIn("approval: read-only", out)
+
     def test_locked_approval_does_not_change_defaults(self) -> None:
         with mock.patch("app.repl.save_defaults") as save:
             code, out, err, _ = self.execute(
@@ -861,7 +891,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(captured[0].approval, "allow")
         self.assertTrue(captured[0].approval_locked)
 
-    def test_run_asks_by_default(self) -> None:
+    def test_run_uses_workspace_write_by_default(self) -> None:
         captured: list[ReplOptions] = []
 
         async def fake_repl(options: ReplOptions) -> int:
@@ -871,7 +901,7 @@ class CliTest(unittest.TestCase):
         with mock.patch("app.main.run_repl", fake_repl):
             code = main(["run", "--provider", "faux", "--model", "faux-1"])
         self.assertEqual(code, 0)
-        self.assertEqual(captured[0].approval, "ask")
+        self.assertEqual(captured[0].approval, "workspace-write")
 
 
 if __name__ == "__main__":

@@ -119,6 +119,8 @@ def test_worktree_isolates_writes_and_survives_reopen(options: ServeOptions) -> 
         assert info["cwd"] == str(repo)
         assert info["branch"] == "main"
         assert not info["worktree"]
+        assert app.runtime.approval_mode == "ask"
+        app.update_settings({"approval": "workspace-write"})
         app.chat("continue in workspace")
         wait_turn(app)
         assert (repo / "new.txt").read_text() == "ok"
@@ -156,6 +158,12 @@ def test_worktree_subdirectory_and_modes(options: ServeOptions, tmp_path: Path) 
         assert (cwd / "file").read_text() == "base"
         assert app.settings()["brief"] is True
         assert cwd.as_posix() in app.runtime.prompt_text
+        path = app.session_path
+        app.update_settings({"default_approval": "read-only"})
+        app.new_session()
+        assert app.settings()["approval"] == "read-only"
+        app.open_session({"path": path})
+        assert app.settings()["approval"] == "workspace-write"
     finally:
         app.close()
 

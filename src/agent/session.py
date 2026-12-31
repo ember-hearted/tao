@@ -1012,11 +1012,15 @@ class SessionStore:
 
     def ensure_id(self) -> str:
         """为未发过消息的会话预留稳定身份。"""
+        return self.ensure_header().id
+
+    def ensure_header(self) -> SessionHeader:
+        """为尚未写入消息的会话分配稳定身份, 不添加历史条目。"""
         with self._lock:
             self._load()
             self._ensure_header()
             assert self._header is not None
-            return self._header.id
+            return self._header
 
     def _ensure_header(self) -> None:
         if self._header is not None:

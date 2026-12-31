@@ -37,6 +37,10 @@ class Snapshot:
     provider: str = ""
     thinking: str = ""
     approval: str = ""
+    approval_locked: bool = False
+    session_approval: str = ""
+    workspace_approval: str = ""
+    default_approval: str = ""
     auto_review: bool = False
     stats: Row = field(default_factory=dict[str, JsonValue])
     draft_thinking: str = ""
@@ -168,6 +172,10 @@ class Client:
             provider=_string(row, "provider", ""),
             thinking=_string(row, "thinking", ""),
             approval=_string(row, "approval", ""),
+            approval_locked=row.get("approval_locked") is True,
+            session_approval=_string(row, "session_approval", ""),
+            workspace_approval=_string(row, "workspace_approval", ""),
+            default_approval=_string(row, "default_approval", ""),
             auto_review=row.get("auto_review") is True,
             stats=cached.stats if cached else _row(row.get("stats", {})),
             draft_thinking=_string(row, "draft_thinking", ""),
