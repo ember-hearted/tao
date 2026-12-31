@@ -1,4 +1,4 @@
-"""工作区领队唯一能调用的工具。目标会话只用 ID 寻址。"""
+"""工作区领队与执行成员的工具。"""
 
 from __future__ import annotations
 
@@ -59,7 +59,35 @@ _MAIL = {
         ),
     ),
 }
+_WORKER = {
+    **_MAIL,
+    "ask": (
+        "请求决定",
+        "Ask the leader, then end this turn. The answer resumes the task.",
+        JsonSchemaObject(properties={"text": {"type": "string"}}, required=("text",)),
+    ),
+}
 _ACTIONS = {
+    "gate": (
+        "等待决定",
+        "Hold a queued task or pause at the next turn boundary.",
+        JsonSchemaObject(
+            properties={"task_id": _TASK_ID, "text": {"type": "string"}},
+            required=("task_id", "text"),
+        ),
+    ),
+    "decide": (
+        "答复成员",
+        "Resolve a pending decision using the exact gate_id in lead_status.",
+        JsonSchemaObject(
+            properties={
+                "task_id": _TASK_ID,
+                "gate_id": {"type": "string"},
+                "text": {"type": "string"},
+            },
+            required=("task_id", "gate_id", "text"),
+        ),
+    ),
     **_MAIL,
     "status": (
         "团队进度",
@@ -137,7 +165,9 @@ class LeadTool:
         self._session = session
         self._action = action
         self.name = "lead_" + action
-        self.label, self.description, self.parameters = _ACTIONS[action]
+        self.label, self.description, self.parameters = (
+            _WORKER if action in _WORKER else _ACTIONS
+        )[action]
         self.read_only = action in ("status", "read_report", "mailbox")
         self.category: ToolCategory = "read" if self.read_only else "write"
 
@@ -148,6 +178,11 @@ class LeadTool:
 
     def _invoke(self, actor: str, params: dict[str, JsonValue]) -> dict[str, JsonValue]:
         store = LeadStore(self._session.backend.directory, backend=self._session.backend)
+        if self._action == "ask":
+            item = dispatch.get()
+            if not item or item.report or item.session_id != actor:
+                raise ValueError("没有有效派工")
+            return store.ask(item, params.get("text"))
         if self._action in _MAIL:
             item = dispatch.get()
             return store.mail(
@@ -190,5 +225,5 @@ class LeadTool:
 
 def lead_tools(session: SessionStore, *, worker: bool = False) -> dict[str, Tool]:
     return {
-        "lead_" + action: LeadTool(session, action) for action in (_MAIL if worker else _ACTIONS)
+        "lead_" + action: LeadTool(session, action) for action in (_WORKER if worker else _ACTIONS)
     }
