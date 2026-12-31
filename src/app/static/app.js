@@ -55,6 +55,7 @@ const attachmentsEl = byId("attachments");
 const attachButton = byId("attach-button");
 const attachmentInput = byId("attachment-input");
 const composerHint = byId("composer-hint");
+const idleComposerHint = composerHint.textContent;
 const slashButton = byId("slash-button");
 const menuEl = byId("slash-menu");
 
@@ -744,9 +745,9 @@ function setBusy(value) {
   sendEl.classList.toggle("is-stop", value);
   sendEl.setAttribute("aria-label", value ? "停止本轮" : "发送消息");
   sendEl.dataset.tip = value ? "停止本轮" : "发送消息";
-  composerHint.innerHTML = value
+  composerHint.textContent = value
     ? `运行中 · Enter 排队 · ${isMac ? "⌘" : "Ctrl"}+Enter 插队 · 点停止中止本轮`
-    : "Enter 发送 · Shift+Enter 换行 · <kbd>/</kbd> 命令";
+    : idleComposerHint;
   if (value) {
     setConnection("busy");
   } else if (connected) {

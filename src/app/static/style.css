@@ -3116,22 +3116,12 @@ summary.compaction__head::-webkit-details-marker {
 
 .composer__hint {
   flex: 1;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--faint);
   font-size: 11px;
   line-height: 1.6;
-}
-
-.composer__hint kbd {
-  padding: 1px 5px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--card-bg);
-  color: var(--muted);
-  font: 9.5px/1.5 var(--font-mono);
 }
 
 .composer__actions {
@@ -5836,13 +5826,15 @@ summary.compaction__head::-webkit-details-marker {
   font-variant-numeric: tabular-nums;
 }
 
+@container composer (max-width: 600px) {
+  .composer__foot { gap: 4px; }
+  #context-meter { padding-inline: 2px; }
+}
 @container composer (max-width: 540px) {
   .composer__hint { display: none; }
-  .composer__foot { gap: 4px; }
 }
 @container composer (max-width: 330px) {
   .composer__foot { flex-wrap: wrap; }
   .composer__actions { margin-left: auto; }
   .composer__actions, #context-meter { gap: 2px; }
-  #context-meter { padding-inline: 2px; }
 }

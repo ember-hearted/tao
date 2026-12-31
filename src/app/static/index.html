@@ -553,16 +553,14 @@
                 aria-expanded="false"
                 autocomplete="off"
                 spellcheck="false"
-                placeholder="输入消息"
+                placeholder="输入消息，按 / 查看命令"
               ></textarea>
             </div>
             <div class="composer__foot">
               <button type="button" id="approval" class="picker approval-picker" role="combobox" aria-label="当前会话审批模式" aria-expanded="false" disabled>
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-shield" /></svg>
               </button>
-              <p class="composer__hint" id="composer-hint">
-                Enter 发送 · Shift+Enter 换行 · <kbd>/</kbd> 命令
-              </p>
+              <p class="composer__hint" id="composer-hint">Enter 发送 · Shift+Enter 换行</p>
               <div class="stats-anchor" hidden>
                 <button id="context-meter" type="button" aria-expanded="false" aria-haspopup="dialog" aria-controls="stats-popover" hidden></button>
               </div>
