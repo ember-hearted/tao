@@ -215,6 +215,12 @@ Tao 先共享目录和复制文件，再从新工作树根目录执行 `setup`�
 | 压缩上下文 | `compact` | 执行 `/compact`。任务运行时会提示稍后再试。 |
 | 停止 | `stop` | 执行 `/stop`，中止当前轮次。 |
 | 插队 | `steer` | 发送输入卡片。填写补充消息并提交，当前模型请求或工具批次结束后处理。 |
+| 团队状态 | `lead_status` | 执行 `/lead status`，查看领队和团队任务。 |
+| 暂停派工 | `lead_pause` | 执行 `/lead pause`，暂停派发新任务。 |
+| 恢复派工 | `lead_resume` | 执行 `/lead resume`，恢复派发新任务。 |
+| 降格 | `lead_demote` | 执行 `/lead demote`，把当前私聊降格为普通会话。 |
+
+领队类事件值只在私聊生效，操作人需同时列入 `source.users` 和 `source.lead_users`，否则提示仅限获授权用户私聊。菜单只响应下表列出的固定事件值，未列出的值忽略。
 
 在「事件与回调」中使用长连接，保留接收消息事件 `im.message.receive_v1`，添加机器人自定义菜单事件 `application.bot.menu_v6`。插队还需在回调配置中添加卡片回传交互 `card.action.trigger`，并保持 `lark.callbacks` 和 `source.writable` 开启。发布应用版本后，先给机器人发一条私聊消息。
 

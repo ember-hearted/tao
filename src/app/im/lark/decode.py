@@ -217,7 +217,15 @@ def _content_text(
     return f"[{message_type}]"
 
 
-_MENU_COMMANDS = {"compact": "/compact", "stop": "/stop", "steer": "/steer"}
+_MENU_COMMANDS = {
+    "compact": "/compact",
+    "stop": "/stop",
+    "steer": "/steer",
+    "lead_status": "/lead status",
+    "lead_pause": "/lead pause",
+    "lead_resume": "/lead resume",
+    "lead_demote": "/lead demote",
+}
 
 
 def decode_menu_event(
