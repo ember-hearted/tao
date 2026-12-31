@@ -54,6 +54,7 @@ from .sse import dispatch
 from .workspaces import Workspaces
 
 _RAW_CHUNK = 64 * 1024
+_CLIENT_DISCONNECT = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 _STATIC_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -142,7 +143,7 @@ def _etag_matches(value: str, etag: str) -> bool:
 
 
 class WebRequestHandler(BaseHTTPRequestHandler):
-    """一个 HTTP 请求. 只做参数解析, 业务都交给 WebApp."""
+    """一条 HTTP 连接. 只做参数解析, 业务都交给 WebApp."""
 
     protocol_version = "HTTP/1.1"
     server_version = "tao-web/1"
@@ -162,6 +163,11 @@ class WebRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         del format, args
 
+    def handle(self) -> None:
+        # 长连接等下一条请求时也可能断开, 此时还没进入 do_GET 或 do_POST.
+        with contextlib.suppress(*_CLIENT_DISCONNECT):
+            super().handle()
+
     def do_GET(self) -> None:
         parsed = urlsplit(self.path)
         try:
@@ -172,8 +178,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 self._serve_static(parsed.path)
         except WebRequestError as error:
             self._send_json(error.status, error.payload())
-        except (BrokenPipeError, ConnectionResetError):
-            return
+        except _CLIENT_DISCONNECT:
+            raise
         except Exception as error:  # 兜底: 单个请求出错不拖垮服务
             self._send_json(500, {"error": str(error)})
 
@@ -187,8 +193,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         except WebRequestError as error:
             status = error.status
             result = error.payload()
-        except (BrokenPipeError, ConnectionResetError):
-            return
+        except _CLIENT_DISCONNECT:
+            raise
         except Exception as error:  # 兜底: 单个请求出错不拖垮服务
             status = 500
             result = {"error": str(error)}

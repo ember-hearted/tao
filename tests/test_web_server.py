@@ -85,6 +85,7 @@ from app.web import (
     ServeOptions,
     SessionSwitch,
     WebApp,
+    WebRequestHandler,
     WebServer,
     run_web,
 )
@@ -452,6 +453,26 @@ def test_web_forbids_native_title_tooltips() -> None:
         for line, snippet in native_title_hits(source):
             violations.append(f"{path.relative_to(root)}:{line}: {snippet}")
     assert not violations, "悬停提示请使用 data-tip:\n" + "\n".join(violations)
+
+
+class WebConnectionTest(unittest.TestCase):
+    def test_disconnect_while_waiting_for_next_request(self) -> None:
+        for error in (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            with self.subTest(error=error), mock.patch.object(WebRequestHandler, "do_GET") as get:
+                sock = mock.Mock()
+                sock.makefile.return_value.readline.side_effect = [
+                    b"GET / HTTP/1.1\r\n",
+                    b"\r\n",
+                    error(),
+                ]
+                WebRequestHandler(sock, ("127.0.0.1", 12345), mock.Mock())
+                get.assert_called_once()
+
+    def test_other_read_errors_propagate(self) -> None:
+        sock = mock.Mock()
+        sock.makefile.return_value.readline.side_effect = OSError("read failed")
+        with self.assertRaisesRegex(OSError, "read failed"):
+            WebRequestHandler(sock, ("127.0.0.1", 12345), mock.Mock())
 
 
 class StaticTest(ServerTest):
