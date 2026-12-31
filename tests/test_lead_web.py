@@ -7,6 +7,7 @@ import pytest
 
 from agent.general import GeneralAgent
 from agent.session import JsonlBackend, SessionStore
+from agent.sql_sessions import SQLiteBackend
 from ai.message import JsonValue, ToolCall, Usage, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamDone, StreamRequest, TextDelta
@@ -148,6 +149,68 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert isinstance(app.runtime, GeneralAgent)
         assert "bash" in app.runtime.tool_names
         assert "已核验" in str(app.runtime.messages)
+    finally:
+        app.close()
+
+
+@pytest.mark.parametrize("storage", ["jsonl", "sqlite"])
+def test_new_leader_after_archiving_and_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, storage: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    directory = tmp_path / "sessions"
+    backend = (
+        JsonlBackend(directory)
+        if storage == "jsonl"
+        else SQLiteBackend(tmp_path / "sessions.db", directory=directory)
+    )
+    options = ServeOptions(
+        provider="faux", model="faux-1", cwd=str(tmp_path), session_backend=backend
+    )
+    stream = FauxStream([FauxStep(text="已核对"), FauxStep(text="收到")])
+    app = build_app(options, stream=stream)
+    try:
+        leader = app.session_path
+        assert leader
+        app.lead_command({"action": "promote", "path": leader})
+        app.lead_command(
+            {"action": "assign", "path": leader, "task_id": "check", "title": "核对配置"}
+        )
+        wait_for_turns(app, stream, 2)
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+        worker = str(tasks[0]["session_path"])
+        app.lead_command({"action": "demote", "path": leader})
+        app.archive_session({"path": worker}, archived=True)
+        app.archive_session({"path": leader}, archived=True)
+    finally:
+        app.close()
+
+    stream = FauxStream([FauxStep(text="新结果"), FauxStep(text="收到新结果")])
+    app = build_app(options, stream=stream)
+    try:
+        new_leader = app.session_path
+        assert new_leader and new_leader != leader
+        state = app.lead_command({"action": "promote", "path": new_leader})
+        assert state["tasks"] == []
+        events = state["events"]
+        assert isinstance(events, list) and all(
+            isinstance(e, dict) and not e["task_id"] for e in events
+        )
+        assert app.lead_events(str(state["revision"]), "reports")["events"] == []
+        app.archive_session({"path": worker}, archived=False)
+        assert app.lead_status()["tasks"] == tasks
+        app.archive_session({"path": worker}, archived=True)
+        assert state["paused"] is False
+        app.lead_command(
+            {"action": "assign", "path": new_leader, "task_id": "check", "title": "重新核对"}
+        )
+        wait_for_turns(app, stream, 2)
+        current = app.lead_status()["tasks"]
+        assert isinstance(current, list) and len(current) == 1 and isinstance(current[0], dict)
+        assert current[0]["session_path"] != worker
+        assert current[0]["result"] == "新结果"
+        assert current[0]["attempts"] == 1
     finally:
         app.close()
 

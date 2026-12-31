@@ -5,6 +5,7 @@ import pytest
 
 from agent.lead import LeadStore
 from agent.session import JsonlBackend, SessionStore
+from ai.message import JsonValue
 
 
 def test_lead_election_and_handover(tmp_path: Path) -> None:
@@ -30,6 +31,48 @@ def test_lead_election_and_handover(tmp_path: Path) -> None:
     backend.set_archived(winner.path, True)
     assert elect(other)
     assert store.leader_id == other.ensure_id()
+
+
+def test_archived_id_reuse_keeps_handover_dependencies_and_reports(tmp_path: Path) -> None:
+    backend = JsonlBackend(tmp_path)
+    store = LeadStore(tmp_path)
+    leader = SessionStore(cwd=str(tmp_path), backend=backend)
+    actor = leader.ensure_id()
+    store.command(actor, {"action": "promote", "path": str(leader.path)})
+    job: dict[str, JsonValue] = {"action": "assign", "task_id": "build", "title": "构建"}
+    tasks = store.command(actor, job)["tasks"]
+    assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+    path = Path(str(tasks[0]["session_path"]))
+    backend.touch(path)
+    old = store.claim("build", path)
+    assert old
+    store.finish(old, "原构建")
+    store.command(
+        actor, {"action": "assign", "task_id": "review", "title": "复核", "deps": ["build"]}
+    )
+    store.command(actor, {"action": "demote"})
+    backend.set_archived(path, True)
+    successor = SessionStore(cwd=str(tmp_path), backend=backend)
+    actor = successor.ensure_id()
+    state = store.command(actor, {"action": "promote", "path": str(successor.path)})
+    assert state["paused"] is True
+    tasks = store.command(actor, job)["tasks"]
+    assert isinstance(tasks, list) and len(tasks) == 2
+    review, build = tasks
+    assert isinstance(review, dict) and isinstance(build, dict)
+    assert build["id"] == "build" and build["status"] == "queued"
+    assert store.command(actor, job)["tasks"] == tasks
+    store.command(actor, {"action": "resume"})
+    current = store.claim("build", Path(str(build["session_path"])))
+    assert current and current.session_id != old.session_id
+    store.finish(old, "迟到的旧结果")
+    store.finish(current, "新构建")
+    visible = store.snapshot()["tasks"]
+    assert isinstance(visible, list) and isinstance(visible[1], dict)
+    assert visible[1]["result"] == "新构建"
+    backend.set_archived(path, False)
+    check = store.claim("review", Path(str(review["session_path"])))
+    assert check and "原构建" in check.text and "新构建" not in check.text
 
 
 def test_task_dependency_recovery_and_stale_results(tmp_path: Path) -> None:

@@ -125,6 +125,15 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     state.events.push({ seq: ++state.revision, at: Date.now() / 1000, kind: "completed", text: "恢复通过", task_id: calls[1].task_id });
     stream.write("event: lead\ndata: {}\n\n");
     await wait('byId("lead-events").innerText.includes("恢复通过")');
+    const savedTask = state.tasks.pop();
+    const savedEvent = state.events.pop();
+    stream.write('event: lead\ndata: {"archive_changed":true}\n\n');
+    await wait('byId("lead-tasks").innerText.includes("还没有团队任务")');
+    assert.equal(await run('byId("lead-events").innerText.includes("恢复通过")'), false);
+    state.tasks.push(savedTask);
+    state.events.push(savedEvent);
+    stream.write('event: lead\ndata: {"archive_changed":true}\n\n');
+    await wait('byId("lead-events").innerText.includes("恢复通过")');
     state.leader_usage = { total: 1200, turns: 2, steps: 4 };
     state.tasks[0].usage = { total: 540, turns: 1, steps: 3 };
     await run("leadBoard.refresh()");
