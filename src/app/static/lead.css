@@ -125,6 +125,20 @@
 }
 @keyframes lead-dash {to {stroke-dashoffset:-18}}
 .lead-lane {display:grid;gap:14px}
+.lead-status-group {
+  --group-bg:var(--row-hover);
+  display:grid;
+  gap:5px;
+  border-radius:10px;
+  background:var(--group-bg);
+  box-shadow:0 0 0 5px var(--group-bg);
+}
+.lead-status-group > strong {padding:2px 7px 1px;font-size:12px;color:var(--group-color,var(--muted))}
+.lead-status-group .lead-task {padding-block:8px}
+.lead-status-group .lead-task b {margin-top:0}
+.lead-status-group[data-state=running] {--group-bg:var(--accent-soft);--group-color:var(--accent-text)}
+.lead-status-group[data-state=completed] {--group-bg:var(--ok-soft);--group-color:var(--ok)}
+.lead-status-group[data-state=failed] {--group-bg:var(--error-soft);--group-color:var(--error)}
 .lead-failures {justify-self:end;color:var(--error);background:var(--error-soft);border:1px solid currentColor}
 .lead-failures:hover {background:var(--surface-2)}
 .lead-root {position:relative;justify-self:end;color:var(--accent-text);font-weight:600;background:var(--accent-soft);border:1px solid var(--accent-border)}

@@ -868,6 +868,42 @@ function createLeadBoard({
     };
   }
 
+  function flowLane(column, nodes, inputs, ranks) {
+    const lane = element("div", "", "lead-lane");
+    const states = ["waiting", "running", "queued", "failed", "completed", "cancelled"];
+    const groups = new Map();
+    for (const t of column) {
+      const sources = inputs.get(t);
+      const order = sources.length ? sources.reduce((sum, node) => sum + ranks.get(node), 0) / sources.length : .5;
+      if (!groups.has(t.status)) groups.set(t.status, { state: t.status, items: [], total: 0 });
+      const group = groups.get(t.status);
+      group.items.push({ task: t, order });
+      group.total += order;
+    }
+    const ordered = [...groups.values()].sort((a, b) =>
+      a.total / a.items.length - b.total / b.items.length || states.indexOf(a.state) - states.indexOf(b.state));
+    let index = 0;
+    for (const { state, items } of ordered) {
+      let block = lane;
+      if (items.length > 1) {
+        const title = labels[state] + " · " + items.length;
+        block = element("div", "", "lead-status-group");
+        block.dataset.state = state;
+        block.setAttribute("role", "group");
+        block.setAttribute("aria-label", title);
+        block.append(element("strong", title));
+        lane.append(block);
+      }
+      for (const { task } of items.sort((a, b) => a.order - b.order)) {
+        const node = nodes.get(task.id);
+        if (items.length > 1 && !task.verification) node.firstElementChild.classList.add("visually-hidden");
+        ranks.set(node, (index++ + .5) / column.length);
+        block.append(node);
+      }
+    }
+    return lane;
+  }
+
   // 各列按前置任务深度排列。连线始终用节点的实际位置，兼容多行标题和侧栏收放。
   function drawFlow(container, rows, grouped) {
     const root = element("div", "领队", "lead-root");
@@ -890,8 +926,8 @@ function createLeadBoard({
         }
         const depth = deps.reduce((n, id) => Math.max(n, depths.get(id) + 1), 0);
         depths.set(t.id, depth);
-        columns[depth] ??= element("div", "", "lead-lane");
-        columns[depth].append(nodes.get(t.id));
+        columns[depth] ??= [];
+        columns[depth].push(t);
       }
       if (wait.length === pending.length) {
         taskList(rows);
@@ -924,17 +960,28 @@ function createLeadBoard({
       }
       start.append(section);
     }
-    container.append(wires, start, ...columns);
-    for (const t of remaining) {
+    const inputs = new Map(remaining.map(t => [
+      t, t.deps.length ? [...new Set(t.deps.map(id => nodes.get(id)).filter(Boolean))] : [root],
+    ]));
+    const ranks = new Map([...start.children].map((node, i) => [node, (i + .5) / start.childElementCount]));
+    container.append(wires, start, ...columns.map(column => flowLane(column, nodes, inputs, ranks)));
+    const style = getComputedStyle(container);
+    const gap = parseFloat(style.columnGap);
+    const inset = parseFloat(style.paddingTop) / 2;
+    const height = container.offsetHeight;
+    const curve = (a, b, c, d) => `C${(a + c) / 2} ${b} ${(a + c) / 2} ${d} ${c} ${d}`;
+    for (const [t, sources] of inputs) {
       const target = nodes.get(t.id);
-      const sources = new Set(t.deps.map(id => nodes.get(id)).filter(Boolean));
-      if (!t.deps.length) sources.add(root);
       for (const source of sources) {
         const path = document.createElementNS(wires.namespaceURI, "path");
         const x = source.offsetLeft + source.offsetWidth, y = source.offsetTop + source.offsetHeight / 2;
         const u = target.offsetLeft, v = target.offsetTop + target.offsetHeight / 2;
-        const mid = (x + u) / 2;
-        path.setAttribute("d", "M" + x + " " + y + " C" + mid + " " + y + " " + mid + " " + v + " " + u + " " + v);
+        let line = curve(x, y, u, v);
+        if (u - x > gap + 1) {
+          const track = y + v <= height ? inset : height - inset;
+          line = `${curve(x, y, x + gap, track)} H${u - gap} ${curve(u - gap, track, u, v)}`;
+        }
+        path.setAttribute("d", `M${x} ${y} ${line}`);
         if (t.status === "running") path.classList.add("is-running");
         wires.append(path);
       }
