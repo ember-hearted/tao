@@ -167,6 +167,45 @@ def test_nested_assignment_depth_cancel_and_join(tmp_path: Path) -> None:
         store.spawn(b, {"task_id": "child", "title": "verify"})
 
 
+def test_cancel_failed_child_keeps_report_without_duplicate_notice(tmp_path: Path) -> None:
+    store, leader, parent, _ = team(tmp_path)
+    store.spawn(parent, {"task_id": "build", "title": "构建"})
+    rows = store.command(
+        leader, {"action": "assign", "task_id": "check", "title": "检查", "deps": ["build"]}
+    )["tasks"]
+    assert isinstance(rows, list) and isinstance(rows[-2], dict) and isinstance(rows[-1], dict)
+    build = store.claim("build", Path(str(rows[-2]["session_path"])))
+    assert build
+    check_path = Path(str(rows[-1]["session_path"]))
+    store.finish(parent, "等待构建")
+    store.finish(build, "缺少配置", error=True)
+    cancel: dict[str, JsonValue] = {
+        "action": "cancel",
+        "task_id": "build",
+        "expected_status": "failed",
+        "expected_attempts": 1,
+    }
+    state = store.command(leader, cancel)
+    tasks = state["tasks"]
+    assert isinstance(tasks, list) and isinstance(tasks[-2], dict)
+    assert tasks[-2]["status"] == "cancelled"
+    assert not store.claim("check", check_path)
+    events = state["events"]
+    assert isinstance(events, list)
+    failure = next(e for e in events if isinstance(e, dict) and e["kind"] == "failed")
+    assert store.read_report(leader, failure["report_id"])["text"] == "缺少配置"
+    resumed = store.claim(parent.key, parent.path)
+    assert resumed and "缺少配置" in resumed.text and "已取消" not in resumed.text
+    store.finish(resumed, "已知悉")
+    store.command(leader, {"action": "retry", "task_id": "build"})
+    with pytest.raises(ValueError, match="状态已变化"):
+        store.command(leader, cancel)
+    retry = store.claim("build", build.path)
+    assert retry and retry.attempt == 2
+    store.finish(retry, "已构建")
+    assert store.claim("check", check_path)
+
+
 def test_permission_escalation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import asyncio
 
