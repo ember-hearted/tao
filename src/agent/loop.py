@@ -396,6 +396,40 @@ def run_loop_sync(
     return iter(asyncio.run(collect()))
 
 
+_ALIGN_REQUEST = ToolDeclaration(
+    name="align_request",
+    description=(
+        "Explain your understanding before work. Write one or two natural sentences "
+        "in the user's language split across the three fields, including punctuation. "
+        "They are displayed in order and work resumes automatically. No other text or calls."
+    ),
+    parameters=JsonSchemaObject(
+        properties={
+            "goal": {"type": "string", "description": "What the user wants to achieve"},
+            "problem": {"type": "string", "description": "The underlying problem"},
+            "approach": {"type": "string", "description": "How you intend to proceed"},
+        },
+        required=("goal", "problem", "approach"),
+    ),
+)
+
+
+def _alignment_text(calls: list[ToolCall]) -> str | None:
+    if len(calls) != 1:
+        return None
+    call = calls[0]
+    fields = _ALIGN_REQUEST.parameters.required
+    if call.arguments_error or call.arguments.keys() != set(fields):
+        return None
+    parts: list[str] = []
+    for key in fields:
+        value = call.arguments[key]
+        if not isinstance(value, str) or not value.strip():
+            return None
+        parts.append(value.strip())
+    return " ".join(parts)
+
+
 def _finish_declaration(tools: Mapping[str, Tool]) -> ToolDeclaration:
     name = "finish"
     while name in tools:
@@ -454,9 +488,9 @@ async def _run_loop(
         # prepare_request 看到的是追加之后的状态, 返回的字段覆盖这一次及其后的请求.
         alignment = align_request(turn, injected) if align_request else None
         injected = []
-        prompt = config.final_prompt().strip() if config.final_prompt and not alignment else ""
+        prompt = config.final_prompt().strip() if config.final_prompt else ""
         finalizing = finalizing and bool(prompt)
-        if not (alignment or finalizing) and config.prepare_request is not None:
+        if not finalizing and config.prepare_request is not None:
             request_state = RequestContext(messages=list(messages), tools=tools, model=model)
             update = cast(
                 RequestUpdate | None,
@@ -484,11 +518,18 @@ async def _run_loop(
         if config.permissions.mode == "read-only":
             tools = {name: tool for name, tool in tools.items() if tool.category == "read"}
         finish = _finish_declaration(tools) if prompt and not finalizing else None
-        single_system = alignment
+        if (
+            finalizing
+            or _ALIGN_REQUEST.name in tools
+            or config.permissions.policy_for(_ALIGN_REQUEST.name) == "deny"
+        ):
+            alignment = None
+        final_system = None
         if finalizing:
-            single_system = SystemMessage(
+            final_system = SystemMessage(
                 content=prompt, timestamp=config.now_ms(), sections={"tools": None}
             )
+        single_system = final_system or alignment
         if single_system is not None:
             # 只修改请求副本。放在最后一份完整系统提示之后, 避免被 complete 重置。
             index = max(
@@ -521,8 +562,8 @@ async def _run_loop(
             tools,
             stream_state,
             finish,
-            single_system,
-            aligning=alignment is not None,
+            final_system,
+            can_align=alignment is not None,
         ):
             yield event
         assistant = stream_state.assistant
@@ -534,7 +575,7 @@ async def _run_loop(
         if assistant.stop_reason == "error":
             yield TurnEnd(turn=turn, message=assistant, tool_results=[])
             break
-        if alignment is not None:
+        if assistant.alignment:
             yield TurnEnd(turn=turn, message=assistant, tool_results=[])
             if config.signal.aborted or assistant.stop_reason != "stop":
                 break
@@ -701,6 +742,18 @@ async def _threaded_chunk(chunks: Iterator[StreamChunk], signal: AbortHandle) ->
         read.cancel()
 
 
+def _response_content(chunk: StreamDone) -> list[AssistantContent]:
+    if chunk.content_blocks:
+        return list(chunk.content_blocks)
+    content: list[AssistantContent] = []
+    if chunk.thinking:
+        content.append(ThinkingContent(thinking=chunk.thinking))
+    if chunk.content:
+        content.append(TextContent(text=chunk.content))
+    content.extend(chunk.tool_calls)
+    return content
+
+
 async def _stream_turn(
     config: LoopConfig,
     messages: list[Message],
@@ -708,9 +761,9 @@ async def _stream_turn(
     tools: Mapping[str, Tool],
     state: _StreamState,
     finish: ToolDeclaration | None,
-    single_system: SystemMessage | None,
+    final_system: SystemMessage | None,
     *,
-    aligning: bool,
+    can_align: bool,
 ) -> AsyncIterator[AgentEvent]:
     """发一次请求, 把流翻译成事件, 把定稿消息放进 state.
 
@@ -729,13 +782,15 @@ async def _stream_turn(
         if resolved is not None:
             stream = resolved
     state.stream = stream
-    declarations = tool_declarations(tools) if single_system is None else []
+    declarations = tool_declarations(tools) if final_system is None else []
+    if can_align:
+        declarations.append(_ALIGN_REQUEST)
     if finish is not None:
         declarations.append(finish)
     request = StreamRequest(
         messages=messages,
         tools=declarations,
-        tool_choice="required" if finish else "none" if single_system else None,
+        tool_choice="required" if finish else "none" if final_system else None,
         temperature=config.temperature,
         max_tokens=config.max_tokens,
         thinking_level=config.thinking_level,
@@ -756,8 +811,8 @@ async def _stream_turn(
     yield MessageStart(message=partial)
     text = ""
     thinking = ""
-    if single_system is not None and not aligning and config.on_final_request is not None:
-        config.on_final_request(config.provider, model, single_system)
+    if final_system is not None and config.on_final_request is not None:
+        config.on_final_request(config.provider, model, final_system)
     chunks = iter(stream(request))
     while True:
         # 在取下一片之前查中止: 消费者刚在上一片的事件里按了停止, 这里立即收尾.
@@ -813,55 +868,52 @@ async def _stream_turn(
                 state.assistant = final
                 return
             case ToolArgsProgress():
-                if single_system is None and (not finish or chunk.name != finish.name):
+                if chunk.name == _ALIGN_REQUEST.name and chunk.name not in tools:
+                    continue
+                if final_system is None and (not finish or chunk.name != finish.name):
                     yield chunk
             case StreamDone():
-                content: list[AssistantContent] = []
-                include_calls = single_system is None and chunk.stop_reason in ("stop", "toolUse")
-                if chunk.content_blocks:
-                    content.extend(
-                        block
-                        for block in chunk.content_blocks
-                        if include_calls or not isinstance(block, ToolCall)
-                    )
-                else:
-                    if chunk.thinking:
-                        content.append(ThinkingContent(thinking=chunk.thinking))
-                    if chunk.content:
-                        content.append(TextContent(text=chunk.content))
-                    if include_calls:
-                        content.extend(chunk.tool_calls)
                 completed = config.now_ms()
+                reason = chunk.stop_reason
+                content: list[AssistantContent] = _response_content(chunk)
+                calls = [block for block in content if isinstance(block, ToolCall)]
+                alignment_requested = _ALIGN_REQUEST.name not in tools and any(
+                    call.name == _ALIGN_REQUEST.name for call in calls
+                )
+                include_calls = final_system is None and reason in ("stop", "toolUse")
+                if alignment_requested or not include_calls:
+                    content = [block for block in content if not isinstance(block, ToolCall)]
+
                 issue = None
-                if chunk.stop_reason == "error":
+                summary = None
+                if reason == "error":
                     issue = RunIssue(phase="failed", code="REQUEST", message="模型请求失败")
-                    yield issue
-                if (
-                    aligning
-                    and chunk.stop_reason not in ("error", "aborted")
-                    and (
-                        chunk.stop_reason != "stop"
-                        or chunk.tool_calls
-                        or any(isinstance(block, ToolCall) for block in chunk.content_blocks)
-                        or not any(
-                            isinstance(block, TextContent) and block.text.strip()
-                            for block in content
+                elif alignment_requested and reason != "aborted":
+                    if can_align and include_calls:
+                        summary = _alignment_text(calls)
+                    if not summary:
+                        issue = RunIssue(
+                            phase="failed",
+                            code="ALIGNMENT",
+                            message="智能对齐须在操作前单独调用一次并填全参数。已停止执行。",
                         )
-                    )
-                ):
-                    issue = RunIssue(
-                        phase="failed",
-                        code="ALIGNMENT",
-                        message="需求对齐未生成完整正文。已停止执行。",
-                    )
+                if issue:
                     yield issue
+                if summary:
+                    if text:
+                        yield MessageReset()
+                    content = [block for block in content if isinstance(block, ThinkingContent)]
+                    content.append(TextContent(text=summary))
+                    partial = replace(partial, content=content, alignment=True)
+                    yield MessageUpdate(message=partial, delta=summary)
+                    reason = "aborted" if config.signal.aborted else "stop"
                 final = AssistantMessage(
                     content=content,
-                    alignment=aligning and issue is None and chunk.stop_reason == "stop",
+                    alignment=summary is not None,
                     provider=config.provider,
                     model=model,
                     usage=chunk.usage,
-                    stop_reason="error" if issue else chunk.stop_reason,
+                    stop_reason="error" if issue else reason,
                     issue=issue,
                     error_message=issue.message if issue else None,
                     timestamp=completed,

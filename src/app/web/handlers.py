@@ -3736,7 +3736,7 @@ class WebApp:
             except ValueError as error:
                 raise WebRequestError(400, str(error)) from error
             return self._settings_payload()
-        for mode_key, label in (("brief", "人话模式"), ("align", "需求对齐")):
+        for mode_key, label in (("brief", "人话模式"), ("align", "智能对齐")):
             if mode_key not in payload:
                 continue
             enabled = payload[mode_key]

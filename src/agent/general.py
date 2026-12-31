@@ -142,9 +142,12 @@ default. Add only essential notes below. Never repeat what the visual already sh
 Use diff for local edits. Keep commands and code meant for copying complete.""",
 )
 _ALIGN_PROMPT = (
-    "In one or two sentences in the user's language, restate the user's goal and the "
-    "underlying problem in your own words. Do not answer, take action, or ask for "
-    "confirmation. Stop after the restatement."
+    "When available, use align_request only for a new complex task, a major change in goal "
+    "or approach, or a risk of substantial rework from misunderstanding. Call it alone before "
+    "taking action, at most once. Skip it for agreed plans, confirmations, routine follow-ups, "
+    "minor corrections, progress checks, explanations, simple questions and clear small edits. "
+    "Never repeat an agreement. If you need a decision, ask the user instead via ask_user "
+    "when available."
 )
 _FINAL_ANSWER = (
     "Answer the user's request now using the conversation and tool results. "
@@ -529,7 +532,7 @@ class GeneralAgent(Runtime):
         ]
 
     def _align_prompt(self) -> str:
-        return _ALIGN_PROMPT if self._align else ""
+        return _ALIGN_PROMPT if self._align and dispatch.get() is None else ""
 
     def _final_prompt(self) -> str:
         prompts = self._active_quick_prompts(at_loop_end=True)

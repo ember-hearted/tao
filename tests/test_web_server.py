@@ -2467,7 +2467,7 @@ class SettingsTest(ServerTest):
         self.assertIs(payload["align_available"], False)
         status, error = self.post_json(server, "/api/settings", {"align": True})
         self.assertEqual(status, 400)
-        self.assertIn("不支持需求对齐", cast(str, error["error"]))
+        self.assertIn("不支持智能对齐", cast(str, error["error"]))
 
 
 class ModelsConfigTest(ServerTest):
@@ -6344,22 +6344,40 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(server.app.runtime.history().messages[-1], message)
 
     def test_alignment_precedes_work_and_survives_history_reload(self) -> None:
-        stream = FauxStream([FauxStep(text="你要检查目录"), FauxStep(text="检查结果")])
+        call = ToolCall(
+            id="align",
+            name="align_request",
+            arguments={
+                "goal": "你想整理下载目录。",
+                "problem": "有些文件可能重复。",
+                "approach": "我先按内容查重。",
+            },
+        )
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="检查结果")]
+        )
         server = self.start_with_sessions(stream=stream)
         self.assertEqual(self.post_json(server, "/api/settings", {"align": True})[0], 200)
         events = EventStream(server)
         self.addCleanup(events.close)
-        status, _ = self.post_json(server, "/api/chat", {"text": "查目录", "interactive": True})
+        status, _ = self.post_json(server, "/api/chat", {"text": "整理下载", "interactive": True})
         self.assertEqual(status, 200)
         events.wait("agent_end")
         message = event_data(events.wait("message_end"))["message"]
         assert isinstance(message, dict)
         self.assertIs(message["alignment"], True)
-        self.assertEqual([r.tool_choice for r in stream.requests], ["none", None])
+        self.assertNotIn("tool_start", events.names())
+        self.assertEqual([r.tool_choice for r in stream.requests], [None, None])
+        self.assertIn("align_request", {t.name for t in stream.requests[0].tools})
+        self.assertNotIn("align_request", {t.name for t in stream.requests[1].tools})
         history = self.get_json(server, "/api/history")[1]["messages"]
         rows = cast(list[dict[str, JsonValue]], history)
-        self.assertEqual([row["text"] for row in rows], ["查目录", "你要检查目录", "检查结果"])
+        self.assertEqual(
+            [row["text"] for row in rows],
+            ["整理下载", "你想整理下载目录。 有些文件可能重复。 我先按内容查重。", "检查结果"],
+        )
         self.assertIs(rows[1]["alignment"], True)
+        self.assertEqual(rows[1]["tool_calls"], [])
         self.assertNotIn("alignment", rows[2])
 
     def test_history_projects_mixed_messages_in_order(self) -> None:

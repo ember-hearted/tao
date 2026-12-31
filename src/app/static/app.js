@@ -297,7 +297,7 @@ const modeSwitches = [
     unavailable: "PR 模式需要在主分支且非只读会话中使用",
   },
   { field: "brief", group: "prompt", unavailable: "当前代理不支持人话模式" },
-  { field: "align", group: "prompt", unavailable: "当前代理不支持需求对齐" },
+  { field: "align", group: "prompt", unavailable: "当前代理不支持智能对齐" },
 ].map((mode) => {
   const button = byId(mode.field + "-mode");
   return { ...mode, button, tip: mode.tip || button.dataset.tip, saving: false, available: false };
@@ -2616,7 +2616,7 @@ function pinAlignment(turn, text) {
   for (const node of turn.body.querySelectorAll(":scope > .text")) node.remove();
   const block = document.createElement("div");
   block.className = "text text--alignment";
-  block.setAttribute("aria-label", "需求对齐");
+  block.setAttribute("aria-label", "智能对齐");
   block.innerHTML = markdown.render(text);
   window.TaoFileLinks.decorate(block);
   setupFolds(block);

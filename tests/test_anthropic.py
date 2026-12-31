@@ -24,7 +24,7 @@ from ai.message import (
 )
 from ai.providers import ProviderError, create_stream
 from ai.providers.anthropic import AnthropicMessagesStream
-from ai.stream import StreamDone, StreamRequest, TextDelta, ThinkingDelta
+from ai.stream import StreamDone, StreamRequest, TextDelta, ThinkingDelta, ToolArgsProgress
 from tests.test_loop import EchoTool
 from tests.test_provider_retry import Response
 
@@ -219,6 +219,46 @@ def test_loop_replays_signed_thinking_and_parallel_tools(stream: AnthropicMessag
     assert results["role"] == "user"
     assert [r["tool_use_id"] for r in results["content"]] == ["u1", "u2"]
     assert results["content"][0]["content"][0]["text"] == "echo: one"
+
+
+def test_alignment_replays_as_text_without_tool_progress(stream: AnthropicMessagesStream) -> None:
+    async def run() -> None:
+        agent = Runtime(
+            stream=ThreadedStream(stream),
+            provider="custom",
+            model="claude",
+            cwd=".",
+            align_prompt=lambda: "Align if needed.",
+        )
+        async for event in agent.run("organize files"):
+            assert not isinstance(event, ToolArgsProgress)
+        assert not agent.error_message
+
+    args = {
+        "goal": "Organize files",
+        "problem": "to find duplicates.",
+        "approach": "Compare hashes.",
+    }
+    with patch("ai.providers._shared.urlopen") as http:
+        http.side_effect = [
+            Response(
+                *block(
+                    0,
+                    {"type": "tool_use", "id": "a", "name": "align_request", "input": {}},
+                    {"type": "input_json_delta", "partial_json": json.dumps(args)},
+                ),
+                *end("tool_use"),
+            ),
+            Response(*block(0, {"type": "text", "text": "ok"}), *end()),
+        ]
+        asyncio.run(run())
+    first, second = [json.loads(call.args[0].data) for call in http.call_args_list]
+    assert first["tools"][0]["name"] == "align_request"
+    assert "tools" not in second
+    assert second["messages"][-2] == {
+        "role": "assistant",
+        "content": [{"type": "text", "text": "Organize files to find duplicates. Compare hashes."}],
+    }
 
 
 def test_credentials_and_incomplete_response(stream: AnthropicMessagesStream) -> None:

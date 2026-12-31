@@ -1,24 +1,78 @@
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 from agent.general import GeneralAgent
+from agent.lead import Delivery, LeadStore, dispatch
+from agent.permissions import Permissions
 from agent.projection import RequestHeader
-from agent.session import SessionStore
+from agent.session import JsonlBackend, SessionStore
 from ai.event import MessageEnd, MessageUpdate, ToolExecutionStart
 from ai.message import AssistantMessage, SystemMessage, ToolCall, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
+from ai.stream import StreamRequest
 from app.profiles.default import build_profile
 
 
-def make_agent(root: Path, stream: FauxStream) -> GeneralAgent:
+def session_for(root: Path) -> SessionStore:
+    return SessionStore(root / "session.jsonl", cwd=str(root), backend=JsonlBackend(root))
+
+
+def make_agent(
+    root: Path, stream: FauxStream, permissions: Permissions | None = None
+) -> GeneralAgent:
     return GeneralAgent(
         profile=build_profile(),
         provider="faux",
         model="faux-1",
         stream=stream,
         cwd=str(root),
-        session=SessionStore(root / "session.jsonl", cwd=str(root)),
+        session=session_for(root),
+        permissions=permissions,
     )
+
+
+ALIGN = ToolCall(
+    id="align",
+    name="align_request",
+    arguments={
+        "goal": "你想整理目录。",
+        "problem": "当前文件难找。",
+        "approach": "我会先列出文件。",
+    },
+)
+ALIGN_STEP = FauxStep(tool_calls=(ALIGN,), stop_reason="toolUse")
+
+
+def offers_alignment(request: StreamRequest) -> bool:
+    return any(tool.name == "align_request" for tool in request.tools)
+
+
+def test_simple_replies_and_direct_tool_calls_need_no_alignment_round(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        stream = FauxStream(
+            [
+                FauxStep(text="完成了一半"),
+                FauxStep(
+                    tool_calls=(ToolCall(id="ls", name="ls", arguments={}),), stop_reason="toolUse"
+                ),
+                FauxStep(text="文件列表"),
+            ]
+        )
+        agent = make_agent(tmp_path, stream)
+        agent.set_align(True)
+        for prompt in ["进度如何", "按刚才的方案列出文件"]:
+            async for event in agent.run(prompt):
+                if isinstance(event, MessageEnd) and isinstance(event.message, AssistantMessage):
+                    assert not event.message.alignment
+            assert not agent.error_message
+        assert [offers_alignment(r) for r in stream.requests] == [True, True, False]
+        assert all(r.tool_choice is None for r in stream.requests)
+        assert "align_request" in str(stream.requests[0].messages)
+        assert "align_request" not in str(stream.requests[-1].messages)
+        await agent.close()
+
+    asyncio.run(scenario())
 
 
 def test_alignment_is_optional_and_independent_from_final_answer(tmp_path: Path) -> None:
@@ -28,7 +82,7 @@ def test_alignment_is_optional_and_independent_from_final_answer(tmp_path: Path)
         stream = FauxStream(
             [
                 FauxStep(text="默认直接回答"),
-                FauxStep(text="你想看看目录里有哪些文件。"),
+                ALIGN_STEP,
                 FauxStep(tool_calls=(call,), stop_reason="toolUse"),
                 FauxStep(tool_calls=(finish,), stop_reason="toolUse"),
                 FauxStep(text="文件列表"),
@@ -41,7 +95,7 @@ def test_alignment_is_optional_and_independent_from_final_answer(tmp_path: Path)
         agent.set_align(True)
         agent.set_brief(True)
         order: list[str] = []
-        async for event in agent.run("列出文件"):
+        async for event in agent.run("整理目录"):
             if isinstance(event, MessageEnd) and isinstance(event.message, AssistantMessage):
                 order.append("align" if event.message.alignment else "assistant")
             if isinstance(event, ToolExecutionStart):
@@ -49,21 +103,24 @@ def test_alignment_is_optional_and_independent_from_final_answer(tmp_path: Path)
         assert order == ["align", "assistant", "ls", "assistant", "assistant"]
         default, align, work, done, answer = stream.requests
         assert default.tools and "Before acting on a user request" not in str(default.messages)
-        assert not align.tools and align.tool_choice == "none"
+        assert not offers_alignment(default)
+        assert {t.name for t in align.tools} >= {"align_request", "ls", "finish"}
+        declaration = next(t for t in align.tools if t.name == "align_request")
+        assert declaration.parameters.required == ("goal", "problem", "approach")
+        assert align.tool_choice == "required"
+        assert not any(map(offers_alignment, [work, done, answer]))
         assert "Brief mode" not in str(align.messages)
         assert work.tools and work.tool_choice == done.tool_choice == "required"
-        assert "你想看看目录里有哪些文件" in str(work.messages)
+        assert "你想整理目录。 当前文件难找。 我会先列出文件。" in str(work.messages)
         assert work.messages[-1].role == "user"
         assert answer.tool_choice == "none" and "Brief mode" in str(answer.messages)
         assert not agent.error_message
         await agent.close()
-        store = SessionStore(tmp_path / "session.jsonl", cwd=str(tmp_path))
+        store = session_for(tmp_path)
         headers = [
             RequestHeader.from_dict(e.payload) for e in store.events() if e.type == "request/header"
         ]
-        assert [h.phase for h in headers if h.phase] == ["alignment", "final_answer"]
-        prompt = next(h.system_message for h in headers if h.phase == "alignment")
-        assert prompt and prompt in align.messages and prompt not in work.messages
+        assert [h.phase for h in headers if h.phase] == ["final_answer"]
         reopened = make_agent(tmp_path, FauxStream([FauxStep(text="关闭")]))
         assert reopened.align
         assert any(isinstance(m, AssistantMessage) and m.alignment for m in reopened.messages)
@@ -85,12 +142,12 @@ def test_live_switch_applies_to_next_user_input_not_internal_turns(tmp_path: Pat
         stream = FauxStream(
             [
                 FauxStep(text="原始回答"),
-                FauxStep(text="理解插话"),
+                ALIGN_STEP,
                 FauxStep(text="执行插话"),
                 FauxStep(text="关闭后直接回答"),
                 FauxStep(text="内部通知"),
                 FauxStep(text="后台任务"),
-                FauxStep(text="新请求对齐"),
+                ALIGN_STEP,
                 FauxStep(text="正常执行"),
             ]
         )
@@ -108,7 +165,7 @@ def test_live_switch_applies_to_next_user_input_not_internal_turns(tmp_path: Pat
                 agent.pending.follow_up.append(
                     UserMessage(content="追加", queue_id="b", timestamp=2)
                 )
-        assert [r.tool_choice for r in stream.requests] == [None, "none", None, None]
+        assert [offers_alignment(r) for r in stream.requests] == [False, True, False, False]
         assert not agent.align
         agent.set_align(True)
         async for _ in agent.run(UserMessage(content="通知", settings_notice=True, timestamp=3)):
@@ -117,7 +174,7 @@ def test_live_switch_applies_to_next_user_input_not_internal_turns(tmp_path: Pat
             pass
         async for _ in agent.run("新的请求"):
             pass
-        assert [r.tool_choice for r in stream.requests[4:]] == [None, None, "none", None]
+        assert [offers_alignment(r) for r in stream.requests[4:]] == [False, False, True, False]
         assert not agent.error_message
         await agent.close()
 
@@ -128,28 +185,96 @@ def test_failed_or_interrupted_alignment_never_starts_work(tmp_path: Path) -> No
     async def scenario() -> None:
         call = ToolCall(id="ls1", name="ls", arguments={})
         for step in [
-            FauxStep(thinking="仅思考", text="  "),
-            FauxStep(text="强行调用", tool_calls=(call,), stop_reason="toolUse"),
-            FauxStep(text="截断", stop_reason="length"),
-            FauxStep(text="用户中止"),
+            FauxStep(tool_calls=(replace(ALIGN, arguments={}),)),
+            FauxStep(tool_calls=(replace(ALIGN, arguments={**ALIGN.arguments, "goal": "  "}),)),
+            FauxStep(tool_calls=(replace(ALIGN, arguments_error="incomplete"),)),
+            FauxStep(tool_calls=(call, ALIGN), stop_reason="toolUse"),
+            FauxStep(tool_calls=(ALIGN, ALIGN), stop_reason="toolUse"),
+            FauxStep(tool_calls=(ALIGN,), stop_reason="length"),
+            ALIGN_STEP,
         ]:
             stream = FauxStream([step, FauxStep(text="不应执行")])
             agent = make_agent(tmp_path, stream)
             agent.set_align(True)
             async for event in agent.run("查文件"):
                 assert not isinstance(event, ToolExecutionStart)
-                if isinstance(event, MessageUpdate) and step.text == "用户中止":
+                if isinstance(event, MessageUpdate):
+                    assert step is ALIGN_STEP
                     await agent.abort()
             assert len(stream.requests) == 1
-            assert agent.aborted or agent.error_message
+            if step is ALIGN_STEP:
+                assert agent.aborted
+            else:
+                assert agent.error_message
             await agent.close()
+
+    asyncio.run(scenario())
+
+
+def test_denied_alignment_leaves_the_normal_request_intact(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        stream = FauxStream([FauxStep(text="直接回答")])
+        permissions = Permissions(mode="bypass", approvals={"align_request": "deny"})
+        agent = make_agent(tmp_path, stream, permissions)
+        agent.set_align(True)
+        async for _ in agent.run("整理目录"):
+            pass
+        (request,) = stream.requests
+        assert request.tools and not offers_alignment(request)
+        assert "align_request" not in str(request.messages)
+        assert not agent.error_message
+        await agent.close()
+
+    asyncio.run(scenario())
+
+
+def test_repeated_alignment_blocks_the_whole_batch(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        call = ToolCall(id="ls", name="ls", arguments={})
+        stream = FauxStream([ALIGN_STEP, FauxStep(tool_calls=(ALIGN, call), stop_reason="toolUse")])
+        agent = make_agent(tmp_path, stream)
+        agent.set_align(True)
+        async for event in agent.run("整理目录"):
+            assert not isinstance(event, ToolExecutionStart)
+        assert agent.error_message
+        assert [offers_alignment(r) for r in stream.requests] == [True, False]
+        await agent.close()
+
+    asyncio.run(scenario())
+
+
+def test_leader_can_align_but_dispatched_worker_cannot(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        session = session_for(tmp_path)
+        actor = session.ensure_id()
+        store = LeadStore(session.backend.directory)
+        store.command(actor, {"action": "promote", "path": str(session.path)})
+        stream = FauxStream([ALIGN_STEP, FauxStep(text="已分配"), FauxStep(text="已完成")])
+        agent = make_agent(tmp_path, stream)
+        agent.set_align(True)
+        async for _ in agent.run("安排整理目录"):
+            pass
+        first, second = stream.requests
+        assert offers_alignment(first) and not offers_alignment(second)
+        assert all("lead_assign" in {t.name for t in r.tools} for r in [first, second])
+        store.command(actor, {"action": "demote"})
+        item = Delivery("task", actor, session.path, "整理目录", 1)
+        token = dispatch.set(item)
+        try:
+            async for _ in agent.run(item.prompt()):
+                pass
+        finally:
+            dispatch.reset(token)
+        assert not offers_alignment(stream.requests[-1])
+        assert "Worker protocol" in str(stream.requests[-1].messages)
+        await agent.close()
 
     asyncio.run(scenario())
 
 
 def test_restored_rules_keep_custom_instructions_without_forced_alignment(tmp_path: Path) -> None:
     async def scenario() -> None:
-        store = SessionStore(tmp_path / "session.jsonl", cwd=str(tmp_path))
+        store = session_for(tmp_path)
         store.append_message(
             SystemMessage(
                 content="",
