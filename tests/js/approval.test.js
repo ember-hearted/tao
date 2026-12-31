@@ -6,7 +6,7 @@ const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
 
-test("running session shows four modes, preserves legacy values and accepts model changes", async () => {
+test("approval pickers inherit scoped defaults, preserve legacy values and accept model changes", async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = http.createServer((req, res) => {
     const file = req.url === "/" ? "index.html" : path.basename(req.url);
@@ -54,6 +54,9 @@ test("running session shows four modes, preserves legacy values and accepts mode
       await Promise.resolve();
       syncApproval({ approval: 'ask', approval_locked: false, auto_review: false });
       const hidden = values('approval');
+      fileSession = 'session-a';
+      document.querySelector('#approval-options [data-value="workspace-write"]').click();
+      await Promise.resolve();
       syncApproval({ approval: 'auto-review', approval_locked: false, auto_review: false });
       const currentHidden = values('approval');
       syncApproval({ approval: 'full-access', approval_locked: true, auto_review: true });
@@ -78,6 +81,7 @@ test("running session shows four modes, preserves legacy values and accepts mode
     assert.deepEqual(result.changes, [
       ["/api/settings", { provider: "local", model: "b" }],
       ["/api/settings", { thinking: "high" }],
+      ["/api/settings", { approval: "workspace-write", session_id: "session-a" }],
     ]);
     assert.equal(result.locked, true);
     assert.equal(result.selected, "bypass");
@@ -85,6 +89,73 @@ test("running session shows four modes, preserves legacy values and accepts mode
     assert.equal(result.autoReviewChecked, true);
     assert.deepEqual(result.hidden, ["read-only", "workspace-write", "bypass", "ask"]);
     assert.deepEqual(result.currentHidden, [...modes]);
+    const inheritance = await evaluate(page.cdp, `(async () => {
+      const state = {
+        default_approval: "workspace-write", workspace_approval: "inherit", session_approval: "inherit",
+        approval: "workspace-write", approval_locked: false, auto_review: false,
+        provider: "local", model: "a", format: "ag-ui", formats: ["ag-ui"],
+      };
+      const updates = [];
+      postJson = async (url, payload) => {
+        if (Object.keys(payload).length) updates.push(payload);
+        if (payload.default_approval) state.default_approval = payload.default_approval;
+        if (payload.workspace_approval) state.workspace_approval = payload.workspace_approval;
+        if (payload.approval) state.session_approval = payload.approval;
+        state.approval = [state.session_approval, state.workspace_approval, state.default_approval]
+          .find(value => value !== "inherit");
+        return { ...state };
+      };
+      const pick = (id, value) => {
+        byId(id).click();
+        byId(id + "-options").querySelector('[data-value="' + value + '"]').click();
+      };
+      const controls = [byId("default-approval"), byId("workspace-approval"), byId("approval")];
+      await openSettings();
+      const values = controls.map(button => button.value);
+      const captions = controls.map(button => button.textContent.trim());
+      const offered = controls.map(button =>
+        [...byId(button.id + "-options").children].map(row => row.dataset.value));
+      byId("auto-review").click();
+      const enabled = controls.slice(0, 2).map(button =>
+        !!byId(button.id + "-options").querySelector('[data-value="auto-review"]'));
+      byId("auto-review").click();
+      pick("default-approval", "read-only");
+      const preview = controls[1].textContent.trim();
+      pick("workspace-approval", "bypass");
+      await saveSettings();
+      const inherited = [controls[2].value, controls[2].textContent.trim(), controls[2].dataset.mode];
+      pick("approval", "bypass");
+      await Promise.resolve();
+      await openSettings();
+      pick("workspace-approval", "inherit");
+      await saveSettings();
+      const pinned = controls[2].value;
+      pick("approval", "inherit");
+      await Promise.resolve();
+      const reset = [controls[2].value, controls[2].textContent.trim(), controls[2].dataset.mode];
+      state.approval_locked = true;
+      await openSettings();
+      const locked = controls.map(button => button.disabled);
+      settingsPanel.close();
+      return { values, captions, offered, enabled, preview, inherited, pinned, reset, locked, updates };
+    })()`);
+    const normal = ["read-only", "workspace-write", "bypass"];
+    assert.deepEqual(inheritance.offered, [normal, ["inherit", ...normal], ["inherit", ...normal]]);
+    assert.deepEqual(inheritance.enabled, [true, true]);
+    assert.deepEqual(inheritance.values, ["workspace-write", "inherit", "inherit"]);
+    assert.deepEqual(inheritance.captions, ["工作区放行", "继承 · 工作区放行", "继承 · 工作区放行"]);
+    assert.equal(inheritance.preview, "继承 · 只读");
+    assert.deepEqual(inheritance.inherited, ["inherit", "继承 · 完全放开", "bypass"]);
+    assert.equal(inheritance.pinned, "bypass");
+    assert.deepEqual(inheritance.reset, ["inherit", "继承 · 只读", "read-only"]);
+    assert.deepEqual(inheritance.locked, [true, true, true]);
+    const [both, pin, workspace, reset] = inheritance.updates;
+    assert.equal(both.default_approval, "read-only");
+    assert.equal(both.workspace_approval, "bypass");
+    assert.deepEqual(pin, { approval: "bypass", session_id: "session-a" });
+    assert.equal(workspace.workspace_approval, "inherit");
+    assert.ok(!("default_approval" in workspace));
+    assert.deepEqual(reset, { approval: "inherit", session_id: "session-a" });
   } finally {
     if (page) await page.dispose();
     server.closeAllConnections();

@@ -1,0 +1,232 @@
+"use strict";
+
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const http = require("node:http");
+const path = require("node:path");
+
+test("workspace leader owns a live board, retains chat and relinquishes its role", { timeout: 45000 }, async () => {
+  const { launchPage, evaluate, waitUntil } = await import("../../scripts/lib/browser.mjs");
+  const calls = [];
+  const reads = [];
+  let rejectMessage = false;
+  const state = { leader_id: null, leader_path: null, tasks: [], events: [], revision: 0, paused: false };
+  const rows = [
+    { path: "/b.jsonl", id: "b", name: "b.jsonl", title: "测试", bytes: 123 },
+    { path: "/a.jsonl", id: "a", name: "a.jsonl", title: "项目统筹", bytes: 40 },
+  ];
+  let stream;
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const json = data => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(data));
+    if (url.pathname === "/api/history") return json({ path: rows[1].path, messages: [] });
+    if (url.pathname === "/api/sessions") return json({
+      current: rows[1].path,
+      sessions: rows.map(row => ({ ...row, leader: row.path === state.leader_path })),
+    });
+    if (url.pathname === "/api/lead") {
+      if (req.method === "POST") {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        const cmd = JSON.parse(body);
+        if (cmd.action === "read_task") return json({ text: state.tasks.find(t => t.id === cmd.task_id).title });
+        if (cmd.action === "read_report") {
+          reads.push(cmd.report_id);
+          return json({ text: cmd.report_id === "old" ? "**原始失败信息**" : "完整结果", next_offset: null });
+        }
+        if (cmd.action === "message" && rejectMessage) {
+          res.writeHead(409, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ error: "任务已更新" }));
+        }
+        calls.push(cmd);
+        if (cmd.action === "promote") Object.assign(state, { leader_id: "a", leader_path: cmd.path });
+        if (cmd.action === "demote") Object.assign(state, { leader_id: null, leader_path: null });
+        if (cmd.action === "pause" || cmd.action === "resume") state.paused = cmd.action === "pause";
+        if (cmd.action === "assign") state.tasks.push({
+          id: cmd.task_id, title: cmd.title, session_path: cmd.target, status: "running", deps: cmd.deps || [], attempts: 1,
+        });
+        state.revision++;
+      }
+      return json(state);
+    }
+    if (url.pathname === "/api/events") {
+      stream = res.writeHead(200, { "content-type": "text/event-stream" });
+      return stream.write(": connected\n\n");
+    }
+    const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
+    const type = { ".html": "text/html", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml" }[path.extname(file)];
+    if (!type || path.basename(file) !== file) return res.writeHead(404).end("{}");
+    const data = fs.readFileSync(path.join(__dirname, "../../src/app/static", file));
+    res.writeHead(200, { "content-type": type + "; charset=utf-8" }).end(data);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  let page;
+  try {
+    page = await launchPage({ url: "http://127.0.0.1:" + server.address().port + "/" });
+    await page.cdp.send("Emulation.setDeviceMetricsOverride", { width: 1366, height: 800, deviceScaleFactor: 1, mobile: false });
+    const run = expr => evaluate(page.cdp, expr);
+    const wait = expr => waitUntil(page.cdp, expr, 5000, expr);
+    const click = selector => run('document.querySelector(' + JSON.stringify(selector) + ').click()');
+    const action = text => run('[...document.querySelectorAll(".lead-actions button")].find(b => b.textContent === ' + JSON.stringify(text) + ').click()');
+    const lead = '[data-path="/a.jsonl"] ';
+    await wait('connected && sessions.length === 2');
+    await click(lead + '[data-act="more"]');
+    await click(lead + '[aria-label="升格为领队"]');
+    await click('#lead-dialog .btn--primary');
+    await wait('!byId("lead-board").hidden && !byId("lead-add").disabled');
+    assert.equal(await run('sessionList.querySelector(".conv").dataset.path'), "/a.jsonl");
+    assert.equal(await run('!!sessionList.querySelector(".conv [aria-label=归档会话]")'), true);
+    assert.equal(await run('!!sessionList.querySelector(".conv:first-child [aria-label=升格为领队]")'), false);
+    assert.equal(await run('!!sessionList.querySelector(\'[data-path="/a.jsonl"] [aria-label=归档会话]\')'), false);
+    assert.equal(await run('byId("input").checkVisibility()'), true);
+    await run('byId("input").value = "保留领队草稿"');
+    await click('#lead-add');
+    await click('#lead-dialog input[value="/b.jsonl"]');
+    await run('byId("lead-goal").value = "验证 <b>恢复</b>"');
+    await click('#lead-dialog .btn--primary');
+    await wait('byId("lead-tasks").innerText.includes("验证 <b>恢复</b>")');
+    assert.equal(calls[1].target, "/b.jsonl");
+    assert.equal(calls[1].path, "/a.jsonl");
+    assert.ok(calls[1].task_id);
+    assert.equal(await run('getComputedStyle(document.querySelector("#lead-tasks path.is-running")).animationName'), "lead-dash");
+    await page.cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+    assert.equal(await run('getComputedStyle(document.querySelector("#lead-tasks path.is-running")).animationName'), "none");
+    await click('#lead-pause');
+    await wait('byId("lead-pause").textContent.includes("恢复")');
+    state.tasks[0].status = "completed";
+    state.events.push({ seq: ++state.revision, at: Date.now() / 1000, kind: "completed", text: "恢复通过", task_id: calls[1].task_id });
+    stream.write("event: lead\ndata: {}\n\n");
+    await wait('byId("lead-events").innerText.includes("恢复通过")');
+    await click('#lead-list');
+    assert.ok(await run('byId("lead-tasks").innerText.includes("已完成")'));
+    assert.equal(await run('byId("input").value'), "保留领队草稿");
+    assert.equal(await run('document.querySelector(".width-handle").checkVisibility()'), false);
+    assert.equal(await run('byId("mode-rail-sep").checkVisibility()'), false);
+    assert.equal(await run('document.querySelector(".is-list details").open'), false);
+    const task = state.tasks[0];
+    const failure = { task_id: task.id, kind: "failed", text: "第一轮缺少配置", report_id: "old", attempt: 1, legacy: true };
+    const success = { task_id: task.id, kind: "completed", text: "修复已通过", report_id: "new", attempt: 2 };
+    Object.assign(task, { attempts: 2, report_id: "new", label: "核验配置", title: "详细的验收目标".repeat(150), result: success.text });
+    state.events = [success, failure].map((event, i) => ({ ...event, at: Date.now() / 1000, seq: 10 - i }));
+    state.revision = 10;
+    stream.write("event: lead\ndata: {}\n\n");
+    await wait('byId("lead-events").innerText.includes("第一轮缺少配置")');
+    await click('.is-list summary');
+    await wait('document.querySelector(".is-list .lead-task")?.innerText.includes("核验配置")');
+    assert.equal(await run('byId("lead-tasks").textContent.includes("详细的验收目标")'), false);
+    await click('.is-list .lead-task');
+    assert.equal(await run('byId("lead-fields").textContent.includes("修复已通过")'), true);
+    assert.equal(await run('byId("lead-fields").textContent.includes("详细的验收目标")'), false);
+    await click('#lead-fields summary');
+    await wait('byId("lead-fields").textContent.includes("详细的验收目标")');
+    await click('#lead-dialog .icon-btn');
+    await click('.is-list .lead-task');
+    await run('byId("lead-goal").value = "未发送的补充内容"');
+    await run('[...byId("lead-fields").querySelectorAll("summary")].find(s => s.textContent.includes("历史")).click()');
+    await wait('!!document.querySelector("#lead-fields .lead-event[data-state=failed]")');
+    await click('#lead-fields .lead-event[data-state=failed]');
+    const updateTask = async changes => {
+      Object.assign(task, changes);
+      state.revision++;
+      await run('leadBoard.refresh()');
+    };
+    await updateTask({ status: "running", attempts: 3, result: "", report_id: null });
+    assert.equal(await run('byId("lead-fields").innerText.includes("第一轮缺少配置")'), true);
+    assert.equal(await run('byId("lead-fields").innerText.includes("历史回报，可能已截断")'), true);
+    await action("当前任务");
+    assert.equal(await run('byId("lead-goal").value'), "未发送的补充内容");
+    await action("取消任务");
+    await action("返回");
+    assert.equal(await run('byId("lead-goal").value'), "未发送的补充内容");
+    await action("取消任务");
+    await updateTask({ status: "failed", result: "新一轮失败", report_id: "third" });
+    assert.equal(await run('byId("lead-fields").innerText.includes("新一轮失败")'), true);
+    assert.equal(await run('!!byId("lead-goal")'), false);
+    assert.equal(await run('byId("lead-dialog").innerText.includes("确认取消")'), false);
+    await updateTask({ status: "running", attempts: 4, result: "", report_id: null });
+    assert.equal(await run('byId("lead-goal").value'), "未发送的补充内容");
+    await run('byId("lead-goal").focus(); byId("lead-goal").setSelectionRange(1, 3)');
+    await updateTask({ status: "completed", result: "最终结果", report_id: "fourth" });
+    assert.equal(await run('byId("lead-fields").innerText.includes("最终结果")'), true);
+    assert.equal(await run('document.activeElement === byId("lead-goal") && document.activeElement.selectionStart === 1'), true);
+    rejectMessage = true;
+    await action("发送补充");
+    await wait('byId("lead-dialog-error").innerText.includes("任务已更新")');
+    assert.equal(await run('byId("lead-goal").value'), "未发送的补充内容");
+    rejectMessage = false;
+    await action("发送补充");
+    await wait('!byId("lead-dialog").open');
+    assert.deepEqual(calls.at(-1), { path: "/a.jsonl", task_id: task.id, action: "message",
+      text: "未发送的补充内容", expected_status: "completed", expected_attempts: 4 });
+    await click('.is-list .lead-task');
+    assert.equal(await run('byId("lead-goal").value'), "");
+    await click('#lead-dialog .icon-btn');
+    await updateTask({ status: "waiting", gate_id: "ask1", question: "选择格式" });
+    await click('.is-list .lead-task[data-state=waiting]');
+    assert.equal(await run('byId("lead-fields").textContent.includes("选择格式")'), true);
+    await run('byId("lead-goal").value = "JSON"');
+    await action("答复成员");
+    await wait('!byId("lead-dialog").open');
+    assert.deepEqual(calls.at(-1), { path: "/a.jsonl", task_id: task.id, action: "decide",
+      text: "JSON", gate_id: "ask1", expected_status: "waiting", expected_attempts: 4 });
+    await updateTask({ status: "completed", gate_id: null, question: null });
+    await click('#lead-filter [data-filter="errors"]');
+    assert.equal(await run('byId("lead-events").children.length'), 1);
+    await click('.lead-event[data-state=failed]');
+    assert.equal(await run('byId("lead-fields").textContent.includes("修复已通过")'), false);
+    assert.equal(reads.length, 0);
+    await click('#lead-fields summary');
+    await wait('!!byId("lead-fields").querySelector(".text strong")');
+    assert.deepEqual(reads, ["old"]);
+    await click('#lead-dialog .icon-btn');
+    stream.write("event: user_entry\ndata: " + JSON.stringify({ lead_mail: [failure, success] }) + "\n\n");
+    await wait('document.querySelector(".lead-mail.has-error")?.innerText.includes("2 条成员回报")');
+    assert.equal(await run('document.querySelectorAll(".lead-mail button").length'), 0);
+    await click('.lead-mail summary');
+    await wait('document.querySelectorAll(".lead-mail button").length === 2');
+    await click('.lead-mail button[data-state=completed]');
+    await click('#lead-fields summary');
+    await wait('byId("lead-fields").innerText.includes("完整结果")');
+    assert.deepEqual(reads, ["old", "new"]);
+    await click('#lead-dialog .icon-btn');
+    await click('.lead-mail summary');
+    await wait('document.querySelectorAll(".lead-mail button").length === 0');
+    await run('leadBoard.refresh()');
+    await wait('document.querySelector(".is-list details").open');
+    for (let i = 1; i < 50; i++) {
+      state.tasks.push({ id: String(i), label: "长任务标题".repeat(5), status: "running", attempts: 1, deps: [] });
+    }
+    await updateTask({});
+    assert.equal(await run('document.querySelectorAll(".is-list .lead-task").length'), 50);
+    await click('.is-list .lead-task');
+    await run('byId("lead-goal").value = "只属于第一项"');
+    await click('#lead-dialog .icon-btn');
+    await run('document.querySelectorAll(".is-list .lead-task")[1].click()');
+    assert.equal(await run('byId("lead-goal").value'), "");
+    await click('#lead-dialog .icon-btn');
+    await click('.is-list .lead-task');
+    assert.equal(await run('byId("lead-goal").value'), "只属于第一项");
+    await click('#lead-dialog .icon-btn');
+    await page.cdp.send("Emulation.setDeviceMetricsOverride", { width: 360, height: 720, deviceScaleFactor: 1, mobile: true });
+    await click('#chat-tab');
+    assert.equal(await run('byId("input").checkVisibility()'), true);
+    await click('#lead-tab');
+    assert.equal(await run('byId("lead-board").checkVisibility()'), true);
+    assert.equal(await run('document.documentElement.scrollWidth <= innerWidth'), true);
+    assert.equal(await run('document.querySelector(".lead-space").scrollWidth <= document.querySelector(".lead-space").clientWidth'), true);
+    await click('.lead-event[data-state=failed]');
+    assert.equal(await run('byId("lead-dialog").offsetWidth === innerWidth'), true);
+    await click('#lead-dialog .icon-btn');
+    await click(lead + '[data-act="more"]');
+    await click(lead + '[aria-label="降格为普通会话"]');
+    await click('#lead-dialog .btn--primary');
+    await wait('byId("lead-tab").hidden && byId("lead-board").hidden');
+    await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 2');
+    assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "demote"]);
+  } finally {
+    if (page) await page.dispose();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+});

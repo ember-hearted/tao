@@ -5,7 +5,7 @@
 分支、恢复、审计都从这棵树长出来。
 
 磁盘是唯一真相:
-- 追加走 os.open(O_APPEND) + 单次 os.write + os.fsync, 同进程按路径加锁, 多线程不交错。
+- 追加走 os.open(O_APPEND) + 单次 os.write + os.fsync, 跨进程按路径加锁, 多线程不交错。
 - v4 起每条是事件信封, seq 在写锁内单调分配; 读 v1-v3 的 kind 行先迁成事件。
 - 新文件写 version 4, 旧文件不重写历史行; 同一个旧文件可以混有旧行和新事件行。
 - v1 没有 version, 条目缺 id/parent_id/at 时按行号与文件头补齐。
@@ -22,12 +22,16 @@ import json
 import os
 import re
 import secrets
+import sys
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_ISREG
 from typing import Protocol, cast
+
+from filelock import FileLock
 
 from ai.message import (
     AssistantContent,
@@ -67,17 +71,31 @@ from .entry import (
     entry_from_dict,
     event_to_entry,
 )
+from .lead import LeadStore
+from .task_store import (
+    Project,
+    Rebuild,
+    TaskBackend,
+    TaskConflict,
+    TaskCursor,
+    TaskSnapshot,
+    log_position,
+    read_snapshot,
+    task_path,
+    task_revision,
+)
 
 # 追加锁按绝对路径登记, 保证同进程内多个 SessionStore 实例写同一文件时不交错。
 _append_locks: dict[str, threading.Lock] = {}
 _append_locks_guard = threading.Lock()
 
-# 每个文件最后分配的 seq。同进程多实例共用一个计数器, 写锁内取值保证单调。
-_path_seqs: dict[str, int] = {}
-
 
 class SessionError(Exception):
     """会话文件读不懂或断链。一律带行号与原文片段, 不吞。"""
+
+
+class StaleHistoryCursor(SessionError):
+    """历史游标指向的消息已不在当前视图里。回退或重新编辑之后旧游标会这样失效。"""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -94,6 +112,21 @@ class ContextView:
     summary: str | None
     entries: list[SessionEntry]
     message_ids: list[str | None] = field(default_factory=list[str | None])
+    # 历史里每次压缩的可见标记, 按展开前的消息下标定位.
+    marks: tuple[CompactionMark, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CompactionMark:
+    """历史里的一次压缩标记: 落点 before 是它前面的消息条数."""
+
+    id: str
+    before: int
+    summary: str
+    tokens_before: int
+    tokens_after: int | None = None
+    folded: int | None = None
+    at: str = ""
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -168,22 +201,29 @@ def _lock_for(path: Path) -> threading.Lock:
         return lock
 
 
-def _remember_seq(path: Path, seq: int | None) -> None:
-    """读文件时把已知最大 seq 记进进程内计数器, 避免回退。"""
-    if seq is None:
-        return
-    key = _path_key(path)
-    with _append_locks_guard:
-        _path_seqs[key] = max(_path_seqs.get(key, 0), seq)
+def _writer(path: Path) -> FileLock:
+    return FileLock(path.parent / ".locks" / (path.name + ".lock"), timeout=15)
 
 
 def _allocate_seq(path: Path) -> int:
-    """在文件锁内取下一个 seq。"""
-    key = _path_key(path)
-    with _append_locks_guard:
-        seq = _path_seqs.get(key, 0) + 1
-        _path_seqs[key] = seq
-        return seq
+    """跨进程在同一把锁内取日志尾序号, 旧版无序号的会话按事件行计。"""
+    with path.open("rb") as stream:
+        size = stream.seek(0, os.SEEK_END)
+        n = 4096
+        while True:
+            stream.seek(max(0, size - n))
+            tail = stream.read().rstrip()
+            start = tail.rfind(b"\n")
+            if start >= 0 or n >= size:
+                break
+            n *= 2
+        if not tail or start < 0:
+            return 1
+        last = json.loads(tail[start + 1 :])
+        if isinstance(last.get("seq"), int):
+            return last["seq"] + 1
+        stream.seek(0)
+        return sum(1 for line in stream if line.strip())
 
 
 def _snippet(line: str, limit: int = 80) -> str:
@@ -237,14 +277,11 @@ def _read_header_line(path: Path) -> SessionHeader | None:
     """读文件第一条非空行。文件不存在或为空返回 None, 有其他内容时必须能解出文件头。"""
     if not path.exists():
         return None
-    text = path.read_text(encoding="utf-8")
-    if not text.strip():
-        return None
-    for index, line in enumerate(text.splitlines(), start=1):
-        if not line.strip():
-            continue
-        data = _as_object(_parse_json(line, index), index, line)
-        return _decode_header(data, index, line)
+    with path.open(encoding="utf-8") as stream:
+        for index, line in enumerate(stream, start=1):
+            if line.strip():
+                data = _as_object(_parse_json(line, index), index, line)
+                return _decode_header(data, index, line)
     return None
 
 
@@ -316,22 +353,13 @@ def _append_locked(path: Path, payload: dict[str, JsonValue]) -> None:
         os.close(fd)
 
 
-def _append_event_payload(path: Path, event: Event) -> Event:
-    """在文件锁内分配 seq 并追加一行事件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with _lock_for(path):
-        stored = replace(event, seq=_allocate_seq(path))
-        _append_locked(path, stored.to_dict())
-        return stored
-
-
 def _write_lines(path: Path, lines: list[dict[str, JsonValue]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     text = "".join(
         json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n" for line in lines
     )
     data = text.encode("utf-8")
-    with _lock_for(path):
+    with _lock_for(path), _writer(path):
         fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC)
         try:
             written = os.write(fd, data)
@@ -649,14 +677,48 @@ def sessions_dir() -> Path:
     return Path.home() / ".tao" / "sessions"
 
 
+def workspace_path(path: Path | str, *, strict: bool = False) -> Path:
+    """macOS 的 resolve 保留输入大小写, 而终端的 getcwd 返回磁盘上的拼写."""
+    resolved = Path(path).resolve(strict=strict)
+    if sys.platform == "darwin":
+        import fcntl
+
+        with contextlib.suppress(OSError):
+            fd = os.open(resolved, os.O_DIRECTORY | os.O_EVTONLY)
+            try:
+                raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+                return Path(os.fsdecode(raw.partition(b"\0")[0]))
+            finally:
+                os.close(fd)
+    return resolved
+
+
 def workspace_key(path: Path | str) -> str:
-    """工作区目录标识. 同一目录无论从哪个入口启动都得到同一个键."""
+    """按存储时的路径拼写计算标识, 也用于校验旧版 Web 的 path.txt."""
     return hashlib.sha256(os.fsencode(os.path.normcase(Path(path)))).hexdigest()[:24]
 
 
 def workspace_sessions_dir(root: Path, workspace: Path | str) -> Path:
-    """工作区的会话目录. 会话属于工作目录, 不跟随进程启动目录或端口共享."""
-    return root / "workspaces" / workspace_key(Path(workspace).resolve())
+    """会话属于工作目录, 不跟随进程启动目录或端口共享."""
+    path = workspace_path(workspace)
+    directory = root / "workspaces" / workspace_key(path)
+    if sys.platform != "darwin" or (directory.is_dir() and any(directory.iterdir())):
+        return directory
+    # 旧版 Web 可能已按用户输入的大小写保存了会话, 复用原目录而不移动文件.
+    for marker in sorted(directory.parent.glob("*/path.txt")):
+        try:
+            if marker.parent.is_symlink() or marker.is_symlink():
+                continue
+            recorded = Path(marker.read_text(encoding="utf-8"))
+            if (
+                str(recorded).casefold() == str(path).casefold()
+                and workspace_key(recorded) == marker.parent.name
+                and recorded.samefile(path)
+            ):
+                return marker.parent
+        except (OSError, ValueError):
+            continue
+    return directory
 
 
 class SessionBackend(Protocol):
@@ -671,7 +733,7 @@ class SessionBackend(Protocol):
     def files(self, *, archived: bool | None = False) -> list[SessionFile]: ...
     def exists(self, path: Path) -> bool: ...
     def touch(self, path: Path) -> None: ...
-    def discard(self, path: Path) -> None: ...
+    def discard(self, path: Path, *, protect_tasks: bool = False) -> None: ...
     def is_archived(self, path: Path) -> bool: ...
     def set_archived(self, path: Path, archived: bool) -> None: ...
 
@@ -679,16 +741,26 @@ class SessionBackend(Protocol):
 class JsonlBackend:
     def __init__(self, directory: Path | None = None) -> None:
         self.directory = (directory or sessions_dir()).expanduser().resolve()
+        self._task_cursor: TaskCursor | None = None
 
-    def lines(self, path: Path) -> list[str]:
+    def lines(self, path: Path, *, containing: str = "") -> list[str]:
+        """锁内按行读取快照。只查标记时跳过无关长行的解码。"""
+        marker = containing.encode()
         with _lock_for(path):
             if not path.exists():
                 return []
-            return path.read_text(encoding="utf-8").splitlines()
+            with path.open("rb", buffering=128 * 1024) as source:
+                return [
+                    line
+                    for raw in source
+                    if not marker or marker in raw
+                    for line in raw.decode().splitlines()
+                    if not containing or containing in line
+                ]
 
     def ensure_header(self, path: Path, header: SessionHeader) -> SessionHeader:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with _lock_for(path):
+        with _lock_for(path), _writer(path):
             existing = _read_header_line(path)
             if existing is not None:
                 return existing
@@ -696,21 +768,62 @@ class JsonlBackend:
             return header
 
     def append(self, path: Path, event: Event) -> Event:
-        return _append_event_payload(path, event)
+        with _lock_for(path), _writer(path):
+            stored = replace(event, seq=_allocate_seq(path))
+            _append_locked(path, stored.to_dict())
+            return stored
+
+    def load_tasks(self, path: Path, rebuild: Rebuild) -> TaskSnapshot | None:
+        if not path.is_file():
+            return None
+        with _lock_for(path), _writer(path):
+            header = _read_header_line(path)
+            if header is None:
+                return None
+            source = read_snapshot(path, header.id, self._task_cursor)
+            if isinstance(source, TaskCursor):
+                self._task_cursor = source
+                return source.snapshot
+            snapshot = rebuild(header.id, source) if source else None
+            self._cache_tasks(path, header.id, snapshot)
+            return snapshot
+
+    def _cache_tasks(self, path: Path, session_id: str, snapshot: TaskSnapshot | None) -> None:
+        # 日志已提交。快照失败时下次按日志恢复, 不让调用者重发。
+        with contextlib.suppress(OSError):
+            cursor = TaskCursor(path, session_id, log_position(path), snapshot)
+            cursor.save()
+            self._task_cursor = cursor
+
+    def append_task(
+        self, path: Path, event: Event, expected_revision: int, project: Project
+    ) -> Event:
+        with _lock_for(path), _writer(path):
+            header = _read_header_line(path)
+            if header is None:
+                raise TaskConflict
+            source = read_snapshot(path, header.id, self._task_cursor)
+            if expected_revision != task_revision(source):
+                raise TaskConflict
+            stored = replace(event, seq=_allocate_seq(path))
+            snapshot = project(stored)
+            snapshot.validate_commit(header.id, stored)
+            _append_locked(path, stored.to_dict())
+            self._cache_tasks(path, header.id, snapshot)
+            return stored
 
     def install(self, path: Path, header: SessionHeader, events: list[Event]) -> None:
         _write_lines(path, [header.to_dict(), *[event.to_dict() for event in events]])
-        _remember_seq(path, len(events))
 
     def files(self, *, archived: bool | None = False) -> list[SessionFile]:
         files: list[SessionFile] = []
         for path in self.directory.glob("*.jsonl"):
             try:
-                if path.is_symlink() or not path.is_file():
+                stat = path.lstat()
+                if not S_ISREG(stat.st_mode):
                     continue
                 if archived is not None and self.is_archived(path) != archived:
                     continue
-                stat = path.stat()
             except OSError:
                 continue
             files.append((stat.st_mtime, path.name, path, stat.st_size))
@@ -723,16 +836,19 @@ class JsonlBackend:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch(exist_ok=True)
 
-    def discard(self, path: Path) -> None:
+    def discard(self, path: Path, *, protect_tasks: bool = False) -> None:
         """删除一个空会话; 只用于自动关闭空会话, 正式会话仍只归档."""
-        with _lock_for(path):
+        with LeadStore(self.directory).discard_guard(path), _lock_for(path), _writer(path):
+            if protect_tasks and path.is_file() and (header := _read_header_line(path)):
+                source = read_snapshot(path, header.id, self._task_cursor)
+                if task_revision(source):
+                    raise OSError("会话已有任务, 无法清理")
             path.unlink(missing_ok=True)
+            task_path(path).unlink(missing_ok=True)
             marker = self._archive_marker(path)
             if marker.is_dir():
                 with contextlib.suppress(OSError):
                     marker.rmdir()
-        with _append_locks_guard:
-            _path_seqs.pop(_path_key(path), None)
 
     def _archive_marker(self, path: Path) -> Path:
         return path.with_name(path.name + ".archived")
@@ -742,7 +858,7 @@ class JsonlBackend:
 
     def set_archived(self, path: Path, archived: bool) -> None:
         marker = self._archive_marker(path)
-        with _lock_for(path):
+        with LeadStore(self.directory).archive_guard(path), _lock_for(path):
             if not path.is_file():
                 raise FileNotFoundError(path)
             if self.is_archived(path) == archived:
@@ -804,8 +920,6 @@ class SessionStore:
                     entries.append(migrated_entry)
                     previous_id = migrated_entry.id
                 events.append(event)
-                if isinstance(self.backend, JsonlBackend):
-                    _remember_seq(self.path, event.seq)
         self._header = header
         self._events = events
         self._entries = entries
@@ -831,6 +945,8 @@ class SessionStore:
         """还没有对话内容: 只有系统提示、模型/思考变更、用量或自定义元数据时也算空."""
         self._load()
         assert self._entries is not None
+        if any(event.type == "team/task" for event in self._events or ()):
+            return False
         return all(
             isinstance(
                 entry,
@@ -894,6 +1010,18 @@ class SessionStore:
                 return candidate
         return secrets.token_hex(16)
 
+    def ensure_id(self) -> str:
+        """为未发过消息的会话预留稳定身份。"""
+        return self.ensure_header().id
+
+    def ensure_header(self) -> SessionHeader:
+        """为尚未写入消息的会话分配稳定身份, 不添加历史条目。"""
+        with self._lock:
+            self._load()
+            self._ensure_header()
+            assert self._header is not None
+            return self._header
+
     def _ensure_header(self) -> None:
         if self._header is not None:
             return
@@ -910,8 +1038,24 @@ class SessionStore:
         self._entries.append(entry)
         self._leaf = entry.id
 
-    def append_event(self, event: Event) -> Event:
-        """通用事件追加口。id/parent_id/at 缺省时由 store 补, seq 一律由 store 分配。"""
+    def refresh(self) -> None:
+        """外部写者已提交。先成功解码, 再替换旧缓存。"""
+        with self._lock:
+            previous = self._entries
+            branched = previous and self._leaf != previous[-1].id
+            fresh = SessionStore(self.path, cwd=self.cwd, backend=self.backend)
+            fresh._load()
+            if (
+                branched
+                and fresh.header == self._header
+                and (self._leaf is None or fresh.get_entry(self._leaf) is not None)
+            ):
+                fresh._leaf = self._leaf
+            self._entries, self._events = fresh._entries, fresh._events
+            self._header, self._leaf = fresh._header, fresh._leaf
+
+    def append_event(self, event: Event, *, task: tuple[int, Project] | None = None) -> Event:
+        """通用事件追加口。任务写入带先前版本与投影函数, seq 由后端分配。"""
         with self._lock:
             self._load()
             self._ensure_header()
@@ -921,7 +1065,10 @@ class SessionStore:
                 parent_id=self._leaf if event.parent_id is None else event.parent_id,
                 at=_now_iso() if event.at == "" else event.at,
             )
-            stored = self.backend.append(self.path, prepared)
+            if task is not None and isinstance(self.backend, TaskBackend):
+                stored = self.backend.append_task(self.path, prepared, *task)
+            else:
+                stored = self.backend.append(self.path, prepared)
             self._record_event(stored)
             return stored
 
@@ -985,6 +1132,8 @@ class SessionStore:
         usage: Usage | None = None,
         from_hook: bool = False,
         system_message: SystemMessage | None = None,
+        folded: int | None = None,
+        tokens_after: int | None = None,
     ) -> CompactionEntry:
         entry = CompactionEntry(
             id="",
@@ -996,6 +1145,8 @@ class SessionStore:
             usage=usage,
             from_hook=from_hook,
             system_message=system_message,
+            folded=folded,
+            tokens_after=tokens_after,
         )
         return cast("CompactionEntry", self.append_entry(entry))
 
@@ -1050,6 +1201,32 @@ class SessionStore:
         )
         return cast("ContextEditEntry", self.append_entry(entry))
 
+    def _editable_user_message(
+        self, target_id: str, *, action: str
+    ) -> tuple[list[SessionEntry], int]:
+        """校验编辑或回退目标, 返回当前分支与目标下标; 调用方须持锁并已加载。"""
+        target = self.get_entry(target_id)
+        if target is None:
+            raise SessionError(f"没有这条条目: {target_id}")
+        if not isinstance(target, MessageEntry) or not isinstance(target.message, UserMessage):
+            raise SessionError(f"只能{action}用户消息")
+        if not user_turn(target.message):
+            raise SessionError(f"注入的通知不能{action}")
+        if target_id not in self.context().message_ids:
+            raise SessionError(f"这条消息不在当前上下文中, 不能{action}")
+        branch = self.branch()
+        index = next(i for i, entry in enumerate(branch) if entry.id == target_id)
+        return branch, index
+
+    def _drop_context_tail(self, branch: list[SessionEntry], start: int) -> list[ContextEditEntry]:
+        """用 context_edit 把分支上目标之后的旧消息从上下文里删掉。"""
+        return [
+            self.append_context_edit(entry.id, None)
+            for entry in branch[start:]
+            if isinstance(entry, CustomMessageEntry)
+            or (isinstance(entry, MessageEntry) and not isinstance(entry.message, SystemMessage))
+        ]
+
     def edit_user_message(
         self,
         target_id: str,
@@ -1064,17 +1241,7 @@ class SessionStore:
         """
         with self._lock:
             self._load()
-            target = self.get_entry(target_id)
-            if target is None:
-                raise SessionError(f"没有这条条目: {target_id}")
-            if not isinstance(target, MessageEntry) or not isinstance(target.message, UserMessage):
-                raise SessionError("只能重新编辑用户消息")
-            if not user_turn(target.message):
-                raise SessionError("注入的通知不能重新编辑")
-            if target_id not in self.context().message_ids:
-                raise SessionError("这条消息不在当前上下文中, 不能重新编辑")
-            branch = self.branch()
-            index = next(i for i, entry in enumerate(branch) if entry.id == target_id)
+            branch, index = self._editable_user_message(target_id, action="重新编辑")
             replacement: dict[str, JsonValue] = {
                 "content": (
                     content if isinstance(content, str) else [block.to_dict() for block in content]
@@ -1082,11 +1249,20 @@ class SessionStore:
                 "source_text": source_text,
             }
             edits = [self.append_context_edit(target_id, replacement)]
-            for entry in branch[index + 1 :]:
-                if isinstance(entry, CustomMessageEntry) or (
-                    isinstance(entry, MessageEntry) and not isinstance(entry.message, SystemMessage)
-                ):
-                    edits.append(self.append_context_edit(entry.id, None))
+            edits.extend(self._drop_context_tail(branch, index + 1))
+            return edits
+
+    def rewind_user_message(self, target_id: str) -> list[ContextEditEntry]:
+        """回退到 target_id 之前: 删掉这条用户消息与它之后的旧消息。
+
+        与 edit_user_message 一样只追加 context_edit 事件, 旧行留在日志里。
+        目标必须在当前分支的模型上下文里且是人类发出的消息。
+        """
+        with self._lock:
+            self._load()
+            branch, index = self._editable_user_message(target_id, action="回退")
+            edits = [self.append_context_edit(target_id, None)]
+            edits.extend(self._drop_context_tail(branch, index + 1))
             return edits
 
     def add_label(self, target_id: str, label: str | None) -> LabelEntry:
@@ -1153,10 +1329,7 @@ class SessionStore:
 
     def history(self, leaf_id: str | None = None) -> ContextView:
         """给会话导航回放完整分支, 保留编辑和隐藏操作, 不套用模型压缩检查点."""
-        entries: list[SessionEntry] = [
-            e for e in self.branch(leaf_id) if not isinstance(e, CompactionEntry)
-        ]
-        return self._replay_context(entries)
+        return self._replay_context(self.branch(leaf_id), include_summary=False)
 
     def history_messages(self, leaf_id: str | None = None) -> list[Message]:
         return self.history(leaf_id).messages
@@ -1171,7 +1344,9 @@ class SessionStore:
         """按轮次切当前历史, 最近一轮优先返回. 切页只切完整轮次."""
         return page_history(self.history(leaf_id), limit=limit, before=before)
 
-    def _replay_context(self, entries: list[SessionEntry]) -> ContextView:
+    def _replay_context(
+        self, entries: list[SessionEntry], *, include_summary: bool = True
+    ) -> ContextView:
         edits: dict[str, ContextEditEntry] = {}
         for entry in entries:
             if isinstance(entry, ContextEditEntry):
@@ -1179,6 +1354,7 @@ class SessionStore:
         system = _SystemReplay()
         messages: list[Message] = []
         message_ids: list[str | None] = []
+        marks: list[CompactionMark] = []
 
         def add(entry_id: str, message: Message) -> None:
             messages.append(message)
@@ -1196,6 +1372,19 @@ class SessionStore:
                     if edited is not None:
                         add(entry.id, edited)
                 case CompactionEntry():
+                    if not include_summary:
+                        marks.append(
+                            CompactionMark(
+                                id=entry.id,
+                                before=len(messages),
+                                summary=entry.summary,
+                                tokens_before=entry.tokens_before,
+                                tokens_after=entry.tokens_after,
+                                folded=entry.folded,
+                                at=entry.at,
+                            )
+                        )
+                        continue
                     if compaction_seen:
                         continue
                     compaction_seen = True
@@ -1220,8 +1409,14 @@ class SessionStore:
         if head is not None:
             messages.insert(0, head)
             message_ids.insert(0, None)
+            if marks:
+                marks = [replace(mark, before=mark.before + 1) for mark in marks]
         return ContextView(
-            messages=messages, summary=summary, entries=entries, message_ids=message_ids
+            messages=messages,
+            summary=summary,
+            entries=entries,
+            message_ids=message_ids,
+            marks=tuple(marks),
         )
 
     def messages(self, leaf_id: str | None = None) -> list[Message]:
@@ -1343,38 +1538,24 @@ def _history_visible(message: Message) -> bool:
 
 def _history_recent_start(messages: Sequence[Message], end: int, limit: int) -> int:
     """从 end 往前取不超过 limit 条可见消息, 但只从用户轮次的起点切开."""
-    starts = [
-        index
-        for index in range(end)
-        if _history_visible(messages[index]) and isinstance(messages[index], UserMessage)
-    ]
-    if not starts:
-        start = end
-        remaining = limit
-        for index in range(end - 1, -1, -1):
-            if _history_visible(messages[index]):
-                start = index
-                remaining -= 1
-                if remaining == 0:
-                    break
-        return start
-    start = starts[-1]
-    total = sum(1 for index in range(start, end) if _history_visible(messages[index]))
-    for position in range(len(starts) - 2, -1, -1):
-        segment_start = starts[position]
-        segment_end = starts[position + 1]
-        segment = sum(
-            1 for index in range(segment_start, segment_end) if _history_visible(messages[index])
-        )
-        if total >= limit or total + segment > limit:
+    start: int | None = None
+    fallback = end
+    total = 0
+    for index in range(end - 1, -1, -1):
+        message = messages[index]
+        if not _history_visible(message):
+            continue
+        total += 1
+        if start is not None and total > limit:
             return start
-        start = segment_start
-        total += segment
-    if starts[0] > 0 and total < limit:
-        leading = sum(1 for index in range(starts[0]) if _history_visible(messages[index]))
-        if total + leading <= limit:
-            start = 0
-    return start
+        # 未遇到用户前即使超限也要继续找轮首。全程无用户才按条数切。
+        if start is None and total <= limit:
+            fallback = index
+        if isinstance(message, UserMessage):
+            start = index
+            if total >= limit:
+                return start
+    return fallback if start is None else 0
 
 
 def page_history(
@@ -1387,23 +1568,30 @@ def page_history(
     整轮保留, 不把工具调用和它的结果拆开。
     """
     messages = view.messages
-    ids = list(view.message_ids)
+    ids = view.message_ids
     end = len(messages)
     if before is not None:
-        if before not in ids:
-            raise SessionError(f"没有这条历史游标: {before}")
-        end = ids.index(before)
+        try:
+            end = ids.index(before)
+        except ValueError:
+            raise StaleHistoryCursor(f"没有这条历史游标: {before}") from None
     if limit is None:
         start = 0
     else:
         if limit < 1:
             raise SessionError("limit 必须是正整数")
         start = _history_recent_start(messages, end, limit)
+    marks = tuple(
+        replace(mark, before=mark.before - start)
+        for mark in view.marks
+        if start < mark.before <= end or (start == 0 and mark.before == 0)
+    )
     page = ContextView(
         messages=messages[start:end],
         summary=view.summary,
         entries=view.entries,
         message_ids=ids[start:end],
+        marks=marks,
     )
     has_more = start > 0
     cursor: str | None = None
@@ -1418,6 +1606,7 @@ def page_history(
 
 
 __all__ = (
+    "CompactionMark",
     "ContextView",
     "HistoryPage",
     "JsonlBackend",
@@ -1426,11 +1615,13 @@ __all__ = (
     "SessionFile",
     "SessionRecovery",
     "SessionStore",
+    "StaleHistoryCursor",
     "TreeNode",
     "new_session_id",
     "page_history",
     "session_id_from_path",
     "sessions_dir",
     "workspace_key",
+    "workspace_path",
     "workspace_sessions_dir",
 )

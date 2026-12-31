@@ -24,7 +24,8 @@ _TIMING_SCHEMA: dict[str, JsonValue] = {
     "description": (
         "Time rule. kind=after uses after_seconds; kind=at uses an ISO 8601 time with an "
         "offset in at; kind=every uses every_seconds (at least 60); kind=cron uses a "
-        "five-field expression (host local time)."
+        "five-field expression, @hourly, @daily, @weekdays (09:00 Mon-Fri), @weekly or @monthly. "
+        "Optional IANA timezone defaults to host local time."
     ),
     "properties": {
         "kind": {"type": "string", "enum": ["after", "at", "every", "cron"]},
@@ -32,14 +33,29 @@ _TIMING_SCHEMA: dict[str, JsonValue] = {
         "at": {"type": "string"},
         "every_seconds": {"type": "integer"},
         "expression": {"type": "string"},
+        "timezone": {"type": "string"},
     },
     "required": ["kind"],
+}
+
+_PRECHECK_SCHEMA: dict[str, JsonValue] = {
+    "type": ["object", "null"],
+    "description": (
+        "Optional host-approved Bash command before scheduled delivery only. "
+        "Only exit code 0 delivers. Requires a matching local prechecks.json entry "
+        "and noninteractive Bash permission. Pass null on update to remove."
+    ),
+    "properties": {
+        "command": {"type": "string"},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300, "default": 10},
+    },
+    "required": ["command"],
 }
 
 _TARGET_SCHEMA: dict[str, JsonValue] = {
     "type": "object",
     "description": (
-        "Delivery target, defaults to new_once. kind=session reuses an existing session "
+        "Delivery target. kind=session reuses an existing session "
         "(give session_path or session_id; the tool binds the current session id "
         "automatically inside a session); kind=new_once creates a session on first "
         "delivery and reuses it; kind=new creates a new session for every delivery."
@@ -123,12 +139,7 @@ class ScheduleCreateTool(_ScheduleTool):
         "Create a scheduled task; when due, deliver prompt as a user message to the target session."
     )
     prompt_snippet: str | None = "schedule_create: create a scheduled task"
-    prompt_guidelines: str | None = (
-        "Use schedule_create for work that should run later or on a repeating schedule; "
-        "timing.kind is after/at/every/cron; to set a reminder for the current session, "
-        "pass target {kind: session}; no need to look up the session path, the tool binds "
-        "the current session id automatically; target.kind defaults to new_once."
-    )
+    prompt_guidelines: str | None = None
     read_only: bool = False
     category: ToolCategory = "write"
     execution_mode: Literal["sequential", "parallel"] = "sequential"
@@ -144,9 +155,20 @@ class ScheduleCreateTool(_ScheduleTool):
             },
             "timing": _TIMING_SCHEMA,
             "target": _TARGET_SCHEMA,
+            "precheck": _PRECHECK_SCHEMA,
+            "paused": {"type": "boolean", "description": "Create disabled until resumed"},
         },
         required=("title", "prompt", "timing"),
     )
+
+    def __init__(self, service: ScheduleService) -> None:
+        super().__init__(service)
+        self.prompt_guidelines = (
+            "Use schedule_create for work that should run later or on a repeating schedule; "
+            "timing.kind is after/at/every/cron; to set a reminder for the current session, "
+            "pass target {kind: session}; the tool binds the current session id automatically. "
+            f"If target is omitted, it defaults to {service.default_tool_target}."
+        )
 
     async def execute(
         self,
@@ -159,7 +181,9 @@ class ScheduleCreateTool(_ScheduleTool):
         title = params.get("title")
         prompt = params.get("prompt")
         timing = params.get("timing")
-        target = _bind_session_target(params.get("target"), context)
+        target = _bind_session_target(
+            params.get("target", {"kind": self._service.default_tool_target}), context
+        )
         try:
             if not isinstance(title, str) or not isinstance(prompt, str):
                 raise ValueError("title 与 prompt 必须是字符串")
@@ -168,10 +192,12 @@ class ScheduleCreateTool(_ScheduleTool):
                 prompt=prompt,
                 timing=timing,
                 target=target,
+                paused=params.get("paused", False),
+                precheck=params.get("precheck"),
             )
         except (ScheduleError, ValueError) as error:
             return _error(error)
-        return make_result(_dump(_task_payload(task)))
+        return make_result(_dump(_task_payload(task)), details={"id": task.id})
 
 
 class ScheduleListTool(_ScheduleTool):
@@ -211,7 +237,9 @@ class ScheduleListTool(_ScheduleTool):
 
 class ScheduleViewTool(_ScheduleTool):
     name: str = "schedule_view"
-    description: str = "View a scheduled task's time rule, target, and latest delivery receipt."
+    description: str = (
+        "View a scheduled task's time rule, target, latest delivery and recent run history."
+    )
     prompt_snippet: str | None = "schedule_view: view a scheduled task"
     prompt_guidelines: str | None = None
     read_only: bool = True
@@ -256,6 +284,7 @@ class ScheduleEditTool(_ScheduleTool):
             "prompt": {"type": "string"},
             "timing": _TIMING_SCHEMA,
             "target": _TARGET_SCHEMA,
+            "precheck": _PRECHECK_SCHEMA,
         },
         required=("id", "action"),
     )
@@ -314,6 +343,7 @@ class ScheduleEditTool(_ScheduleTool):
                 prompt=prompt,
                 timing=clean_timing,
                 target=clean_target,
+                precheck=params.get("precheck", ...),
             )
         except (ScheduleError, ValueError) as error:
             return _error(error)

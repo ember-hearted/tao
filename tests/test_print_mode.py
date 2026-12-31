@@ -60,7 +60,7 @@ def activate(api):
 class PrintModeTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -190,7 +190,17 @@ class PrintModeTest(unittest.TestCase):
         self.assertIn("[tool] write ok\n", err)
         self.assertIn("[tool] edit ok\n", err)
 
-    def test_default_ask_cannot_write_without_confirmation(self) -> None:
+    def test_default_allows_workspace_write(self) -> None:
+        options = PrintOptions(provider="faux", model="faux-1", cwd=str(self.root), prompt="写文件")
+        call = ToolCall(id="write1", name="write", arguments={"path": "note.txt", "content": "x"})
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="ok")]
+        )
+        code, _, _ = self.run_print(options, stream)
+        self.assertEqual(code, 0)
+        self.assertEqual((self.root / "note.txt").read_text(), "x")
+
+    def test_explicit_ask_cannot_write_without_confirmation(self) -> None:
         target = self.root / "blocked.txt"
         call = ToolCall(id="write1", name="write", arguments={"path": str(target), "content": "x"})
         stream = FauxStream(
@@ -199,7 +209,7 @@ class PrintModeTest(unittest.TestCase):
         self.run_print(self.options(), stream)
         self.assertFalse(target.exists())
 
-    def test_default_ask_registers_all_seven_tools(self) -> None:
+    def test_explicit_ask_registers_all_seven_tools(self) -> None:
         stream = FauxStream([FauxStep(text="ok")])
         code, _, _ = self.run_print(self.options(), stream)
         self.assertEqual(code, 0)

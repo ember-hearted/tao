@@ -4,7 +4,7 @@
 - after: 延迟秒数 (一次性);
 - at: 带显式偏移的 ISO 8601 时刻 (一次性);
 - every: 固定间隔秒数, 至少 60 秒;
-- cron: 五字段 Vixie 表达式, 按宿主本机时区解释.
+- cron: 五字段 Vixie 表达式, 默认按宿主本机时区解释.
 
 所有落盘的 scheduled_at 是 UTC 的 RFC 3339 毫秒字符串. 重复规则在停机后只补投
 最近一次到期的发生时点, 下一次发生时点直接跳到未来.
@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from typing import Literal, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ai.message import JsonValue
 
@@ -28,6 +29,14 @@ _TARGET_KINDS: frozenset[str] = frozenset(("session", "new_once", "new"))
 _STATUSES: frozenset[str] = frozenset(("active", "paused", "ended"))
 TITLE_LIMIT = 120
 MIN_EVERY_SECONDS = 60
+HISTORY_LIMIT = 20
+_CRON_ALIASES = {
+    "@hourly": "0 * * * *",
+    "@daily": "0 0 * * *",
+    "@weekdays": "0 9 * * 1-5",
+    "@weekly": "0 0 * * 0",
+    "@monthly": "0 0 1 * *",
+}
 
 
 class ScheduleError(ValueError):
@@ -79,6 +88,37 @@ def _positive_int(raw: JsonValue, label: str) -> int:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class SchedulePrecheck:
+    command: str
+    timeout_seconds: int = 10
+
+    @classmethod
+    def from_payload(cls, value: JsonValue) -> SchedulePrecheck | None:
+        if value is None:
+            return None
+        data = _object(value, "precheck")
+        command = _text(data, "command", "precheck.command")
+        timeout = _positive_int(data.get("timeout_seconds", 10), "precheck.timeout_seconds")
+        if set(data) - {"command", "timeout_seconds"} or timeout > 300 or "\0" in command:
+            raise ScheduleError(
+                "invalid_input", "前置检查仅接受 command 和 1 至 300 秒的 timeout_seconds"
+            )
+        return cls(command=command, timeout_seconds=timeout)
+
+    def to_payload(self) -> dict[str, JsonValue]:
+        return {"command": self.command, "timeout_seconds": self.timeout_seconds}
+
+
+def _zone(name: str | None) -> ZoneInfo | None:
+    if name is None:
+        return None
+    try:
+        return ZoneInfo(name)
+    except (ValueError, ZoneInfoNotFoundError) as error:
+        raise ScheduleError("invalid_timing", f"无法识别时区 {name}") from error
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ScheduleTiming:
     """一种时间规则. 只有 kind 对应的字段有值."""
 
@@ -87,6 +127,7 @@ class ScheduleTiming:
     at: str | None = None
     every_seconds: int | None = None
     expression: str | None = None
+    timezone: str | None = None
 
     @classmethod
     def from_payload(cls, value: JsonValue) -> ScheduleTiming:
@@ -99,7 +140,7 @@ class ScheduleTiming:
             "after": {"kind", "after_seconds"},
             "at": {"kind", "at"},
             "every": {"kind", "every_seconds"},
-            "cron": {"kind", "expression"},
+            "cron": {"kind", "expression", "timezone"},
         }[kind]
         extra = sorted(set(data) - allowed)
         if extra:
@@ -119,7 +160,9 @@ class ScheduleTiming:
             return cls(kind=kind, every_seconds=seconds)
         expression = _text(data, "expression", "expression")
         parse_cron(expression)
-        return cls(kind=kind, expression=expression)
+        timezone = _text(data, "timezone", "timezone") if "timezone" in data else None
+        _zone(timezone)
+        return cls(kind=kind, expression=expression, timezone=timezone)
 
     def to_payload(self) -> dict[str, JsonValue]:
         if self.kind == "after":
@@ -128,7 +171,10 @@ class ScheduleTiming:
             return {"kind": "at", "at": self.at}
         if self.kind == "every":
             return {"kind": "every", "every_seconds": self.every_seconds}
-        return {"kind": "cron", "expression": self.expression}
+        payload: dict[str, JsonValue] = {"kind": "cron", "expression": self.expression}
+        if self.timezone is not None:
+            payload["timezone"] = self.timezone
+        return payload
 
     def first_occurrence(self, now: datetime) -> datetime:
         """从 now 起算第一次发生时点."""
@@ -145,7 +191,7 @@ class ScheduleTiming:
             assert self.every_seconds is not None
             return now + timedelta(seconds=self.every_seconds)
         assert self.expression is not None
-        return cron_next_local(self.expression, now)
+        return cron_next_local(self.expression, now, self.timezone)
 
     def next_after_due(
         self, scheduled_at: datetime, now: datetime
@@ -162,7 +208,7 @@ class ScheduleTiming:
             occurrence = scheduled_at + interval * steps
             return occurrence, occurrence + interval
         assert self.expression is not None
-        return _cron_advance(self.expression, scheduled_at, now)
+        return _cron_advance(self.expression, scheduled_at, now, self.timezone)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -230,6 +276,8 @@ class ScheduledTask:
     created_at: str = ""
     updated_at: str = ""
     last_delivery: dict[str, JsonValue] | None = None
+    precheck: SchedulePrecheck | None = None
+    history: tuple[dict[str, JsonValue], ...] = ()
 
     @property
     def scheduled_dt(self) -> datetime:
@@ -247,6 +295,10 @@ class ScheduledTask:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
+        if self.precheck is not None:
+            payload["precheck"] = self.precheck.to_payload()
+        if self.history:
+            payload["history"] = list(self.history)
         if self.last_delivery is not None:
             payload["last_delivery"] = self.last_delivery
         return payload
@@ -267,6 +319,9 @@ class ScheduledTask:
             raise ScheduleError("invalid_task", "status 不合法")
         created_at = _optional_text(data, "created_at")
         updated_at = _optional_text(data, "updated_at")
+        history = data.get("history", [])
+        if not isinstance(history, list):
+            raise ScheduleError("invalid_task", "history 必须是列表")
         last = data.get("last_delivery")
         if last is not None and not isinstance(last, dict):
             raise ScheduleError("invalid_task", "last_delivery 必须是对象")
@@ -280,6 +335,8 @@ class ScheduledTask:
             status=cast(TaskStatus, raw_status),
             created_at=created_at,
             updated_at=updated_at,
+            history=tuple(_object(entry, "history") for entry in history[-HISTORY_LIMIT:]),
+            precheck=SchedulePrecheck.from_payload(data.get("precheck")),
             last_delivery=cast(dict[str, JsonValue] | None, last),
         )
 
@@ -289,9 +346,6 @@ def _optional_text(data: dict[str, JsonValue], key: str) -> str:
     if not isinstance(raw, str):
         raise ScheduleError("invalid_task", f"{key} 必须是字符串")
     return raw
-
-
-# Cron: 五字段 Vixie 表达式, 宿主本机时区.
 
 
 @dataclass(frozen=True, slots=True)
@@ -342,7 +396,7 @@ def _parse_field(
 @lru_cache(maxsize=128)
 def parse_cron(expression: str) -> CronSpec:
     """解析五字段 Vixie cron (分 时 日 月 周); 失败抛 ScheduleError."""
-    fields = expression.split()
+    fields = _CRON_ALIASES.get(expression, expression).split()
     if len(fields) != 5:
         raise ScheduleError("invalid_timing", "cron 必须是五个字段: 分 时 日 月 周")
     minutes, _ = _parse_field(fields[0], 0, 59)
@@ -392,38 +446,35 @@ def _cron_next_naive(
     return None
 
 
-def cron_next_local(expression: str, now_utc: datetime) -> datetime:
-    """按本机时区求严格晚于 now_utc 的下一次发生, 返回 UTC 时刻."""
-    spec = parse_cron(expression)
-    local = now_utc.astimezone()
-    naive_next = _cron_next_naive(spec, local.replace(tzinfo=None))
-    if naive_next is None:
+def cron_next_local(expression: str, now_utc: datetime, timezone: str | None = None) -> datetime:
+    next_time = cron_next(expression, now_utc, timezone)
+    if next_time is None:
         raise ScheduleError("invalid_timing", "cron 规则没有可表示的未来发生时点")
-    tz = local.tzinfo
-    assert tz is not None
-    return naive_next.replace(tzinfo=tz).astimezone(UTC)
+    return next_time
 
 
-def cron_next(expression: str, after: datetime) -> datetime | None:
-    """公开的纯计算: 严格晚于 after 的下一次发生, 按 after 所在时区求值."""
+def cron_next(expression: str, after: datetime, timezone: str | None = None) -> datetime | None:
+    """跳过夏令时缺失的分钟。回拨时同一墙钟时刻只触发第一次。"""
     spec = parse_cron(expression)
-    local = after.astimezone()
-    naive_next = _cron_next_naive(spec, local.replace(tzinfo=None))
-    if naive_next is None:
-        return None
-    tz = local.tzinfo
-    assert tz is not None
-    return naive_next.replace(tzinfo=tz).astimezone(UTC)
+    zone = _zone(timezone)
+    after = after.astimezone(UTC)
+    cursor = after.astimezone(zone).replace(tzinfo=None)
+    while (candidate := _cron_next_naive(spec, cursor)) is not None:
+        instant = candidate.replace(tzinfo=zone, fold=0).astimezone(UTC)
+        if instant > after and instant.astimezone(zone).replace(tzinfo=None) == candidate:
+            return instant
+        cursor = candidate
+    return None
 
 
 def _cron_advance(
-    expression: str, scheduled_at: datetime, now: datetime
+    expression: str, scheduled_at: datetime, now: datetime, timezone: str | None
 ) -> tuple[datetime, datetime | None]:
     """已到期的 cron 任务: 找最近一次到期时点与下一次未来时点."""
     occurrence = scheduled_at
     current = scheduled_at
     for _ in range(10000):
-        nxt = cron_next(expression, current)
+        nxt = cron_next(expression, current, timezone)
         if nxt is None:
             return occurrence, None
         if nxt > now:
@@ -431,7 +482,7 @@ def _cron_advance(
         occurrence = nxt
         current = nxt
     # 停机很久: 直接从 now 之后求下一次, 不发生逐次补齐.
-    next_from_now = cron_next(expression, now)
+    next_from_now = cron_next(expression, now, timezone)
     return occurrence, next_from_now
 
 
@@ -450,6 +501,7 @@ __all__ = (
     "TITLE_LIMIT",
     "CronSpec",
     "ScheduleError",
+    "SchedulePrecheck",
     "ScheduleTarget",
     "ScheduleTiming",
     "ScheduledTask",

@@ -15,7 +15,7 @@ import pytest
 from agent.extensions import QuickAction, load_extensions
 from agent.general import GeneralAgent
 from agent.session import SessionStore
-from ai.message import JsonValue, Message, SystemMessage
+from ai.message import JsonValue, Message, SystemMessage, ToolCall
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamFn
 from app.profiles.default import build_profile
@@ -260,7 +260,7 @@ def test_disable_only_removes_standalone_prompt_blocks(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-def test_loop_end_rewrite_keeps_full_answer_without_brief(tmp_path: Path) -> None:
+def test_loop_end_answer_keeps_full_answer_without_brief(tmp_path: Path) -> None:
     async def scenario() -> None:
         directory = write_extension(
             tmp_path,
@@ -271,25 +271,31 @@ def test_loop_end_rewrite_keeps_full_answer_without_brief(tmp_path: Path) -> Non
     ))
 """,
         )
-        stream = FauxStream([FauxStep(text="原稿"), FauxStep(text="改写")])
+        stream = FauxStream(
+            [
+                FauxStep(
+                    tool_calls=(ToolCall(id="done", name="finish", arguments={}),),
+                    stop_reason="toolUse",
+                ),
+                FauxStep(text="回答"),
+            ]
+        )
         agent = agent_with(tmp_path, stream, directory)
         agent.set_quick_action_active("keep", True)
         async for _ in agent.run("原问题"):
             pass
         prompt = system_text(stream.requests[-1].messages)
         assert "format-keep" in prompt
-        assert "Output only the rewritten full reply" in prompt
+        assert "Answer the user's request now" in prompt
         assert "Brief mode" not in prompt
-        assert (
-            "Do not repeat, expand, or rewrite the previous answer paragraph by paragraph"
-            not in prompt
-        )
+        assert 'Quick mode "keep"' not in str(stream.requests[0].messages)
+        assert "format-keep" not in str(stream.requests[0].messages)
         await agent.close()
 
     asyncio.run(scenario())
 
 
-def test_multiple_final_switches_share_one_rewrite_in_registration_order(tmp_path: Path) -> None:
+def test_multiple_final_switches_share_one_answer_in_registration_order(tmp_path: Path) -> None:
     async def scenario() -> None:
         directory = write_extension(
             tmp_path,
@@ -303,7 +309,10 @@ def test_multiple_final_switches_share_one_rewrite_in_registration_order(tmp_pat
         )
         stream = FauxStream(
             [
-                FauxStep(text="草稿", thinking="内部信息"),
+                FauxStep(
+                    tool_calls=(ToolCall(id="done", name="finish", arguments={}),),
+                    stop_reason="toolUse",
+                ),
                 FauxStep(text="收尾"),
                 FauxStep(text="下一轮"),
             ]
@@ -314,27 +323,32 @@ def test_multiple_final_switches_share_one_rewrite_in_registration_order(tmp_pat
         agent.set_brief(True)
         async for _ in agent.run("原问题"):
             pass
-        regular, rewrite = stream.requests
+        regular, answer = stream.requests
         assert "回答只给一句话." in system_text(regular.messages)
         assert "format-" not in str(regular.messages)
-        prompt = system_text(rewrite.messages)
+        prompt = system_text(answer.messages)
         assert (
             prompt.index("Brief mode")
             < prompt.index("format-first")
             < prompt.index("format-second")
         )
-        assert "format-off" not in prompt and "回答只给一句话." not in prompt
-        assert "Do not repeat" in prompt and "Output only the rewritten full reply" not in prompt
-        assert [m.role for m in rewrite.messages] == ["system", "user"]
-        assert rewrite.messages[1].content == "草稿"
-        assert not rewrite.tools
+        assert "format-off" not in prompt and "回答只给一句话." in prompt
+        assert [m for m in answer.messages if m.role == "user"] == [
+            m for m in regular.messages if m.role == "user"
+        ]
+        assert answer.messages[-1].role == "toolResult"
+        assert not answer.tools
         assert not agent.error_message
         assert "format-" not in str(agent.messages)
         events = SessionStore(tmp_path / "lead.jsonl", cwd=str(tmp_path)).events()
         snapshots = [
-            e.payload["system_message"] for e in events if e.payload.get("phase") == "final_rewrite"
+            e.payload["system_message"] for e in events if e.payload.get("phase") == "final_answer"
         ]
-        assert snapshots == [rewrite.messages[0].to_dict()]
+        assert snapshots == [
+            m.to_dict()
+            for m in answer.messages
+            if isinstance(m, SystemMessage) and "format-first" in str(m.content)
+        ]
         agent.set_brief(False)
         for name in ("first", "second"):
             agent.set_quick_action_active(name, False)

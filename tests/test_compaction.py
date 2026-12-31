@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import threading
 import unittest
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import cast
+from unittest.mock import patch
 
 from agent.compaction import (
     CHARS_PER_TOKEN,
@@ -40,6 +42,7 @@ from ai.message import (
     Message,
     SystemMessage,
     TextContent,
+    ThinkingContent,
     ToolCall,
     ToolResultMessage,
     Usage,
@@ -192,6 +195,227 @@ class SessionCompactionTest(unittest.TestCase):
                 self.assertEqual(len(reopened.history_messages()), 7)
                 self.assertEqual(len(stream.requests), 3)
 
+    def test_manual_compaction_records_transaction_and_history_marker(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="旧" * 500, timestamp=1))
+        store.append_message(UserMessage(content="近期", timestamp=2))
+        runtime = Agent(
+            stream=FauxStream([FauxStep(text="摘要")]),
+            provider="faux",
+            model="faux-1",
+            session=store,
+        )
+        result = asyncio.run(runtime.compact_context())
+        self.assertEqual(result.status, "model")
+        self.assertEqual(
+            [event.type for event in store.events()],
+            ["user/message", "user/message", "compaction/start", "compaction/summary"],
+        )
+        view = SessionStore(self.path, cwd=str(self.root)).history()
+        self.assertEqual(len(view.messages), 2)
+        self.assertEqual(len(view.marks), 1)
+        mark = view.marks[0]
+        self.assertEqual(mark.summary, "摘要")
+        self.assertEqual(mark.folded, result.count)
+        self.assertEqual(mark.tokens_before, result.before)
+        self.assertEqual(mark.tokens_after, result.after)
+
+    def test_manual_compaction_start_write_failure_allows_retry(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="旧" * 500, timestamp=1))
+        store.append_message(UserMessage(content="近期", timestamp=2))
+        runtime = Agent(
+            stream=FauxStream([FauxStep(text="摘要"), FauxStep(text="回复")]),
+            provider="faux",
+            model="faux-1",
+            session=store,
+        )
+
+        async def retry() -> None:
+            with (
+                patch.object(store.backend, "append", side_effect=OSError("写入失败")),
+                self.assertRaisesRegex(OSError, "写入失败"),
+            ):
+                await runtime.compact_context()
+            self.assertFalse(runtime.compacting)
+            self.assertEqual([e.type for e in store.events()], ["user/message", "user/message"])
+            self.assertTrue((await runtime.compact_context()).applied)
+            self.assertTrue([event async for event in runtime.run("继续")])
+
+        asyncio.run(retry())
+
+    def test_manual_compaction_abort_closes_transaction(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="旧" * 500, timestamp=1))
+        store.append_message(UserMessage(content="近期", timestamp=2))
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+            started.set()
+            release.wait(3)
+            yield from FauxStream([FauxStep(text="过期")])(request)
+
+        runtime = Agent(stream=slow, provider="faux", model="faux-1", session=store)
+
+        async def attempt():
+            task = asyncio.create_task(runtime.compact_context())
+            self.assertTrue(await asyncio.to_thread(started.wait, 2))
+            await runtime.abort()
+            release.set()
+            return await task
+
+        result = asyncio.run(attempt())
+        self.assertEqual(result.status, "aborted")
+        events = [
+            event
+            for event in store.events()
+            if event.type in ("compaction/start", "compaction/end", "compaction/summary")
+        ]
+        self.assertEqual([event.type for event in events], ["compaction/start", "compaction/end"])
+        self.assertEqual(events[-1].payload.get("status"), "aborted")
+        self.assertEqual(SessionStore(self.path, cwd=str(self.root)).history().marks, ())
+
+    def test_semantic_compaction_merges_prior_checkpoint_and_multiline_history(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="已被替换的旧描述", timestamp=1))
+        first = store.append_message(
+            UserMessage(content="目标\n第二行约束" + "x" * 900, timestamp=2)
+        )
+        store.append_compaction(summary="前次决策", first_kept_entry_id=first.id, tokens_before=10)
+        store.append_message(long_assistant("进展\n修改了 src/demo.py"))
+        store.append_message(UserMessage(content="近期原文", timestamp=3))
+        stream = FauxStream([FauxStep(text="沿用前次决策, 保留第二行约束", thinking="不应写入")])
+        runtime = Agent(stream=stream, provider="faux", model="faux-1", session=store)
+        result = asyncio.run(runtime.compact_context())
+        self.assertEqual(result.status, "model")
+        self.assertEqual(len(stream.requests), 1)
+        request = stream.requests[0]
+        self.assertEqual(request.tools, [])
+        transcript = str(request.messages[-1].content)
+        for required in ("前次决策", "第二行约束", "src/demo.py"):
+            self.assertIn(required, transcript)
+        self.assertNotIn("近期原文", transcript)
+        self.assertNotIn("已被替换的旧描述", transcript)
+        reopened = SessionStore(store.path, cwd=str(self.root))
+        self.assertEqual(reopened.context().summary, "沿用前次决策, 保留第二行约束")
+        entries = [e for e in reopened.entries() if isinstance(e, CompactionEntry)]
+        self.assertEqual(entries[-1].usage, Usage())
+        self.assertEqual(reopened.messages()[-1].content, "近期原文")
+        self.assertNotIn("不应写入", str(reopened.events()))
+
+    def test_repeat_compaction_keeps_recent_turn_and_follows_model_switch(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="最初目标" * 300, timestamp=1))
+        store.append_message(UserMessage(content="最新需求" * 100, timestamp=2))
+        store.append_message(long_assistant("最新回复"))
+        original = FauxStream([])
+        runtime = Agent(stream=original, provider="faux", model="first", session=store)
+        current = FauxStream([FauxStep(text="交接结论")])
+        runtime.set_model("faux", "second")
+        runtime.set_stream(current)
+        self.assertEqual(asyncio.run(runtime.compact_context()).status, "model")
+        before = store.events()
+        self.assertEqual(asyncio.run(runtime.compact_context()).status, "empty")
+        self.assertEqual(store.events(), before)
+        self.assertFalse(original.requests)
+        self.assertEqual(len(current.requests), 1)
+        self.assertIn("最新需求", str(runtime.messages))
+        self.assertIn("最新回复", str(runtime.messages))
+
+    def test_semantic_compaction_rejects_invalid_output_and_non_shrinking_replacement(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="问题", timestamp=1))
+        store.append_message(UserMessage(content="下一轮", timestamp=2))
+        stream = FauxStream([FauxStep(text="没有变短" * 20)])
+        runtime = Agent(stream=stream, provider="faux", model="faux-1", session=store)
+        before = store.events()
+        self.assertEqual(asyncio.run(runtime.compact_context()).status, "unchanged")
+        self.assertEqual(store.events(), before)
+        self.assertEqual(stream.requests, [])
+        store.append_message(long_assistant("长答复", 1200))
+        store.append_message(UserMessage(content="保留", timestamp=3))
+        runtime.set_stream(FauxStream([FauxStep(text="过长" * 1000)]))
+        self.assertEqual(asyncio.run(runtime.compact_context()).status, "unchanged")
+        self.assertIsNone(store.context().summary)
+        runtime.set_stream(FauxStream([FauxStep(text="不完整的摘要", stop_reason="length")]))
+        result = asyncio.run(runtime.compact_context())
+        self.assertEqual(result.status, "fallback")
+        self.assertNotIn("不完整的摘要", str(store.context().summary))
+        self.assertIn("长答复", str(store.context().summary))
+
+    def test_semantic_request_keeps_tool_evidence_not_private_blocks(self) -> None:
+        store = self.store()
+        store.append_message(UserMessage(content="排查测试", timestamp=1))
+        store.append_message(
+            UserMessage(content=project_context_reminder("项目注入", "a" * 64), timestamp=2)
+        )
+        store.append_message(
+            AssistantMessage(
+                content=[
+                    ThinkingContent(thinking="私有思考"),
+                    ToolCall(id="a", name="bash", arguments={"command": "pytest"}),
+                ],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="toolUse",
+                timestamp=3,
+            )
+        )
+        store.append_message(
+            ToolResultMessage(
+                tool_call_id="a",
+                tool_name="bash",
+                is_error=True,
+                timestamp=4,
+                content=[
+                    TextContent(text="日志\n" + "x" * 20000 + "\n错误行"),
+                    ImageContent(data="BASE64DATA", mime_type="image/png"),
+                ],
+            )
+        )
+        store.append_message(UserMessage(content="下一步", timestamp=5))
+        stream = FauxStream([FauxStep(text="pytest 失败, 修复错误行")])
+        runtime = Agent(stream=stream, provider="faux", model="faux-1", session=store)
+        self.assertEqual(asyncio.run(runtime.compact_context()).status, "model")
+        transcript = str(stream.requests[0].messages[-1].content)
+        for omitted in ("项目注入", "私有思考", "BASE64DATA", "x" * 4096):
+            self.assertNotIn(omitted, transcript)
+        for kept in ("pytest", "bash failed", "错误行"):
+            self.assertIn(kept, transcript)
+
+    def test_cancel_or_changed_history_prevents_stale_checkpoint(self) -> None:
+        async def attempt(cancel: bool) -> None:
+            store = SessionStore(self.root / f"{cancel}.jsonl", cwd=str(self.root))
+            for i, text in enumerate(("旧" * 500, "保留")):
+                store.append_message(UserMessage(content=text, timestamp=i))
+            started = threading.Event()
+            release = threading.Event()
+
+            def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+                started.set()
+                release.wait(3)
+                yield from FauxStream([FauxStep(text="过期摘要")])(request)
+
+            runtime = Agent(stream=slow, provider="faux", model="faux-1", session=store)
+            task = asyncio.create_task(runtime.compact_context())
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 2))
+                self.assertEqual((await runtime.compact_context()).status, "busy")
+                if cancel:
+                    await runtime.abort()
+                else:
+                    store.append_message(UserMessage(content="新增", timestamp=3))
+            finally:
+                release.set()
+            self.assertEqual((await task).status, "aborted" if cancel else "changed")
+            self.assertIsNone(store.context().summary)
+            self.assertFalse(runtime.compacting)
+
+        for cancel in (True, False):
+            asyncio.run(attempt(cancel))
+
     def test_single_turn_compact_memory_preserves_system(self) -> None:
         runtime = Agent(
             stream=FauxStream([FauxStep(text="答")]),
@@ -325,7 +549,8 @@ class AgentCompactionTest(unittest.TestCase):
         agent = self.build()
         for index in range(1, 4):
             asyncio.run(collect(agent.run(f"问题{index}")))
-        head = agent.messages[0]
+        self.assertIsInstance(agent.messages[0], SystemMessage)
+        head = agent.messages[1]
         self.assertIsInstance(head, UserMessage)
         if isinstance(head, UserMessage):
             self.assertIsInstance(head.content, str)
@@ -363,14 +588,14 @@ class AgentCompactionTest(unittest.TestCase):
         self.assertTrue(compactions)
         details = cast(dict[str, str], compactions[-1].details)
         self.assertIn("fallback", details)
-        self.assertEqual(details["fallback"], "RuntimeError: 摘要器坏了")
-        self.assertIn("摘要器坏了", details["fallback"])
+        self.assertEqual(details["fallback"], "RuntimeError")
+        self.assertNotIn("摘要器坏了", str(session.events()))
 
         reopened = SessionStore(self.root / "s.jsonl", cwd=str(self.root))
         replayed = [entry for entry in reopened.entries() if isinstance(entry, CompactionEntry)]
         self.assertTrue(replayed)
         replayed_details = cast(dict[str, str], replayed[-1].details)
-        self.assertEqual(replayed_details["fallback"], "RuntimeError: 摘要器坏了")
+        self.assertEqual(replayed_details["fallback"], "RuntimeError")
 
     def test_compaction_success_has_no_details(self) -> None:
         session = SessionStore(self.root / "s.jsonl", cwd=str(self.root))

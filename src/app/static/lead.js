@@ -1,0 +1,553 @@
+"use strict";
+
+function createLeadBoard({
+  getJson, postJson, showToast, sessions, sessionTitleText, current, switchSession, loadSessions, roleChanged, taskMarkdown,
+}) {
+  const $ = id => document.getElementById(id);
+  const board = $("lead-board");
+  const tasks = $("lead-tasks");
+  const dialog = $("lead-dialog");
+  const fields = $("lead-fields");
+  const actions = dialog.querySelector(".lead-actions");
+  const form = dialog.querySelector("form");
+  const pause = $("lead-pause");
+  const add = $("lead-add");
+  const labels = { mail: "消息", waiting: "等待决定", queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消" };
+  let snapshot = null;
+  let activePath = "";
+  let list = false;
+  let filter = "all";
+  let request = 0;
+  let posting = false;
+  let panelTask = null;
+  const drafts = new Map();
+  const draftKey = (path, id) => JSON.stringify([path, id]);
+
+  function saveDraft() {
+    if (!panelTask?.goal) return;
+    const { key, goal } = panelTask;
+    if (goal.value) drafts.set(key, goal.value);
+    else drafts.delete(key);
+  }
+
+  function element(tag, text, className) {
+    const el = document.createElement(tag);
+    if (text != null) el.textContent = text;
+    if (className) el.className = className;
+    return el;
+  }
+
+  function button(label, handler, style = "") {
+    const el = element("button", label, style);
+    el.type = "button";
+    el.onclick = handler;
+    return el;
+  }
+
+  function toggle(open) {
+    board.hidden = !open;
+    $("main").classList.toggle("leading", open);
+    $("lead-tab").setAttribute("aria-pressed", String(open));
+    $("chat-tab").setAttribute("aria-pressed", String(!open));
+    if (open) render();
+  }
+
+  function sync() {
+    const next = sessions().find(row => row.leader && row.path === current())?.path || "";
+    if (activePath === next) return;
+    activePath = next;
+    if (dialog.open) dialog.close();
+    $("main").classList.toggle("is-leader", !!next);
+    roleChanged();
+    $("lead-tab").hidden = !next;
+    $("review-tab").hidden = !!next;
+    toggle(!!next);
+    if (next) refresh();
+  }
+
+  // 推送和 POST 都可能先于旧快照抵达。仅按工作区版本推进工作台。
+  function apply(data) {
+    if (snapshot && data.revision < snapshot.revision) return;
+    const leader = sessions().find(row => row.leader);
+    const availabilityChanged = (snapshot?.available !== false) !== (data.available !== false);
+    snapshot = data;
+    $("lead-error").hidden = true;
+    if (availabilityChanged || (leader?.path || null) !== data.leader_path) loadSessions();
+    if (!board.hidden) render();
+    if (dialog.open && panelTask) {
+      const previous = panelTask.task;
+      const next = data.tasks.find(t => t.id === previous.id);
+      if (!next || data.leader_path !== activePath) dialog.close();
+      else if (next.gate_id !== previous.gate_id || next.status !== previous.status || next.attempts !== previous.attempts ||
+               next.report_id !== previous.report_id || next.result !== previous.result) {
+        const goal = panelTask.goal;
+        const typing = goal && document.activeElement === goal;
+        detail(next);
+        if (typing && panelTask.goal) {
+          panelTask.goal.focus();
+          panelTask.goal.setSelectionRange(goal.selectionStart, goal.selectionEnd);
+        }
+      }
+    }
+  }
+
+  async function refresh() {
+    const seq = ++request;
+    try {
+      const data = await getJson("/api/lead");
+      if (seq === request) apply(data);
+    } catch (error) {
+      if (seq !== request || !activePath) return;
+      $("lead-error").textContent = "工作台同步失败，请刷新。" + error.message;
+      $("lead-error").hidden = false;
+    }
+  }
+
+  function updateControls() {
+    const disabled = posting || !activePath || snapshot?.leader_path !== activePath;
+    pause.disabled = add.disabled = disabled;
+    for (const control of actions.children) control.disabled = posting;
+  }
+
+  async function command(body) {
+    if (posting) return;
+    posting = true;
+    updateControls();
+    const submitted = form.onsubmit;
+    const error = $("lead-dialog-error");
+    error.hidden = true;
+    try {
+      const data = await postJson("/api/lead", body);
+      if (body.action === "message" || body.action === "decide") {
+        const key = draftKey(body.path, body.task_id);
+        if (panelTask?.key === key && panelTask.goal?.value.trim() === body.text) panelTask.goal.value = "";
+        if (drafts.get(key)?.trim() === body.text) drafts.delete(key);
+      }
+      if (dialog.open && submitted === form.onsubmit) dialog.close();
+      apply(data);
+      if (body.action === "promote" || body.action === "demote") {
+        if (data.pending_path === body.path) showToast("本轮结束后切换会话身份");
+        else if (body.action === "demote") showToast("已恢复普通会话");
+      } else if (body.action === "assign") {
+        loadSessions();
+      } else if (body.action === "message") showToast("已提交补充消息");
+    } catch (cause) {
+      if (dialog.open && submitted === form.onsubmit) {
+        error.hidden = false;
+        error.textContent = cause.message;
+      } else showToast(cause.message, true);
+      refresh();
+    } finally {
+      posting = false;
+      updateControls();
+    }
+  }
+
+  function openForm(heading, submit, build) {
+    saveDraft();
+    panelTask = null;
+    dialog.classList.remove("lead-panel");
+    dialog.scrollTop = 0;
+    $("lead-question").textContent = heading;
+    $("lead-dialog-error").hidden = true;
+    fields.replaceChildren();
+    actions.replaceChildren();
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (build) command(build());
+    };
+    if (submit) {
+      const confirm = element("button", submit, "btn btn--primary");
+      confirm.type = "submit";
+      actions.append(confirm);
+    }
+    if (!dialog.open) dialog.showModal();
+    else dialog.querySelector(".icon-btn").focus();
+    updateControls();
+  }
+
+  function changeRole(row) {
+    const action = row.leader ? "demote" : "promote";
+    openForm(row.leader ? "降格为普通会话" : "升格为工作区领队", row.leader ? "确认降格" : "确认升格",
+      () => ({ action, path: row.path }));
+    fields.append(element("strong", sessionTitleText(row)), element("p", row.leader
+      ? "停止领队调度，恢复普通工具与归档功能。团队任务和会话历史会保留。"
+      : "工作区只能有一个领队。此会话将负责规划、派工和传话，不能直接执行项目操作或归档。"));
+    if (row.running) fields.append(element("p", "本轮结束后生效。"));
+    actions.prepend(button("取消", () => dialog.close(), "btn btn--ghost"));
+  }
+
+  function goalInput(label, placeholder) {
+    const input = element("textarea");
+    input.id = "lead-goal";
+    input.maxLength = 4000;
+    input.placeholder = placeholder;
+    input.required = true;
+    input.oninput = () => input.setCustomValidity(input.value.trim() ? "" : "请输入内容");
+    const caption = element("label", label);
+    caption.htmlFor = input.id;
+    fields.append(caption, input);
+    return input;
+  }
+
+  function choices(heading, name, multiple, options) {
+    const group = element("fieldset");
+    group.append(element("legend", heading));
+    const scroll = element("div");
+    for (const [value, text] of options) {
+      const label = element("label");
+      const input = element("input");
+      input.type = multiple ? "checkbox" : "radio";
+      input.name = name;
+      input.value = value;
+      input.checked = !multiple && !value;
+      label.append(input, element("span", text));
+      scroll.append(label);
+    }
+    group.append(scroll);
+    fields.append(group);
+  }
+
+  function assign() {
+    const path = activePath;
+    const id = "web-" + crypto.randomUUID();
+    openForm("分派任务", "确认分派", () => {
+      const data = new FormData(form);
+      const target = data.get("target");
+      return { path, action: "assign", task_id: id, title: goal.value.trim(), label: label.value.trim(), deps: data.getAll("deps"),
+        ...(target ? { target } : {}) };
+    });
+    const label = element("input");
+    label.maxLength = 25;
+    label.placeholder = "任务简述（选填，最多 25 字）";
+    label.setAttribute("aria-label", "任务简述");
+    fields.append(label);
+    const goal = goalInput("交付目标", "要做什么，如何验收？");
+    const reserved = new Set(snapshot.tasks.map(t => t.session_id));
+    const existing = sessions().filter(row => !row.leader && !row.empty && !reserved.has(row.id) && !row.name?.startsWith("im-"))
+      .map(row => [row.path, sessionTitleText(row) + (row.running ? " · 等待空闲" : "")]);
+    choices("目标会话", "target", false, [["", "新建独立会话"], ...existing]);
+    const deps = snapshot.tasks.filter(t => ["running", "queued"].includes(t.status));
+    if (deps.length) choices("等待以下任务完成（可选）", "deps", true, deps.map(t => [t.id, short(t)]));
+    if (snapshot.paused) fields.append(element("p", "派工已暂停，恢复后再执行。"));
+    goal.focus();
+  }
+
+  const collapsed = new Set(["completed", "cancelled"]);
+  const marks = { mail: "✉", waiting: "?", completed: "✓", failed: "!", cancelled: "−", running: "●", queued: "○", assign: "→" };
+  const short = t => t.label || Array.from(t.title || t.id).slice(0, 25).join("");
+  const member = t => {
+    if (t.kind === "mail") return t.label || "团队消息";
+    const row = sessions().find(s => (t.session_id && s.id === t.session_id) || (t.session_path && s.path === t.session_path));
+    return row && !row.name?.startsWith("lead-") ? sessionTitleText(row) : "成员 " + (t.task_id || t.id);
+  };
+
+  function disclosure(title, build) {
+    const box = element("details");
+    box.append(element("summary", title));
+    box.ontoggle = () => {
+      if (!box.open) box.querySelector("section")?.remove();
+      else if (!box.querySelector("section")) {
+        const content = element("section");
+        box.append(content);
+        build(content);
+      }
+    };
+    fields.append(box);
+  }
+
+  function loadText(title, query) {
+    const path = activePath;
+    disclosure(title, content => {
+      let offset = 0;
+      let body = "";
+      const load = button("读取中…", nextPage, "btn");
+      content.append(load);
+      async function nextPage() {
+        load.disabled = true;
+        load.textContent = "读取中…";
+        try {
+          const page = await postJson("/api/lead", { ...query, path, offset });
+          if (!content.isConnected || activePath !== path) return;
+          body += page.text;
+          offset = page.next_offset;
+          content.replaceChildren(taskMarkdown(body || "无文字回报"));
+          if (offset != null) {
+            load.textContent = "继续读取";
+            content.append(load);
+          }
+        } catch (error) {
+          load.textContent = "读取失败，点击重试 · " + error.message;
+        } finally {
+          load.disabled = false;
+        }
+      }
+      nextPage();
+    });
+  }
+
+  function original(record) {
+    loadText(record.legacy ? "历史回报，可能已截断" : "原始回报",
+      { action: "read_report", report_id: record.report_id });
+  }
+
+  function openWorker(t) {
+    if (sessions().some(row => row.path === t.session_path)) actions.prepend(button("打开会话", () => {
+      dialog.close();
+      switchSession(t.session_path);
+    }, "btn"));
+  }
+
+  function eventDetail(event) {
+    const t = snapshot?.tasks.find(row => row.id === event.task_id);
+    openForm(event.report_id ? "成员回报" : "消息详情", "");
+    dialog.classList.add("lead-panel");
+    fields.append(element("strong", event.label || (t && short(t)) || event.task_id),
+      element("p", [labels[event.kind] || "事件", event.attempt && "第 " + event.attempt + " 次", event.task_id].filter(Boolean).join(" · ")),
+      element("div", event.text, "lead-summary"));
+    if (event.report_id && activePath) original(event);
+    else if (event.report_id) fields.append(element("p", "当前会话已不是领队，无法读取回报。"));
+    else if (event.legacy || ["completed", "failed"].includes(event.kind)) fields.append(element("p", "历史回报，可能已截断"));
+    if (t && activePath) {
+      openWorker(t);
+      actions.append(button("当前任务", () => detail(snapshot.tasks.find(row => row.id === t.id) || t), "btn"));
+    }
+  }
+
+  function mailCard(mail) {
+    const card = element("details", null, "lead-mail");
+    const head = element("summary");
+    const failures = mail.filter(m => m.kind === "failed");
+    card.classList.toggle("has-error", !!failures.length);
+    const first = failures[0] || mail[0];
+    const names = [...new Set(mail.map(member))];
+    const avatars = element("span", null, "lead-avatars");
+    avatars.setAttribute("aria-hidden", "true");
+    for (const name of names.slice(0, 5)) avatars.append(element("i", Array.from(name.replace(/^成员 /, ""))[0]));
+    if (names.length > 5) avatars.append(element("i", "+" + (names.length - 5)));
+    head.append(avatars, element("b", mail.length + (first.kind === "mail" ? " 条团队消息" : " 条成员回报") + (failures.length ? " · " + failures.length + " 失败" : "")),
+      element("span", [first.label, first.text].filter(Boolean).join(" · "), "lead-preview"));
+    card.append(head);
+    card.ontoggle = () => {
+      if (!card.open) card.querySelector("section")?.remove();
+      else if (!card.querySelector("section")) {
+        const rows = element("section");
+        for (const m of mail) {
+          const row = button("", () => eventDetail(m));
+          row.dataset.state = m.kind;
+          row.append(element("span", marks[m.kind] + " " + labels[m.kind]),
+            element("small", member(m)), element("b", m.label || m.text), element("span", "›"));
+          rows.append(row);
+        }
+        card.append(rows);
+      }
+    };
+    return card;
+  }
+
+  function detail(t) {
+    const target = { path: activePath, task_id: t.id, expected_status: t.status, expected_attempts: t.attempts };
+    const key = draftKey(activePath, t.id);
+    const active = ["queued", "running", "waiting"].includes(t.status);
+    const canSend = (active && (t.status !== "waiting" || !!t.gate_id)) || t.status === "completed";
+    openForm("任务详情", t.gate_id ? "答复成员" : canSend ? "发送补充" : "", canSend ? () => ({ ...target, action: t.gate_id ? "decide" : "message", gate_id: t.gate_id, text: goal.value.trim() }) : null);
+    dialog.classList.add("lead-panel");
+    fields.append(element("strong", short(t)), element("p", labels[t.status] + " · 尝试 " + t.attempts + " 次 · " + t.id));
+    if (t.parent_id) fields.append(element("p", "父任务 · " + t.parent_id));
+    if (t.question) fields.append(element("p", "待决定 · " + t.question));
+    if (t.session_id) fields.append(element("p", member(t)));
+    if (t.result && !active && !t.legacy) fields.append(element("div", t.result, "lead-summary"));
+    loadText("完整任务描述", { action: "read_task", task_id: t.id });
+    if (t.deps.length) disclosure("前置依赖", body => {
+      for (const id of t.deps) {
+        const dep = snapshot.tasks.find(row => row.id === id);
+        if (dep) body.append(button(short(dep), () => detail(dep), "btn"));
+      }
+    });
+    if (t.report_id) original(t);
+    else if (t.result && !active) disclosure("历史结果（可能已截断）", body => body.append(taskMarkdown(t.result)));
+    const history = snapshot.events.filter(e => e.task_id === t.id);
+    if (history.length) disclosure("近期执行历史", body => {
+      for (const event of history) body.append(eventRow(event, t));
+    });
+    const goal = canSend ? goalInput("补充消息", "发送到本任务的执行会话") : null;
+    if (goal) goal.value = drafts.get(key) || "";
+    panelTask = { task: t, key, goal };
+    openWorker(t);
+    if (active) actions.prepend(button("取消任务", () => {
+      openForm("取消任务", "确认取消", () => ({ ...target, action: "cancel" }));
+      panelTask = { task: t, key };
+      fields.append(element("strong", short(t)), element("p", "停止后不会撤销已经完成的操作。"));
+      actions.prepend(button("返回", () => detail(t), "btn"));
+    }, "btn btn--ghost"));
+    if (["failed", "cancelled"].includes(t.status)) {
+      actions.append(button("重试原任务", () => command({ ...target, action: "retry" }), "btn btn--primary"));
+    }
+  }
+
+  function taskNode(t) {
+    const node = button("", () => detail(t), "lead-task");
+    node.dataset.state = t.status;
+    node.append(element("span", marks[t.status] + " " + labels[t.status]), element("b", short(t)),
+      element("small", t.attempts ? member(t) + " · 第 " + t.attempts + " 次" : "待接单"));
+    return node;
+  }
+
+  function taskList(rows) {
+    for (const state of ["failed", "waiting", "running", "queued", "completed", "cancelled"]) {
+      const group = rows.filter(t => t.status === state);
+      if (!group.length) continue;
+      const section = element("details");
+      section.open = !collapsed.has(state);
+      section.append(element("summary", labels[state] + " · " + group.length));
+      const fill = () => {
+        if (section.open && section.childElementCount === 1) section.append(...group.map(taskNode));
+        if (!section.open) section.querySelectorAll("button").forEach(node => node.remove());
+      };
+      section.ontoggle = () => {
+        if (!section.isConnected) return;
+        if (section.open) collapsed.delete(state);
+        else collapsed.add(state);
+        fill();
+      };
+      fill();
+      tasks.append(section);
+    }
+  }
+
+  function eventRow(event, t) {
+    const line = t ? button("", () => eventDetail(event)) : element("div");
+    line.className = "lead-event";
+    line.dataset.state = event.kind;
+    const time = new Date(event.at * 1000).toLocaleTimeString("zh-CN", { hour12: false });
+    const label = event.kind === "assign" ? "领队分派任务" : event.text;
+    line.append(element("time", time), element("span", (marks[event.kind] || "·") + " " + label),
+      element("small", t ? short(t) : ""));
+    return line;
+  }
+
+  function renderEvents() {
+    const events = $("lead-events");
+    const top = events.scrollTop;
+    const byId = new Map(snapshot.tasks.map(t => [t.id, t]));
+    const rows = snapshot.events.filter(e => filter === "all" ||
+      (filter === "errors" ? ["failed", "report_error"].includes(e.kind) : e.report_id));
+    events.replaceChildren(...rows.map(event => eventRow(event, byId.get(event.task_id))));
+    if (!rows.length) events.append(element("p", filter === "all" ? "等待任务交接与执行回报" : "暂无匹配消息", "lead-empty"));
+    events.scrollTop = top;
+  }
+
+  function render() {
+    updateControls();
+    $("lead-flow").setAttribute("aria-pressed", String(!list));
+    $("lead-list").setAttribute("aria-pressed", String(list));
+    if (!snapshot || snapshot.leader_path !== activePath) {
+      $("lead-progress").textContent = "正在加载工作区…";
+      tasks.replaceChildren();
+      $("lead-events").replaceChildren();
+      return;
+    }
+    const rows = snapshot.tasks;
+    const count = status => rows.filter(t => t.status === status).length;
+    pause.textContent = snapshot.paused ? "恢复派工" : "暂停派工";
+    $("lead-progress").textContent = [
+      snapshot.paused ? "派工已暂停" : count("running") + " 执行中",
+      count("queued") + " 排队",
+      ...(count("waiting") ? [count("waiting") + " 待决定"] : []),
+      count("failed") + " 失败",
+      count("completed") + " / " + rows.length + " 完成",
+    ].join(" · ");
+    const space = tasks.parentElement;
+    const { scrollTop, scrollLeft } = space;
+    tasks.replaceChildren();
+    tasks.classList.toggle("is-list", list);
+    if (!rows.length) {
+      tasks.append(element("p", "还没有团队任务。向领队描述目标，或直接分派给指定会话。", "lead-empty"));
+    } else if (list) {
+      taskList(rows);
+    } else {
+      drawFlow(tasks, rows, taskNode);
+    }
+    space.scrollTo(scrollLeft, scrollTop);
+    renderEvents();
+  }
+
+  for (const choice of $("lead-filter").children) {
+    choice.onclick = () => {
+      filter = choice.dataset.filter;
+      for (const item of $("lead-filter").children) item.setAttribute("aria-pressed", String(item === choice));
+      $("lead-events").scrollTop = 0;
+      if (snapshot) renderEvents();
+    };
+  }
+
+  // 各列按前置任务深度排列。连线始终用节点的实际位置，兼容多行标题和侧栏收放。
+  function drawFlow(container, rows, makeNode) {
+    const root = element("div", "领队", "lead-root");
+    const nodes = new Map(rows.map(t => [t.id, makeNode(t)]));
+    const depths = new Map();
+    const columns = [];
+    for (let pending = rows; pending.length;) {
+      const wait = [];
+      for (const t of pending) {
+        const deps = t.deps.filter(id => nodes.has(id));
+        if (deps.some(id => !depths.has(id))) {
+          wait.push(t);
+          continue;
+        }
+        const depth = deps.reduce((n, id) => Math.max(n, depths.get(id) + 1), 0);
+        depths.set(t.id, depth);
+        columns[depth] ??= element("div", "", "lead-lane");
+        columns[depth].append(nodes.get(t.id));
+      }
+      if (wait.length === pending.length) {
+        container.append(...rows.map(t => nodes.get(t.id)));
+        container.classList.add("is-list");
+        return;
+      }
+      pending = wait;
+    }
+    const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    wires.setAttribute("aria-hidden", "true");
+    container.append(wires, root, ...columns);
+    for (const t of rows) {
+      const target = nodes.get(t.id);
+      const sources = t.deps.map(id => nodes.get(id)).filter(Boolean);
+      if (!sources.length) sources.push(root);
+      for (const source of sources) {
+        const path = document.createElementNS(wires.namespaceURI, "path");
+        const x = source.offsetLeft + source.offsetWidth, y = source.offsetTop + source.offsetHeight / 2;
+        const u = target.offsetLeft, v = target.offsetTop + target.offsetHeight / 2;
+        const mid = (x + u) / 2;
+        path.setAttribute("d", "M" + x + " " + y + " C" + mid + " " + y + " " + mid + " " + v + " " + u + " " + v);
+        if (t.status === "running") path.classList.add("is-running");
+        wires.append(path);
+      }
+    }
+  }
+
+  new ResizeObserver(() => {
+    if (!board.hidden && !list) render();
+  }).observe(board.querySelector(".lead-space"));
+
+  $("lead-tab").onclick = () => toggle(true);
+  $("chat-tab").addEventListener("click", () => { if (activePath) toggle(false); });
+  $("lead-flow").onclick = () => { list = false; render(); };
+  $("lead-list").onclick = () => { list = true; render(); };
+  $("lead-refresh").onclick = refresh;
+  dialog.querySelector(".icon-btn").onclick = () => dialog.close();
+  dialog.onclose = () => {
+    if (dialog.open) return;
+    saveDraft();
+    panelTask = null;
+    fields.replaceChildren();
+    actions.replaceChildren();
+    form.onsubmit = null;
+  };
+  pause.onclick = () => command({ action: snapshot.paused ? "resume" : "pause", path: activePath });
+  add.onclick = assign;
+  return { sync, refresh, changeRole, mailCard,
+    get active() { return !!activePath; },
+    get available() { return snapshot?.available !== false; }
+  };
+}

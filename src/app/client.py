@@ -12,6 +12,8 @@ from urllib.parse import urlencode, urlsplit
 
 from ai.message import JsonValue
 
+from .web.inputs import MAX_REQUEST_BYTES
+
 type Row = dict[str, JsonValue]
 
 
@@ -35,13 +37,23 @@ class Snapshot:
     provider: str = ""
     thinking: str = ""
     approval: str = ""
+    approval_locked: bool = False
+    session_approval: str = ""
+    workspace_approval: str = ""
+    default_approval: str = ""
     auto_review: bool = False
     stats: Row = field(default_factory=dict[str, JsonValue])
     draft_thinking: str = ""
     queued: list[Row] = field(default_factory=list[Row])
     can_steer: bool = False
+    can_submit: bool = False
     commands: list[Row] = field(default_factory=list[Row])
     issue: Row | None = None
+    tool_progress: list[Row] = field(default_factory=list[Row])
+    task_cursor: str = ""
+    leader: bool = False
+    compacting: bool = False
+    compaction_result: Row | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +97,8 @@ def _cursor(row: Row) -> int:
 
 
 class Client:
+    include_skills = False
+
     def __init__(self, url: str = "http://127.0.0.1:8000", workspace: str = "main"):
         try:
             parts = urlsplit(url)
@@ -124,11 +138,17 @@ class Client:
     def _snapshot(
         self, method: str, previous: Snapshot | None = None, **params: JsonValue
     ) -> Snapshot:
+        if self.include_skills:
+            params["include_skills"] = True
         if previous is not None:
             params["revision"] = previous.revision
+            if previous.task_cursor:
+                params["task_cursor"] = previous.task_cursor
         row = self._call(method, **params)
         pending = row.get("pending")
         issue = row.get("issue")
+        raw_result = row.get("compaction_result")
+        compaction_result = raw_result if isinstance(raw_result, dict) else None
         revision = _string(row, "revision")
         cached = previous if previous is not None and previous.revision == revision else None
         return Snapshot(
@@ -141,18 +161,32 @@ class Client:
             revision=revision,
             draft=_string(row, "draft"),
             pending=None if pending is None else _row(pending),
-            tasks=_rows(row.get("tasks")),
+            tasks=previous.tasks
+            if previous
+            and row.get("tasks") is None
+            and previous.task_cursor == row.get("task_cursor")
+            else _rows(row.get("tasks")),
+            task_cursor=_string(row, "task_cursor", ""),
             error=_string(row, "error", ""),
             issue=issue if isinstance(issue, dict) else None,
             provider=_string(row, "provider", ""),
             thinking=_string(row, "thinking", ""),
             approval=_string(row, "approval", ""),
+            approval_locked=row.get("approval_locked") is True,
+            session_approval=_string(row, "session_approval", ""),
+            workspace_approval=_string(row, "workspace_approval", ""),
+            default_approval=_string(row, "default_approval", ""),
             auto_review=row.get("auto_review") is True,
             stats=cached.stats if cached else _row(row.get("stats", {})),
             draft_thinking=_string(row, "draft_thinking", ""),
+            tool_progress=_rows(row.get("tool_progress", [])),
             queued=_rows(row.get("queued", [])),
             can_steer="queued" in row,
+            can_submit=row.get("can_submit") is True,
             commands=cached.commands if cached else _rows(row.get("commands", [])),
+            leader=row.get("leader") is True,
+            compacting=row.get("compacting") is True,
+            compaction_result=compaction_result,
         )
 
     def snapshot(self, previous: Snapshot | None = None) -> Snapshot:
@@ -160,6 +194,9 @@ class Client:
 
     def sessions(self) -> list[Row]:
         return _rows(self._call("sessions").get("sessions"))
+
+    def lead(self, session_id: str, action: str) -> Row:
+        return self._call("lead", session_id=session_id, action=action)
 
     def new(self) -> Snapshot:
         return self._snapshot("new")
@@ -169,6 +206,9 @@ class Client:
 
     def fork(self, session_id: str, entry_id: str) -> Snapshot:
         return self._snapshot("fork", session_id=session_id, entry_id=entry_id)
+
+    def rewind(self, session_id: str, entry_id: str) -> Snapshot:
+        return self._snapshot("rewind", session_id=session_id, entry_id=entry_id)
 
     def models(self, session_id: str) -> list[str]:
         values = self._call("models", session_id=session_id).get("models")
@@ -182,8 +222,44 @@ class Client:
     def action(self, session_id: str, ident: str, enabled: bool | None = None) -> Row:
         return self._call("action", session_id=session_id, id=ident, enabled=enabled)
 
-    def start(self, session_id: str, text: str) -> Turn:
-        row = self._call("start", session_id=session_id, text=text)
+    def start(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        images: list[Row] | None = None,
+        files: list[Row] | None = None,
+    ) -> Turn:
+        row = self._send("start", session_id, text, images, files)
+        return self._turn(session_id, row)
+
+    def submit(self, session_id: str, text: str, *, images: list[Row] | None = None) -> Turn | None:
+        row = self._send("submit", session_id, text, images)
+        return None if row.get("queued") is True else self._turn(session_id, row)
+
+    def _send(
+        self,
+        method: str,
+        session_id: str,
+        text: str,
+        images: list[Row] | None,
+        files: list[Row] | None = None,
+        *,
+        turn_id: str | None = None,
+    ) -> Row:
+        params: Row = {"session_id": session_id, "text": text}
+        if turn_id is not None:
+            params["turn_id"] = turn_id
+        if images:
+            params["images"] = list(images)
+        if files:
+            params["files"] = list(files)
+        if (images or files) and len(json.dumps({"method": method, **params})) > MAX_REQUEST_BYTES:
+            raise ClientError("消息和附件编码后超过 32MB, 请移除部分附件")
+        return self._call(method, **params)
+
+    @staticmethod
+    def _turn(session_id: str, row: Row) -> Turn:
         return Turn(
             session_id,
             _string(row, "turn_id"),
@@ -229,8 +305,17 @@ class Client:
     def cancel(self, session_id: str, turn_id: str) -> None:
         self._call("cancel", session_id=session_id, turn_id=turn_id)
 
-    def steer(self, session_id: str, turn_id: str, text: str) -> None:
-        self._call("steer", session_id=session_id, turn_id=turn_id, text=text)
+    def compact(self, session_id: str) -> None:
+        self._call("compact", session_id=session_id)
+
+    def steer(
+        self, session_id: str, turn_id: str, text: str, *, images: list[Row] | None = None
+    ) -> None:
+        self._send("steer", session_id, text, images, turn_id=turn_id)
+
+    def take(self, session_id: str, turn_id: str, ident: str) -> tuple[str, list[Row]]:
+        row = self._call("take", session_id=session_id, turn_id=turn_id, id=ident)
+        return _string(row, "text"), _rows(row.get("images", []))
 
     def queue(
         self, session_id: str, turn_id: str, ident: str, action: str, text: str | None = None

@@ -32,6 +32,7 @@ from ai.tool import Tool
 
 from .loop import (
     AfterToolCallHook,
+    AlignRequestHook,
     BeforeToolCallHook,
     FinishTurnHook,
     GetApiKeyHook,
@@ -254,6 +255,7 @@ class Agent:
         *,
         thinking_level: str | None = None,
         review_input: str | None = None,
+        align_request: AlignRequestHook | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """跑一次 run. 给了 user_text 就只往消息列表追加, 不落盘.
 
@@ -275,7 +277,7 @@ class Agent:
             # 上轮的网络线程可能仍在退出, 不能让它看到下一轮已复位的信号。
             self._abort = ManualAbort()
             self._abort_handled = False
-        config = self._build_config()
+        config = replace(self._build_config(), align_request=align_request)
         if self._permissions.mode == "auto-review":
             config = replace(
                 config, review_input=user_text if user_text is not None else review_input

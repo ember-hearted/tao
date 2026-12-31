@@ -78,7 +78,7 @@ def assistant_texts(messages: Sequence[object]) -> list[str]:
 class ReplTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.enterContext(
             mock.patch("agent.session.sessions_dir", return_value=self.root / ".tao" / "sessions")
         )
@@ -209,14 +209,16 @@ class ReplTest(unittest.TestCase):
         self.assertIn("[tool] read ok\n", err)
 
     def test_compact_does_not_submit_a_turn(self) -> None:
-        stream = FauxStream([FauxStep(text="答复"), FauxStep(text="继续")])
+        stream = FauxStream([FauxStep(text=t) for t in ("答复", "精简目标", "继续")])
         code, out, _, _ = self.execute(
-            self.options(), ["/compact", "开始", "/compact", "下一步", "/quit"], stream
+            self.options(), ["/compact", "开始" * 300, "/compact", "下一步", "/quit"], stream
         )
         self.assertEqual(code, 0)
         self.assertIn("暂无可压缩的历史", out)
-        self.assertIn("已压缩历史上下文", out)
-        self.assertEqual(len(stream.requests), 2)
+        self.assertIn("模型摘要", out)
+        self.assertEqual(len(stream.requests), 3)
+        self.assertEqual(stream.requests[1].tools, [])
+        self.assertIn("精简目标", str(stream.requests[-1].messages))
         self.assertIn("(previous conversation summary)", str(stream.requests[-1].messages))
 
     def test_reload_rereads_extension_files_without_a_turn(self) -> None:

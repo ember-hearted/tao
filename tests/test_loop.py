@@ -80,7 +80,7 @@ from ai.message import (
     UserMessage,
 )
 from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamChunk, StreamFn, StreamRequest
+from ai.stream import StreamChunk, StreamFn, StreamRequest, TextDelta
 from ai.tool import (
     AbortHandle,
     ConstrainedSampling,
@@ -533,10 +533,10 @@ class LoopTest(unittest.TestCase):
         stream = FauxStream(
             [
                 FauxStep(tool_calls=(tool_call("a", text="a"),), stop_reason="toolUse"),
-                FauxStep(text="中间答复"),
+                FauxStep(tool_calls=(tool_call("wait", "finish"),), stop_reason="toolUse"),
                 FauxStep(text="继续"),
-                FauxStep(thinking="思考", text="原文"),
-                FauxStep(text="改写"),
+                FauxStep(tool_calls=(tool_call("done", "finish"),), stop_reason="toolUse"),
+                FauxStep(text="答复"),
             ]
         )
 
@@ -549,14 +549,22 @@ class LoopTest(unittest.TestCase):
         config = replace(
             self.make_config(stream, tools={"echo": EchoTool()}),
             finish_turn=finish,
-            final_prompt=lambda: "改写提示",
+            final_prompt=lambda: "收尾提示",
         )
         events = list(run_loop_sync(config=config, messages=messages, pending=pending))
         self.assertEqual(user_texts(stream.requests[2]), ["问题", "追问"])
         self.assertTrue(all(r.tools for r in stream.requests[:-1]))
         final = stream.requests[-1]
-        self.assertEqual([m.role for m in final.messages], ["system", "user"])
-        self.assertEqual([m.content for m in final.messages], ["改写提示", "原文"])
+        for request in stream.requests[:-1]:
+            self.assertEqual(request.tool_choice, "required")
+            self.assertNotIn("收尾提示", str(request.messages))
+        self.assertEqual(user_texts(final), ["问题", "追问"])
+        self.assertIn("收尾提示", str(final.messages))
+        self.assertEqual(
+            [m.tool_call_id for m in final.messages if isinstance(m, ToolResultMessage)],
+            ["a", "wait", "done"],
+        )
+        self.assertEqual(final.tool_choice, "none")
         self.assertEqual(final.tools, [])
         self.assertEqual(
             [m.content for m in messages if isinstance(m, UserMessage)], ["问题", "追问"]
@@ -565,26 +573,60 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(types_of(events).count("agent_end"), 1)
         end = events[-1]
         assert isinstance(end, AgentEnd)
-        self.assertEqual(end.messages[-1].content, [TextContent(text="改写")])
+        self.assertEqual(end.messages[-1].content, [TextContent(text="答复")])
+
+    def test_finish_must_be_alone_and_empty_and_not_shadow_registered_tools(self) -> None:
+        registered = EchoTool()
+        registered.name = "finish"
+        stream = FauxStream(
+            [
+                FauxStep(
+                    tool_calls=(
+                        tool_call("a", "finish", text="work"),
+                        tool_call("b", "tao_finish"),
+                    ),
+                    stop_reason="toolUse",
+                ),
+                FauxStep(
+                    tool_calls=(tool_call("c", "tao_finish", draft="no"),), stop_reason="toolUse"
+                ),
+                FauxStep(tool_calls=(tool_call("d", "tao_finish"),), stop_reason="toolUse"),
+                FauxStep(text="answer"),
+            ]
+        )
+        config = replace(
+            self.make_config(stream, tools={"finish": registered}),
+            final_prompt=lambda: "final only",
+        )
+        messages: list[Message] = []
+        events = list(run_loop_sync(config=config, messages=messages, pending=PendingMessages()))
+        self.assertEqual(types_of(events).count("tool_execution_start"), 1)
+        self.assertEqual([r.tool_choice for r in stream.requests], ["required"] * 3 + ["none"])
+        self.assertEqual(
+            {m.tool_call_id: m.is_error for m in messages if isinstance(m, ToolResultMessage)},
+            {"a": False, "b": True, "c": True, "d": False},
+        )
+        self.assertEqual({t.name for t in stream.requests[0].tools}, {"finish", "tao_finish"})
 
     def test_final_request_never_runs_tools_or_repeats_itself(self) -> None:
         stream = FauxStream(
             [
-                FauxStep(text="原文"),
-                FauxStep(text="改写", tool_calls=(tool_call("unexpected"),), stop_reason="toolUse"),
+                FauxStep(tool_calls=(tool_call("done", "finish"),), stop_reason="toolUse"),
+                FauxStep(text="答复", tool_calls=(tool_call("unexpected"),), stop_reason="toolUse"),
             ]
         )
         config = replace(
-            self.make_config(stream, tools={"echo": EchoTool()}), final_prompt=lambda: "改写提示"
+            self.make_config(stream, tools={"echo": EchoTool()}), final_prompt=lambda: "收尾提示"
         )
         messages: list[Message] = []
         events = list(run_loop_sync(config=config, messages=messages, pending=PendingMessages()))
         self.assertNotIn("tool_execution_start", types_of(events))
         self.assertEqual(len(stream.requests), 2)
-        self.assertEqual(messages[-1].content, [TextContent(text="改写")])
+        self.assertEqual(messages[-1].content, [TextContent(text="答复")])
 
     def test_final_prompt_skips_incomplete_or_forced_end(self) -> None:
         for step in (
+            FauxStep(text="直接作答"),
             FauxStep(text="部分", stop_reason="length"),
             FauxStep(text="失败", stop_reason="error"),
             FauxStep(text="中断", stop_reason="aborted"),
@@ -592,24 +634,33 @@ class LoopTest(unittest.TestCase):
             FauxStep(text="   "),
         ):
             stream = FauxStream([step])
-            config = replace(self.make_config(stream), final_prompt=lambda: "改写")
+            config = replace(self.make_config(stream), final_prompt=lambda: "答复")
             list(run_loop_sync(config=config, messages=[], pending=PendingMessages()))
             self.assertEqual(len(stream.requests), 1)
 
         def force_end(_turn: TurnContext, _signal: AbortHandle) -> TurnDecision:
             return "end"
 
-        stream = FauxStream([FauxStep(text="结束")])
+        stream = FauxStream(
+            [FauxStep(tool_calls=(tool_call("done", "finish"),), stop_reason="toolUse")]
+        )
         config = replace(
-            self.make_config(stream), final_prompt=lambda: "改写", finish_turn=force_end
+            self.make_config(stream), final_prompt=lambda: "答复", finish_turn=force_end
         )
         list(run_loop_sync(config=config, messages=[], pending=PendingMessages()))
         self.assertEqual(len(stream.requests), 1)
 
     def test_steering_during_final_request_restores_normal_tools(self) -> None:
-        stream = FauxStream([FauxStep(text=s) for s in ("原文", "简", "新答复", "新改写")])
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=(tool_call("first", "finish"),), stop_reason="toolUse"),
+                FauxStep(text="简"),
+                FauxStep(tool_calls=(tool_call("second", "finish"),), stop_reason="toolUse"),
+                FauxStep(text="新答复"),
+            ]
+        )
         config = replace(
-            self.make_config(stream, tools={"echo": EchoTool()}), final_prompt=lambda: "改写提示"
+            self.make_config(stream, tools={"echo": EchoTool()}), final_prompt=lambda: "收尾提示"
         )
         pending = PendingMessages()
         messages: list[Message] = []
@@ -622,18 +673,23 @@ class LoopTest(unittest.TestCase):
         asyncio.run(scenario())
         self.assertEqual([bool(r.tools) for r in stream.requests], [True, False, True, False])
         self.assertEqual(user_texts(stream.requests[2]), ["新问题"])
-        self.assertEqual(user_texts(stream.requests[3]), ["新答复"])
+        self.assertEqual(user_texts(stream.requests[3]), ["新问题"])
 
     def test_abort_during_final_request_leaves_pending_messages(self) -> None:
-        stream = FauxStream([FauxStep(text="原文"), FauxStep(text="改写")])
+        stream = FauxStream(
+            [
+                FauxStep(tool_calls=(tool_call("done", "finish"),), stop_reason="toolUse"),
+                FauxStep(text="答复"),
+            ]
+        )
         signal = ManualAbort()
-        config = replace(self.make_config(stream), signal=signal, final_prompt=lambda: "改写提示")
+        config = replace(self.make_config(stream), signal=signal, final_prompt=lambda: "收尾提示")
         pending = PendingMessages()
         messages: list[Message] = []
 
         async def scenario() -> None:
             async for event in run_loop(config=config, messages=messages, pending=pending):
-                if isinstance(event, MessageUpdate) and event.delta == "改":
+                if isinstance(event, MessageUpdate) and event.delta == "答":
                     pending.follow_up.append("后续")
                     signal.abort()
 
@@ -641,7 +697,7 @@ class LoopTest(unittest.TestCase):
         last = messages[-1]
         assert isinstance(last, AssistantMessage)
         self.assertEqual(last.stop_reason, "aborted")
-        self.assertEqual(last.content, [TextContent(text="改")])
+        self.assertEqual(last.content, [TextContent(text="答")])
         self.assertEqual(pending.drain_follow_up(), ["后续"])
 
     def test_first_thinking_delta_starts_decode_timing(self) -> None:
@@ -657,6 +713,7 @@ class LoopTest(unittest.TestCase):
         class ProgressStream(FauxStream):
             def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
                 if not self.requests:
+                    yield TextDelta(text="半截")
                     yield RunIssue(
                         phase="retrying",
                         code="TIMEOUT",
@@ -693,6 +750,33 @@ class LoopTest(unittest.TestCase):
         self.assertEqual(len(stream.requests), 2)
         second_roles = [message.role for message in stream.requests[1].messages]
         self.assertEqual(second_roles, ["system", "user", "assistant", "toolResult"])
+
+    def test_message_reset_discards_streamed_partial_before_retry(self) -> None:
+        class ResetStream(FauxStream):
+            def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+                if not self.requests:
+                    yield TextDelta(text="旧")
+                    yield RunIssue(
+                        phase="retrying",
+                        code="SERVER",
+                        message="模型服务暂时不可用",
+                        attempt=1,
+                        max_retries=3,
+                    )
+                yield from super().__call__(request)
+
+        stream = ResetStream([FauxStep(text="新")])
+        agent = self.make_agent(stream)
+        events = asyncio.run(collect(agent.run("在吗")))
+        types = types_of(events)
+        self.assertLess(types.index("message_reset"), types.index("run_issue"))
+        final = next(event.message for event in events if isinstance(event, MessageEnd))
+        assert isinstance(final, AssistantMessage)
+        self.assertEqual(
+            [block.text for block in final.content if isinstance(block, TextContent)],
+            ["新"],
+        )
+        self.assertEqual(len(stream.requests), 1)
 
     def test_steering_inserted_after_tool_batch(self) -> None:
         call = tool_call("c1", text="hi")

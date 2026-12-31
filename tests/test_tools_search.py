@@ -84,7 +84,8 @@ class TreeTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.root = Path(self._tmp.name)
+        # macOS 的 TMPDIR 指向 /var, 解析成 /private/var 才能和工具的路径比较对齐.
+        self.root = Path(self._tmp.name).resolve()
 
     def write(self, name: str, text: str) -> Path:
         return self.write_bytes(name, text.encode("utf-8"))

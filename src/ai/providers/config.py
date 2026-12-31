@@ -1,4 +1,4 @@
-"""供应商配置表. 配置来自 models.json: 包内 models.json 是内置表,
+"""供应商配置表. 配置来自 models.json: 包内 models.json 是内置表(默认空),
 ~/.tao/models.json (可用 TAO_MODELS_FILE 指向别的文件) 按 id 覆盖内置表.
 
 兼容 OpenAI chat completions 的端点只在 JSON 里加一项, 不改 Python.
@@ -18,8 +18,8 @@ from typing import Any, Literal, cast
 
 from ..message import JsonValue, RunIssue
 
-# 目前只实现了一种协议. 加协议时同时扩这个集合与 registry 的工厂表.
-Protocol = Literal["openai"]
+Protocol = Literal["openai", "anthropic"]
+API_NAMES: dict[Protocol, str] = {"openai": "openai-completions", "anthropic": "anthropic-messages"}
 
 # 模型自己能收哪些模态. 判断收不收图只问 "image" 在不在里面, 不另设布尔.
 InputModality = Literal["text", "image"]
@@ -31,7 +31,7 @@ DEFAULT_MAX_OUTPUT = 16_384
 _ERROR_DETAIL_LIMIT = 200
 
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_PROVIDER_KEYS = frozenset({"baseUrl", "api", "apiKey", "models", "compat"})
+_PROVIDER_KEYS = frozenset({"baseUrl", "api", "apiKey", "models", "compat", "disabled"})
 _MODEL_KEYS = frozenset(
     {
         "id",
@@ -290,12 +290,16 @@ def _read_models_file(
     catalog = dict(base)
     for provider_id, raw_provider in providers.items():
         where = f"{path}: providers.{provider_id}"
-        catalog[provider_id] = _parse_provider(
+        parsed = _parse_provider(
             provider_id,
             raw_provider,
             where,
             catalog.get(provider_id),
         )
+        if parsed is None:
+            catalog.pop(provider_id, None)
+        else:
+            catalog[provider_id] = parsed
     return catalog
 
 
@@ -320,18 +324,22 @@ def _parse_provider(
     raw: object,
     where: str,
     base: ProviderConfig | None,
-) -> ProviderConfig:
+) -> ProviderConfig | None:
     if not provider_id.strip():
         raise ProviderError(f"{where}: 供应商 id 不能为空")
     obj = _object(raw, where)
     _check_keys(obj, _PROVIDER_KEYS, where)
+    if "disabled" in obj:
+        if _bool(obj["disabled"], f"{where}.disabled"):
+            return None
+        base = None
 
     base_url = base.base_url if base is not None else None
     if "baseUrl" in obj:
         base_url = _string(obj["baseUrl"], f"{where}.baseUrl")
     protocol = base.protocol if base is not None else None
     if "api" in obj:
-        protocol = _parse_protocol(obj["api"], f"{where}.api")
+        protocol = parse_protocol(obj["api"], f"{where}.api")
     if base_url is None:
         raise ProviderError(f"{where}.baseUrl: 新供应商缺少必填字段")
     if protocol is None:
@@ -386,11 +394,12 @@ def _parse_provider(
     )
 
 
-def _parse_protocol(value: object, where: str) -> Protocol:
+def parse_protocol(value: object, where: str) -> Protocol:
     text = _string(value, where)
-    if text in ("openai", "openai-completions"):
-        return "openai"
-    raise ProviderError(f"{where}: 不支持的协议 {text!r} (当前只支持 openai-completions)")
+    for protocol, api in API_NAMES.items():
+        if text in (protocol, api):
+            return protocol
+    raise ProviderError(f"{where}: 不支持的协议 {text!r} (支持 {', '.join(API_NAMES.values())})")
 
 
 def _parse_api_key(value: object, where: str) -> tuple[str | None, str | None]:

@@ -61,6 +61,205 @@ test("message head live slot is a single-line middle status", () => {
   assert.match(app, /refreshLiveStatus/);
 });
 
+test("overview pauses while hidden and polls once per active interval after resume", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source && !activityBusy" });
+    const counts = await evaluate(page.cdp, `(async () => {
+      let hidden = false;
+      Object.defineProperty(document, 'hidden', { get: () => hidden });
+      const visibility = value => {
+        hidden = value;
+        document.dispatchEvent(new Event('visibilitychange'));
+      };
+      let calls = 0;
+      let now = Date.now();
+      Date.now = () => now;
+      let nextId = 10000;
+      const timers = new Map();
+      window.setTimeout = (fn, delay) => {
+        const id = ++nextId;
+        timers.set(id, { fn, due: now + delay });
+        return id;
+      };
+      const clear = window.clearTimeout;
+      window.clearTimeout = id => { if (!timers.delete(id)) clear(id); };
+      const tick = async ms => {
+        const end = now + ms;
+        for (;;) {
+          await Promise.resolve();
+          const next = [...timers].sort((a,b) => a[1].due - b[1].due)[0];
+          if (!next || next[1].due > end) break;
+          timers.delete(next[0]);
+          now = next[1].due;
+          next[1].fn();
+        }
+        now = end;
+        return calls;
+      };
+      let question = null;
+      getJson = async () => { calls++; return { pending_interaction: question }; };
+      setBusy(true);
+      openActivity({focus:false});
+      await tick(0);
+      calls = 0;
+      scheduleActivityRefresh();
+      visibility(true);
+      scheduleActivityRefresh();
+      const paused = await tick(5000);
+      visibility(false);
+      const resumed = await tick(0);
+      const active = await tick(3000);
+      setBusy(false);
+      closeActivity(true);
+      question = {kind:'question', question:'继续吗', request_id:'q', options:[]};
+      renderInteraction(question, 'session');
+      const waiting = await tick(3000);
+      const old = source;
+      old.dispatchEvent(new MessageEvent('heartbeat', { lastEventId: '17' }));
+      visibility(true);
+      const stopped = await tick(31000);
+      visibility(false);
+      return [paused, resumed, active, waiting, stopped, old !== source, streamCursor];
+    })()`);
+    assert.deepEqual(counts, [0, 1, 3, 5, 5, true, 17]);
+  } finally {
+    await page?.dispose();
+    server.close();
+  }
+});
+
+test("task events refresh the board during history load, between requests and after reconnect", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source && !activityBusy" });
+    const result = await evaluate(page.cdp, `(async () => {
+      source.close();
+      const tick = () => new Promise(resolve => window.setTimeout(resolve, 0));
+      const snapshot = (revision, status) => ({
+        session_id: "s", task_revision: revision,
+        tasks: [{ id: "leaf", subject: "上线", status, revision }],
+        task_history: [{ id: "leaf", subject: "上线", op: status === "completed" ? "complete" : "plan", revision }]
+      });
+      const send = revision => source.dispatchEvent(new MessageEvent("tasks_changed", {
+        data: JSON.stringify({ session_id: "s", revision }), lastEventId: String(revision)
+      }));
+      let next = snapshot(1, "pending");
+      const calls = [];
+      getJson = async url => {
+        calls.push(url);
+        return url.includes("tasks=0") ? {session_id:"s"} : next;
+      };
+      selectActivityTab("tasks");
+      openActivity({focus:false});
+      await tick();
+      const progress = () => activityPanes.tasks.querySelector(".task-tree-bar__note")?.textContent;
+      const before = progress();
+      let release;
+      next = new Promise(resolve => { release = resolve; });
+      const pending = refreshActivity();
+      loadingEvents = [];
+      historyCutoff = 4;
+      send(2); send(3); send(4);
+      await tick();
+      loadingEvents = null;
+      next = snapshot(4, "completed");
+      release(snapshot(1, "pending"));
+      await pending;
+      await tick();
+      const pushed = [progress(), byId("plan-progress").textContent, activityPanes.timeline.textContent];
+      const total = calls.length;
+      next = snapshot(2, "pending");
+      await refreshActivity();
+      const afterLateResponse = progress();
+      let poll;
+      const timeout = window.setTimeout;
+      window.setTimeout = (fn, delay) => {
+        if (delay === 1500 || delay === 12000) { poll = fn; return 99; }
+        return timeout(fn, delay);
+      };
+      source.dispatchEvent(new Event("open"));
+      next = snapshot(5, "pending");
+      await tick();
+      const afterReconnect = progress();
+      const idlePoll = Boolean(poll);
+      setBusy(true);
+      poll();
+      await tick();
+      const afterPoll = [calls.at(-1), progress()];
+      setBusy(false);
+      let expire;
+      const now = Date.now();
+      window.setTimeout = (fn, delay) => {
+        if (delay === 3000) { expire = fn; return 98; }
+        return timeout(fn, delay);
+      };
+      next = snapshot(6, "pending");
+      next.updated_at = new Date(now).toISOString();
+      next.tasks[0].cooldown_until = now + 3000;
+      await refreshActivity();
+      const limited = byId("plan-goal").textContent;
+      next = snapshot(6, "pending");
+      expire();
+      await tick();
+      const ready = byId("plan-goal").textContent;
+      next = {...snapshot(1, "completed"), session_id:"another"};
+      await refreshActivity();
+      return {before, pushed, total, afterLateResponse, afterReconnect, idlePoll, afterPoll,
+        limited, ready, switched:progress()};
+    })()`);
+    assert.equal(result.before, "0% · 已完成 0 / 1 步");
+    assert.deepEqual(result.pushed.slice(0, 2), ["100% · 已完成 1 / 1 步", "计划 100%"]);
+    assert.match(result.pushed[2], /完成 · 上线/);
+    assert.equal(result.total, 3);
+    assert.equal(result.afterLateResponse, result.pushed[0]);
+    assert.equal(result.afterReconnect, result.before);
+    assert.equal(result.idlePoll, false);
+    assert.deepEqual(result.afterPoll, ["/api/overview?tasks=0", result.before]);
+    assert.match(result.limited, /限流/);
+    assert.equal(result.ready, "上线");
+    assert.equal(result.switched, result.pushed[0]);
+  } finally {
+    await page?.dispose();
+    server.close();
+  }
+});
+
+test("streamed plain paragraph can turn into rich text without losing or duplicating a prefix", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof source !== 'undefined' && source" });
+    const result = await evaluate(page.cdp, `(() => {
+      const turn = ensureTurn();
+      const prefix = '流式文字'.repeat(200);
+      const parts = [prefix, 'ab', 'c', '**重点', '**', ' <tag> & ', '[站点](https://example.org)'];
+      const seen = [];
+      for (const delta of parts) {
+        appendDelta({delta});
+        while (turn.stream.queue.length) {
+          cancelAnimationFrame(turn.stream.frame);
+          pumpStream(turn);
+        }
+        seen.push(turn.text.textContent.slice(prefix.length));
+      }
+      finishStream(turn);
+      return [seen, turn.text.textContent.startsWith(prefix), turn.text.querySelector('strong').textContent,
+        turn.text.querySelector('a').getAttribute('href'), !turn.text.querySelector('tag')];
+    })()`);
+    assert.deepEqual(result, [["", "ab", "abc", "abc**重点", "abc重点", "abc重点 <tag> & ",
+      "abc重点 <tag> & 站点"], true, "重点", "https://example.org", true]);
+  } finally {
+    await page?.dispose();
+    server.close();
+  }
+});
+
 test("process clock counts actual model activity, survives tool failure and resets on switch", async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
@@ -328,5 +527,35 @@ test("collapsed running turns show live activity in the message head", { timeout
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("scheduled activity shows the latest skip and previous deliveries", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof renderSchedule === 'function'" });
+    const result = await evaluate(page.cdp, `(() => {
+      renderSchedule({ schedule: [{
+        id: "sch-1", status: "active", title: "巡检",
+        timing: {kind:"cron", expression:"@weekdays", timezone:"Asia/Shanghai"},
+        history: [
+          {status:"delivered", recorded_at:"2026-01-02T01:00:00Z"},
+          {status:"skipped_precheck", recorded_at:"2026-01-05T01:00:00Z", reason:"前置检查退出码 1"},
+        ],
+      }] });
+      const pane = document.querySelector("#activity-pane-schedule");
+      const summary = pane.querySelector("summary");
+      summary.click();
+      return [pane.textContent, summary.textContent, pane.querySelector("details").open];
+    })()`);
+    assert.match(result[0], /@weekdays Asia\/Shanghai/);
+    assert.match(result[0], /已投递/);
+    assert.match(result[1], /跳过（前置检查未通过）.*退出码 1/);
+    assert.equal(result[2], true);
+  } finally {
+    await page?.dispose();
+    server.close();
   }
 });

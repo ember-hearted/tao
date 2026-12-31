@@ -201,6 +201,11 @@ button.msg__file:disabled { cursor: wait; text-decoration: none; color: var(--mu
   user-select: none;
   border-right: 1px solid var(--line);
 }
+.fv-source pre:first-child > span {
+  display: block;
+  width: calc(var(--digits) * 1ch);
+  content-visibility: auto;
+}
 .fv-source mark { color: var(--ink); background: var(--accent-tint); }
 .fv-source mark b { color: var(--accent-ink); background: var(--accent); }
 .fv-table-wrap { overflow: auto; max-height: 100%; }

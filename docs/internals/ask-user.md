@@ -30,7 +30,7 @@
 
 审查器只接受一个 JSON 对象，键为 `risk`、`decision` 和可选的 `reason`。有效组合是 `low`+`allow`、`medium`+`allow`、`medium`+`deny`、`high`+`deny`；其他组合按无效输出拒绝。隐藏 `auto-review` 档位不改变已有会话：仍在用它的会话继续按 AI 审批执行，选择器保留当前档位，方便切到其他模式。
 
-未指定模式仍用 `ask`，未声明的工具逐次确认。旧值 `allow` 保留原有写入边界和敏感命令确认。需要确认却没有通道时拒绝。
+全局默认使用 `workspace-write`。会话继承工作区设置，工作区继承全局设置。详见[审批模式](../deployment.md#审批模式)。旧值 `ask` 对未声明的工具逐次确认。旧值 `allow` 保留原有写入边界和敏感命令确认。需要确认却没有通道时拒绝。
 
 Bash 另有执行限制。直接访问受保护配置、进程环境或密钥变量的命令，在 `allow` 下仍要确认，不再直接拒绝。`ask` 下本来就要确认，因此这类命令也会弹出审批，而不是报安全策略失败。工作区里的 `src/agent` 等源码路径按普通命令处理。`bypass` 跳过确认与这类拦截。其余命令跟随全局或按名策略：`allow` 下自动执行，`ask` 下需要单次确认，无交互通道时拒绝。审批前应检查脚本实际内容。
 
@@ -61,7 +61,7 @@ Bash 另有执行限制。直接访问受保护配置、进程环境或密钥变
 
 ## 运行时与生命周期
 
-- [GeneralAgent](../../src/agent/general.py) 通过 [Interaction](../../src/agent/ask_user.py) 接收外壳的两个回调。`ask_user(Question)` 返回字符串或 `None`，`confirm(name, args)` 返回布尔值。仅交互主会话提供内置 `ask_user`，包括超管模式。它是只读工具，默认放行，显式按名策略优先。`print`、定时任务、IM 投递和子代理不使用前台交互通道。扩展能用 `ExtensionAPI.ask_user` 走同一条提问通道，只提问，不发起审批。
+- [GeneralAgent](../../src/agent/general.py) 通过 [Interaction](../../src/agent/ask_user.py) 接收外壳的两个回调。`ask_user(Question)` 返回字符串或 `None`，`confirm(name, args)` 返回布尔值。仅普通交互主会话提供内置 `ask_user`。领队通过对话直接向用户提问。它是只读工具，默认放行，显式按名策略优先。`print`、定时任务、IM 投递和子代理不使用前台交互通道。扩展能用 `ExtensionAPI.ask_user` 走同一条提问通道，只提问，不发起审批。
 - [循环](../../src/agent/loop.py) 在执行前拒绝混合调用批，逐条返回 `TOOL_REQUIRES_SINGLE_CALL`。仅按顺序执行不够，模型要等整批结束才能读到回答。
 - 普通提问沿用 [JobManager](../../src/agent/jobs.py) 的工具期限，超时返回 `TOOL_TIMEOUT`。审批发生在计时之前，Web 单独等待 5 分钟，超时不放行。停止本轮会唤醒等待者，进程重启不恢复待答请求或许可。
 

@@ -25,8 +25,10 @@ from pathlib import Path
 from typing import Literal, TextIO
 
 from agent.ask_user import Interaction, Question
+from agent.compaction import CompactionResult
 from agent.general import GeneralAgent
 from agent.im import ImService
+from agent.lead import LeadStore
 from agent.loop import ThreadedStream
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
@@ -37,7 +39,6 @@ from agent.session import (
     JsonlBackend,
     SessionBackend,
     SessionError,
-    SessionFile,
     SessionStore,
     new_session_id,
 )
@@ -54,26 +55,32 @@ from .agents import (
     resolve_profile,
     write_extension_errors,
 )
+from .commands_lead import LEAD_HELP, change_lead, lead_action, lead_text
 from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _TurnStderr, _write_event
-from .session_layout import scope_session_backend
+from .session_layout import SessionIndex, scope_session_backend
 from .settings import (
     APPROVAL_USAGE,
     APPROVAL_WARNING,
+    DEFAULT_APPROVAL,
     DEFAULT_AUTO_TITLE_ROUNDS,
     DEFAULT_WORKTREE_MODE,
     WORKTREE_USAGE,
+    ApprovalDefaults,
     approval_mode,
+    approval_override,
     auto_review_choice,
     auto_review_config,
     auto_title_choice,
     auto_title_config,
+    initial_approvals,
     output_language_choice,
     output_language_config,
     parse_auto_title_rounds,
     sandbox_choice,
     save_defaults,
+    save_session_approval,
     worktree_choice,
     worktree_config,
 )
@@ -121,9 +128,11 @@ def _write_banner(out: TextIO) -> None:
     out.flush()
 
 
+_COMPACT_HELP = "用当前模型生成历史摘要, 保留原始记录"
 _HELP = (
     "命令:\n"
-    "  /compact            立即压缩历史上下文\n"
+    f"  {LEAD_HELP}\n"
+    f"  /compact            {_COMPACT_HELP}\n"
     "  /reload             重新加载扩展与技能\n"
     "  /help               显示这段帮助\n"
     "  /settings           显示当前 provider/model/thinking/approval/sandbox\n"
@@ -131,9 +140,10 @@ _HELP = (
     "                      换思考档位, 下一次模型请求生效\n"
     "  /settings model <provider>/<model>\n"
     "                      换模型, 下一次模型请求生效\n"
-    f"  /settings approval {APPROVAL_USAGE}\n"
+    f"  /settings approval {APPROVAL_USAGE} 或 inherit\n"
+    "  /settings workspace_approval <模式|inherit>   /settings default_approval <模式>\n"
     f"                      {APPROVAL_WARNING}\n"
-    "                      兼容 ask (默认)、allow; 旧值 full-access、\n"
+    "                      默认 workspace-write, 兼容 ask、allow; 旧值 full-access、\n"
     "                      danger-full-access 并入 bypass\n"
     "  /settings auto_review <on|off>\n"
     "                      显示自动审批档位, 默认隐藏\n"
@@ -187,7 +197,7 @@ class _Settings:
     provider: str
     model: str
     factory: StreamFactory | None = None
-    approval: ApprovalMode = "ask"
+    approval: ApprovalMode = DEFAULT_APPROVAL
     sandbox: bool = False
     session_path: str | None = None
     stream: StreamFn | None = None
@@ -197,7 +207,10 @@ class _Settings:
     skills: SkillCatalog | None = None
     gate: Interaction | None = None
     pending_sandbox: bool | None = None
+    pending_lead: str | None = None
     pending_approval: ApprovalMode | None = None
+    approval_override: ApprovalMode | None = None
+    defaults: ApprovalDefaults = field(default_factory=ApprovalDefaults)
     auto_title: bool = False
     auto_title_rounds: int = DEFAULT_AUTO_TITLE_ROUNDS
     worktree: str = DEFAULT_WORKTREE_MODE
@@ -222,7 +235,7 @@ class ReplOptions:
     system: str = ""
     # 思考档位. None 表示不指定, 由供应商默认值决定.
     thinking: str | None = None
-    approval: ApprovalMode = "ask"
+    approval: ApprovalMode = DEFAULT_APPROVAL
     approval_locked: bool = False
     sandbox: bool = False
     extensions: tuple[str, ...] = ()
@@ -369,6 +382,27 @@ def _describe_commands(runtime: Runtime, out: TextIO) -> None:
     out.flush()
 
 
+def compact_text(result: CompactionResult) -> str:
+    if not result.applied:
+        return {
+            "empty": "暂无可压缩的历史",
+            "unchanged": "摘要未减少上下文, 已保留原文",
+            "changed": "压缩期间上下文已变化, 未应用摘要",
+            "aborted": "已取消压缩, 已保留原文",
+            "busy": "会话正在运行, 请稍后再压缩",
+        }[result.status]
+    label = {
+        "model": "已生成模型摘要",
+        "fallback": "模型摘要失败, 已回退到本地摘要",
+        "custom": "已生成自定义摘要",
+    }[result.status]
+    return f"{label}, 折叠 {result.count} 条历史, 估算 {result.before} → {result.after} tokens"
+
+
+async def _compact_output(runtime: Runtime) -> str:
+    return compact_text(await runtime.compact_context())
+
+
 async def _run_extension_command(runtime: Runtime, text: str, out: TextIO, err: TextIO) -> None:
     """执行 /cmd <名字> [参数]; 未知命令与处理器失败只报错, 不退出."""
     body = text[len("/cmd") :].strip()
@@ -414,6 +448,9 @@ def _write_settings(settings: _Settings, runtime: Runtime, out: TextIO) -> None:
     auto_review = "开" if settings.auto_review else "关"
     out.write(
         f"provider: {settings.provider}\nmodel: {settings.model}\nthinking: {thinking}\n"
+        f"default_approval: {settings.defaults.global_mode}\n"
+        f"workspace_approval: {settings.defaults.workspace or 'inherit'}\n"
+        f"session_approval: {settings.approval_override or 'inherit'}\n"
         f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
         f"auto_title_rounds: {settings.auto_title_rounds}\nworktree: {settings.worktree}\n"
         f"auto_review: {auto_review}\n"
@@ -504,8 +541,6 @@ async def _apply_pending_runtime(runtime: Runtime, settings: _Settings) -> Runti
     if settings.pending_approval is not None:
         settings.approval = settings.pending_approval
         settings.pending_approval = None
-        if settings.host is not None:
-            settings.host.approval = settings.approval
     if settings.pending_sandbox is not None:
         settings.sandbox = settings.pending_sandbox
         settings.pending_sandbox = None
@@ -537,33 +572,42 @@ async def _handle_settings(
     if name == "model":
         _change_model(runtime, settings, argument, out, err)
         return runtime
-    if name == "approval":
-        if settings.options and settings.options.approval_locked:
+    if name in {"approval", "workspace_approval", "default_approval"}:
+        options = settings.options
+        if options is None or settings.session_path is None or options.approval_locked:
             err.write("审批模式已由启动配置锁定\n")
             err.flush()
             return runtime
         try:
-            mode = approval_mode(argument)
-        except ValueError:
-            err.write(f"用法: /settings approval {APPROVAL_USAGE}。{APPROVAL_WARNING}\n")
-            err.flush()
-            return runtime
-        try:
-            save_defaults(approval=mode)
-        except (OSError, ValueError) as error:
+            if name == "approval":
+                override = approval_override(argument)
+                store = SessionStore(
+                    settings.session_path, cwd=options.cwd, backend=options.session_backend
+                )
+                save_session_approval(options.cwd, store, override)
+                settings.approval_override = override
+            else:
+                if name == "workspace_approval":
+                    save_defaults(workspace_approval=(options.cwd, approval_override(argument)))
+                else:
+                    save_defaults(approval=approval_mode(argument))
+                settings.defaults = ApprovalDefaults.load(
+                    options.cwd, settings.defaults.global_mode
+                )
+        except (OSError, SessionError, ValueError) as error:
             err.write(f"{error}\n")
             err.flush()
             return runtime
-        if running:
+        mode = settings.approval_override or settings.defaults.effective
+        if running and mode != settings.approval:
             settings.pending_approval = mode
             out.write(f"approval: {mode} (待生效)\n")
-            out.flush()
-            return runtime
-        settings.approval = mode
-        if settings.host is not None:
-            settings.host.approval = mode
-        runtime = await _rebuild_runtime(runtime, settings)
-        out.write(f"approval: {mode}\n")
+        else:
+            settings.pending_approval = None
+            if settings.approval != mode:
+                settings.approval = mode
+                runtime = await _rebuild_runtime(runtime, settings)
+            out.write(f"approval: {mode}\n")
         out.flush()
         return runtime
     if name == "sandbox":
@@ -691,6 +735,53 @@ async def _handle_settings(
     return runtime
 
 
+async def _lead_command(
+    raw: str, runtime: GeneralAgent, settings: _Settings, *, running: bool
+) -> tuple[GeneralAgent, str]:
+    action = lead_action(raw)
+    options = settings.options
+    if options is None or settings.session_path is None:
+        raise ValueError("当前环境不支持领队")
+    backend = options.session_backend
+    store = LeadStore(backend.directory)
+    if action == "mail":
+        return runtime, lead_text(action, store.recent_mail(runtime.session_id or ""))
+    if action == "status":
+        return runtime, lead_text(action, store.snapshot())
+    if action == "enter":
+        if running:
+            raise ValueError("请在本轮结束后切换至领队会话")
+        state = store.snapshot()
+        target = state.get("leader_path")
+        if not isinstance(target, str):
+            return runtime, lead_text("status", state)
+        path = Path(target)
+        if (
+            path.parent.resolve() != backend.directory.resolve()
+            or path.is_symlink()
+            or backend.is_archived(path)
+            or not backend.exists(path)
+        ):
+            raise ValueError("工作区领队会话不可用")
+        header = SessionStore(path, cwd=options.cwd, backend=backend).header
+        if header is None or header.id != state.get("leader_id"):
+            raise ValueError("领队会话已变化, 请重新进入")
+        if path != Path(settings.session_path):
+            settings.session_path = str(path)
+            runtime = await _rebuild_runtime(runtime, settings)
+        return runtime, f"已进入工作区领队会话 {header.id}"
+    if running and action in ("promote", "demote"):
+        settings.pending_lead = action
+        return runtime, "已记录, 本轮结束后切换领队身份"
+    session = runtime.session
+    if not session or (action == "promote" and not runtime.lead_available):
+        raise ValueError("当前会话不支持升格")
+    result = change_lead(session, action)
+    if action in ("promote", "demote"):
+        runtime.sync_lead()
+    return runtime, result
+
+
 async def _dispatch(
     text: str,
     runtime: Runtime,
@@ -722,12 +813,27 @@ async def _dispatch(
         out.write("已重新加载扩展与技能\n")
         out.flush()
         return "handled", rebuilt
+    if text.split(maxsplit=1)[:1] == ["/lead"]:
+        try:
+            runtime, result = await _lead_command(text[5:], runtime, settings, running=running)
+        except (ValueError, SessionError, OSError) as error:
+            err.write(f"{error}\n")
+            err.flush()
+        else:
+            out.write(result + "\n")
+            out.flush()
+        return "handled", runtime
     if text.split(maxsplit=1)[:1] == ["/compact"]:
         if text != "/compact":
             err.write("用法: /compact\n")
             err.flush()
+        elif running:
+            err.write("请在本轮结束后压缩上下文\n")
+            err.flush()
         else:
-            out.write("已压缩历史上下文\n" if runtime.compact() else "暂无可压缩的历史\n")
+            err.write("正在生成历史摘要…\n")
+            err.flush()
+            out.write(await _compact_output(runtime) + "\n")
             out.flush()
         return "handled", runtime
     if text == "/help":
@@ -837,7 +943,11 @@ async def _supervise(
             await run_task
             return _finished(False, interrupted=interrupted, err=err)
         text = event.text.strip()
-        if gate.pending and text not in _QUIT and text.split(maxsplit=1)[:1] != ["/settings"]:
+        if (
+            gate.pending
+            and text not in _QUIT
+            and text.split(maxsplit=1)[:1] not in (["/settings"], ["/lead"])
+        ):
             gate.answer(text)
             continue
         if not text:
@@ -875,32 +985,9 @@ def _new_session_path(
             return str(candidate)
 
 
-def _primary_sessions(backend: SessionBackend, *, archived: bool = False) -> list[SessionFile]:
-    """旧版子会话和用户分支曾共用 .fork-<id> 文件名, 以父日志里的身份为准。"""
-    files = backend.files(archived=archived)
-    if not any(re.search(r"\.[^.]+-[0-9a-f]{32}$", path.stem) for _, _, path, _ in files):
-        return files
-    children: set[Path] = set()
-    for _, _, parent, _ in backend.files(archived=None):
-        try:
-            for line in backend.lines(parent):
-                if "subagent/descriptor" not in line:
-                    continue
-                event: JsonValue = json.loads(line)
-                if not isinstance(event, dict) or event.get("type") != "subagent/descriptor":
-                    continue
-                payload = event.get("payload")
-                child = payload.get("session_path") if isinstance(payload, dict) else None
-                if isinstance(child, str):
-                    children.add(Path(child))
-        except (OSError, ValueError):
-            continue
-    return [row for row in files if row[2] not in children]
-
-
 def _latest_session_path(backend: SessionBackend) -> Path | None:
     candidates: list[tuple[str, float, Path]] = []
-    for mtime, name, path, _ in _primary_sessions(backend):
+    for mtime, name, path, _ in SessionIndex(backend).primary():
         match = _STAMP_NAME.fullmatch(name)
         stamp = match.group(1) if match else datetime.fromtimestamp(mtime).strftime(_STAMP_FORMAT)
         candidates.append((stamp, mtime, path))
@@ -912,19 +999,22 @@ def _session_is_empty(path: Path, backend: SessionBackend, cwd: str = "") -> boo
     if not backend.exists(path):
         return True
     try:
-        return SessionStore(path, cwd=cwd, backend=backend).is_empty()
+        session = SessionStore(path, cwd=cwd, backend=backend)
+        if not session.is_empty():
+            return False
+        return session.header is None or session.header.id != LeadStore(backend.directory).leader_id
     except (SessionError, OSError, ValueError):
         return False
 
 
-def _find_empty_session(backend: SessionBackend, *, exclude: Path | None = None) -> Path | None:
+def _find_empty_session(index: SessionIndex, *, exclude: Path | None = None) -> Path | None:
     """最近的一个未归档空会话; exclude 通常是当前会话."""
     excluded = None if exclude is None else exclude.resolve()
-    files = sorted(_primary_sessions(backend), key=lambda item: (item[0], item[1]), reverse=True)
+    files = sorted(index.primary(), key=lambda item: (item[0], item[1]), reverse=True)
     for _mtime, _name, path, size in files:
         if excluded is not None and path.resolve() == excluded:
             continue
-        if size == 0 or _session_is_empty(path, backend):
+        if size == 0 or _session_is_empty(path, index.backend):
             return path
     return None
 
@@ -938,9 +1028,10 @@ def _session_path(options: ReplOptions) -> str:
         latest = _latest_session_path(options.session_backend)
         if latest is not None:
             return str(latest)
-    empty = None if options.new_session else _find_empty_session(options.session_backend)
-    if empty is not None:
-        return str(empty)
+    if not options.new_session:
+        empty = _find_empty_session(SessionIndex(options.session_backend))
+        if empty is not None:
+            return str(empty)
     return _new_session_path(
         directory, datetime.now().strftime(_STAMP_FORMAT), backend=options.session_backend
     )
@@ -957,6 +1048,7 @@ def _build_runtime(
     profile: AgentProfile | None = None,
     resolved_skills: SkillCatalog | None = None,
     default_thinking: str | None = None,
+    manual_review: bool = False,
     session: SessionStore | None = None,
 ) -> GeneralAgent:
     """组装领域 agent 与默认会话; 通用能力由 GeneralAgent 统一接管."""
@@ -984,6 +1076,7 @@ def _build_runtime(
         approval=options.approval,
         sandbox=options.sandbox,
         extensions=options.extensions,
+        manual_review=manual_review,
         skills=skills,
         thinking=thinking,
         session=session,
@@ -1043,13 +1136,23 @@ async def run_repl(
     backend, _root = scope_session_backend(options.session_backend, options.cwd)
     options = replace(options, session_backend=backend)
     session_path = _session_path(options)
-    options = replace(options, session_path=session_path)
+    session = SessionStore(session_path, cwd=options.cwd, backend=backend)
+    defaults, override = initial_approvals(
+        options.cwd,
+        session,
+        options.approval,
+        locked=options.approval_locked,
+        resume=options.session_path is not None or options.continue_latest,
+    )
+    options = replace(options, session_path=session_path, approval=override or defaults.effective)
     enabled, rounds = auto_title_config()
     settings = _Settings(
         provider=options.provider,
         model=options.model,
         factory=factory,
         approval=options.approval,
+        defaults=defaults,
+        approval_override=override,
         sandbox=options.sandbox,
         session_path=session_path,
         stream=stream,
@@ -1070,7 +1173,8 @@ async def run_repl(
         model=options.model,
         cwd=options.cwd,
         system=options.system,
-        approval=options.approval,
+        approval=defaults.global_mode,
+        approval_locked=options.approval_locked,
         sandbox=options.sandbox,
         extensions=options.extensions,
         skills=skills,
@@ -1090,6 +1194,7 @@ async def run_repl(
         im=host.im,
         profile=profile,
         resolved_skills=skills,
+        session=session,
     )
     write_extension_errors(runtime, err)
     pump = _InputPump(input_fn)
@@ -1097,6 +1202,7 @@ async def run_repl(
     started_host = False
     if host.can_start:
         await host.start()
+        host.lead_service.start()
         started_host = True
     try:
         _write_banner(out)
@@ -1145,6 +1251,9 @@ async def run_repl(
             if not isinstance(pending, GeneralAgent):
                 raise RuntimeError("REPL 需要 GeneralAgent")
             runtime = pending
+            if settings.pending_lead is not None:
+                action_name, settings.pending_lead = settings.pending_lead, None
+                _, runtime = await _dispatch(f"/lead {action_name}", runtime, settings, out, err)
             if outcome.exit:
                 break
     finally:

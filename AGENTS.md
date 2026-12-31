@@ -22,7 +22,7 @@
 - 领域 agent 只声明 `AgentProfile`. 业务面是 `system`、`tools`、`approvals`. 可选 `skills`、`extensions`、`subagents`、`team`、`schedule`、`im`、`mcp`、`jobs`、`context_mode`、`window_size`
 - 外部文件提供 `build_profile()` 或 `profile = AgentProfile(...)`. 目录入口按 `agent.py`、`profile.py` 查找
 - 内置 `default` 在 `src/app/profiles/default.py`. 也可放 `cwd/.agents/agents/<名字>.py` 与 `~/.agents/agents/<名字>.py`
-- `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 主选项为 `read-only`、`workspace-write`、`bypass`、`auto-review`. 兼容 `ask`（默认）、`allow`; 旧值 `full-access`、`danger-full-access` 并入 `bypass`
+- `print`、`repl`、`web` 共用 `src/app/agents.py`. `--approval` 主选项为 `read-only`、`workspace-write`、`bypass`、`auto-review`. 默认 `workspace-write`. 显式 `--approval` 锁定, 否则会话继承工作区, 工作区继承全局. 兼容 `ask`、`allow`; 旧值 `full-access`、`danger-full-access` 并入 `bypass`
 - `read-only` 只留 `category == "read"`. 点名 `deny` 始终拒绝. `auto-review` 只用真实用户原文授权, AI 按低/中/高风险判定, 仅高危询问用户, 拒绝或异常直接拒绝, 无通道则拒绝. 模型和思考档位从下一请求生效，不改变已发出的请求和工具批
 - 工具只执行动作. `agent.rules` 按会话 `PathContext.root` 判断边界. `workspace-write` 工作区内完全放行, 工作区外读取允许, 非读取操作直接拒绝. 沙箱独立且默认关闭, `--sandbox` 或设置 `sandbox` 打开. 设置 `auto_review` 控制审批选择器是否显示 `auto-review`, 默认隐藏
 - 自动审批与扩展的 `complete` 共用 `src/agent/decision.py` 的单轮判定管道: 不带工具, 30 秒超时, 尊重中止, 只接受正常收尾且无工具调用的答复; 策略、允许组合与失败兜底留在各自调用方
@@ -37,8 +37,8 @@
 - `.tao/skills` 不是默认根, 用 `--skills`. 工作区在本仓库时, `src/agent/prompt.py` 才读本文件并附 docs 段
 - 会话工作目录属于会话, 不绑进程 cwd. 相对路径从该会话的根解析
 - 会话按工作区存放 `~/.tao/sessions/workspaces/<目录标识>/`. `tui`、`run`、`print`、`serve` 主工作区与 Web 添加的工作区按工作目录解析同一目录, 不跟进程启动目录走. 旧版平铺在根目录的 jsonl 会话启动时按能判断出的归属搬进工作区目录. 任务 `<cwd>/.tao/schedule.json`. IM `<cwd>/.tao/im`
-- 重新编辑或重发用户消息走 `/api/chat` 的 `edit_entry_id`: 只追加 `context/edit`, 原位改该条内容并删掉它之后的旧消息, 下一轮从这条消息重新开始. 旧行留在日志里, 不改写
-- 模型 `src/ai/providers/models.json`. 覆盖 `~/.tao/models.json` (`TAO_MODELS_FILE`)
+- 重新编辑或重发用户消息走 `/api/chat` 的 `edit_entry_id`: 只追加 `context/edit`, 原位改该条内容并删掉它之后的旧消息, 下一轮从这条消息重新开始. 旧行留在日志里, 不改写. TUI 双 Esc 与 `/rewind` 共用回退, 走 `/api/client` 的 `rewind`, 同样只追加 `context/edit` 删除目标用户消息及之后旧消息, 原提问回填输入框
+- 模型表默认空. 内置 `src/ai/providers/models.json`, 用户覆盖 `~/.tao/models.json` (`TAO_MODELS_FILE`); 供应商 `disabled: true` 隐藏内置条目
 - bash 注入 `TAO_SESSION_ID`、`TAO_SESSION_PROVIDER`、`TAO_SESSION_MODEL`、`TAO_WORKSPACE`、`TAO_TEMP_DIR`。运行时子进程统一由 `ai.process.spawn` 启动。Windows 管道子进程用 `CREATE_NO_WINDOW`; Bash 保留控制台继承并用 `SW_HIDE` 隐藏新窗口, 不显式创建控制台。`allow` 下普通命令自动执行, 点名 `.tao`、`/proc/`、凭据或密钥变量时仍要确认; `bypass` 跳过确认与这类拦截
 
 ## 场景
@@ -66,6 +66,7 @@
 - 不进默认门禁: `just e2e`、`just e2e-tool`、`just e2e-write`、`just e2e-session`、`just print`、`just run`. 需要真实密钥与出网
 - `scripts/check_docs.py` 检查本地链接, 拒绝写死通过数和覆盖率, 只允许白名单内的 `.md`, 且 `README.md` <= 150 行、`AGENTS.md` <= 100 行
 - `scripts/check_comments.py` 扫描 `src/` 的 `.py`/`.js`/`.css`: 禁止装饰分隔注释, 非空行不少于 30 的文件纯注释密度不超过 20%
+- 仓库内 `uv run`、`just` 只使用仓库 `.venv`. 不执行 `uv tool install --editable` 或改动用户的全局 `tao`; 验证源码版 Web 用 `uv run tao web --port 8001`, 不占用全局服务默认的 8000
 - GitHub Actions (`.github/workflows/ci.yml`) 在 push 到 `main` 与 pull request 时自动跑 lint、format、pyright、docs、comments、pytest 和 `just web-test` 的等价命令
 
 当前门禁: 1821 passed, 8 skipped, 覆盖率 91.14% (22472 statements, 1990 miss). pyright 无错误. ruff 通过.

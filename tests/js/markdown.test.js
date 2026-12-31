@@ -244,6 +244,14 @@ test("tail throttle spaces out expensive renders", () => {
   assert.equal(byDefault.due(40), true, "缺省四倍耗时, 占帧时间不超过四分之一");
 });
 
+test("plain streaming prefixes stay escaped until inline markup closes", () => {
+  const source = '正文 <tag> & "abc" ';
+  const escaped = '正文 &lt;tag&gt; &amp; &quot;abc&quot; ';
+  assert.equal(render(source), `<p>${escaped}</p>`);
+  assert.equal(render(source + "**text"), `<p>${escaped}**text</p>`);
+  assert.equal(render(source + "**text**"), `<p>${escaped}<strong>text</strong></p>`);
+});
+
 test("bold wrapping inline code keeps both", () => {
   const html = render("**`read`** — 只读");
   assert.equal(html, "<p><strong><code>read</code></strong> — 只读</p>");

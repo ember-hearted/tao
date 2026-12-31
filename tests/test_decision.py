@@ -45,7 +45,7 @@ def test_request_carries_policy_and_payload_without_tools() -> None:
         yield TextDelta(text='{"answer":')
         yield done()
 
-    assert run(stream) == Completion("ok", '{"answer":"yes"}')
+    assert run(stream) == Completion("ok", '{"answer":"yes"}', Usage())
 
 
 @pytest.mark.parametrize("reason", ["length", "error", "aborted", "toolUse", "pending", "deferred"])

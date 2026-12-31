@@ -29,6 +29,7 @@
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/layout.css" />
     <link rel="stylesheet" href="/review.css" />
+    <link rel="stylesheet" href="/lead.css" />
     <link rel="stylesheet" href="/file-viewer.css" />
   </head>
   <body spellcheck="false">
@@ -39,6 +40,10 @@
         <g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
           <path d="M12 5v14M5 12h14" />
         </g>
+      </symbol>
+      <symbol id="i-new-tab" viewBox="0 0 24 24">
+        <path d="M14 4h6v6m0-6L10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5"
+          fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" />
       </symbol>
       <symbol id="i-search" viewBox="0 0 24 24">
         <g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
@@ -280,6 +285,9 @@
             <span id="workspace-name">工作区</span>
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>
           </button>
+          <button id="workspace-note" type="button" aria-haspopup="dialog" aria-controls="note-dialog" hidden>
+            <span id="note-badge"></span><span id="note-preview"></span>
+          </button>
           <button class="new-chat" id="session-new" type="button">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-plus" /></svg>
             <span>新对话</span>
@@ -354,6 +362,7 @@
             </button>
             <nav class="review-tabs" aria-label="工作视图">
               <button id="chat-tab" type="button" aria-pressed="true" aria-controls="thread-scroll">会话</button>
+              <button id="lead-tab" type="button" aria-pressed="false" aria-controls="lead-board" hidden>领队</button>
               <button id="review-tab" type="button" aria-pressed="false" aria-controls="review-board">评审</button>
             </nav>
             <button type="button" id="back-to-lead" hidden aria-label="返回主会话" data-tip="返回主会话 (Esc)">
@@ -397,6 +406,36 @@
           </div>
         </header>
 
+        <section id="lead-board" aria-labelledby="lead-heading" hidden>
+          <div class="lead-heading">
+            <div>
+              <h2 id="lead-heading">领队工作台</h2>
+              <p id="lead-progress" role="status"></p>
+            </div>
+            <button id="lead-pause" type="button" class="btn" disabled>暂停派工</button>
+            <button id="lead-add" type="button" class="btn btn--primary" disabled>分派任务</button>
+          </div>
+          <p id="lead-error" role="alert" hidden></p>
+          <div class="lead-bar">
+            <div role="group" aria-label="任务视图">
+              <button id="lead-flow" type="button" aria-pressed="true">流转图</button>
+              <button id="lead-list" type="button" aria-pressed="false">任务列表</button>
+            </div>
+            <button type="button" id="lead-refresh">刷新</button>
+          </div>
+          <div class="lead-space">
+            <div id="lead-tasks"></div>
+          </div>
+          <div class="lead-bar">
+            <h3>消息流</h3>
+            <div id="lead-filter" role="group" aria-label="筛选消息">
+              <button type="button" data-filter="all" aria-pressed="true">全部</button>
+              <button type="button" data-filter="reports" aria-pressed="false">成员回报</button>
+              <button type="button" data-filter="errors" aria-pressed="false">仅异常</button>
+            </div>
+          </div>
+          <div id="lead-events"></div>
+        </section>
         <section id="review-board" aria-label="评审工作台" hidden>
           <div class="rv-wrap">
             <div class="rv-bar">
@@ -461,23 +500,22 @@
               </div>
             </form>
             <div class="mode-rail" role="group" aria-label="快捷模式">
-              <button class="mode-switch" id="management-mode" type="button" role="switch" aria-checked="false" disabled
-                data-tip="超管模式：主代理对齐需求、拆分任务，子代理执行并回报">
-                <span class="mode-switch__track" aria-hidden="true"></span>超管模式
-              </button>
               <button class="mode-switch" id="pr-mode" type="button" role="switch" aria-checked="false" disabled
                 data-tip="PR 模式需要在主分支上使用">
                 <span class="mode-switch__track" aria-hidden="true"></span>PR 模式
               </button>
               <span class="mode-rail__sep" id="mode-rail-sep" role="separator" aria-orientation="vertical" hidden></span>
               <button class="mode-switch" id="brief-mode" type="button" role="switch" aria-checked="false" disabled
-                data-tip="主代理完成任务后额外请求一次模型，用短句改写回答，先给结论，少用术语">
+                data-tip="只在主代理生成最终答复时生效，先给结论，多用短句，少用术语">
                 <span class="mode-switch__track" aria-hidden="true"></span>人话模式
+              </button>
+              <button class="mode-switch" id="align-mode" type="button" role="switch" aria-checked="false" disabled
+                data-tip="主代理收到新请求后，先用一两句话复述目标和要解决的问题，再继续执行">
+                <span class="mode-switch__track" aria-hidden="true"></span>需求对齐
               </button>
               <div class="mode-more-wrap" id="mode-more-wrap" hidden>
                 <button class="mode-more" id="mode-more" type="button" aria-expanded="false" aria-controls="mode-more-menu" data-tip="更多快捷模式">…</button>
                 <div class="mode-more__menu" id="mode-more-menu" hidden>
-                  <span class="mode-more__sep" id="mode-more-sep" role="separator" aria-orientation="horizontal" hidden></span>
                 </div>
               </div>
               <button class="mode-switch" id="worktree-mode" type="button" role="switch" aria-checked="false" hidden
@@ -556,13 +594,62 @@
       </main>
     </div>
 
+    <dialog class="settings" id="lead-dialog" aria-labelledby="lead-question">
+      <form>
+        <div class="settings__head">
+          <h2 id="lead-question"></h2>
+          <button class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>
+          </button>
+        </div>
+        <div id="lead-fields"></div>
+        <p id="lead-dialog-error" class="settings__error" role="alert" hidden></p>
+        <div class="lead-actions"></div>
+      </form>
+    </dialog>
+    <dialog class="settings" id="note-dialog" aria-labelledby="note-title">
+      <form id="note-form">
+        <h2 id="note-title">工作区便签</h2>
+        <div class="field">
+          <label for="note-status">状态</label>
+          <input id="note-status" spellcheck="false" maxlength="24" autocomplete="off" placeholder="选择或自定义">
+          <div id="note-states" role="group" aria-label="常用状态">
+            <button type="button" class="btn btn--ghost">待办</button>
+            <button type="button" class="btn btn--ghost">进行中</button>
+            <button type="button" class="btn btn--ghost">待评审</button>
+            <button type="button" class="btn btn--ghost">已完成</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="note-text">便签 · 当前工作区的所有会话共享</label>
+          <textarea id="note-text" spellcheck="false" rows="6" maxlength="2000" placeholder="首行写明做了什么、在哪做的和下一步"></textarea>
+        </div>
+        <p id="note-error" class="settings__error" role="alert" hidden></p>
+        <div class="settings__actions">
+          <button id="note-cancel" class="btn btn--ghost" type="button">取消</button>
+          <button id="note-save" class="btn btn--primary" type="submit">保存</button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog class="settings" id="workspace-dialog" aria-labelledby="workspace-title">
       <form method="dialog" class="settings__head">
         <h2 id="workspace-title">工作区</h2>
+        <span id="workspace-count" role="status"></span>
         <button class="icon-btn" aria-label="关闭工作区列表"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-close" /></svg></button>
       </form>
+      <div class="field workspace-search">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-search" /></svg>
+        <input id="workspace-search" type="search" autofocus aria-label="搜索工作区" aria-controls="workspace-list"
+          autocomplete="off" spellcheck="false" placeholder="搜索名称或路径" />
+      </div>
       <nav id="workspace-list" aria-label="切换工作区"></nav>
-      <form id="workspace-add" class="field">
+      <div id="workspace-removed" role="status" hidden>
+        <span></span>
+        <button type="button">撤销</button>
+      </div>
+      <p class="settings__error" id="workspace-error" role="alert" hidden></p>
+      <form id="workspace-add" class="field" hidden>
         <label for="workspace-path">添加工作区</label>
         <div class="workspace-add__row">
           <input id="workspace-path" required autocomplete="off" spellcheck="false" placeholder="服务器上的目录绝对路径" />
@@ -571,9 +658,14 @@
             <span>选择文件夹</span>
           </button>
         </div>
-        <button class="btn btn--primary" type="submit">添加并打开</button>
+        <div class="workspace-add__actions">
+          <button class="btn" type="submit">当前页打开</button>
+          <button class="btn btn--primary" type="submit" value="tab">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-new-tab" /></svg>
+            新页签打开
+          </button>
+        </div>
       </form>
-      <p class="settings__error" id="workspace-error" role="alert" hidden></p>
     </dialog>
     <div class="toasts" id="toasts"></div>
     <div class="tip" id="tip" role="tooltip" hidden></div>
@@ -702,8 +794,12 @@
                 </div>
                 <div class="settings-group__fields">
                   <div class="field">
-                    <label for="default-approval">默认审批模式</label>
+                    <label for="default-approval">全局默认审批模式</label>
                     <button id="default-approval" data-setting="approval" role="combobox" type="button" class="picker" aria-expanded="false"></button>
+                  </div>
+                  <div class="field">
+                    <label for="workspace-approval">当前工作区审批模式</label>
+                    <button id="workspace-approval" data-setting="workspace_approval" role="combobox" type="button" class="picker" aria-expanded="false"></button>
                   </div>
                   <div class="field field--toggle">
                     <label for="auto-review">显示自动审批档位</label>
@@ -941,6 +1037,8 @@
     <script src="/review.js" defer></script>
     <script src="/file-links.js" defer></script>
     <script src="/file-viewer.js" defer></script>
+    <script src="/workspaces.js" defer></script>
+    <script src="/lead.js" defer></script>
     <script src="/app.js" defer></script>
     <script src="/layout.js" defer></script>
   </body>

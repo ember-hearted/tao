@@ -18,6 +18,7 @@ from typing import cast
 
 from agent.entry import (
     ENTRY_KINDS,
+    ContextEditEntry,
     CustomEntry,
     Event,
     ModelChangeEntry,
@@ -29,6 +30,7 @@ from agent.session import (
     MessageEntry,
     SessionError,
     SessionStore,
+    StaleHistoryCursor,
     new_session_id,
     session_id_from_path,
 )
@@ -477,6 +479,111 @@ class SessionStoreTest(unittest.TestCase):
             ["(previous conversation summary)\n旧摘要", "改过的问题"],
         )
 
+    def test_rewind_user_message_drops_target_and_tail(self) -> None:
+        store = self.store()
+        first = store.append_message(UserMessage(content="第一问", timestamp=1))
+        first_reply = store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="第一答")],
+                provider="p",
+                model="m",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=2,
+            )
+        )
+        second = store.append_message(UserMessage(content="第二问", timestamp=3))
+        second_reply = store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="第二答")],
+                provider="p",
+                model="m",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=4,
+            )
+        )
+        custom = store.append_custom_message("note", "自定义消息")
+        system = store.append_message(SystemMessage(content="系统提示", timestamp=5))
+
+        edits = store.rewind_user_message(second.id)
+        self.assertEqual(
+            [(edit.target_id, edit.replacement) for edit in edits],
+            [(second.id, None), (second_reply.id, None), (custom.id, None)],
+        )
+        self.assertNotIn(system.id, [edit.target_id for edit in edits])
+
+        reloaded = self.store()
+        view = reloaded.history()
+        self.assertIn(first.id, view.message_ids)
+        self.assertIn(first_reply.id, view.message_ids)
+        self.assertNotIn(second.id, view.message_ids)
+        self.assertNotIn(second_reply.id, view.message_ids)
+        self.assertEqual(
+            [
+                message.content
+                for message in reloaded.messages()
+                if isinstance(message, UserMessage)
+            ],
+            ["第一问"],
+        )
+        # 旧行仍留在日志里, 只追加 context_edit 墓碑.
+        raw = self.path.read_text(encoding="utf-8")
+        self.assertIn("第二问", raw)
+        self.assertIn("第二答", raw)
+        tombstones = [entry for entry in reloaded.entries() if isinstance(entry, ContextEditEntry)]
+        self.assertEqual(len(tombstones), 3)
+        self.assertTrue(all(entry.replacement is None for entry in tombstones))
+
+    def test_rewind_user_message_rejects_ineligible_targets(self) -> None:
+        store = self.store()
+        notice = store.append_message(
+            UserMessage(content="通知", timestamp=1, settings_notice=True)
+        )
+        injected = store.append_message(
+            UserMessage(content="source=subagent name=x\n内部结果", timestamp=2)
+        )
+        store.append_message(UserMessage(content="问题", timestamp=3))
+        reply = store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="回答")],
+                provider="p",
+                model="m",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=4,
+            )
+        )
+        for target in (notice.id, injected.id, reply.id, "missing"):
+            with self.assertRaises(SessionError):
+                store.rewind_user_message(target)
+
+    def test_rewind_user_message_respects_compaction_boundary(self) -> None:
+        compacted = SessionStore(self.root / "c.jsonl", cwd="C:/repo")
+        old = compacted.append_message(UserMessage(content="更早的问题", timestamp=4))
+        kept = compacted.append_message(UserMessage(content="保留的问题", timestamp=5))
+        kept_reply = compacted.append_message(
+            AssistantMessage(
+                content=[TextContent(text="保留的回答")],
+                provider="p",
+                model="m",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=6,
+            )
+        )
+        compacted.append_compaction(summary="旧摘要", first_kept_entry_id=kept.id, tokens_before=10)
+        latest = compacted.append_message(UserMessage(content="最新", timestamp=7))
+
+        with self.assertRaises(SessionError):
+            compacted.rewind_user_message(old.id)
+        edits = compacted.rewind_user_message(kept.id)
+        self.assertEqual([edit.target_id for edit in edits], [kept.id, kept_reply.id, latest.id])
+        self.assertEqual(
+            [cast(UserMessage, item).content for item in compacted.messages()],
+            ["(previous conversation summary)\n旧摘要"],
+        )
+
     def test_fork_clone_tree_and_labels(self) -> None:
         store = self.store()
         first = store.append_message(UserMessage(content="a", timestamp=1))
@@ -693,8 +800,15 @@ class SessionStoreTest(unittest.TestCase):
     def test_history_page_rejects_bad_cursor_and_limit(self) -> None:
         store = self.store()
         store.append_message(UserMessage(content="问", timestamp=1))
-        with self.assertRaisesRegex(SessionError, "游标"):
+        with self.assertRaisesRegex(StaleHistoryCursor, "游标"):
             store.history_page(limit=2, before="missing")
+        # 回退删掉旧消息后, 旧页给出的游标就指向不存在的条目。
+        user = store.append_message(UserMessage(content="再问", timestamp=2))
+        page = store.history_page(limit=1)
+        self.assertEqual(page.cursor, user.id)
+        store.rewind_user_message(user.id)
+        with self.assertRaisesRegex(StaleHistoryCursor, "游标"):
+            store.history_page(limit=1, before=page.cursor)
         with self.assertRaisesRegex(SessionError, "limit"):
             store.history_page(limit=0)
 

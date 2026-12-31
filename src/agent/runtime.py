@@ -11,11 +11,11 @@ import asyncio
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
-from agent.agent import Agent
+from agent.agent import Agent, ManualAbort
 from agent.loop import (
     AfterToolCallHook,
     BeforeToolCallHook,
@@ -54,12 +54,15 @@ from ai.tool import AbortHandle, Tool, ToolDeclaration
 from .compaction import (
     DEFAULT_KEEP_RATIO,
     DEFAULT_THRESHOLD,
+    CompactionResult,
     SummaryOutcome,
     build_summary_message,
     default_summarizer,
+    estimate_tokens,
     keep_start_index,
     manual_start_index,
     plan_compaction,
+    semantic_summary,
     should_compact,
     sliding_context,
     tokens_before,
@@ -84,6 +87,7 @@ from .projection import (
 )
 from .prompt import (
     FILE_TOOL_ORDER,
+    LEGACY_ALIGNMENT_RULE,
     OUTPUT_LANGUAGE_DEFAULT,
     PROJECT_CONTEXT_NONE_HASH,
     PromptSection,
@@ -104,6 +108,13 @@ from .session import ContextView, SessionError, SessionStore
 from .skills import SkillCatalog, load_skills
 from .skills.tool import SkillTool
 from .titles import count_turns, generate_title, title_from_entries
+
+
+@dataclass(frozen=True, slots=True)
+class _CompactionPlan:
+    prefix: list[Message]
+    tail: list[Message]
+    target: str | Replace  # 持久会话的首条保留消息 ID, 或内存事件区间。
 
 
 def _default_now_ms() -> int:
@@ -243,7 +254,15 @@ def _surface_state(events: Sequence[Event], leaf: str | None) -> SurfaceState:
 
 def _project_messages(events: Sequence[Event], leaf: str | None = None) -> list[Message]:
     """事件序列到消息序列的唯一投影入口."""
-    return _SURFACE.messages(_surface_state(events, leaf))
+    messages = _SURFACE.messages(_surface_state(events, leaf))
+    if messages and isinstance(head := messages[0], SystemMessage) and head.sections:
+        rules = head.sections.get("rules")
+        if rules and LEGACY_ALIGNMENT_RULE in rules.splitlines():
+            cleaned = "\n".join(
+                line for line in rules.splitlines() if line != LEGACY_ALIGNMENT_RULE
+            )
+            messages[0] = replace(head, sections={**head.sections, "rules": cleaned})
+    return messages
 
 
 def _memory_compaction_span(
@@ -327,6 +346,7 @@ class Runtime:
         prepare_request: PrepareRequestHook | None = None,
         prepare_next_turn: PrepareNextTurnHook | None = None,
         finish_turn: FinishTurnHook | None = None,
+        align_prompt: Callable[[], str] | None = None,
         final_prompt: Callable[[], str] | None = None,
         before_tool_call: BeforeToolCallHook | None = None,
         after_tool_call: AfterToolCallHook | None = None,
@@ -377,6 +397,7 @@ class Runtime:
             raise ValueError("window_size 必须是正整数")
         self._window_size = window_size
         self._context_window = context_window
+        self._compacting: ManualAbort | None = None
         self._compact_threshold = compact_threshold
         self._keep_ratio = keep_ratio
         self._summarizer: Callable[[list[Message]], str | SummaryOutcome] = (
@@ -403,6 +424,7 @@ class Runtime:
         self._tool_execution: ToolExecutionMode = tool_execution
         self._max_parallel_tool_calls = max_parallel_tool_calls
         self._queue_mode: QueueMode = queue_mode
+        self._alignment_prompt = align_prompt
         self._get_steering_messages = get_steering_messages
         self._get_follow_up_messages = get_follow_up_messages
         self._get_api_key = get_api_key
@@ -521,7 +543,7 @@ class Runtime:
             transform_context=self._windowed_transform
             if window_size
             else self._hooks.transform_context,
-            prepare_request=self._hooks.prepare_request,
+            prepare_request=self._request_hook(),
             prepare_next_turn=self._hooks.prepare_next_turn,
             finish_turn=self._hooks.finish_turn,
             before_tool_call=self._hooks.before_tool_call,
@@ -556,9 +578,22 @@ class Runtime:
         """最近一次失败或中止的助手轮次的错误文本; 没有则为 None."""
         return self._agent.error_message
 
+    def _request_hook(self) -> PrepareRequestHook | None:
+        return self._hooks.prepare_request
+
+    @property
+    def session(self) -> SessionStore | None:
+        return self._session
+
+    @property
+    def _available_tools(self) -> Mapping[str, Tool]:
+        return self._tools
+
     @property
     def tool_labels(self) -> dict[str, str]:
-        return {name: tool.label for name, tool in self._tools.items() if tool.label != name}
+        return {
+            name: tool.label for name, tool in self._available_tools.items() if tool.label != name
+        }
 
     @property
     def cwd(self) -> str:
@@ -611,6 +646,10 @@ class Runtime:
     def session_id(self) -> str | None:
         """当前会话身份; 新会话在首条事件落盘生成 header id 后才有值."""
         return self._session_id
+
+    def session_host(self) -> SessionHost:
+        """为独立工具绑定当前会话, 不附带交互、派生或补全能力。"""
+        return SessionHost(cwd=self._cwd, session=self._session)
 
     @property
     def extensions(self) -> ExtensionRegistry | None:
@@ -681,6 +720,9 @@ class Runtime:
         await self._agent.follow_up(text)
 
     async def abort(self) -> None:
+        if self._compacting is not None:
+            self._compacting.abort()
+            return
         await self._agent.abort()
 
     @property
@@ -788,14 +830,15 @@ class Runtime:
         *,
         route: tuple[str, str] | None = None,
         system_message: SystemMessage | None = None,
+        phase: Literal["alignment", "final_answer"] | None = None,
     ) -> None:
-        """请求头只进日志. 收尾指令不能作为 system/message 参与后续回放."""
         provider, model = route or (self._provider, self._model)
         header = RequestHeader(
             provider=provider,
             model=model,
-            tools=() if system_message is not None else tuple(sorted(self._tools)),
+            tools=() if system_message is not None else tuple(sorted(self._available_tools)),
             system_message=system_message,
+            phase=phase,
             reason=reason,
             temperature=self._temperature,
             max_tokens=self._max_tokens,
@@ -919,30 +962,91 @@ class Runtime:
         hook = self._hooks.transform_context
         return hook(window, signal) if hook else window
 
+    @property
+    def compacting(self) -> bool:
+        return self._compacting is not None
+
     def compact(self) -> bool:
-        """主动压缩不依赖模型容量或自动阈值. 没有可安全折叠的历史时返回 False."""
-        return self._compact(None)
+        """同步嵌入入口保留本地或显式摘要器; 交互命令使用 compact_context。"""
+        return self._compact_sync(None)
 
     def maybe_compact(self) -> bool:
-        """上下文超过阈值就把前段折成摘要. 返回是否压了."""
-        return self._auto_compact(self._request_context(self.messages))
+        keep = self._auto_budget(self._request_context(self.messages))
+        return keep is not None and self._compact_sync(keep)
 
-    def _auto_compact(self, messages: list[Message]) -> bool:
+    def _auto_budget(self, messages: list[Message]) -> int | None:
         if self._context_window is None or not should_compact(
             messages, self._context_window, self._compact_threshold
         ):
-            return False
-        return self._compact(int(self._context_window * self._keep_ratio))
+            return None
+        return int(self._context_window * self._keep_ratio)
 
-    def _compact(self, keep_tokens: int | None) -> bool:
-        if self._session is not None:
-            compacted = self._compact_session(keep_tokens)
-        else:
-            compacted = self._compact_memory(keep_tokens)
-        if compacted:
-            # 摘要可能吞掉项目规则, 清掉指纹让下一轮重新注入.
-            self._project_context_hash = None
-        return compacted
+    def _compact_sync(self, keep_tokens: int | None) -> bool:
+        if self.compacting or self.is_streaming:
+            return False
+        plan = self._compaction_plan(keep_tokens)
+        if plan is None:
+            return False
+        outcome = self._custom_summary(plan.prefix)
+        if not outcome.text.strip():
+            return False
+        self._commit_summary(plan, outcome)
+        return True
+
+    async def compact_context(self, keep_tokens: int | None = None) -> CompactionResult:
+        """在工作线程等模型, 回到会话循环后校验并提交同一段历史。"""
+        if self.compacting or self.is_streaming:
+            return CompactionResult("busy")
+        plan = self._compaction_plan(keep_tokens)
+        if plan is None:
+            return CompactionResult("empty")
+        old = estimate_tokens(plan.prefix)
+        custom = self._summarizer is not default_summarizer
+        if not custom and old <= estimate_tokens([build_summary_message("")]):
+            return CompactionResult("unchanged")
+        leaf = self.projection_leaf
+        signal = self._compacting = ManualAbort()
+        manual = keep_tokens is None
+        started = False
+        committed = False
+        status = "error"
+        try:
+            if manual and self._session is not None:
+                self._start_compaction()
+                started = True
+            if custom:
+                outcome = self._custom_summary(plan.prefix)
+            else:
+                outcome = await semantic_summary(
+                    plan.prefix, self.stream, signal, self._context_window
+                )
+            if signal.aborted:
+                status = "aborted"
+                return CompactionResult(status)
+            if outcome is None or not outcome.text.strip():
+                status = "empty"
+                return CompactionResult(status)
+            if leaf != self.projection_leaf:
+                status = "changed"
+                return CompactionResult(status)
+            new = estimate_tokens([build_summary_message(outcome.text)])
+            if not custom and new >= old:
+                status = "unchanged"
+                return CompactionResult(status)
+            tail = estimate_tokens(plan.tail)
+            self._commit_summary(
+                plan,
+                outcome,
+                folded=len(plan.prefix),
+                tokens_after=new + tail,
+            )
+            committed = True
+            status = "fallback" if outcome.fallback_reason else "custom" if custom else "model"
+            return CompactionResult(status, len(plan.prefix), old + tail, new + tail)
+        finally:
+            self._compacting = None
+            if started and not committed:
+                self._end_compaction(status)
 
     def _refresh_project_context(self) -> None:
         """重读项目上下文, 与上一条提醒的指纹不同才注入一条 user 消息.
@@ -979,6 +1083,8 @@ class Runtime:
         edit_entry_id 给定时把那条用户消息原位改成 user_text 并删掉它之后的旧消息,
         不追加新消息; 那一轮从被编辑的消息重新开始.
         """
+        if self.compacting:
+            raise RuntimeError("正在压缩上下文, 请稍后再试")
         self._ensure_session_prompt()
         if edit_entry_id is None:
             self._refresh_project_context()
@@ -998,12 +1104,7 @@ class Runtime:
                 and not message.settings_notice
                 and self.approval_mode == "auto-review"
             ):
-                source = message.source_text if message.source_text is not None else message.content
-                review_input = (
-                    source
-                    if isinstance(source, str)
-                    else "\n".join(block.text for block in source if isinstance(block, TextContent))
-                )
+                review_input = message.original_text
             if edit_entry_id is None:
                 self._user_entry_id = self._persist(message)
             else:
@@ -1014,16 +1115,40 @@ class Runtime:
                 self._refresh_project_context()
         # 每轮先折叠一次窗外历史. 工具循环只需处理窗口内新增的插话.
         snapshot = self._request_context(self.messages)
-        if self._auto_compact(snapshot):
-            snapshot = self._request_context(self.messages)
+        keep = self._auto_budget(snapshot)
+        if keep is not None:
+            result = await self.compact_context(keep)
+            if result.status == "aborted":
+                await self._agent.abort()
+            if result.status in ("model", "fallback"):
+                self._project_context_hash = _last_project_context_hash(self.messages)
+                self._refresh_project_context()
+            if result.applied or result.status == "changed":
+                snapshot = self._request_context(self.messages)
         # 每条请求前落一条请求头事件; 之后的连续请求都记 series.
         self._persist_header(self._header_reason)
         self._header_reason = "series"
         # 传投影后的 list 快照: Agent 内部追加只改快照, 不改 Runtime 的权威状态.
         self._agent.messages = snapshot
         self._sync_session_id()
+
+        def align_request(turn: int, injected: list[Message]) -> SystemMessage | None:
+            initial = turn == 1 and trusted_input and human_turn
+            if not self._alignment_prompt or not (initial or any(map(user_turn, injected))):
+                return None
+            prompt = self._alignment_prompt().strip()
+            if not prompt:
+                return None
+            system = SystemMessage(
+                content=prompt, timestamp=self._now_ms(), sections={"tools": None}
+            )
+            self._persist_header("series", system_message=system, phase="alignment")
+            return system
+
         async for event in self._agent.run(
-            thinking_level=self._thinking_level, review_input=review_input
+            thinking_level=self._thinking_level,
+            review_input=review_input,
+            align_request=align_request if self._alignment_prompt else None,
         ):
             if isinstance(event, RunIssue):
                 self._log_event("run/issue", event.to_dict())
@@ -1062,21 +1187,24 @@ class Runtime:
             target_id, message.content, source_text=message.source_text
         )
 
+    def rewind_user_message(self, target_id: str) -> None:
+        """回退到 target_id 这条用户消息之前, 删掉它和它之后的旧消息."""
+        self._require_session().rewind_user_message(target_id)
+        self._project_context_hash = _last_project_context_hash(self.messages)
+        self._user_entry_id = None
+
     def _require_session(self) -> SessionStore:
         if self._session is None:
             raise SessionError("当前 Runtime 没有会话")
         return self._session
 
-    def _summarize(self, messages: list[Message]) -> tuple[str, JsonValue]:
+    def _custom_summary(self, messages: list[Message]) -> SummaryOutcome:
         outcome = self._summarizer(messages)
-        if isinstance(outcome, str):
-            return outcome, None
-        details: JsonValue = (
-            {"fallback": outcome.fallback_reason} if outcome.fallback_reason else None
-        )
-        return outcome.text, details
+        return SummaryOutcome(outcome) if isinstance(outcome, str) else outcome
 
-    def _compact_memory(self, keep_tokens: int | None) -> bool:
+    def _compaction_plan(self, keep_tokens: int | None) -> _CompactionPlan | None:
+        if self._session is not None:
+            return self._session_plan(keep_tokens)
         state = _surface_state(self._memory_events, None)
         messages = _SURFACE.messages(state)
         header = (
@@ -1087,26 +1215,23 @@ class Runtime:
             if keep_tokens is None
             else keep_start_index(messages, keep_tokens)
         )
-        # 不能只把系统头折成摘要: 那会让摘要取代系统提示, 丢掉身份与规则.
+        while header < start < len(messages) and isinstance(messages[start], ToolResultMessage):
+            start -= 1
         if start <= header or start >= len(messages):
-            return False
-        summary, _ = self._summarize(messages[header:start])
+            return None
         start_seq, end_seq = _memory_compaction_span(state.entries, start)
-        if keep_tokens is None and header:
+        if header:
             start_seq = next(
                 entry.start_seq
                 for entry in state.entries
                 if not isinstance(entry.message, SystemMessage)
             )
-        self._append_memory(
-            build_summary_message(summary),
-            surface_op=Replace(start_seq=start_seq, end_seq=end_seq),
+        return _CompactionPlan(
+            messages[header:start], messages[start:], Replace(start_seq=start_seq, end_seq=end_seq)
         )
-        return True
 
-    def _compact_session(self, keep_tokens: int | None) -> bool:
-        if self._session is None:
-            return False
+    def _session_plan(self, keep_tokens: int | None) -> _CompactionPlan | None:
+        assert self._session is not None
         view = self._session.context()
         message_entries = [
             entry
@@ -1114,7 +1239,7 @@ class Runtime:
             if isinstance(entry, MessageEntry) and not isinstance(entry.message, SystemMessage)
         ]
         if not message_entries:
-            return False
+            return None
         projection: list[Message] = []
         if view.summary is not None:
             projection.append(build_summary_message(view.summary))
@@ -1133,24 +1258,66 @@ class Runtime:
             view.summary is not None,
         )
         if plan is None:
-            return False
+            return None
         start, first_kept = plan
-        summary, details = self._summarize(projection[:start])
-        self._session.append_entry(
-            CompactionEntry(
+        return _CompactionPlan(projection[:start], projection[start:], first_kept)
+
+    def _commit_summary(
+        self,
+        plan: _CompactionPlan,
+        outcome: SummaryOutcome,
+        *,
+        folded: int | None = None,
+        tokens_after: int | None = None,
+    ) -> None:
+        if isinstance(plan.target, Replace):
+            self._append_memory(build_summary_message(outcome.text), surface_op=plan.target)
+        else:
+            details: JsonValue = (
+                {"fallback": outcome.fallback_reason} if outcome.fallback_reason else None
+            )
+            self._require_session().append_entry(
+                CompactionEntry(
+                    id="",
+                    parent_id=None,
+                    at="",
+                    summary=outcome.text,
+                    first_kept_entry_id=plan.target,
+                    tokens_before=tokens_before(plan.prefix + plan.tail),
+                    usage=outcome.usage,
+                    system_message=self._current_system_message(),
+                    details=details,
+                    folded=folded,
+                    tokens_after=tokens_after,
+                )
+            )
+        self._project_context_hash = None
+
+    def _start_compaction(self) -> None:
+        session = self._require_session()
+        session.append_event(
+            Event(
+                type="compaction/start",
+                seq=None,
+                at="",
+                payload={"kind": "manual"},
                 id="",
                 parent_id=None,
-                at="",
-                summary=summary,
-                first_kept_entry_id=first_kept,
-                tokens_before=tokens_before(projection),
-                usage=None,
-                from_hook=False,
-                system_message=self._current_system_message(),
-                details=details,
             )
         )
-        return True
+
+    def _end_compaction(self, status: str) -> None:
+        session = self._require_session()
+        session.append_event(
+            Event(
+                type="compaction/end",
+                seq=None,
+                at="",
+                payload={"status": status},
+                id="",
+                parent_id=None,
+            )
+        )
 
     def _set_tools_section(self, tools: Sequence[ToolLike]) -> None:
         section = tools_section(tools)

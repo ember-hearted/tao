@@ -1691,6 +1691,14 @@ svg {
      pre code、工具输出、思考区与用户气泡各自显式保留原始空白. */
 }
 
+.msg--agent .text--alignment {
+  color: var(--muted);
+  border-left: 2px solid var(--line);
+  padding-left: 10px;
+  margin-block: 4px;
+  font-size: 14px;
+}
+
 .msg--agent[data-streaming="true"] .text:empty::after {
   color: var(--muted);
   font: 12px/1.5 var(--font-mono);
@@ -2358,6 +2366,61 @@ svg {
   color: var(--muted);
 }
 
+.msg--compaction {
+  align-self: stretch;
+  max-width: 100%;
+}
+
+.compaction {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.compaction__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 10px;
+  list-style: none;
+  user-select: none;
+}
+
+summary.compaction__head {
+  cursor: pointer;
+}
+
+summary.compaction__head::-webkit-details-marker {
+  display: none;
+}
+
+.compaction[open] .compaction__head {
+  border-bottom: 1px solid var(--line);
+}
+
+.compaction__title {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.compaction__state {
+  color: var(--muted);
+}
+
+.msg--compaction[data-state="running"] .compaction__state {
+  color: var(--accent);
+}
+
+.compaction__body {
+  padding: 8px 10px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
 .composer {
   position: relative;
   flex: none;
@@ -2631,16 +2694,6 @@ svg {
 }
 
 .mode-more__menu[hidden] {
-  display: none;
-}
-
-.mode-more__sep {
-  height: 1px;
-  margin: 2px 4px;
-  background: var(--line);
-}
-
-.mode-more__sep[hidden] {
   display: none;
 }
 
@@ -3554,6 +3607,7 @@ svg {
   font-weight: 500;
 }
 
+#note-text,
 .field input,
 .field .picker {
   height: 40px;
@@ -3569,11 +3623,13 @@ svg {
     background 160ms var(--ease);
 }
 
+#note-text:hover,
 .field input:hover,
 .field .picker:hover {
   border-color: var(--line-strong);
 }
 
+#note-text:focus,
 .field input:focus,
 .field .picker:focus {
   border-color: var(--accent-border);
@@ -4005,7 +4061,13 @@ svg {
 
 .provider-card__field {
   display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   gap: 5px;
+}
+
+.provider-card__field:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
 }
 
 .provider-card__field > span {
@@ -4014,7 +4076,7 @@ svg {
   font-weight: 500;
 }
 
-.provider-card__field input {
+.provider-card__field :is(input, .picker) {
   width: 100%;
   height: 34px;
   padding: 0 10px;
@@ -4028,11 +4090,11 @@ svg {
     box-shadow 160ms var(--ease);
 }
 
-.provider-card__field input:hover {
+.provider-card__field :is(input, .picker):hover {
   border-color: var(--line-strong);
 }
 
-.provider-card__field input:focus {
+.provider-card__field :is(input, .picker):focus {
   border-color: var(--accent-border);
   outline: 0;
   box-shadow: var(--focus-ring);
@@ -4420,6 +4482,19 @@ svg {
   display: flex;
   flex-direction: column;
 }
+
+.schedule-history {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+
+.schedule-history summary {
+  cursor: pointer;
+  color: var(--ink);
+}
+
+.schedule-history p { margin: 6px 0; }
 
 .schedule-group {
   padding: 4px 10px 0;
@@ -5387,6 +5462,70 @@ svg {
   }
 }
 
+#workspace-note:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 10px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+#workspace-note:hover {
+  background: var(--row-hover);
+}
+
+#note-badge {
+  max-width: 45%;
+  flex: none;
+  color: var(--accent-text);
+}
+
+#note-badge, #note-preview {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#note-states {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+#note-states button {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+#note-title {
+  margin-bottom: 14px;
+  font-size: 17px;
+}
+
+#note-text {
+  height: auto;
+  min-height: 8em;
+  padding: 10px 12px;
+  resize: vertical;
+  font: inherit;
+  line-height: 1.5;
+  min-width: 0;
+}
+
+#note-error {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 10em;
+  overflow: auto;
+}
+
+.workspace-row small.workspace-note-preview {
+  direction: ltr;
+  color: var(--accent-text);
+}
+
 #workspace-switch {
   display: flex;
   align-items: center;
@@ -5413,84 +5552,264 @@ svg {
   color: var(--accent-text);
 }
 
-#workspace-list {
-  max-height: 44dvh;
-  overflow: auto;
-  margin-bottom: 16px;
+#workspace-switch:hover {
+  background: var(--row-hover);
 }
 
-#workspace-list > div {
+#workspace-dialog {
+  width: min(640px, calc(100vw - 24px));
+  padding: 18px 20px;
+}
+
+#workspace-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+#workspace-dialog .settings__head {
+  align-items: center;
+  gap: 8px;
+}
+
+#workspace-count {
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.workspace-search {
+  position: relative;
+  flex: none;
+}
+
+.workspace-search .icon {
+  position: absolute;
+  left: 12px;
+  top: 12px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+#workspace-search {
+  width: 100%;
+  min-width: 0;
+  padding-left: 36px;
+}
+
+#workspace-list {
+  overflow: auto;
+  overscroll-behavior: contain;
+  min-height: 72px;
+  max-height: min(49dvh, 434px);
+  scrollbar-width: thin;
+}
+
+.workspace-row {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px;
-  border-bottom: 1px solid var(--line);
+  border-radius: 9px;
+  padding-right: 6px;
 }
 
-#workspace-list a,
-#workspace-list button {
-  padding: 8px;
-  border-radius: 6px;
-  font-size: 12px;
-  text-decoration: none;
-  color: var(--muted);
+.workspace-row:hover,
+.workspace-row:focus-within {
+  background: var(--row-hover);
 }
 
-#workspace-list > div > :first-child {
-  flex: 1;
-  text-align: left;
+.workspace-row:has([aria-current]) {
+  background: var(--row-active);
+}
+
+.workspace-row a {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px;
   min-width: 0;
-  overflow-wrap: anywhere;
-  font-size: 14px;
+  border-radius: 8px;
   color: var(--ink);
+  text-decoration: none;
 }
 
-#workspace-list small {
-  display: block;
-  margin-top: 3px;
+.workspace-row a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.workspace-row a:first-child {
+  flex: 1;
+}
+
+#workspace-dialog .icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+#workspace-list a:first-child > .icon {
+  width: 19px;
+  height: 19px;
   color: var(--muted);
 }
 
-#workspace-list [aria-current] strong {
+#workspace-list [aria-current] > .icon,
+.workspace-row [aria-current] strong {
   color: var(--accent-text);
 }
 
-#workspace-switch:hover,
-#workspace-list a:hover,
-#workspace-list button:hover {
-  background: var(--row-hover);
-  color: var(--ink);
-}
-
-#workspace-add input {
+.workspace-row__detail {
+  flex: 1;
   min-width: 0;
-  width: 100%;
 }
 
-.workspace-add__row {
+.workspace-row__heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.workspace-row strong,
+.workspace-row small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-row strong {
+  font-weight: 550;
+}
+
+.workspace-row small {
+  direction: rtl;
+  text-align: left;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.workspace-badge {
+  flex: none;
+  color: var(--accent-text);
+  font-size: 11px;
+}
+
+.workspace-badge--running {
+  color: var(--ok);
+}
+
+.workspace-row a[target] {
+  flex: none;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 8px 10px;
+}
+
+.workspace-row a[target]:hover {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.workspace-remove {
+  width: 30px;
+  height: 30px;
+  color: var(--muted);
+}
+
+.workspace-remove:hover {
+  color: var(--error);
+  background: var(--error-soft);
+}
+
+#workspace-removed:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border-radius: 8px;
+}
+
+#workspace-removed span {
+  overflow-wrap: anywhere;
+}
+
+#workspace-removed button {
+  flex: none;
+  margin-left: auto;
+  padding: 6px;
+  color: var(--accent-text);
+}
+
+.workspace-empty {
+  padding: 28px 8px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+#workspace-dialog .settings__error {
+  flex: none;
+  overflow-wrap: anywhere;
+}
+
+#workspace-error a {
+  display: inline-flex;
+  gap: 4px;
+  vertical-align: middle;
+  color: var(--accent-text);
+}
+
+#workspace-add {
+  flex: none;
+  margin: 12px 0 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  gap: 10px;
+}
+
+#workspace-add label {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.workspace-add__row,
+.workspace-add__actions,
+#workspace-add .btn {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
 .workspace-add__row input {
-  flex: 1;
   min-width: 0;
+  flex: 1;
 }
 
-#workspace-pick {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 6px;
-  height: 40px;
-  padding: 0 12px;
+#workspace-add .btn {
+  justify-content: center;
   white-space: nowrap;
 }
 
-#workspace-pick .icon {
-  width: 16px;
-  height: 16px;
+.workspace-add__actions {
+  justify-content: flex-end;
+}
+
+@media (max-width: 520px) {
+  #workspace-dialog { padding: 12px; }
+  .workspace-row { padding-right: 0; gap: 0; }
+  .workspace-row a { gap: 8px; padding: 10px 6px; }
+  .workspace-row a[target] span { display: none; }
+  .workspace-row a[target] { padding: 12px; }
+  #workspace-add .btn { padding: 0 10px; }
+  .workspace-add__actions .btn { flex: 1; }
 }
 
 #session-stats:not([hidden]) {

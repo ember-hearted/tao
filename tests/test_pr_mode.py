@@ -186,10 +186,54 @@ def test_pr_merge_runs_gh_only_on_main(tmp_path: Path, monkeypatch: pytest.Monke
         pr.merge_pr(repo, 12)
 
 
-def test_pr_cleanup_archives_session_and_removes_worktree(tmp_path: Path) -> None:
+def _origin(repo: Path, tmp_path: Path) -> Path:
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(repo, "remote", "add", "origin", str(origin))
+    git(repo, "push", "origin", "main")
+    return origin
+
+
+def _merged_view(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, branch: str = "tao/abcd1234abcd"
+) -> dict[str, JsonValue]:
+    view: dict[str, JsonValue] = {
+        "number": 12,
+        "url": "https://github.com/example/repo/pull/12",
+        "state": "MERGED",
+        "isCrossRepository": False,
+        "baseRefName": "main",
+        "headRefName": branch,
+        "headRefOid": git(repo, "rev-parse", branch),
+    }
+
+    def fake_view(*_: object) -> dict[str, JsonValue]:
+        return view
+
+    monkeypatch.setattr(pr, "_gh_json", fake_view)
+    original = pr._git
+
+    def local_git(cwd: Path, *args: str, timeout: int = 4) -> str:
+        if args[:2] == ("remote", "get-url"):
+            return (
+                "git@github.com:example/repo.git"
+                if "--push" in args
+                else "https://github.com/example/repo.git"
+            )
+        return original(cwd, *args, timeout=timeout)
+
+    monkeypatch.setattr(pr, "_git", local_git)
+    return view
+
+
+def test_pr_cleanup_archives_session_and_removes_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = make_repo(tmp_path)
     tree = repo / ".worktree" / "abcd1234abcd"
     git(repo, "worktree", "add", "-b", "tao/abcd1234abcd", str(tree), "HEAD")
+    _merged_view(repo, monkeypatch)
+    _origin(repo, tmp_path)
     backend = JsonlBackend(tmp_path / "sessions")
     dev = backend.directory / "20260101-000000-dev.jsonl"
     store = SessionStore(dev, cwd=str(tree), backend=backend)
@@ -206,10 +250,189 @@ def test_pr_cleanup_archives_session_and_removes_worktree(tmp_path: Path) -> Non
     )
     assert "已归档对话" in result
     assert "已清理 Worktree" in result
-    assert "已删除分支" in result
+    assert "已删除本地分支" in result
+    assert "远端分支" not in result
     assert backend.is_archived(dev)
     assert not tree.exists()
     assert git(repo, "branch", "--list", "tao/abcd1234abcd") == ""
+
+
+def test_pr_cleanup_deletes_remote_branch_without_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    origin = _origin(repo, tmp_path)
+    author = ("-c", "user.name=test", "-c", "user.email=test@example.org")
+    git(repo, "switch", "-c", "tao/abcd1234abcd")
+    git(repo, *author, "commit", "--allow-empty", "-m", "开发")
+    git(repo, "push", "origin", "tao/abcd1234abcd")
+    git(repo, "switch", "main")
+    git(repo, *author, "merge", "--no-ff", "tao/abcd1234abcd", "-m", "合并")
+    _merged_view(repo, monkeypatch)
+    result = pr.cleanup_pr(
+        repo,
+        None,
+        number=12,
+        branch="tao/abcd1234abcd",
+        url="https://github.com/example/repo/pull/12",
+        archive_session=False,
+        remove_worktree=True,
+    )
+    assert "没有找到分支" in result
+    assert "已删除本地分支" in result
+    assert "已删除远端分支 `origin/tao/abcd1234abcd`" in result
+    assert git(repo, "branch", "--list", "tao/abcd1234abcd") == ""
+    assert git(origin, "branch", "--list", "tao/abcd1234abcd") == ""
+
+
+def _tracked_feature(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    git(repo, "branch", "feature")
+    git(repo, "push", "-u", "origin", "feature")
+    _merged_view(repo, monkeypatch, "feature")
+    git(repo, "switch", "-c", "new-work")
+    git(
+        repo,
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "new work",
+    )
+    git(repo, "switch", "main")
+
+
+def test_pr_cleanup_archive_only_does_not_require_network(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path)
+    tree = tmp_path / "dev"
+    git(repo, "worktree", "add", "-b", "feature", str(tree))
+    backend = JsonlBackend(tmp_path / "sessions")
+    dev = backend.directory / "20260101-000000-dev.jsonl"
+    store = SessionStore(dev, cwd=str(tree), backend=backend)
+    store.append_message(UserMessage(content="开发", timestamp=0))
+    pr.cleanup_pr(repo, backend, branch="feature", archive_session=True)
+    assert backend.is_archived(dev)
+    assert tree.exists()
+
+
+@pytest.mark.parametrize("changed", ["both", "local", "remote", "remote_only"])
+def test_pr_cleanup_keeps_new_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    repo = make_repo(tmp_path)
+    origin = _origin(repo, tmp_path)
+    _tracked_feature(repo, monkeypatch)
+    if changed in {"both", "local"}:
+        git(repo, "branch", "-f", "feature", "new-work")
+    if changed != "local":
+        git(repo, "push", "origin", "new-work:feature")
+    if changed == "remote_only":
+        git(repo, "branch", "-d", "feature")
+    tree = tmp_path / "dev"
+    if changed == "remote":
+        git(repo, "worktree", "add", str(tree), "feature")
+    before = git(origin, "rev-parse", "feature")
+    with pytest.raises(OSError):
+        pr.cleanup_pr(repo, None, number=12, branch="feature", remove_worktree=True)
+    assert git(origin, "rev-parse", "feature") == before
+    if changed != "remote_only":
+        assert git(repo, "branch", "--list", "feature")
+    if changed == "remote":
+        assert tree.exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "wrong"),
+    [
+        ("number", 2),
+        ("state", "OPEN"),
+        ("state", "CLOSED"),
+        ("isCrossRepository", True),
+        ("isCrossRepository", None),
+        ("baseRefName", None),
+        ("baseRefName", "feature"),
+        ("headRefName", "other"),
+        ("headRefOid", None),
+        ("url", "https://github.com/other/repo/pull/12"),
+    ],
+)
+def test_pr_cleanup_requires_merged_matching_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, wrong: JsonValue
+) -> None:
+    repo = make_repo(tmp_path)
+    tree = tmp_path / "dev"
+    git(repo, "worktree", "add", "-b", "feature", str(tree))
+    _origin(repo, tmp_path)
+    view = _merged_view(repo, monkeypatch, "feature")
+    view[field] = wrong
+    with pytest.raises(OSError):
+        pr.cleanup_pr(repo, None, number=12, branch="feature", remove_worktree=True)
+    assert tree.exists()
+    assert git(repo, "branch", "--list", "feature")
+
+
+def test_pr_cleanup_keeps_dirty_worktree_and_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    origin = _origin(repo, tmp_path)
+    _tracked_feature(repo, monkeypatch)
+    tree = tmp_path / "dev"
+    git(repo, "worktree", "add", str(tree), "feature")
+    draft = tree / "draft"
+    draft.write_text("new work")
+    result = pr.cleanup_pr(repo, None, number=12, remove_worktree=True)
+    assert "失败" in result
+    assert draft.read_text() == "new work"
+    assert git(repo, "branch", "--list", "feature")
+    assert git(origin, "branch", "--list", "feature")
+
+
+def test_pr_cleanup_checks_push_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo(tmp_path)
+    origin = _origin(repo, tmp_path)
+    _tracked_feature(repo, monkeypatch)
+    original = pr._git
+
+    def split_urls(cwd: Path, *args: str, timeout: int = 4) -> str:
+        if args[:3] == ("remote", "get-url", "--push"):
+            return "git@github.com:example/other.git"
+        return original(cwd, *args, timeout=timeout)
+
+    monkeypatch.setattr(pr, "_git", split_urls)
+    with pytest.raises(OSError, match="origin"):
+        pr.cleanup_pr(repo, None, number=12, remove_worktree=True)
+    assert git(origin, "branch", "--list", "feature")
+    assert git(repo, "branch", "--list", "feature")
+
+
+@pytest.mark.parametrize("race", ["local", "remote"])
+def test_pr_cleanup_refuses_concurrent_branch_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    repo = make_repo(tmp_path)
+    origin = _origin(repo, tmp_path)
+    _tracked_feature(repo, monkeypatch)
+    expected = git(repo, "rev-parse", "new-work")
+    original = pr._git
+
+    def advance(cwd: Path, *args: str, timeout: int = 4) -> str:
+        if race == "remote" and args[0] == "push":
+            git(repo, "push", "origin", "new-work:feature")
+        if race == "local" and args[0] == "update-ref":
+            git(repo, "branch", "-f", "feature", "new-work")
+        return original(cwd, *args, timeout=timeout)
+
+    monkeypatch.setattr(pr, "_git", advance)
+    result = pr.cleanup_pr(repo, None, number=12, branch="feature", remove_worktree=True)
+    assert "未删除" in result
+    assert git(origin if race == "remote" else repo, "rev-parse", "feature") == expected
+    if race == "local":
+        assert git(origin, "branch", "--list", "feature")
 
 
 def test_pr_mode_shows_tools_and_tool_lists_prs(
@@ -268,3 +491,30 @@ def test_pr_mode_shows_tools_and_tool_lists_prs(
         await agent.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 8))
+
+
+def test_worktree_cleanup_failure_preserves_session_and_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    repo = make_repo(tmp_path)
+    tree = repo / ".worktree" / "abcd1234abcd"
+    git(repo, "worktree", "add", "-b", "tao/abcd1234abcd", str(tree), "HEAD")
+    _merged_view(repo, monkeypatch)
+    _origin(repo, tmp_path)
+    backend = JsonlBackend(tmp_path / "sessions")
+    dev = backend.directory / "20260101-000000-dev.jsonl"
+    store = SessionStore(dev, cwd=str(tree), backend=backend)
+    store.append_message(UserMessage(content="开发", timestamp=0))
+    (tmp_path / ".tao").mkdir(exist_ok=True)
+    (tmp_path / ".tao" / "trusted-worktrees").write_text(str(repo.resolve()), encoding="utf-8")
+    config = repo / "tao.toml"
+    config.write_text('[worktree]\ncleanup = ["git", "not-a-command"]')
+    with pytest.raises(OSError, match="cleanup"):
+        pr.cleanup_pr(repo, backend, number=12, archive_session=True, remove_worktree=True)
+    assert tree.exists() and not backend.is_archived(dev)
+    config.write_text('[worktree]\ncleanup = ["git", "config", "--local", "test.cleaned", "yes"]')
+    pr.cleanup_pr(repo, backend, number=12, archive_session=True, remove_worktree=True)
+    assert git(repo, "config", "--local", "test.cleaned") == "yes"
+    assert not tree.exists() and backend.is_archived(dev)

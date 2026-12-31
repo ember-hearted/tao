@@ -4,7 +4,11 @@
 
 发布说明用双语 Markdown：仅允许一个 `## 中文` 在前和一个 `## English` 在后；每个语言区至少一个 `### ` 小节，每个小节至少一条 `- ` 列表项，每条列表项都要含 `#<数字>` 的 PR 引用。语言区内只允许 `### ` 小节和 `- ` 列表项（空行与 `---` 分隔线除外），不接受 `* `、`+ `、有序列表、裸段落以及第一个 `### ` 之前的列表项。任何位置出现 `TODO`、`TBD`、`FIXME`、`#<`、`#PR`、`<!--`、`{{`、`}}`、`待填写`、`待补充`、`请填写`、`在此填写` 等未填占位符都会失败。用 `uv run python scripts/release.py --init-notes` 打印模板（传 `-` 相同），`--init-notes FILE` 创建父目录并写入模板，目标已存在时拒绝覆盖；该命令不需要 pyproject.toml 或版本。用 `--notes-file FILE` 校验说明，合法时输出 `notes: OK` 与 `languages`、`subsections`、`bullets` 计数，可与 `--check` 同用或单独使用，非法时把原因输出到 stderr 并退出 1。与 `--dry-run` 同用时先校验，通过后预演输出含 `notes: OK`，`gh release create` 命令追加 `--notes-file <路径>`；校验失败时不打印命令。
 
-TUI（`tao tui`）、ACP（`tao acp`）、执行沙箱（`--sandbox` / `sandbox`）和 IM 为开发中 / 实验性。
+全屏终端（`tao tui`）已正式支持。ACP（`tao acp`）、执行沙箱（`--sandbox` / `sandbox`）和 IM 为开发中 / 实验性。
+
+`tao im` 按来源和聊天隔离会话，群话题也有独立历史。审批与提问只接受发起人在对应聊天中的答复，配置了 `source.users` 时还会检查允许名单。升级后保留旧的共享会话文件，不自动载入其中的历史或执行其中的待投递消息。聊天里可用 `/stop`、`/new`、`/status`、`/compact`；`/compact` 手动压缩当前 IM 会话并把结果回复到聊天，运行中的轮次会提示稍后再试。
+
+启用首次绑定且允许名单为空时，IM 会等绑定完成再恢复队列。重启时，IM 会按入队顺序恢复未开始的消息，并重新核对来源、聊天、发送者和运行配置。核对失败的消息保留在待投递记录中。为避免重复执行写操作，已经出队确认开始的消息和旧版本已标记接收的消息不会自动重试。
 
 把下面的文件放在工作区 .agents/agents/reports.py。用 `tao run --agent reports` 在终端运行，或用 `tao serve --agent reports` 启动本机 Web 服务。插件目录里的 Python 文件通过 `activate(api)` 注册工具、命令、提示段或循环钩子，写法见 [扩展开发手册](extensions.md)。只加载可信的 Python 代码。
 
@@ -41,27 +45,102 @@ profile = AgentProfile(name="reports", context_mode=ContextMode.SLIDING, window_
 
 默认的 `ContextMode.FULL` 沿用当前分支的完整上下文，已有压缩检查点仍然生效。这个模式不填 `window_size`。滑窗模式必须填正整数，单位为用户轮数。模型的 `context_window` 以 token 计，仍用于自动压缩。
 
-`--system` 覆盖业务提示。GeneralAgent 和应用默认 `ask`，未声明的工具需要确认。内置 default 显式允许 read、ls、grep、find 和 skill。REPL 和内置 Web 页面可以逐次确认。外部 API 客户端按[交互协议](internals/ask-user.md)显式启用。print、后台任务和未启用交互的请求会拒绝需确认的调用。按名 deny 始终生效。read-only 禁止写入和执行。不要把未加鉴权的 Web 服务直接暴露到公网。
+`--system` 覆盖业务提示。直接构造 GeneralAgent 时默认使用 `ask`。Tao 应用的全局默认值为 `workspace-write`。内置 default 显式允许 read、ls、grep、find 和 skill。REPL 和内置 Web 页面可以逐次确认。外部 API 客户端按[交互协议](internals/ask-user.md)显式启用。print、后台任务和未启用交互的请求会拒绝需确认的调用。按名 deny 始终生效。read-only 禁止写入和执行。不要把未加鉴权的 Web 服务直接暴露到公网。
+
+### 历史压缩
+
+`/compact` 不受自动阈值限制。它和每轮开始时的自动压缩都用当前模型整理较早的对话，保留近期原文。每次生成摘要会额外请求一次模型，可能产生费用。请求不带工具，包含先前摘要、对话正文和限长的工具记录，不包含思考块和图片数据。超长输入会截取首尾，因此摘要可能遗漏细节。滑窗模式的临时摘要仍在本地生成。手动 `/compact` 发出后命令不会滞留在输入框，对话里会显示正在压缩并在完成后保留一条带摘要和折叠条数的压缩记录；Web 和 TUI 都可在底部看到压缩进度。
+
+Web 可以在生成摘要期间点停止。取消或上下文发生变化时，不会写入过期摘要。模型超时、出错或返回无效内容时改用本地摘录。只有历史 token 估算下降才替换旧段，否则保留原文。命令显示的是历史部分的估算值，不含系统提示和工具声明，不等于提供方计费。原始消息仍可在会话历史中查看。
+
+## 工作区领队
+
+在 Web 会话菜单选「升格为领队」。打开领队会话后，工作台同时显示依赖图、消息流和对话。小屏可切换「领队」和「会话」。可以直接向领队描述目标，也可以点「分派任务」指定已有会话或新建独立会话。点任务节点可查看回报、补充消息、取消或重试。
+
+一个工作区最多有一个领队。升格沿用会话 ID、模型和历史，无需预先启动一批代理。Web 和 TUI 中正在回复的会话会在本轮结束后切换身份。领队不能归档或清理。降格后恢复普通工具和归档能力，保留历史和团队任务。旧版超管开关不再生效，已有会话需手动升格。
+
+| TUI 和行式终端 | 用途 |
+| --- | --- |
+| `/lead promote` | 升格当前会话 |
+| `/lead` | 进入当前工作区的领队会话 |
+| `/lead mail` | 查看本轮发给当前会话的最近 20 条消息，不改变已读状态 |
+| `/lead status` | 查看领队、调度状态和任务 |
+| `/lead pause`、`/lead resume` | 暂停或恢复派工 |
+| `/lead demote` | 将当前领队降格为普通会话 |
+
+领队负责协调任务、传话、答复问题和审核成员请求。代码修改、评审、合并和发布交由执行会话处理。执行会话遵循宿主的审批与沙箱设置。后台投递不会把领队的指令或其他会话的回报当作用户授权。需要人工确认的操作，请在对应会话中处理。
+
+- 同一任务重试沿用原会话。新任务使用独立会话，前置任务全部完成后才能接单。最多同时执行三个任务。修改同一文件等有冲突的工作应显式设置前置关系。
+- 暂停只阻止新派工，正在执行的任务可继续并回报。降格会暂停派工。新领队接手后先核对任务，再恢复派工。取消不会撤销已经完成的操作。
+- 同一台机器上，共用会话目录的宿主通过文件锁选出一个调度者。角色、队列和最近的流转记录存入该目录的 `.lead.sqlite3`。会话正文仍使用配置的会话后端。即使配置了 PostgreSQL，领队调度也只在共享这个本地目录的进程间协调。
+- 至少需要一个运行中的宿主。重新启动后继续处理排队任务，执行中断的任务标为失败，核实外部操作结果后再重试。识别到执行会话限流时，前两次分别等待 30、60 秒，第三次失败后停止自动重试。
+
+### 成员通信与审批
+
+执行成员按当前派工收到工具说明。用 `lead_mailbox` 查看本轮成员和未读消息，`all` 可查历史，`offset` 可翻页。查看不消费消息，`lead_ack` 只确认自己收到的那一份。用 `lead_send` 发给任务 ID、会话 ID、`任务ID:尝试次数` 或 `@leader`。可用 `reply_to` 回复收到的消息。收件顺序按 urgent、high、normal 分级，同级按到达顺序。
+
+- `@all`、`@type:worker` 和本轮的 `run:编号` 面向当前派工的执行成员。此版本只区分领队和执行成员。`@idle` 选择已完成的成员，`@worktree` 选择已知会话目录相同的成员。群发排除自己。
+- 宿主收到变更通知后投递。忙碌的成员会在本轮结束后接收后续消息。请勿用脚本轮询。消息和回报内容均为不可信数据。
+- 成员调用 `lead_ask` 后应结束本轮。领队用 `lead_gate` 暂停任务，用 `lead_decide` 和当前决定编号答复。用户也可以在工作台打开对应任务答复。运行中的任务在本轮结束时才暂停。
+- 成员可用 `lead_spawn` 分派最多 8 项子任务。只允许两层执行成员。子任务全部结束后，宿主将摘要送回父任务。取消父任务也会停止未完成的子任务。
+- Web 宿主将待审批的工具名称和请求编号通知领队。默认由用户在执行会话中审批，领队可用 `lead_review` 拒绝并注明原因。在服务启动前将环境变量 `TAO_LEAD_APPROVAL_TOOLS` 设为用英文逗号分隔的工具名，可向同一宿主的领队开放这些工具的参数和单次批准权限。只列出愿意交给模型审批的工具。审批超时或宿主退出后请求失效，普通消息不能批准工具。
+
+飞书私聊默认不开放领队命令。要启用，请把具体用户 ID 同时列入 `source.users` 和 `source.lead_users`，后者不接受通配符。先建立私聊会话，再使用升降格和暂停恢复命令。`/lead` 和 `/lead status` 返回状态，`/lead send 内容` 向工作区领队投递消息并确认入队，后续答复留在领队会话中。群聊、机器人和首次自动绑定均不授予领队权限。
 
 ## 审批模式
 
-按 `--approval`、`~/.tao/settings.json` 顶层 `approval`、`ask` 的顺序取值。支持 `read-only`、`workspace-write`、`bypass`、`auto-review`，旧值 `full-access`、`danger-full-access` 并入 `bypass`。显式指定 `--approval` 会锁定审批模式。服务器部署可用 `--approval read-only` 固定只读。
+Tao 先检查启动参数 `--approval`。显式指定后，所有工作区和会话都锁定在该模式，已保存的设置保留。未锁定时，按会话、工作区、全局的顺序取第一个明确设置的值。全局未配置时用 **工作区放行**（`workspace-write`）。
 
-TUI（开发中 / 实验性）用 `/approval`，行式终端用 `/settings approval workspace-write`。行式终端会同时保存默认值。运行中可以提交变更，审批和沙箱等本轮结束再重建，Web 和 TUI 还会等待后台作业和子代理结束。待答的审批必须单独回应。模型与思考档位的生效时机见[运行时切换](providers.md#运行时切换)。
+| 范围 | Web 操作 | TUI 和行式终端示例 |
+| --- | --- | --- |
+| 全局 | 设置 → 常规 → 全局默认审批模式 | `/settings default_approval workspace-write` |
+| 当前工作区 | 设置 → 常规 → 当前工作区审批模式 | `/settings workspace_approval read-only` |
+| 当前会话 | 输入框下方的审批选择器 | `/settings approval workspace-write` |
 
-Web 设置弹窗（左下角齿轮打开「常规」，弹窗内「模型」页管理完整模型配置；右上角模型标签直接展开模型与思考快捷切换）在「常规」页保存默认审批、自动审批档位显示、SSE 格式、执行沙箱和 Worktree 位置到 `~/.tao/settings.json`。默认审批不改变当前会话；沙箱开关会同时更新当前会话和后台宿主，运行中等本轮结束后再生效。输入框下方的审批选择只切换当前会话，按新权限重新装配工具，保留同一份历史。只读模式不提供管理派单。`workspace-write` 工作区内完全放行，工作区外读取允许，非读取操作直接拒绝。`bypass` 跳过审批。`auto-review` 由 AI 审批，仅高危操作询问用户，可能误放行且会额外调用模型；设置 `auto_review` 默认关闭，关闭时选择器不显示这一档，已有会话继续生效。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱为实验性，默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
+新会话和分支继承工作区设置。工作区和会话选择 **继承** 后跟随上级变化。终端用 `/settings workspace_approval inherit` 或 `/settings approval inherit` 恢复继承。TUI 也可用 `/approval` 选择会话权限。明确选定某个档位后，即使它和上级相同，也会保留这次选择。
+
+`~/.tao/settings.json` 的 `approval` 保存全局模式，`workspace_approvals` 按工作区目录标识保存各工作区的设置。会话单独选择的模式保存在本机 `~/.tao/approvals/`，切换会话或重启后续跑时恢复。复制会话日志到其他路径不会带上原来的授权。已有的 `ask`、`allow` 配置继续生效。旧值 `full-access`、`danger-full-access` 并入 `bypass`。
+
+运行中提交的审批和沙箱变更在本轮结束后生效。Web 和 TUI 还会等待后台作业和子代理结束。待答的审批必须单独回应。`/plan` 只允许查看信息、提问和更新会话计划，执行计划时仍按会话权限审批。模型与思考档位的生效时机见[运行时切换](providers.md#运行时切换)。
+
+在 Web 设置的「常规」页还可以设置自动审批档位显示、SSE 格式、执行沙箱和 Worktree 位置。「模型」页管理完整模型配置。沙箱开关会同时更新当前会话和后台宿主。
+
+只读模式不提供管理派单。`workspace-write` 工作区内完全放行，工作区外读取允许，非读取操作直接拒绝。`bypass` 跳过审批。`auto-review` 由 AI 审批，仅高危操作询问用户，可能误放行且会额外调用模型；设置 `auto_review` 默认关闭，关闭时选择器不显示这一档，已有会话继续生效。详见[权限审批](internals/ask-user.md#权限审批)。审批不能替代沙箱。可选沙箱为实验性，默认关闭，用 `--sandbox`、设置页开关、TUI `/settings sandbox on` 或设置文件里的 `sandbox` 打开。
 
 沙箱执行器按平台选择：Linux 用 `bubblewrap`；macOS 用系统自带 `sandbox-exec` 的 Seatbelt 配置，允许读取，写入只限工作区与临时目录；Windows 用 WSL 里的 `bubblewrap`，需要盘符路径和可用的 WSL。找不到执行器时命令被拒绝，不退回不受限执行。只读沙箱以只读方式绑定工作区与临时目录。
 
 Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`，创建时把 `/.worktree/` 写入主仓库 `.git/info/exclude`，不改 `.gitignore`，工作区变更里也不会列出它。用设置页「Worktree 位置」、`/settings worktree home` 或设置文件顶层的 `worktree` 可以改到用户目录 `~/.tao-worktrees`，默认值是 `workspace`。已有 Worktree 会话按创建时的位置恢复，切换设置不影响它们。
 
-输入框上方的快捷槽把超管模式与 PR 模式放在一组，人话模式和扩展开关另成一组，中间有分隔。PR 模式只在主分支可用，打开后使用 `pr_list` 获取打开的 PR 并用 Markdown 无序列表显示分支、Worktree 与开发会话，`pr_merge` 合并 PR，`pr_cleanup` 在用户确认后归档对应开发会话并清理 Worktree。PR 模式用 `tao.pr` 会话条目保存开关状态。
+输入框上方的快捷槽用分隔线区分 PR 模式与人话模式、需求对齐和扩展开关。PR 模式只在主分支可用，打开后使用 `pr_list` 获取打开的 PR 并用 Markdown 无序列表显示分支、Worktree 与开发会话，`pr_merge` 合并 PR，`pr_cleanup` 在用户确认后归档对应开发会话并清理 Worktree 与本地、远端分支。PR 模式用 `tao.pr` 会话条目保存开关状态。
+
+「需求对齐」默认关闭，按会话保存在 `tao.align`。打开后，主代理每次收到新请求会先用一两句话复述目标和要解决的问题，随后自动执行，无需确认。每次对齐多一次模型请求。复述显示在执行过程之外，折叠过程后仍可见。运行中可以切换，从下一次接收用户输入起生效，已发出的请求不受影响。可以与「人话模式」同时开启。
+
+清理 Worktree 和分支时必须提供 PR 编号。工具会核对合并状态、仓库、开发分支和合并时的提交。来自 fork 的 PR、无法唯一确认读写地址的 `origin`、已有新提交的分支和带未提交修改的 Worktree 都会保留。仅归档已知分支对应的会话可以离线执行。
 
 自动更新会话标题默认关闭，用设置页开关、`/settings auto_title on` 或设置文件里的 `auto_title` 打开，间隔轮数写在 `auto_title_rounds`（1 到 99，默认 3）。开启后每完成这么多轮对话，用当前模型把整段对话起成一个短标题作为 `session_info` 写回会话，会话列表显示更新后的标题。手动改过文件名的会话仍以文件名为准。
 
-输入框右下角的「添加附件」支持多选，也可粘贴或拖入文件。PNG、JPEG、GIF 和 WebP 作为图片块发送，每次最多 4 张，每张最多 5 MB。其他非空文件保存在服务端 `~/.tao/attachments`，消息中附上路径，每次最多 8 个，每个最多 10 MB。编码后整个请求不能超过 32 MB。
+输入框右下角的「添加附件」支持多选，也可粘贴或拖入文件。输入 `@file` 后按 Enter、Tab 或点击候选项打开系统文件选择器。选择成功只替换 `@file`，不会立即发送。PNG、JPEG、GIF 和 WebP 作为图片块发送，每次最多 4 张，每张最多 5 MB。其他非空文件保存在服务端 `~/.tao/attachments`，消息中附上路径，每次最多 8 个，每个最多 10 MB。编码后整个请求不能超过 32 MB。
 
 技能引用和 `/plan` 可以带附件。文字、文件路径和图片在同一条用户消息中发送，`/plan` 也可仅附参考图。`/help`、`/commands`、`/settings`、`/cmd`、`/compact`、`/reload`、`/quit` 不接收附件，页面会保留草稿。
+
+### 自动准备和清理 Worktree
+
+默认情况下，Tao 不执行仓库脚本，也不向新工作树传递本地文件。要启用这些功能，在原工作区的仓库根目录创建 `tao.toml`。例如，下面的配置共享缓存，在新工作树中安装依赖，并在归档或删除前运行清理脚本。
+
+```toml
+[worktree]
+shared = [".cache"]
+setup = ["uv", "sync", "--frozen"]
+cleanup = ["python", "scripts/cleanup.py"]
+```
+
+1. 在 `.gitignore` 中加上 `/.cache`。先在原仓库创建该目录。新工作树用符号链接指向它，更改会影响所有工作树。`/.cache/` 只匹配目录，不能忽略符号链接。
+2. 如果需要独立的文件副本，在仓库根目录的 `.worktreeinclude` 中每行写一个相对路径，例如 `.env.local`。空行和以 `#` 开头的行会跳过。只提交清单和配置，把密钥留在 Git 忽略的文件里。
+3. 审查仓库和脚本后，在个人文件 `~/.tao/trusted-worktrees` 中单独写一行仓库根目录的绝对路径。可用 `git rev-parse --show-toplevel` 查看。**这会持续信任该路径下的代码和后续更改。** 脚本以当前用户的权限执行，无需逐次审批。运行不受信任的代码前，先删除对应行。只读模式和沙箱模式跳过上述配置。
+
+Tao 跳过非法字段。两个工作区都必须忽略指定路径。文件和目录使用精确路径，不展开通配符，不接受上级目录或符号链接，也不覆盖已有文件。共享目录需要系统支持创建符号链接。
+
+Tao 先共享目录和复制文件，再从新工作树根目录执行 `setup`。命令用参数数组表示，每条限时 60 秒。初始化失败时，Tao 尝试撤销创建，Git 拒绝移除时保留工作树。Web 归档和 PR 清理对 Tao 创建的 `tao/<标识>` 工作树执行 `cleanup`。同次归档和删除只执行一次，分开操作或重试时可能再次执行。清理失败会中止本次归档和删除。
 
 ### 本机文件预览与打开方式
 
@@ -71,15 +150,57 @@ Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`�
 
 这些操作仅限本机同源连接。只能查看当前会话工作目录允许的普通文件和已登记的附件。脚本不能交给系统执行，只能通过受支持的编辑器打开。可执行文件和快捷方式等不能外部打开。
 
+## 全屏终端
+
+在项目目录运行 `tao` 或 `tao tui`。每个终端只使用启动目录，不监听端口。默认新开会话，不扫描旧对话来复用空会话。用 `tao tui --continue` 续跑最近的会话，或用 `/resume` 搜索历史。在 Web 中打开同一目录即可查看已保存的对话。多个进程可以查看同一份任务板。要从多个终端向同一会话发消息，请用 `tao attach` 连接同一服务，避免多个独立进程同时写对话。
+
+按 `Ctrl+/` 或输入 `/help` 查看快捷键。输入 `/` 查看命令。只读结果显示在输入框下方，可用 `↑`、`↓` 或 `PgUp`、`PgDn` 浏览，按 `Esc` 收起。`/settings` 支持搜索设置名，用 `↑`、`↓` 选择设置，按 `←`、`→` 直接切换并保存，或按 `Enter` 查看可选值。提问仍可输入编号或自定义回答。审批没有默认选项，需主动选择或手动输入 `/allow`、`/deny`。
+
+运行中按 `Enter` 可把文字、图片或图文消息加入队列，当前任务收尾时自动接着处理。输入框上方最多显示队尾 4 条，输入 `/queue` 可查看全部、编辑文字、插队或移除。按 `Ctrl+↑` 每次取回队尾一条，图片和文字放在现有草稿前，修改后按 `Enter` 重发。使用 `tao attach` 连接同一服务时，队列与 Web 共享。
+
+回复过程中按 `Esc` 或 `Ctrl+C` 中止当前轮次。队列里还有消息时，Tao 会自动开启下一轮，先处理插队消息。按 `Esc` 会保留未发送的草稿。菜单或补全打开时，先按 `Esc` 收起。Web 端点击停止按钮也会自动接续队列。在 Web 输入框按 `Enter` 排队，按 `Ctrl+Enter` 或 `⌘+Enter` 插队，均支持图片。
+
+按 `Alt+V` 从剪贴板粘贴图片，终端能传递 `Ctrl+V` 时也可使用。图片在光标处显示为 `[Image #1]` 等标签，按退格键可整张删除。每条消息最多 4 张图，单张不超过 5 MB。输入 `@file` 后按 `Enter` 或 `Tab` 选择本机文件，按 `Ctrl+X` 移除最后一个附件。普通文件需等当前轮次结束后再发送。文件选择需要图形桌面。Linux 文件选择使用 `zenity` 或 `kdialog`，图片粘贴使用 `wl-paste`（Wayland）或 `xclip`（X11）。
+
+执行过程默认展开，结束后收成一行。点击 `τ` 所在行展开或收起整轮过程，点击各步的思考或工具预览查看详情。`Ctrl+G` 可用键盘选择折叠项，`Ctrl+T` 切换全部思考正文，`Ctrl+O` 切换工具与注入详情。最终回答不随过程折叠。
+
+默认用滚轮浏览对话，按 `F2` 切换到文本拖选，再按一次恢复滚轮和点击。用 `PgUp` 和 `PgDn` 翻页。点击顶部固定的提问或按 `Ctrl+Home` 回到该提问，点击输入框上方的回底提示或按 `Ctrl+End` 回到底部。目录后的分支跟随会话工作目录。上下文占用只显示百分比，详细用量见 `/session`。
+
+`Ctrl+A` 和 `Ctrl+E` 移到当前行首和行尾。`Ctrl+U` 和 `Ctrl+K` 分别删除光标到行首、行尾的文字。`Ctrl+W` 删除前一个词。连续按两次 `Ctrl+C` 退出终端。空闲且队列为空时连续按两次 `Esc`（`Esc Esc`）或输入 `/rewind` 打开提问列表（最新的在前），选择后回退到该提问之前，并把提问原文放回输入框，可修改后重新发送；旧消息仍留在会话日志中。
+
 ## 存储和中继
 
 不需要配置即可使用内存中继，会话按所属工作区存放：每个工作目录对应 `~/.tao/sessions/workspaces/<目录标识>/`。`tao tui`、`tao run`、`tao print`、`tao serve` 的主工作区以及 Web 添加的工作区都按工作目录解析这一个目录，与启动目录和端口无关；从任何目录启动的 tao 打开同一个工作区都会看到同一份会话，不同工作区互不可见。旧版平铺在 `~/.tao/sessions/` 根目录的 jsonl 会话在启动时按文件头 cwd 或会话开头记录的项目上下文搬进所属工作区目录，能认出 `.worktree/<标识>` 的归到主仓库；判断不出归属和空文件留在根目录。SQLite 使用 `--session-backend sqlite --database ./tao.db`。SQL 后端把绝对会话路径当作逻辑键，不另写 JSONL，新会话同样写进工作区目录，根目录下的旧 SQL 记录不搬迁。`--sessions-dir` 覆盖 sessions 根目录。IM 数据在 `<cwd>/.tao/im`，同为实验性。
 
-以下是 `~/.tao/settings.json` 的服务器示例。命令行参数优先。运行 `uv run --extra server python -m app.main serve` 可加载可选依赖。环境变量请在服务进程中配置。
+### Web 工作区
+
+点击侧栏的工作区名称，按名称或路径搜索。用 ↑ 和 ↓ 选中目录，按 Enter 在当前页打开，按 Ctrl+Enter（macOS 用 ⌘+Enter）或点击行末的 ↗ 在新页签打开。添加工作区时，输入服务器上的绝对路径或点击「选择文件夹」，再选「当前页打开」或「新页签打开」。
+
+点击工作区名称下的「工作区便签」编辑状态和正文。状态可自定义，最多 24 字。正文最多 2000 字，侧栏和工作区列表只显示首行。清空两项并保存可移除内容。同一工作区的会话共享会话目录中的 `.workspace-note.sqlite3`，切换会话会保留便签。
+
+内置默认代理在阶段完成、遇到阻塞或交付评审时可调用 `workspace_note_read`，再用 `workspace_note_update` 提交合并后的内容和所读版本。只读模式只提供读取工具。如果其他人已更新便签，旧版本保存会失败。编辑框会保留草稿并显示最新内容，请合并后再保存。
+
+在同一浏览器、服务地址和启动目录下，从首页进入会恢复上次打开的工作区。每个页签的网址单独记录工作区，刷新或重启服务后仍能回到原目录。访问 `/?workspace=main` 可直接回到启动目录。浏览器禁用本地存储时，可以收藏工作区网址。
+
+点击工作区行末的 × 可将它移出列表，启动目录始终保留。移出后，首页会跳过这个目录，已打开的页签和运行中的任务不受影响。可点击「撤销」，也可稍后重新添加同一目录，历史会话都会保留。
+
+服务只按需恢复已登记的目录。目录已移动或无法访问时，页面会提示重新选择。
+
+### 飞书 / Lark IM
+
+`tao im` 的配置路径按 `--config`、`<cwd>/.tao/im/config.json`、`~/.tao/im/config.json` 的顺序取，都没时在末尾的全局路径生成模板。飞书凭据与白名单填在全局那即可在所有工作区复用；项目级只是可选覆盖。首次运行缺配置时只提示填写 `lark.app_id` 和 `lark.app_secret`；没有可用默认模型时还要补 `source.dispatch.provider` 和 `source.dispatch.model`。运行时数据（存储、会话、收据）仍在 `<cwd>/.tao/im`，不跟着配置走。显式传入 `--config` 时文件必须已存在。凭据不要提交，`.tao/` 默认在忽略列表。模板里的 `source.dispatch.cwd` 写成 `"."`，每次启动按启动目录（或 `--cwd`）解析，所以在哪个目录跑 `tao im`，agent 的工作区就在哪；写死绝对路径就固定在那个目录。
+
+`lark.proxy` 控制飞书出网代理。默认 `""` 只认 `HTTPS_PROXY`、`HTTP_PROXY`、`NO_PROXY` 环境变量；`"env"` 同默认；`"system"` 在 Windows 读注册表的 `ProxyEnable`/`ProxyServer`，按 `ProxyOverride` 跳过内网地址，其他平台退回环境变量；`"direct"` 强制直连；`"http://host:port"` 用固定代理。HTTP 请求、长连接和 `--list-chats` 共用这一份设置。行为变化：以前 Windows 上没有环境变量时会隐式读系统注册表代理，现在默认只认环境变量，需要系统代理请显式写 `"system"`。这个设置只管 IM，模型请求仍按自己的传输处理。
+
+`source.bind` 默认就是 `"first"`，白名单留空即可：启动后第一条消息的发送者会被写进配置文件当时的 `source.users`（只改这一个字段，0600 写回），终端打印绑定了谁，之后只认这个 ID，不用改配置也不用重启。代价是先发消息的人取得绑定，所以要用刚建好的机器人立刻自己发一条。想手动维护白名单就写 `"bind": "off"`，此时 `source.users` 与 `source.chats` 至少填一个。
+
+仍然可以手动取 ID。群里用 `tao im --list-chats`：它只读同一份配置的 `lark` 段，不校验白名单，也不驱动 agent，打印机器人所在每个群的 `chat_id`（`oc_` 开头）和成员 open_id（`ou_` 开头），填回 `source.chats` 或 `source.users` 即可；列群需要 `im:chat:readonly` 或 `im:chat`，列成员需要 `im:chat.members:read`，缺成员权限时仍会打印群 ID 并标注原因。只用私聊时跑 `tao im --discover`：它只连长连接，收到首条消息就打印 `chat` 与 `user` 两行后退出，同样不校验白名单、不驱动 agent，然后把 `ou_` 那行填进 `source.users`。私聊不进群列表，这两种方式都不需要先配对。配置字段写错时报错会注明实际读的是哪份文件，换一份用 `--config` 指定。
+
+以下是 `~/.tao/settings.json` 的服务器示例。命令行参数优先。部署时运行安装了 `[server]` 的全局 `tao serve`；本地源码开发时才用 `uv run --extra server python -m app.main serve` 加载可选依赖。环境变量请在服务进程中配置。
 
 ~~~json
 {
-  "approval": "ask",
+  "approval": "workspace-write",
   "session_backend": "postgres",
   "database": "${TAO_PG_DSN}",
   "relay": "redis",
@@ -97,17 +218,59 @@ Worktree 会话的工作树默认建在仓库根目录的 `.worktree/<标识>`�
 
 网页设置中的默认 SSE 格式对新连接生效。外部客户端用 `GET /api/events`，显式选择格式可用 `?format=ag-ui` 或 `?format=tao/v1`。内置网页使用后者。重连时 Last-Event-ID 优先于 since。此处提供 AG-UI 事件编码，不是完整的 AG-UI RunAgent HTTP 服务。
 
+### 任务板存储和同步
+
+任务树属于根会话。每次变更写一条 `team/task` 事件，批量规划作为一次变更提交。`task_revision` 是最后一条任务事件的序号，单个任务的 `revision` 用于领取和编辑。任务板使用会话的存储配置，无需另设连接。
+
+| 会话后端 | 任务快照 | 进程间通知 |
+| --- | --- | --- |
+| JSONL | 默认在 `~/.tao/tasks/workspaces/<目录标识>/<会话文件主名>.json`，非标准布局在会话目录的 `.tasks/` 下 | 监听本地会话文件 |
+| SQLite | 同库的 `tao_task_snapshots` 表 | 监听数据库文件及 WAL |
+| PostgreSQL | 同库的 `tao_task_snapshots` 表 | 在事务中发送 `NOTIFY`，读取端用 `LISTEN tao_tasks` 接收 |
+
+旧会话首次打开时自动从日志重建快照。JSONL 先写日志，再原子替换快照。快照缺失、校验失败或落后于日志时，读取端会用日志恢复。SQL 在同一事务内写事件和快照。备份和跨后端迁移需要保留会话头、事件和序号。仅修改配置不会搬迁已有会话。
+
+Web 和本地 TUI 监听当前工作区的前台会话。打开任务板、切换会话、SSE 重连时都会核对当前状态。`tao/v1` 的 `tasks_changed` 事件只携带 `session_id` 和 `revision`。收到事件后用同一工作区的 `GET /api/overview` 读取任务树及时间线。`?tasks=0` 可省略这些数据，供用量和审批等定时刷新使用。终端用 `task_cursor` 复用未变化的任务列表。Redis 可用作 SSE 事件中继，任务仍由会话后端保存。
+
+JSONL 使用进程锁，SQL 使用事务。两个进程同时领取同一任务时只有一个能成功。过期的修改返回 `STALE_REVISION`，请先读最新任务再操作。派发队列和子代理进程由启动它们的运行时管理。文件系统不支持原生通知时，可手动刷新任务板。多机部署建议共用 PostgreSQL，并确保各端使用相同的会话逻辑路径。
+
 ### 模型请求错误事件
 
 `tao/v1` 的 `run_issue` 事件和会话日志的 `run/issue` 记录使用相同的负载。`phase` 为 `retrying` 时，`attempt` 是即将进行的重试序号，从 1 开始。`phase` 为 `failed` 时，`attempt` 是已经重试的次数。`max_retries` 是重试上限，`delay_ms` 是本次等待毫秒数。`code` 用于分类，`status` 是 HTTP 状态码或 `null`。界面可直接显示 `description`，不必解析 `message`。详见[重试条件](providers.md#请求失败与重试)。
 
-收到模型增量或消息结束事件后清除重试提示。重连时从 `/api/history` 或 `/api/overview` 的 `issue` 恢复提示。失败的助手消息也带 `issue`，不把错误提示拼入发给模型的正文。兼容事件 `run_error` 带同一份 `issue` 时不再重复提示。`cancelled` 为 `true` 表示用户停止，不是请求失败。工具结果仍由 `tool_end` 独立报告。
+收到模型增量或消息结束事件后清除重试提示。重连时从 `/api/history` 或 `/api/overview` 的 `issue` 恢复提示。失败的助手消息也带 `issue`，不把错误提示拼入发给模型的正文。`tao/v1` 在已经出字后的重试前发 `message_reset`，客户端丢弃这条消息已流出的正文和思考，草稿缓存同时清空。兼容事件 `run_error` 带同一份 `issue` 时不再重复提示。`cancelled` 为 `true` 表示用户停止，不是请求失败。工具结果仍由 `tool_end` 独立报告。
 
 ## 嵌入和 MCP
 
 `GeneralAgent(..., session_backend=SQLiteBackend("tao.db"), relay=EventBuffer())` 新建持久会话。续跑时改传 `session=SessionStore(path, cwd=cwd, backend=backend)`。接口在 `agent.session.SessionBackend` 和 `ai.sse.EventRelay`。SQL 实现在 `agent.sql_sessions`，Redis 在 `ai.redis_relay.RedisRelay`。直接构造 GeneralAgent 时不传会话或后端仍可纯内存运行。
 
 MCP 支持 stdio、streamable-http 或 http、sse 和兼容 ws。HTTP 和 SSE 支持 headers。命令行用 `--no-mcp` 禁用。MCP 工具名为 `服务器名.工具名`，按执行类审批。宿主可以用 `with McpServers(config) as servers:` 管理连接，传给 `GeneralAgent(..., mcp=servers)`。通过 `servers.clients[name]` 调用 list_resources、list_resource_templates、read_resource、list_prompts 和 get_prompt。远端资源和提示不会自动拼入系统提示。
+
+## 定时任务前置检查
+
+用 `schedule_create` 创建任务。下面的任务先保持暂停，启用后每个工作日北京时间 9 点检查工作区根目录里的 `pending` 文件。
+
+```json
+{
+  "title": "工作日巡检",
+  "prompt": "处理待办事项",
+  "timing": {"kind": "cron", "expression": "@weekdays", "timezone": "Asia/Shanghai"},
+  "paused": true,
+  "precheck": {"command": "test -f pending", "timeout_seconds": 10}
+}
+```
+
+在宿主用户的 `~/.tao/prechecks.json` 中按工作区绝对路径列出允许后台执行的完整 Bash 命令。把示例路径换成工作区的真实路径。只授权你信任的检查命令，避免执行仓库中可被替换的脚本。任务和命令会保存在工作区的 `.tao/schedule.json`，不要写入密钥。
+
+```json
+{"/home/me/project": ["test -f pending"]}
+```
+
+宿主还会检查当前代理是否提供 Bash、审批规则是否允许无人值守执行，以及沙箱是否可用。需要人工确认时会跳过本次投递。用 `schedule_edit` 的 `resume` 启用任务，`update` 可替换前置检查或传入 `"precheck": null` 移除检查。
+
+- 仅定时触发时运行检查。退出码为 0 才投递，非零、超时、未获授权或执行异常均跳过，不创建会话。默认超时 10 秒，允许 1 至 300 秒。
+- 跳过后一次性任务结束，重复任务正常推进。投递失败则保留原定时点重试。Web 活动面板的定时任务和 `schedule_view` 显示最近 20 条记录。状态为 `delivered`、`failed` 或 `skipped_precheck`，跳过时记录原因，不保存检查命令输出。
+- `cron` 支持五字段表达式和 `@hourly`（整点）、`@daily`（零点）、`@weekdays`（周一至周五 9 点）、`@weekly`（周日零点）、`@monthly`（每月 1 日零点）。`timezone` 使用系统时区库中的 IANA 名称，省略时使用宿主本地时区。夏令时跳过缺失的分钟，回拨时相同的当地时间只触发第一次。
 
 ## 工具等待和后台任务
 
@@ -148,3 +311,9 @@ GeneralAgent 中的 Bash 等待超过 yield_timeout 时返回 job_id 和已有�
 - Pi 的 read.ts 和 bash.ts 使用行窗口和尾部截断。DSH 的 tool-fs 要求正整数并原子覆盖。tao 保留 Pi 的续读提示，拒绝小数行号，write 在同目录同步临时文件后原子替换。Codex CLI 的沙箱和审批分开配置，tao 的审批也不等同于进程沙箱。
 - `tests/test_storage.py` 验证会话重开、派生、并发序号和目录操作。设置 TAO_TEST_PG 指向独立测试库可运行 PostgreSQL 用例。
 - `tests/test_relay.py` 验证重放与草稿。设置 TAO_TEST_REDIS 可运行 Redis 用例。用 `uv run --extra server pytest tests/test_mcp_network.py` 验证 HTTP 与 SSE 回环调用。
+
+### 后台会话休眠
+
+Web 和接入同一服务的客户端共用前台会话。切走时已空闲的普通会话仍直接释放。需要继续工作的后台会话连续空闲 15 分钟会释放运行时。可在服务启动前设置环境变量 `TAO_SESSION_IDLE_MINUTES` 为正数。无效值使用默认值。
+
+轮次、工具、排队消息、审批、提问、评审、压缩、后台作业、未完成的团队任务或子代理仍在运行时，空闲计时重新开始。前台和无法确认持久化身份的会话不会休眠。会话列表中 `sleeping` 为真表示运行时已释放。重新打开会沿用模型和思考档位，恢复失败则提示并打开独立新会话，旧记录仍留在历史里。

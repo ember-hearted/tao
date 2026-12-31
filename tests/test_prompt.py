@@ -123,6 +123,14 @@ class PromptBuildTest(unittest.TestCase):
         for path in ("docs/README.md", "docs/internals/"):
             self.assertIn(path, inside["docs"])
         self.assertIn("repository root", inside["docs"])
+        subdir = build_default_sections(cwd=str(repo / "src" / "app"), tools=())
+        self.assertEqual(subdir["docs"], DEFAULT_DOCS)
+
+    def test_default_docs_ignore_a_foreign_docs_directory(self) -> None:
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "README.md").write_text("# 别的项目\n", encoding="utf-8")
+        sections = build_default_sections(cwd=str(self.root), tools=())
+        self.assertEqual(sections["docs"], "")
 
     def test_tools_section_uses_snippet_then_description_and_notes_more_tools(self) -> None:
         tools = [
@@ -160,8 +168,6 @@ class PromptBuildTest(unittest.TestCase):
                 "- 额外规则",
                 "- Keep answers concise",
                 "- State paths clearly when handling files",
-                "- Before acting on a user request, restate the user's goal and the problem it "
-                "solves in your own words, then proceed",
             ],
         )
 
@@ -178,16 +184,8 @@ class PromptBuildTest(unittest.TestCase):
     def test_rules_section_without_tools_is_the_fixed_rules(self) -> None:
         self.assertEqual(
             rules_section(()),
-            "<rules>\n- Keep answers concise\n- State paths clearly when handling files\n"
-            "- Before acting on a user request, restate the user's goal and the problem it "
-            "solves in your own words, then proceed\n</rules>",
+            "<rules>\n- Keep answers concise\n- State paths clearly when handling files\n</rules>",
         )
-
-    def test_fixed_rules_restate_the_request_before_acting(self) -> None:
-        rules = rules_section(()).splitlines()
-        restate = [rule for rule in rules if "restate" in rule and "own words" in rule]
-        self.assertEqual(len(restate), 1)
-        self.assertIn("Before acting", restate[0])
 
     def test_build_default_sections_reads_guidelines_into_rules(self) -> None:
         sections = build_default_sections(

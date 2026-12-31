@@ -22,3 +22,7 @@ def _isolate_user_models_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(
         "app.agents.global_extensions_dir", lambda: tmp_path / ".tao" / "extensions"
     )
+    monkeypatch.setattr(
+        "app.im.entry.default_im_config_path",
+        lambda: tmp_path / ".tao" / "im" / "config.json",
+    )

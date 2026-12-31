@@ -103,7 +103,7 @@ test("settings panes group controls under left aligned titles without scrollbars
       {
         index: "03",
         title: "审批与隔离",
-        controls: ["default-approval", "auto-review", "sandbox", "worktree-location"],
+        controls: ["default-approval", "workspace-approval", "auto-review", "sandbox", "worktree-location"],
       },
     ]);
     assert.deepEqual(result.models.map(group => [group.index, group.title]), [
@@ -113,7 +113,7 @@ test("settings panes group controls under left aligned titles without scrollbars
     assert.deepEqual(result.models[0].controls, ["provider", "model", "thinking"]);
     assert.equal(result.toolsGroup, "模型配置");
     assert.equal(result.desktop.aligned, true);
-    assert.deepEqual(result.desktop.rows, Array(9).fill({ sameRow: true, rightAligned: true }));
+    assert.deepEqual(result.desktop.rows, Array(10).fill({ sameRow: true, rightAligned: true }));
     assert.ok(result.desktop.overflowX <= 1);
     assert.ok(result.desktop.overflowY <= 1, `桌面设置页出现纵向滚动: ${result.desktop.overflowY}`);
     assert.equal(result.desktop.hiddenScrollbar, true);
@@ -121,6 +121,34 @@ test("settings panes group controls under left aligned titles without scrollbars
     assert.deepEqual(mobile.rows, [true, true, true]);
     assert.ok(mobile.overflowX <= 1, `窄屏设置页出现横向滚动: ${mobile.overflowX}`);
     assert.equal(mobile.hiddenScrollbar, true);
+    const protocol = await evaluate(page.cdp, `(() => {
+      modelsLoaded = true;
+      modelsDraft = [];
+      byId("models-add-provider").click();
+      const input = (selector, value) => {
+        const field = document.querySelector(selector);
+        field.value = value;
+        field.dispatchEvent(new Event("input"));
+      };
+      input(".provider-card__id", "my-claude");
+      input(".provider-card__base-url", "https://proxy.example/claude");
+      document.querySelector(".provider-card__api").click();
+      document.querySelector('.provider-card__field [data-value="anthropic-messages"]').click();
+      document.querySelector(".provider-card__foot .models-add").click();
+      input(".model-card__id", "claude");
+      const { payload } = collectModelsPayload();
+      modelsDraft = cloneModelsProviders(normalizeProviders(payload), modelsCurrent);
+      modelsExpandedKey = "my-claude";
+      renderModelsPanel();
+      return {
+        api: document.querySelector(".provider-card__api").value,
+        url: document.querySelector(".provider-card__base-url").value,
+        replay: !!document.querySelector(".model-card__reasoning-field"),
+      };
+    })()`);
+    assert.deepEqual(protocol, {
+      api: "anthropic-messages", url: "https://proxy.example/claude", replay: false,
+    });
   } finally {
     if (page) await page.dispose();
     server.closeAllConnections();

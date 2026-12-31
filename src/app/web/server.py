@@ -9,14 +9,12 @@ run_web 是 serve 子命令的装配入口: 建 Runtime 与 WebApp, 在模型请
 
 from __future__ import annotations
 
-import base64
-import binascii
 import contextlib
 import json
 import os
 import stat
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,19 +24,19 @@ from urllib.parse import parse_qs, urlsplit
 
 from agent.loop import ThreadedStream
 from agent.runtime import Runtime
-from ai.message import ImageContent, JsonValue
+from agent.session import SessionStore
+from ai.message import JsonValue
 from ai.providers.config import ProviderError
-from ai.stream import StreamFn
-from workspace.tools.read import MAX_IMAGE_BYTES
+from ai.stream import StreamChunk, StreamFn, StreamRequest
 
 from ..agents import resolve_agent_skills, resolve_profile, write_extension_errors
 from ..files.reader import RawFile
 from ..host import AgentHost
 from ..repl import StreamFactory, _build_runtime, _session_path, live_stream_factory
 from ..session_layout import scope_session_backend
+from ..settings import initial_approvals
 from .handlers import (
     HOST,
-    FileUpload,
     ServeOptions,
     SessionSwitch,
     WebApp,
@@ -46,18 +44,16 @@ from .handlers import (
     require_display,
     validated_sends,
 )
+from .inputs import MAX_FILE_BYTES as MAX_FILE_BYTES
+from .inputs import MAX_FILES as MAX_FILES
+from .inputs import MAX_IMAGES as MAX_IMAGES
+from .inputs import MAX_REQUEST_BYTES as MAX_REQUEST_BYTES
+from .inputs import chat_request
 from .interactions import WebInteraction
 from .sse import dispatch
 from .workspaces import Workspaces
 
-# 一场消息最多四张图, 单张原始字节与 read 工具同一个上限.
-# 请求体上限按四张 5MB 图 base64 后约 28MB 再留余量.
-MAX_IMAGES = 4
-MAX_FILES = 8
-MAX_REQUEST_BYTES = 32 << 20
-MAX_FILE_BYTES = 10 << 20
 _RAW_CHUNK = 64 * 1024
-_ALLOWED_IMAGE_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 _STATIC_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -175,7 +171,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             else:
                 self._serve_static(parsed.path)
         except WebRequestError as error:
-            self._send_json(error.status, {"error": str(error)})
+            self._send_json(error.status, error.payload())
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception as error:  # 兜底: 单个请求出错不拖垮服务
@@ -190,7 +186,7 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             result = validated_sends(self._post_api(parsed.path, payload))
         except WebRequestError as error:
             status = error.status
-            result = {"error": str(error)}
+            result = error.payload()
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception as error:  # 兜底: 单个请求出错不拖垮服务
@@ -199,6 +195,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status, result)
 
     def _get_api(self, path: str, query: dict[str, list[str]]) -> None:
+        if path == "/api/lead":
+            self._send_json(200, self.app.lead_status())
+            return
         if path == "/api/workspaces":
             self._send_json(200, self.workspaces.listing())
             return
@@ -224,11 +223,14 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             before = _first(query, "before")
             before = before if before not in (None, "") else None
             session_path = _first(query, "path")
-            result = (
-                self.app.history(session_path, limit=limit, before=before)
-                if limit is not None or before is not None
-                else self.app.history(session_path)
-            )
+            if before is not None and _first(query, "nav") == "0":
+                result = self.app.history(
+                    session_path, limit=limit, before=before, include_nav=False
+                )
+            elif limit is not None or before is not None:
+                result = self.app.history(session_path, limit=limit, before=before)
+            else:
+                result = self.app.history(session_path)
             self._send_json(200, result)
             return
         if path == "/api/subagents/history":
@@ -248,10 +250,18 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.app.review(_first(query, "base") or "worktree"))
             return
         if path == "/api/changeset":
-            self._send_json(200, self.app.changeset(_first(query, "base") or "worktree"))
+            data = self.app.changeset(
+                _first(query, "base") or "worktree", progress=_first(query, "progress") == "1"
+            )
+            self._send_json(200, data)
             return
         if path == "/api/overview":
-            self._send_json(200, self.app.overview())
+            data = (
+                self.app.overview(tasks=False)
+                if _first(query, "tasks") == "0"
+                else self.app.overview()
+            )
+            self._send_json(200, data)
             return
         if path == "/api/events":
             self._stream_events(query)
@@ -410,25 +420,30 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.new_session()
         if path == "/api/sessions/rename":
             return self.app.rename_session(payload)
-        if path in ("/api/sessions/archive", "/api/sessions/delete"):
-            return self.app.archive_session(payload, archived=True)
         if path == "/api/sessions/restore":
             return self.app.archive_session(payload, archived=False)
         worktree_chat = path == "/api/chat" and payload.get("worktree") is True
         if worktree_chat or path in (
+            "/api/sessions/archive",
+            "/api/sessions/delete",
             "/api/files/open",
             "/api/files/preview",
             "/api/files/settings",
             "/api/files/pick",
             "/api/sessions/open-dir",
             "/api/client",
+            "/api/lead",
             "/api/interactions/respond",
             "/api/workspaces",
             "/api/workspaces/pick",
+            "/api/workspaces/note",
+            "/api/workspaces/visibility",
         ):
             host = self.headers.get("Host")
             if self.headers.get_content_type() != "application/json" or not self._same_origin():
                 raise WebRequestError(403, "只能通过同源 JSON 请求操作")
+            if path in ("/api/sessions/archive", "/api/sessions/delete"):
+                return self.app.archive_session(payload, archived=True)
             if path.startswith("/api/files/") or path == "/api/sessions/open-dir":
                 if not self._local_host(host):
                     label = "文件预览" if path == "/api/files/preview" else "系统打开"
@@ -440,6 +455,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 if path == "/api/sessions/open-dir":
                     return self.app.open_session_dir(payload)
                 return self.app.open_file(payload)
+            if path == "/api/lead":
+                if not self._local_host(host):
+                    raise WebRequestError(403, "只能在本机管理领队")
+                return self.app.lead_command(payload)
             if path == "/api/client":
                 if (
                     self.client_address[0] != "127.0.0.1"
@@ -447,19 +466,31 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 ):
                     raise WebRequestError(403, "客户端接口只允许本机连接")
                 return self.app.client_request(payload)
-            if path in ("/api/workspaces", "/api/workspaces/pick"):
+            if path.startswith("/api/workspaces"):
                 if host not in (
                     f"127.0.0.1:{cast(WebServer, self.server).port}",
                     f"localhost:{cast(WebServer, self.server).port}",
                 ):
-                    raise WebRequestError(403, "只能从本机添加工作区")
+                    raise WebRequestError(403, "只能从本机管理工作区")
                 if path == "/api/workspaces/pick":
                     return self.workspaces.pick()
+                if path == "/api/workspaces/note":
+                    return self.app.save_workspace_note(payload)
+                if path == "/api/workspaces/visibility":
+                    return self.workspaces.set_hidden(payload.get("id"), payload.get("hidden"))
+                if "id" in payload:
+                    if "path" in payload:
+                        raise WebRequestError(400, "工作区 id 和 path 只能指定一个")
+                    return self.workspaces.restore(payload["id"])
                 return self.workspaces.open(payload.get("path"))
             if path == "/api/interactions/respond":
                 return self.app.respond(payload)
         if path == "/api/chat":
-            text, images, files = self._chat_request(payload)
+            text, images, files = chat_request(payload)
+            if text.split(maxsplit=1)[:1] == ["/settings"] and (
+                self.headers.get_content_type() != "application/json" or not self._same_origin()
+            ):
+                raise WebRequestError(403, "设置只能通过同源 JSON 请求修改")
             display = require_display(payload.get("display"))
             interactive = payload.get("interactive", False)
             if not isinstance(interactive, bool):
@@ -503,20 +534,22 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 return self.app.chat(text, images)
             return self.app.chat(text)
         if path == "/api/steer":
+            text, images, files = chat_request(payload)
+            if files:
+                raise WebRequestError(400, "普通文件请等本轮结束后再发送")
             display = require_display(payload.get("display"))
-            if display is None:
-                return self.app.steer(self._require_text(payload))
-            return self.app.steer(self._require_text(payload), display)
+            if images:
+                return self.app.steer(text, display, images=images)
+            return self.app.steer(text) if display is None else self.app.steer(text, display)
         if path == "/api/queue":
             return self.app.update_queue(payload)
         if path == "/api/abort":
             return self.app.abort()
         if path == "/api/settings":
             if (
-                "approval" in payload or "default_approval" in payload or "sandbox" in payload
+                payload.keys() & {"approval", "default_approval", "workspace_approval", "sandbox"}
             ) and (
-                self.headers.get_content_type() != "application/json"
-                or self.headers.get("Sec-Fetch-Site") == "cross-site"
+                self.headers.get_content_type() != "application/json" or not self._same_origin()
             ):
                 raise WebRequestError(403, "审批模式与沙箱只能通过同源 JSON 请求修改")
             return self.app.update_settings(payload)
@@ -529,99 +562,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/tasks/action":
             return self.app.task_action(payload)
         if path == "/api/tasks/close":
-            return self.app.close_tasks()
+            return self.app.close_tasks(payload) if payload else self.app.close_tasks()
         raise WebRequestError(404, f"没有这个接口: {path}")
-
-    def _require_text(self, payload: dict[str, JsonValue]) -> str:
-        text = payload.get("text")
-        if not isinstance(text, str) or not text.strip():
-            raise WebRequestError(400, "text 必须是非空字符串")
-        return text
-
-    def _chat_request(
-        self, payload: dict[str, JsonValue]
-    ) -> tuple[str, tuple[ImageContent, ...], tuple[FileUpload | str, ...]]:
-        """解析 /api/chat 的文本与可选图片、附件. 只有附件没有文字也允许."""
-        images = self._require_images(payload)
-        files = self._require_files(payload)
-        text = payload.get("text")
-        if not isinstance(text, str):
-            raise WebRequestError(400, "text 必须是字符串")
-        if not text.strip() and not images and not files:
-            raise WebRequestError(400, "text 必须是非空字符串")
-        return text, images, files
-
-    def _require_images(self, payload: dict[str, JsonValue]) -> tuple[ImageContent, ...]:
-        """校验 images 字段: 数量, MIME, base64 与解码后大小都在边界拦下."""
-        raw = payload.get("images")
-        if raw is None:
-            return ()
-        if not isinstance(raw, list):
-            raise WebRequestError(400, "images 必须是数组")
-        if len(raw) > MAX_IMAGES:
-            raise WebRequestError(400, f"一次最多 {MAX_IMAGES} 张图片")
-        blocks: list[ImageContent] = []
-        for index, item in enumerate(cast("list[JsonValue]", raw)):
-            if not isinstance(item, dict):
-                raise WebRequestError(400, f"images[{index}] 必须是对象")
-            mime = item.get("mime_type")
-            data = item.get("data")
-            if not isinstance(mime, str) or mime not in _ALLOWED_IMAGE_MIMES:
-                raise WebRequestError(400, f"images[{index}] 的 mime_type 不支持: {mime!r}")
-            if not isinstance(data, str) or not data:
-                raise WebRequestError(400, f"images[{index}].data 必须是非空 base64 字符串")
-            try:
-                decoded = base64.b64decode(data, validate=True)
-            except (binascii.Error, ValueError) as error:
-                raise WebRequestError(400, f"images[{index}].data 不是合法 base64") from error
-            if len(decoded) > MAX_IMAGE_BYTES:
-                raise WebRequestError(
-                    400,
-                    f"images[{index}] 超过 {MAX_IMAGE_BYTES // (1024 * 1024)}MB 上限",
-                )
-            blocks.append(ImageContent(data=data, mime_type=mime))
-        return tuple(blocks)
-
-    def _require_files(self, payload: dict[str, JsonValue]) -> tuple[FileUpload | str, ...]:
-        """校验 files 字段: 数量, 名字, base64 与解码后大小都在边界拦下."""
-        raw = payload.get("files")
-        if raw is None:
-            return ()
-        if not isinstance(raw, list):
-            raise WebRequestError(400, "files 必须是数组")
-        if len(raw) > MAX_FILES:
-            raise WebRequestError(400, f"一次最多 {MAX_FILES} 个附件")
-        uploads: list[FileUpload | str] = []
-        for index, item in enumerate(cast("list[JsonValue]", raw)):
-            if not isinstance(item, dict):
-                raise WebRequestError(400, f"files[{index}] 必须是对象")
-            if "id" in item:
-                ident = item["id"]
-                if not isinstance(ident, str) or len(ident) != 32 or "data" in item:
-                    raise WebRequestError(400, "附件引用无效")
-                uploads.append(ident)
-                continue
-            name = item.get("name")
-            mime = item.get("mime_type", "application/octet-stream")
-            data = item.get("data")
-            if not isinstance(name, str) or not name.strip():
-                raise WebRequestError(400, f"files[{index}].name 必须是非空字符串")
-            name = name.replace("\\", "/").rsplit("/", 1)[-1].strip()
-            if not isinstance(mime, str) or not mime.strip():
-                raise WebRequestError(400, f"files[{index}].mime_type 必须是字符串")
-            if not isinstance(data, str) or not data:
-                raise WebRequestError(400, f"files[{index}].data 必须是非空 base64 字符串")
-            try:
-                decoded = base64.b64decode(data, validate=True)
-            except (binascii.Error, ValueError) as error:
-                raise WebRequestError(400, f"files[{index}].data 不是合法 base64") from error
-            if len(decoded) > MAX_FILE_BYTES:
-                raise WebRequestError(
-                    400,
-                    f"files[{index}] 超过 {MAX_FILE_BYTES // (1024 * 1024)}MB 上限",
-                )
-            uploads.append(FileUpload(name=name, data=decoded))
-        return tuple(uploads)
 
     def _read_json(self) -> dict[str, JsonValue]:
         raw_length = self.headers.get("Content-Length", "0")
@@ -712,17 +654,28 @@ def run_web(
     return 0
 
 
+def _unconfigured_stream(request: StreamRequest) -> Iterator[StreamChunk]:
+    """尚未配置模型时的占位流; 到设置页添加供应商和模型后会被替换."""
+    del request
+    raise ProviderError("尚未配置模型, 请在「设置 → 模型」中添加供应商和模型")
+
+
 def build_app(
     options: ServeOptions,
     *,
     stream: StreamFn | None = None,
     env: Mapping[str, str] | None = None,
     err: TextIO = sys.stderr,
+    manual_review: bool = True,
 ) -> WebApp:
     factory: StreamFactory | None = None
     if stream is None:
         factory = live_stream_factory(env, options.timeout)
-        stream = factory(options.provider, options.model)
+        stream = (
+            factory(options.provider, options.model)
+            if options.provider and options.model
+            else _unconfigured_stream
+        )
     else:
         stream = ThreadedStream(stream)
     settings = options.repl_options()
@@ -730,6 +683,15 @@ def build_app(
     settings = replace(settings, session_backend=backend)
     profile = resolve_profile(settings.agent, options.cwd)
     skills = resolve_agent_skills(profile, settings.skills, cwd=options.cwd)
+    session_path = _session_path(settings)
+    store = SessionStore(session_path, cwd=settings.cwd, backend=backend)
+    defaults, saved = initial_approvals(
+        settings.cwd,
+        store,
+        options.approval,
+        locked=options.approval_locked,
+        resume=settings.session_path is not None or settings.continue_latest,
+    )
     host = AgentHost(
         session_backend=settings.session_backend,
         profile=profile,
@@ -737,16 +699,15 @@ def build_app(
         model=settings.model,
         cwd=settings.cwd,
         system=settings.system,
-        approval=settings.approval,
+        approval=defaults.global_mode,
+        approval_locked=options.approval_locked,
         sandbox=settings.sandbox,
         extensions=settings.extensions,
         skills=skills,
         thinking=settings.thinking,
         stream_factory=factory,
     )
-    # 会话落点只取一次: --continue 取最近文件与新建时间戳都要稳定, 不能前后各算一次.
-    session_path = _session_path(settings)
-    settings = replace(settings, session_path=session_path)
+    settings = replace(settings, session_path=session_path, approval=saved or defaults.effective)
     interaction = WebInteraction()
     runtime = _build_runtime(
         settings,
@@ -758,6 +719,8 @@ def build_app(
         profile=profile,
         resolved_skills=skills,
         default_thinking="high",
+        manual_review=manual_review,
+        session=store,
     )
     write_extension_errors(runtime, err)
     fallback_stream = stream
@@ -774,12 +737,18 @@ def build_app(
             skills=target.skills if target.skills is not None else settings.skills,
             session_path=target.path,
         )
-        new_stream = fallback_stream if factory is None else factory(target.provider, target.model)
+        if factory is None:
+            new_stream = fallback_stream
+        elif target.provider and target.model:
+            new_stream = factory(target.provider, target.model)
+        else:
+            new_stream = _unconfigured_stream
         runtime = _build_runtime(
             switched,
             new_stream,
             interaction=target.interaction,
             session=target.store,
+            manual_review=manual_review,
             stream_factory=factory,
             schedule=host.schedule,
             im=host.im,
@@ -800,6 +769,8 @@ def build_app(
         session_builder=build_session,
         interaction=interaction,
         approval_locked=options.approval_locked,
+        approval_defaults=defaults,
+        session_approval_override=saved,
         sandbox=options.sandbox,
         session_backend=settings.session_backend,
         services=host if factory is not None and host.can_start else None,

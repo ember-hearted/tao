@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import cast
 
 from agent.session import JsonlBackend, SessionBackend, workspace_sessions_dir
+from agent.session_index import SessionIndex
 
 _WORKTREE = re.compile(r"^(?P<base>.+)[\\/]\.worktree[\\/][^\\/]+$")
 _PROJECT_PATH = 'project_instructions path="'
@@ -145,4 +146,4 @@ def _move_session(source: Path, destination: Path) -> None:
             marker.rename(target)
 
 
-__all__ = ("adopt_legacy_sessions", "scope_session_backend")
+__all__ = ("SessionIndex", "adopt_legacy_sessions", "scope_session_backend")

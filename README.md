@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.svg" width="800" height="220" alt="τ：本地工作区里的通用 agent">
+  <img src="docs/assets/banner.svg" width="800" height="220" alt="τ：心诚所至，向阳花开">
 </p>
 
 # τ
@@ -18,7 +18,7 @@
 ```text
 .
 ├── src
-│   ├── app          入口与装配：print / REPL / Web
+│   ├── app          入口与装配：print / REPL / TUI / Web
 │   ├── agent        循环、会话、权限
 │   ├── workspace    读写与命令
 │   └── ai           消息、工具契约、流、供应商
@@ -33,24 +33,33 @@
 
 ## 快速开始
 
-### 安装
+### 远程安装（全局命令）
 
-需要 Python 3.13+ 与 [uv](https://docs.astral.sh/uv/)。
-
-在仓库目录安装：
+需要 [uv](https://docs.astral.sh/uv/), 它会自动装 Python 3.13。安装为全局命令：
 
 ```bash
-uv sync
-uv tool install --python 3.13 --editable ".[server]"
+uv tool install "tao-agent[server]"
 ```
 
-也可以从远程仓库安装（需要 `git`）：
+只用 CLI 和网页时去掉 `[server]`, 它只加 MCP、Redis 中继与 Postgres 会话后端。也可以直接从远程 Git 仓库安装（需要 `git`）：
 
 ```bash
-uv tool install --python 3.13 "tao[server] @ git+https://github.com/ember-hearted/tao.git"
+uv tool install --python 3.13 "tao-agent[server] @ git+https://github.com/ember-hearted/tao.git"
 ```
 
-工具装在 `~/.local/bin`。未安装时可用仓库里的 `tao.cmd`。
+工具装在 `~/.local/bin`, `PATH` 里没有它时跑 `uv tool update-shell`。`tao` 命令在任何目录都能用, 会话按目录分开存。升级用 `uv tool upgrade tao-agent`。
+
+### 本地开发（源码仓库）
+
+在仓库里开发时，`uv sync` 只在仓库下创建 `.venv` 供测试和本地运行，**不会**安装或覆盖全局 `tao`：
+
+```bash
+uv sync --extra server
+uv run pytest
+uv run tao web --port 8001
+```
+
+源码版用 `uv run tao ...` 或 `uv run python -m app.main ...` 启动；验证 Web 时换一个端口，避免和日常全局 `tao web` 占用的 8000 冲突。不要在仓库里执行 `uv tool install --editable ".[server]"`，它会把全局 `tao` 改成指向当前源码；需要切回发行版时执行 `uv tool install --reinstall "tao-agent[server]"`。Windows 未安装全局命令时，可在仓库内用 `tao.cmd` 临时运行源码。
 
 ### 配置模型
 
@@ -58,7 +67,7 @@ uv tool install --python 3.13 "tao[server] @ git+https://github.com/ember-hearte
 
 ### 启动
 
-在项目目录运行 `tao run` 进入行式对话；用 `/resume` 查看这个目录的会话。要用网页，运行 `tao serve` 后打开 <http://127.0.0.1:8000>。
+日常使用已安装的 `tao`：在项目目录运行 `tao tui` 进入独立全屏终端，或用 `tao run` 进入行式对话；用 `/resume` 查看这个目录的会话。要用网页，运行 `tao serve`（别名 `tao web`）后打开 <http://127.0.0.1:8000>。在会话菜单选择「升格为领队」，或在终端输入 `/lead promote`，即可让当前会话[协调工作区里的其他会话](docs/deployment.md#工作区领队)。
 
 ## 使用
 
@@ -86,25 +95,27 @@ uv tool install --python 3.13 "tao[server] @ git+https://github.com/ember-hearte
 | 命令 | 作用 |
 | --- | --- |
 | `tao print "…"` | 一轮文本，不启动常驻宿主 |
+| `tao tui` | 在当前目录启动全屏终端，无需先启动服务 |
 | `tao run` | 行式 REPL。`--continue` 续最近未归档会话 |
 | `tao serve` 或 `tao web` | 常驻服务和网页，默认 `http://127.0.0.1:8000` |
 | `tao attach` | 接入已有服务，支持 `--url` 和 `--workspace`。断开后任务继续运行 |
+| `tao im` | 飞书 / Lark IM 常驻入口（实验性） |
 
 运行中用 `/settings model 供应商/模型` 或 `/settings thinking high`。下一次模型请求就会使用新设置，不打断当前输出。
 
-常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|bypass`。未配置审批时沿用 `ask`。详见[审批与提问](docs/internals/ask-user.md)。
+常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|bypass`。全局默认 `workspace-write`。会话可继承工作区设置，工作区可继承全局设置。详见[审批与提问](docs/internals/ask-user.md)。
 
 ### 本地配置与数据目录（`~/.tao/`）
 
 | 项 | 位置 |
 | --- | --- |
 | 会话 | `~/.tao/sessions/workspaces/<目录标识>`（按工作区目录） |
-| 模型覆盖 | `~/.tao/models.json`（可用 `TAO_MODELS_FILE` 改路径） |
+| 模型配置 | `~/.tao/models.json`（可用 `TAO_MODELS_FILE` 改路径） |
 | 设置 | `~/.tao/settings.json` |
 | 用户扩展 | `~/.tao/extensions` |
 | 项目任务 / 扩展 | `<cwd>/.tao/schedule.json`、`<cwd>/.tao/extensions` |
 
-内置模型表在 `src/ai/providers/models.json`。凭据也可放在 `~/.dsh/.credentials.yaml`。
+默认不含供应商，在 `~/.tao/models.json` 或网页「设置 → 模型」里配置。凭据也可放在 `~/.dsh/.credentials.yaml`。
 
 ## 开发
 

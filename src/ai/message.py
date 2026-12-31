@@ -166,11 +166,22 @@ class UserMessage:
     source_text: str | None = None
     queue_id: str | None = None
     settings_notice: bool = False
+    lead_mail: JsonValue = None
+
+    @property
+    def original_text(self) -> str:
+        """优先取展开前的用户原文, 纯图片消息没有文字。"""
+        if self.source_text is not None:
+            return self.source_text
+        if isinstance(self.content, str):
+            return self.content
+        return "\n".join(block.text for block in self.content if isinstance(block, TextContent))
 
     def to_dict(self) -> dict[str, JsonValue]:
         return {
             "role": self.role,
             **({"source_text": self.source_text} if self.source_text is not None else {}),
+            **({"lead_mail": self.lead_mail} if self.lead_mail else {}),
             **({"settings_notice": True} if self.settings_notice else {}),
             **({"queue_id": self.queue_id} if self.queue_id else {}),
             "content": self.content
@@ -184,6 +195,7 @@ class UserMessage:
         return cls(
             source_text=_optional_str(data, "source_text", lineno),
             queue_id=_optional_str(data, "queue_id", lineno),
+            lead_mail=data.get("lead_mail"),
             settings_notice=_bool_or(data, "settings_notice", False, lineno),
             content=_user_content_from_dict(data.get("content"), lineno),
             timestamp=_expect_int(data, "timestamp", lineno),
@@ -270,6 +282,7 @@ class AssistantMessage:
     duration_ms: int | None = None
     first_token_ms: int | None = None
     role: Literal["assistant"] = "assistant"
+    alignment: bool = False
 
     def to_dict(self) -> dict[str, JsonValue]:
         return {
@@ -277,6 +290,7 @@ class AssistantMessage:
             "content": [block.to_dict() for block in self.content],
             "provider": self.provider,
             "model": self.model,
+            **({"alignment": True} if self.alignment else {}),
             "usage": self.usage.to_dict(),
             "stop_reason": self.stop_reason,
             "timestamp": self.timestamp,
@@ -289,6 +303,7 @@ class AssistantMessage:
     @classmethod
     def from_dict(cls, data: dict[str, JsonValue], lineno: int = 0) -> Self:
         return cls(
+            alignment=_bool_or(data, "alignment", False, lineno),
             content=_assistant_content_from_dict(data.get("content"), lineno),
             provider=_expect_str(data, "provider", lineno),
             model=_expect_str(data, "model", lineno),

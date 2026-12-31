@@ -129,9 +129,9 @@ class PrCleanupTool:
     name = "pr_cleanup"
     label = "清理 PR 资源"
     description = (
-        "Archive the development conversation and/or remove the Worktree for a handled PR. "
-        "Call only after the user answers whether to archive the conversation and remove "
-        "the Worktree."
+        "Archive the development conversation and/or remove the Worktree and merged local and "
+        "remote branch for a handled PR. Call only after the user answers whether to archive "
+        "the conversation and remove the Worktree."
     )
     parameters = JsonSchemaObject(
         properties={
@@ -142,7 +142,7 @@ class PrCleanupTool:
             },
             "branch": {
                 "type": "string",
-                "description": "PR head branch; read from gh pr view when omitted",
+                "description": "Optional head branch, must match the merged PR for cleanup",
             },
             "archive_session": {
                 "type": "boolean",
@@ -150,7 +150,7 @@ class PrCleanupTool:
             },
             "remove_worktree": {
                 "type": "boolean",
-                "description": "Remove the linked Worktree and its merged branch",
+                "description": "Remove the linked Worktree and its merged local and remote branch",
             },
         },
         required=("number", "archive_session", "remove_worktree"),
@@ -201,6 +201,7 @@ class PrCleanupTool:
                 archive_session=flags[0],
                 remove_worktree=flags[1],
                 current_session=self._api.session_path,
+                configure_worktree=context.wrap_argv is None,
             )
         except (OSError, ValueError) as error:
             return make_result(str(error), is_error=True)

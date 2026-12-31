@@ -76,6 +76,7 @@ class AgentProfile:
     schedule: bool = True
     im: bool = True
     mcp: bool = True
+    workspace_notes: bool = False
     jobs: JobPolicy | None = field(default_factory=JobPolicy)
 
     def __post_init__(self) -> None:

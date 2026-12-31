@@ -123,7 +123,7 @@ def activate(api: ExtensionAPI) -> None:
 这个文件注册了只读工具 `hello`、命令 `ping`、提示段 `hello_hint` 和 `before_tool_call` 钩子.
 
 1. 启动 `tao run`, 输入 `/commands` 会列出 `ping`, 输入 `/cmd ping hi` 输出 `pong: hi`.
-2. 让模型调用 `hello`. 默认 `ask` 模式下, `hello` 不在 default profile 的 `approvals` 里, 终端会先问 `[y/N]`. 内置网页会显示审批卡片，`print` 没有确认通道，会直接拒绝这次调用。 想不确认直接运行, 可以加 `--approval allow`, 或在外部 profile 里写 `approvals={"hello": "allow"}`.
+2. 让模型调用 `hello`. 显式使用 `--approval ask` 时, `hello` 不在 default profile 的 `approvals` 里, 终端会先问 `[y/N]`. 内置网页会显示审批卡片，`print` 没有确认通道，会直接拒绝这次调用。 想不确认直接运行, 可以加 `--approval allow`, 或在外部 profile 里写 `approvals={"hello": "allow"}`.
 3. 模型会在系统提示里看到 `hello_hint` 段. 当 `hello` 的 `name` 参数是 `blocked` 时, 钩子拦下调用并返回 `扩展不允许这个名字`.
 
 ## activate(api)
@@ -285,7 +285,7 @@ def activate(api: ExtensionAPI) -> None:
 
 ## 快捷动作
 
-快捷动作通过 `api.register_quick_action` 注册, 显示在 Web 输入框上方的快捷槽里, 排在超管模式、PR 模式与人话模式之后. 每个快捷动作要么是点击触发一次的按钮, 要么是按会话保存状态的开关. TUI 通过 `/actions` 选择并执行动作，开关旁显示当前状态。`print` 与 `run` 不显示快捷槽。
+快捷动作通过 `api.register_quick_action` 注册, 显示在 Web 输入框上方的快捷槽里, 排在 PR 模式、人话模式和需求对齐之后. 每个快捷动作要么是点击触发一次的按钮, 要么是按会话保存状态的开关. TUI 通过 `/actions` 选择并执行动作，开关旁显示当前状态。`print` 与 `run` 不显示快捷槽。
 
 | 字段 | 说明 |
 | --- | --- |
@@ -295,7 +295,7 @@ def activate(api: ExtensionAPI) -> None:
 | `icon: str \| None` | 可选短文本或符号, 显示在文字前 |
 | `kind: "button" \| "switch"` | `button` 点击触发一次; `switch` 是会话级开关. 默认 `button` |
 | `prompt: str` | 只有 `switch` 可设置。开关开启时按配置的时机生效，默认空串 |
-| `at_loop_end: bool` | 默认 `False`，提示用于主代理普通请求。设为 `True` 后只在收尾时改写答复，要求 `kind="switch"` 且 `prompt` 非空 |
+| `at_loop_end: bool` | 默认 `False`，提示用于主代理普通请求。设为 `True` 后只在生成最终答复前注入提示，要求 `kind="switch"` 且 `prompt` 非空 |
 | `clear_prompt_on_disable: bool` | 默认 `True`。关闭后停止注入，并清理已写入提示的独立同文段落，不改其他句子中的相同字词。设为 `False` 时，首次开启后即使关闭或重开会话，仍按原时机注入。仅带非空 `prompt` 的开关可设为 `False` |
 | `handler` | 点击或切换时调用, 同步或异步均可. 返回文本时作为输出显示在对话区, 返回 `None` 时不输出 |
 
@@ -312,9 +312,15 @@ def activate(api: ExtensionAPI) -> None:
 | `await ctx.set_model(provider, model)` | 切换当前会话的供应商与模型. 走 Web 的流工厂验证, 失败保留原模型 |
 | `ctx.send_message(text)` | 网页按普通用户消息提交，完整文本写给模型，界面只显示按钮文字 `label`，文本原样留在会话文件可溯源。TUI 将多条文本按换行拼入草稿，用户可编辑后按 Enter 发送。文本会去掉首尾空白，空文本抛异常 |
 
-`switch` 的状态按会话保存为自定义条目 `tao.quick.<id>`, 重开会话或切换回来时恢复; 提示仅作用于主代理。 `button` 没有保存的状态. 状态在 `handler` 成功返回后写入; `handler` 抛异常时状态不变. 运行中也能触发快捷动作。开关状态改变时，模型会在下一次请求中收到变更提醒。关闭开关且 `clear_prompt_on_disable` 为 `True` 时，提示词也会从提示段里移除。若异步处理器执行期间切换会话，原处理器不能再修改新会话的模型或开关。
+`switch` 的状态按会话保存为自定义条目 `tao.quick.<id>`, 重开会话或切换回来时恢复; 提示仅作用于主代理。 `button` 没有保存的状态. 状态在 `handler` 成功返回后写入; `handler` 抛异常时状态不变. 运行中也能触发快捷动作。普通开关状态改变时，模型会在下一次请求中收到变更提醒。收尾开关的名称和提示不会随变更提醒发送。关闭开关且 `clear_prompt_on_disable` 为 `True` 时，提示词也会从提示段里移除。若异步处理器执行期间切换会话，原处理器不能再修改新会话的模型或开关。
 
-工具调用、插话和后续消息处理完后，主代理读取当前开启的收尾开关。人话模式排在最前，其他开关按注册顺序合并。只要有一项启用且答复正常完成，就额外请求模型一次。请求只包含改写要求和上一条答复正文，不提供工具。该步骤不触发点击处理器，也不会递归改写。常规开关提示仍作用于普通请求。收尾提示会写入会话请求头，请勿在提示中放入密钥。
+启用需求对齐后，主代理为新用户输入先发一次无工具请求。对齐提示只记在 `phase=alignment` 的请求头中，复述作为带 `alignment: true` 的助手消息保留。复述完成后才进入常规的 `prepare_request` 和工具循环。空白、截断或包含工具调用的复述会终止本轮。工具续跑和内部通知不触发对齐。
+
+启用人话模式或其他收尾开关后，主代理的执行请求会多一个内部工具 `finish`。模型准备好答复时单独调用 `finish({})`。如果同批还有其他工具，主代理先处理这些工具，再等待新的收尾信号。插话、排队消息和要求继续执行的钩子也优先于收尾。
+
+收到有效信号后，主代理用当前会话上下文和工具结果发起一次无工具请求，直接生成最终答复。人话模式提示排在最前，其余收尾提示按注册顺序合并。收尾提示只写入 `phase=final_answer` 的会话请求头，不进入后续对话。请勿在提示中放入密钥。常规开关的提示仍然保留。
+
+如果模型直接回答或不支持工具，Tao 保留这次答复，不再请求模型改写。答复开始后才打开的收尾开关也不会追溯处理已输出的内容。详见[模型配置](providers.md)。
 
 Web 接口是 `POST /api/quick-actions`, 请求体为 `{"id": "<id>"}`. 对 `switch` 可以加 `"enabled": true|false` 指定目标状态, 不加则翻转当前状态. 返回 `{"ok": true, "output": ..., "send": [{"text": ..., "display": ...}], "settings": ...}`, 其中 `text` 是给模型的完整文本, `display` 是界面显示的按钮文字, `settings.quick_actions` 列出当前动作的 id、label、description、icon、kind、at_loop_end、clear_prompt_on_disable 与 active. 处理器异常返回 400 和错误文本, 不会让服务退出.
 
@@ -365,7 +371,7 @@ def activate(api: ExtensionAPI) -> None:
 
 ## 钩子
 
-`api.on(hook, handler)` 把处理器挂到七个循环钩子之一. 处理器可以同步也可以异步, 返回 awaitable 时循环会 await. 扩展处理器排在调用方自带的钩子之后: 先跑 `GeneralAgent` 的 `prepare_request` (超管模式与常规快捷开关提示) 和 `transform_context` (旧工具结果裁剪), 再按扩展加载顺序跑各扩展的处理器. 同一扩展内按 `api.on` 调用顺序执行.
+`api.on(hook, handler)` 把处理器挂到七个循环钩子之一. 处理器可以同步也可以异步, 返回 awaitable 时循环会 await. 扩展处理器排在调用方自带的钩子之后: 先跑 `GeneralAgent` 的 `prepare_request` (普通会话的快捷开关提示) 和 `transform_context` (旧工具结果裁剪), 再按扩展加载顺序跑各扩展的处理器. 领队会话单独生成协调工具清单，不经过扩展的 `prepare_request`。同一扩展内按 `api.on` 调用顺序执行.
 
 七个钩子的签名定义在 `src/agent/loop.py`:
 

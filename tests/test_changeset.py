@@ -15,11 +15,13 @@ from agent.session import SessionStore
 from ai.message import JsonValue, TextContent, UserMessage
 from app.changeset import (
     CHANGESET_KIND,
+    METHOD_TEXT,
     REVIEW_KIND,
     ChangesetError,
     ChangeVersion,
     Requirement,
     change_version,
+    changeset_task_prompt,
     commit_subject,
     current_records,
     latest_changeset,
@@ -30,6 +32,7 @@ from app.changeset import (
     publish_pr,
     record_changeset,
     record_review,
+    render_changeset,
     render_commit,
     render_pr_body,
     render_review,
@@ -291,6 +294,58 @@ def test_parse_changeset_round_trip_is_exact() -> None:
     assert parse_changeset(parsed) == parsed
     outcomes = cast("list[dict[str, JsonValue]]", parsed["outcomes"])
     assert [row["status"] for row in outcomes] == ["pass"]
+
+
+def test_manual_trial_round_trip_and_pr_compatibility(tmp_path: Path) -> None:
+    data = changeset_data()
+    old = parse_changeset(data)
+    row = cast("list[dict[str, JsonValue]]", data["outcomes"])[0]
+    row.update(try_steps=[" "], comparison=" ")
+    assert parse_changeset(data) == old
+    row.update(try_steps=[" 打开列表 ", "", "点击 <下一页>"], comparison=" 翻页 ")
+    store = new_store(tmp_path)
+    record = record_changeset(store, data)
+    assert latest_changeset(store.entries()) == record
+    outcome = cast("list[dict[str, JsonValue]]", record["outcomes"])[0]
+    assert outcome["try_steps"] == ["打开列表", "点击 <下一页>"]
+    assert outcome["comparison"] == "翻页"
+    text = render_changeset(record, None, stale=False)
+    assert "试用 2. 点击 <下一页>" in text and "对比: 翻页" in text
+    assert render_pr_body(record, None) == render_pr_body(old, None)
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"try_steps": "点击"},
+        {"try_steps": [1]},
+        {"try_steps": ["点击"] * 21},
+        {"comparison": 1},
+        {"comparison": "翻"},
+    ],
+)
+def test_invalid_trial_fields(row: JsonValue) -> None:
+    with pytest.raises(ChangesetError, match=r"try_steps|comparison"):
+        parse_changeset(changeset_data(outcomes=[row]))
+
+
+def test_comparison_must_be_unambiguous_only_when_linked() -> None:
+    data = changeset_data(comparisons=[{"title": "翻页"}, {"title": "翻页"}])
+    parse_changeset(data)
+    data["outcomes"] = [{"comparison": "翻页"}]
+    with pytest.raises(ChangesetError, match=r"comparisons\.title"):
+        parse_changeset(data)
+
+
+def test_acceptance_rules_in_both_review_modes() -> None:
+    for text in (
+        METHOD_TEXT,
+        *(changeset_task_prompt("branch", review_only=b) for b in (True, False)),
+    ):
+        assert "single score" not in text
+        assert "try_steps" in text and "comparisons.title" in text
+        assert "same input" in text and "unknown" in text
+        assert "File writes do not prove runtime behavior" in text
 
 
 def test_parse_review_round_trip_is_exact() -> None:

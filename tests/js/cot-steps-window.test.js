@@ -223,9 +223,12 @@ test("expanded steps show the latest three and can reveal earlier ones", { timeo
       send("message_update", { delta: "步骤 7" });
       send("message_end", { role: "assistant", message: { stop_reason: "endTurn" } });
       const keptOpen = snapshot();
+      chatEl.querySelector(".thinking__earlier").click();
+      const refolded = snapshot();
       send("agent_end", {});
-      return { before, afterNew, keptOpen };
+      return { before, afterNew, keptOpen, refolded };
     })()`);
+    assert.deepEqual(streamed.refolded.visible, ["Step 4", "Step 5", "Step 6"]);
     assert.deepEqual(streamed.before.visible, ["Step 2", "Step 3", "Step 4"]);
     assert.equal(streamed.before.toggle, "展开更早的 1 步");
     assert.deepEqual(streamed.afterNew.visible, ["Step 3", "Step 4", "Step 5"]);

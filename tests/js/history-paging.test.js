@@ -182,10 +182,10 @@ test("message nav lists all history and clicking an older entry loads its page",
       ];
       const nav = [1, 2, 3, 4, 5, 6].map(n => ({ entry_id: "u" + n, text: "问题" + n }));
       const page = (messages, has_more, cursor) => ({
-        path: "/s.jsonl", messages, has_more, cursor, last_event_id: 10, tool_labels: {}, nav,
+        path: "/s.jsonl", messages, has_more, cursor, last_event_id: 10, tool_labels: {}, nav: [],
       });
       const pages = {
-        "": page([...turn(5), ...turn(6)], true, "u5"),
+        "": { ...page([...turn(5), ...turn(6)], true, "u5"), nav },
         u5: page([...turn(3), ...turn(4)], true, "u3"),
         u3: page([...turn(1), ...turn(2)], false, null),
       };
@@ -240,8 +240,10 @@ test("message nav lists all history and clicking an older entry loads its page",
     assert.deepEqual(result.after.users, ["问题1", "问题2", "问题3", "问题4", "问题5", "问题6"]);
     assert.ok(result.after.scrollTop > 0);
     assert.ok(Math.abs(result.after.scrollTop - (result.after.targetTop - 20)) < 3);
-    assert.equal(result.after.requests.some(url => url.includes("before=u5")), true);
-    assert.equal(result.after.requests.some(url => url.includes("before=u3")), true);
+    const queries = result.after.requests.map(url => new URL(url, "http://localhost").searchParams);
+    assert.deepEqual(queries.filter(q => q.has("before")).map(q => [q.get("before"), q.get("nav")]), [
+      ["u5", "0"], ["u3", "0"],
+    ]);
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));
@@ -292,6 +294,101 @@ test("历史里的注入说明带 entry_id 时仍能渲染, 也不进消息导�
     assert.equal(result.injections.length, 1);
     assert.equal(result.injections[0].includes("project-context"), true);
     assert.deepEqual(result.navLabels, ["第 1 条：问题"]);
+  } finally {
+    if (page) await page.dispose();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("失效的历史游标会重拉当前页而不是报错", { timeout: 60000 }, async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({
+      url: listen(server),
+      readyExpression: "typeof loadHistory === 'function' && typeof loadOlderHistory === 'function'",
+    });
+    const result = await evaluate(page.cdp, `(async () => {
+      const wait = async (check, label) => {
+        const end = Date.now() + 3000;
+        while (!check()) {
+          if (Date.now() > end) throw new Error("等待超时: " + label);
+          await new Promise(done => setTimeout(done, 10));
+        }
+      };
+      const turn = n => [
+        { role: "user", entry_id: "u" + n, text: "问题" + n, timestamp: n },
+        {
+          role: "assistant",
+          entry_id: "a" + n,
+          text: ("回答" + n + " 内容\\n\\n").repeat(50),
+          timestamp: n,
+        },
+      ];
+      const requests = [];
+      let latest = {
+        path: "/s.jsonl",
+        messages: [...turn(5), ...turn(6)],
+        has_more: true,
+        cursor: "u5",
+        last_event_id: 10,
+        tool_labels: {},
+        nav: [],
+      };
+      window.fetch = async (url) => {
+        requests.push(String(url));
+        const before = new URL(String(url), location.href).searchParams.get("before") || "";
+        if (before) {
+          return {
+            ok: false,
+            status: 400,
+            json: async () => ({
+              error: "没有这条历史游标: " + before,
+              code: "history_cursor_gone",
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => latest };
+      };
+      resetChat();
+      const seq = ++historySeq;
+      await loadHistory("", seq);
+      // 回退删掉了旧页游标指向的消息: 服务端说游标失效, 页面应重拉当前页。
+      historyCursor = "gone";
+      latest = {
+        path: "/s.jsonl",
+        messages: [...turn(1), ...turn(2)],
+        has_more: false,
+        cursor: null,
+        last_event_id: 10,
+        tool_labels: {},
+        nav: [],
+      };
+      const before = historySeq;
+      await loadOlderHistory();
+      await wait(
+        () => historySeq !== before && chatEl.querySelectorAll(".msg--user").length === 2,
+        "重拉当前页",
+      );
+      return {
+        requests,
+        users: [...chatEl.querySelectorAll(".msg--user .msg__body")].map(node => node.textContent),
+        cursor: historyCursor,
+        hasMore: historyHasMore,
+        toasts: [...document.querySelectorAll("#toasts .toast__text")].map(node => node.textContent),
+      };
+    })()`);
+    assert.deepEqual(result.users, ["问题1", "问题2"]);
+    assert.equal(result.cursor, null);
+    assert.equal(result.hasMore, false);
+    const historyRequests = result.requests.filter(url => url.includes("/api/history"));
+    assert.equal(historyRequests.some(url => url.includes("before=gone")), true);
+    const reloaded = historyRequests.filter(url => !url.includes("before="));
+    assert.equal(reloaded.length, 2);
+    assert.equal(reloaded[reloaded.length - 1].includes("limit=40"), true);
+    assert.equal(result.toasts.some(text => text.includes("读取更早历史失败")), false);
+    assert.equal(result.toasts.some(text => text.includes("重新加载")), true);
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));

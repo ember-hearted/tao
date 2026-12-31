@@ -14,6 +14,8 @@ uv sync --extra server
 
 `--extra server` 安装 Web 与服务端所需依赖。新增依赖后请提交更新后的 `uv.lock`。
 
+`uv sync` 只在仓库下创建 `.venv`，不会安装或覆盖全局 `tao`。本地源码版用 `uv run ...`、`just ...` 或 `uv run tao web --port 8001` 运行，验证 Web 时避开全局服务默认的 8000 端口。不要把 `uv tool install --editable` 当作本地开发步骤，它会让全局 `tao` 跟随当前源码。
+
 ## 检查与测试
 
 - `just check`：运行 lint、类型检查、`scripts/check_docs.py`、`scripts/check_comments.py` 和 pytest。lint 可能自动修复文件，提交前请复核改动。

@@ -15,7 +15,7 @@ import time
 import unittest
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast
 from unittest.mock import patch
@@ -37,8 +37,8 @@ from ai.message import (
     Usage,
     UserMessage,
 )
+from ai.providers import _shared
 from ai.providers import config as config_module
-from ai.providers import openai as openai_module
 from ai.providers.config import (
     Compat,
     ImageInputLimits,
@@ -298,7 +298,7 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(first.count("</user_input>"), 1)
         self.assertIn("&lt;/user_input&gt;", first)
         self.assertNotIn("<system>", first)
-        second = as_text(as_dict(as_list(as_dict(raw[1])["content"])[0])["text"])
+        second = as_text(as_dict(raw[1])["content"])
         self.assertIn("&amp; &lt;tag&gt;", second)
         self.assertIn("<user_input>", second)
 
@@ -539,6 +539,67 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(done.tool_calls[0].arguments, {})
         self.assertIsNotNone(done.tool_calls[0].arguments_error)
 
+    def test_required_choice_falls_back_once_only_for_choice_errors(self) -> None:
+        request = StreamRequest(messages=[], tools=[declaration("finish")], tool_choice="required")
+        with fake_server(statuses=[400, 200], error_body=b"tool_choice is not supported") as server:
+            stream = stream_for(server, max_retries=0)
+            list(stream(request))
+            list(stream(request))
+            list(stream(replace(request, thinking_level="high")))
+            forced, automatic, cached, thinking = server.bodies
+            self.assertEqual(cached, automatic)
+            self.assertEqual(thinking["tool_choice"], "required")
+            self.assertEqual(forced["tool_choice"], "required")
+            self.assertNotIn("tool_choice", automatic)
+            self.assertEqual(forced["tools"], automatic["tools"])
+        with fake_server(statuses=[422, 422], error_body=b"invalid tool_choice") as server:
+            with self.assertRaises(ProviderError):
+                list(stream_for(server)(request))
+            self.assertEqual(len(server.bodies), 2)
+        with fake_server(statuses=[400], error_body=b"invalid messages") as server:
+            with self.assertRaises(ProviderError):
+                list(stream_for(server)(request))
+            self.assertEqual(len(server.bodies), 1)
+
+    def test_final_answer_keeps_deepseek_reasoning_and_blocks_replayed_tools(self) -> None:
+        history: list[Message] = [
+            SystemMessage(content="task", tools_added=[declaration("read")], timestamp=1),
+            UserMessage(content="question", timestamp=2),
+            AssistantMessage(
+                content=[
+                    ThinkingContent(thinking="reason"),
+                    ToolCall(id="done", name="finish", arguments={}),
+                ],
+                stop_reason="toolUse",
+                usage=Usage(),
+                provider="deepseek",
+                model="test",
+                timestamp=3,
+            ),
+            ToolResultMessage(
+                tool_call_id="done",
+                tool_name="finish",
+                content=[TextContent(text="ready")],
+                is_error=False,
+                timestamp=4,
+            ),
+        ]
+        with fake_server() as server:
+            config = config_for(server, compat=Compat(reasoning_field="reasoning_content"))
+            model = replace(
+                config.models[0],
+                extra_body={"tools": [{"name": "read"}], "tool_choice": "required"},
+            )
+            stream = OpenAIChatStream(config=config, model=model)
+            list(stream(StreamRequest(messages=history, tools=[], tool_choice="none")))
+            body = server.bodies[0]
+        self.assertNotIn("tools", body)
+        self.assertNotIn("tool_choice", body)
+        messages = [as_dict(item) for item in as_list(body["messages"])]
+        self.assertEqual(messages[-2]["reasoning_content"], "reason")
+        self.assertEqual(messages[-1]["tool_call_id"], "done")
+        self.assertIn("question", str(messages[-3]["content"]))
+
     def test_request_body_replays_system_and_tools(self) -> None:
         second_system = SystemMessage(
             content="",
@@ -612,6 +673,7 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(tool["tool_call_id"], "call_1")
         self.assertEqual(tool["content"], "ok")
 
+        self.assertNotIn("tool_choice", body)
         raw_tools = as_list(body["tools"])
         names = [as_dict(as_dict(item)["function"])["name"] for item in raw_tools]
         self.assertEqual(names, ["write"])
@@ -1103,21 +1165,46 @@ class ProviderTest(unittest.TestCase):
         stream = create_stream(provider="ollama", model="qwen3", env={})
         self.assertTrue(callable(stream))
 
-    def test_user_images_are_dropped_without_image_input(self) -> None:
+    def test_deepseek_replays_queued_images_after_interrupted_tools(self) -> None:
+        image = ImageContent(data="QUJD", mime_type="image/png")
         messages: list[Message] = [
-            UserMessage(
-                content=[
-                    TextContent(text="看图"),
-                    ImageContent(data="QUJD", mime_type="image/png"),
-                ],
+            AssistantMessage(
+                content=[ToolCall(id=key, name="read", arguments={}) for key in ("a", "b")],
+                stop_reason="toolUse",
+                usage=Usage(),
+                provider="test",
+                model="test",
                 timestamp=1,
-            )
+            ),
+            ToolResultMessage(
+                tool_call_id="a", tool_name="read", content=[image], is_error=False, timestamp=2
+            ),
+            UserMessage(content=[TextContent(text="看图 <tag>"), image], queue_id="q", timestamp=3),
+            UserMessage(content=[image], queue_id="q2", timestamp=4),
+            UserMessage(content="继续", timestamp=5),
         ]
-        with fake_server(chunks=[]) as server:
-            list(stream_for(server)(request_for(messages)))
-            body = server.bodies[0]
-        parts = as_list(as_dict(as_list(body["messages"])[0])["content"])
-        self.assertEqual([as_dict(part)["type"] for part in parts], ["text", "text"])
+        with fake_server() as server:
+            for provider, name in (
+                ("deepseek", "deepseek-chat"),
+                ("tai-test", "deepseek-v4.1-flash-1017"),
+            ):
+                config = replace(find_provider(provider), base_url=server.base_url)
+                stream = OpenAIChatStream(
+                    config=config, model=config_module.find_model(config, name)
+                )
+                list(stream(request_for(messages)))
+            plain, vision = server.bodies
+        for body in (plain, vision):
+            rows = [as_dict(row) for row in as_list(body["messages"])]
+            self.assertEqual([row["role"] for row in rows[:3]], ["assistant", "tool", "tool"])
+            self.assertEqual([row["tool_call_id"] for row in rows[1:3]], ["a", "b"])
+            self.assertEqual(rows[-1]["content"], "<user_input>继续</user_input>")
+        self.assertNotIn("QUJD", str(plain))
+        users = [as_text(as_dict(row)["content"]) for row in as_list(plain["messages"])[3:]]
+        self.assertIn("看图 &lt;tag&gt;", users[0])
+        self.assertIn("image omitted", users[0])
+        self.assertIn("image omitted", users[1])
+        self.assertEqual(str(vision).count("data:image/png;base64,QUJD"), 3)
 
     def test_user_images_are_encoded_with_image_input(self) -> None:
         messages: list[Message] = [
@@ -1237,7 +1324,7 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(tool["role"], "tool")
         self.assertIn("image omitted", as_text(tool["content"]))
 
-    def test_stream_started_is_not_retried(self) -> None:
+    def test_stream_started_retries_after_output(self) -> None:
         class BrokenResponse:
             status = 200
             headers: ClassVar[dict[str, str]] = {}
@@ -1267,12 +1354,36 @@ class ProviderTest(unittest.TestCase):
             key_env=None,
             models=(ModelInfo(id="m", context_window=8_000, max_output=100),),
         )
-        stream = OpenAIChatStream(config=config, model=config.models[0], timeout=1)
-        with patch.object(openai_module, "urlopen", fake_urlopen), self.assertRaises(ProviderError):
+        sleeps: list[float] = []
+        stream = OpenAIChatStream(
+            config=config,
+            model=config.models[0],
+            timeout=1,
+            sleep=sleeps.append,
+            jitter=lambda: 0,
+        )
+        with (
+            patch.object(_shared, "urlopen", fake_urlopen),
+            self.assertRaises(ProviderError) as caught,
+        ):
             for chunk in stream(request_for([UserMessage(content="嗨", timestamp=1)])):
                 chunks.append(chunk)
-        self.assertEqual(calls, [1])
-        self.assertEqual([chunk.type for chunk in chunks], ["text_delta"])
+        self.assertEqual(calls, [1, 1, 1, 1])
+        self.assertEqual(sleeps, [0.5, 1, 2])
+        self.assertEqual(
+            [chunk.type for chunk in chunks],
+            [
+                "text_delta",
+                "run_issue",
+                "text_delta",
+                "run_issue",
+                "text_delta",
+                "run_issue",
+                "text_delta",
+            ],
+        )
+        self.assertEqual(caught.exception.issue.code, "TRANSPORT")
+        self.assertEqual(caught.exception.issue.attempt, 3)
 
 
 class ImageResizeTest(unittest.TestCase):

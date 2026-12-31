@@ -21,6 +21,7 @@ from .print_mode import PrintOptions, run_print
 from .repl import THINKING_LEVELS, ReplOptions, run_repl
 from .settings import (
     APPROVAL_WARNING,
+    DEFAULT_APPROVAL,
     approval_mode,
     configure_tools,
     event_relay,
@@ -68,6 +69,7 @@ class _ShellArgs(argparse.Namespace):
     host: str
     port: int
     format_name: str
+    config: str | None
 
 
 def _add_common_options(parser: argparse.ArgumentParser) -> None:
@@ -105,9 +107,9 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         choices=APPROVAL_MODES,
         default=None,
         help=(
-            "read-only 只读, workspace-write 工作区放行, "
+            "read-only 只读, workspace-write 工作区放行 (默认), "
             f"{APPROVAL_WARNING} 显式指定将锁定审批模式。"
-            "兼容 ask (默认)、allow; 旧值 full-access、danger-full-access 并入 bypass。"
+            "兼容 ask、allow; 旧值 full-access、danger-full-access 并入 bypass。"
         ),
     )
     parser.add_argument(
@@ -127,10 +129,10 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tao",
-        description="tao 应用层. TUI、ACP、执行沙箱与 IM 为开发中 / 实验性.",
+        description="tao 应用层. ACP、执行沙箱与 IM 为开发中 / 实验性.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    tui = commands.add_parser("tui", help="在当前目录启动独立全屏终端 (开发中 / 实验性)")
+    tui = commands.add_parser("tui", help="在当前目录启动独立全屏终端")
     attach = commands.add_parser("attach", help="通过全屏终端连接常驻服务")
     acp = commands.add_parser("acp", help="通过标准输入输出接入 ACP 编辑器 (开发中 / 实验性)")
     for client in (attach, acp):
@@ -142,6 +144,22 @@ def build_parser() -> argparse.ArgumentParser:
     printer.add_argument("prompt", nargs="?", default=None, help="要发送的 prompt; 缺省读 stdin")
     printer.add_argument("--session", default=None, help="会话文件路径; 给了就续跑")
     runner = commands.add_parser("run", help="行式 REPL")
+    im = commands.add_parser("im", help="飞书 / Lark IM 常驻入口 (开发中 / 实验性)")
+    im.add_argument(
+        "--config",
+        default=None,
+        help="IM 配置文件路径 (默认 <cwd>/.tao/im/config.json, 没有则用 ~/.tao/im/config.json)",
+    )
+    im.add_argument(
+        "--list-chats",
+        action="store_true",
+        help="列出机器人所在的群与成员 open_id 后退出",
+    )
+    im.add_argument(
+        "--discover",
+        action="store_true",
+        help="监听一条消息并打印 chat_id / open_id 后退出 (只用私聊时用这个)",
+    )
     server = commands.add_parser("serve", aliases=["web"], help="常驻服务与 Web 界面")
     for shell in (runner, tui, server):
         session = shell.add_mutually_exclusive_group()
@@ -150,9 +168,9 @@ def build_parser() -> argparse.ArgumentParser:
             "--continue", dest="continue_latest", action="store_true", help="续跑最近一个会话文件"
         )
         session.add_argument("--new", action="store_true", help="新建会话, 不删旧文件")
-    for shell in (printer, runner, server):
+    for shell in (printer, runner, server, im):
         shell.add_argument("--cwd", default=".", help="工作目录")
-    for shell in (printer, runner, tui, server):
+    for shell in (printer, runner, tui, server, im):
         _add_common_options(shell)
     server.add_argument("--relay", choices=("memory", "redis"))
     server.add_argument("--redis-url")
@@ -174,13 +192,19 @@ def _skills_option(args: _ShellArgs) -> tuple[str, ...] | None:
     return tuple(args.skills) if args.skills else None
 
 
-def resolve_model_selection(provider: str | None, model: str | None) -> tuple[str, str]:
+def resolve_model_selection(
+    provider: str | None,
+    model: str | None,
+    *,
+    allow_empty: bool = False,
+) -> tuple[str, str]:
     """把缺省的 --provider/--model 解析成 models.json 里存在的组合.
 
     两个都显式给出时原样返回, 由 create_stream 校验, 这样测试替身与自定义
     供应商不会被 main 提前拦住. 只缺一半时补齐那一半; 两个都缺时优先
     DEFAULT_PROVIDER/DEFAULT_MODEL, 默认模型被改名或删除后退回该供应商的
-    第一个模型, 再退回按 id 排序的第一个有模型的供应商.
+    第一个模型, 再退回按 id 排序的第一个有模型的供应商. allow_empty 时没有
+    任何可用模型返回空组合, 供 Web 启动后到设置页配置.
     """
     if provider is not None and model is not None:
         return provider, model
@@ -194,6 +218,8 @@ def resolve_model_selection(provider: str | None, model: str | None) -> tuple[st
             config = configs[provider_id]
             if config.models:
                 return config.id, config.models[0].id
+        if allow_empty:
+            return "", ""
         raise ProviderError("models.json 里没有可用的模型")
     if provider is not None:
         config = configs.get(provider)
@@ -223,6 +249,7 @@ def _print_options(args: _ShellArgs) -> PrintOptions:
         cwd=args.cwd,
         system=args.system,
         approval=args.approval,
+        approval_locked=args.approval_locked,
         sandbox=args.sandbox,
         extensions=tuple(args.extension),
         skills=_skills_option(args),
@@ -295,15 +322,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "web":
         args.command = "serve"
     try:
-        args.provider, args.model = resolve_model_selection(args.provider, args.model)
+        args.provider, args.model = resolve_model_selection(
+            args.provider, args.model, allow_empty=args.command == "serve"
+        )
     except ProviderError as error:
-        sys.stderr.write(f"{error}\n")
-        return 2
+        if args.command != "im":
+            sys.stderr.write(f"{error}\n")
+            return 2
+        args.provider = args.provider or ""
+        args.model = args.model or ""
     with ExitStack() as stack:
         try:
             config = load_settings()
             args.approval_locked = args.approval_arg is not None
-            args.approval = args.approval_arg or approval_mode(config.get("approval", "ask"))
+            args.approval = args.approval_arg or approval_mode(
+                config.get("approval", DEFAULT_APPROVAL)
+            )
             args.sandbox = bool(args.sandbox or config.get("sandbox", False))
             args.backend = session_backend(
                 args.session_backend or config.get("session_backend", "jsonl"),
@@ -347,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "tui":
             from .tui import run_tui
 
+            # 独立终端不扫描历史来复用空会话, 也不与其他进程共用空草稿。
+            args.new = args.session is None and not args.continue_latest
             return run_tui(_serve_options(args))
         if args.command == "serve":
             return run_web(
@@ -359,6 +395,50 @@ def main(argv: list[str] | None = None) -> int:
                     workspace_profile=profile_for,
                 )
             )
+        if args.command == "im":
+            from .im.entry import ImEntryOptions, run_im, run_im_list_chats, run_im_watch
+            from .im.lark.errors import LarkApiError, LarkPlatformError
+
+            options = ImEntryOptions(
+                config_path=None if args.config is None else Path(args.config),
+                provider=args.provider,
+                model=args.model,
+                agent=args.agent,
+                cwd=args.cwd,
+                system=args.system,
+                approval=args.approval,
+                approval_locked=args.approval_locked,
+                sandbox=args.sandbox,
+                extensions=tuple(args.extension),
+                skills=_skills_option(args),
+                thinking=args.thinking,
+                timeout=args.timeout,
+                session_backend=args.backend,
+            )
+            if args.list_chats or args.discover:
+                from .im.discover import PERMISSION_HINT, describe_lark_error
+
+                prefix = "监听消息失败" if args.discover else "列出群会话失败"
+                try:
+                    if args.discover:
+                        return asyncio.run(run_im_watch(options))
+                    return asyncio.run(run_im_list_chats(options))
+                except KeyboardInterrupt:
+                    return 0
+                except (ValueError, OSError) as error:
+                    sys.stderr.write(f"{prefix}: {error}\n")
+                    return 2
+                except (LarkApiError, LarkPlatformError) as error:
+                    detail = describe_lark_error(error)
+                    sys.stderr.write(f"{prefix}: {detail}\n{PERMISSION_HINT}\n")
+                    return 2
+            try:
+                return asyncio.run(run_im(options))
+            except KeyboardInterrupt:
+                return 0
+            except (ValueError, OSError) as error:
+                sys.stderr.write(f"IM 启动失败: {error}\n")
+                return 2
         return asyncio.run(run_print(_print_options(args)))
 
 

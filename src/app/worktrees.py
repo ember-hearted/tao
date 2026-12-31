@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from uuid import uuid4
 
 from agent.entry import CustomEntry
-from agent.session import SessionStore
+from agent.lead import LeadStore
+from agent.session import SessionBackend, SessionError, SessionStore
 from ai.process import spawn, tool_environment
 
 from .settings import worktree_config
+from .worktree_plan import load_plan, run_hook, trust_file
 
 WORKTREE_DIR = ".worktree"
 WORKTREE_EXCLUDE = "/.worktree/"
@@ -127,12 +132,71 @@ def session_cwd(workspace: str, session: SessionStore) -> str:
     return workspace
 
 
-def create_worktree(workspace: str) -> Path:
+def _stage_ignored(root: Path, tree: Path, path: Path, *, shared: bool) -> None:
+    source, dest = root / path, tree / path
+    if source.resolve() != source or dest.resolve() != dest or dest.exists(follow_symlinks=False):
+        return
+    if shared:
+        if not source.is_dir() or (source / ".git").exists():
+            return
+    elif not source.is_file() or source.stat().st_nlink != 1:
+        return
+    try:
+        for base in (root, tree):
+            _git(base, "check-ignore", "-q", "--", path.as_posix())
+            if shared and _git(base, "--literal-pathspecs", "ls-files", "--", path.as_posix()):
+                return
+    except OSError:
+        return
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if shared:
+        dest.symlink_to(source, target_is_directory=True)
+    else:
+        with (
+            source.open("rb") as src,
+            open(dest, "xb", opener=lambda name, flags: os.open(name, flags, 0o600)) as dst,
+        ):
+            shutil.copyfileobj(src, dst)
+
+
+def cleanup_session_worktree(workspace: str, path: Path, backend: SessionBackend) -> None:
+    if not trust_file().is_file():
+        return
+    try:
+        store = SessionStore(path, cwd=workspace, backend=backend)
+        cwd = session_cwd(workspace, store)
+    except (SessionError, OSError, ValueError):
+        return
+    if cwd != workspace:
+        with LeadStore(backend.directory, backend=backend).archive_guard(path):
+            cleanup_worktree(Path(workspace), Path(cwd))
+
+
+def cleanup_worktree(workspace: Path, cwd: Path, *, removing: bool = False) -> None:
+    root, common = _repo(workspace)
+    plan = load_plan(root)
+    if not plan.cleanup:
+        return
+    tree, linked = _repo(cwd)
+    if (
+        common == linked
+        and tree.parent in _candidate_roots(root)
+        and re.fullmatch(r"[0-9a-f]{12}", tree.name)
+        and _git(tree, "symbolic-ref", "HEAD") == f"refs/heads/tao/{tree.name}"
+    ):
+        if removing and _git(tree, "status", "--porcelain", "--untracked-files=all"):
+            raise OSError("Worktree 有未提交的修改, 已跳过清理")
+        asyncio.run(run_hook(tree, plan.cleanup, "cleanup"))
+
+
+def create_worktree(workspace: str, *, configure: bool = True) -> Path:
     cwd = Path(workspace).resolve()
     root, common = _repo(cwd)
     relative = cwd.relative_to(root)
     ident = uuid4().hex[:12]
     tree = _base_root(root) / ident
+    if tree.parent.resolve() != tree.parent:
+        raise OSError("Worktree 存放目录不能是符号链接")
     if tree.parent == _workspace_root(root):
         _exclude_workspace_dir(common)
     tree.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -141,6 +205,18 @@ def create_worktree(workspace: str) -> Path:
         if kind != "tree":
             raise OSError("当前子目录不在 HEAD 中")
     _git(cwd, "worktree", "add", "-b", f"tao/{ident}", str(tree), "HEAD", timeout=60)
+    if configure:
+        try:
+            plan = load_plan(root)
+            for path in plan.shared:
+                _stage_ignored(root, tree, path, shared=True)
+            for path in plan.include:
+                _stage_ignored(root, tree, path, shared=False)
+            if plan.setup:
+                asyncio.run(run_hook(tree, plan.setup, "setup"))
+        except (OSError, ValueError) as error:
+            rollback_worktree(workspace, tree)
+            raise OSError(f"{error}, 工作树路径 {tree}") from error
     return tree / relative
 
 

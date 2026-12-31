@@ -1,6 +1,7 @@
 [project]
-name = "tao"
-version = "0.1.0rc1"
+# PyPI 上的 tao 被 TAO 优化库占用, 发行名改叫 tao-agent; 命令名仍是 tao.
+name = "tao-agent"
+version = "0.2.0rc2"
 description = "通用 agent"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -8,7 +9,11 @@ requires-python = ">=3.13"
 dependencies = [
     "pillow>=13.0.0",
     "rich>=15,<16",
+    "websockets>=15",
     "pywin32>=310 ; sys_platform == 'win32'",
+    "tzdata ; sys_platform == 'win32'",
+    "watchdog>=6",
+    "filelock>=3.20",
 ]
 
 [project.scripts]
@@ -17,9 +22,8 @@ tao = "app.main:main"
 [project.optional-dependencies]
 server = [
     "mcp>=1.20,<2",
-    "psycopg[binary]>=3",
+    "psycopg[binary]>=3.2.4",
     "redis>=5",
-    "websockets>=15",
 ]
 
 [dependency-groups]

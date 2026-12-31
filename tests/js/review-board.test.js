@@ -8,7 +8,8 @@ const path = require("node:path");
 
 const PAGE = `<!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"></head>
+<head><meta charset="utf-8"><link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/review.css">
+<style>main {display:flex;height:90vh;flex-direction:column} #review-board {width:100%}</style></head>
 <body>
   <button id="chat-tab" type="button" aria-pressed="true">会话</button>
   <button id="review-tab" type="button" aria-pressed="false">评审</button>
@@ -35,7 +36,7 @@ const PAGE = `<!doctype html>
     window.runs = [];
     window.posts = [];
     window.board = createReviewBoard({
-      getJson: async url => window.payloads?.[url] || ({
+      getJson: async url => window.payloads?.[url.replace('&progress=1', '')] || ({
         path: "s.jsonl",
         version: { key: "demo", branch: "feature", base: "main" },
         requirement: { text: "给列表加分页", source: "e1" },
@@ -52,11 +53,32 @@ const PAGE = `<!doctype html>
 </body>
 </html>`;
 
-async function withBoard(check) {
+async function withBoard(check, fullPage = false) {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = http.createServer((req, res) => {
-    if (req.url === "/review.js" || req.url === "/markdown.js") {
-      res.setHeader("Content-Type", "text/javascript; charset=utf-8");
+    if (fullPage) {
+      const url = new URL(req.url, 'http://localhost');
+      if (url.pathname === '/api/workspaces') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          can_add: true,
+          workspaces: [{ id: 'main', name: 'main', path: '/repo', open: true, running: false }],
+        }));
+        return;
+      }
+      const file = url.pathname === '/' ? 'index.html' : path.basename(url.pathname);
+      const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' }[path.extname(file)];
+      if (mime) {
+        res.setHeader('Content-Type', mime + '; charset=utf-8');
+        fs.createReadStream(path.join(__dirname, '../../src/app/static', file)).on('error', () => res.end()).pipe(res);
+      } else {
+        res.setHeader('Content-Type', 'application/json');
+        res.end('{}');
+      }
+      return;
+    }
+    if (["/review.js", "/markdown.js", "/style.css", "/review.css"].includes(req.url)) {
+      res.setHeader("Content-Type", req.url.endsWith(".css") ? "text/css" : "text/javascript; charset=utf-8");
       fs.createReadStream(path.join(__dirname, "../../src/app/static", req.url)).pipe(res);
       return;
     }
@@ -68,7 +90,7 @@ async function withBoard(check) {
   try {
     page = await launchPage({
       url: `http://127.0.0.1:${server.address().port}/`,
-      readyExpression: "typeof window.board !== 'undefined'",
+      readyExpression: fullPage ? "typeof source !== 'undefined' && source && !activityBusy" : "typeof window.board !== 'undefined'",
     });
     await check(expression => evaluate(page.cdp, expression));
   } finally {
@@ -77,6 +99,111 @@ async function withBoard(check) {
     await new Promise(resolve => server.close(resolve));
   }
 }
+
+test('full Web page keeps the displayed snapshot while the worktree changes during review', () =>
+  withBoard(async evaluate => {
+    const result = await evaluate(`(async () => {
+      const root = document.querySelector('#review-board');
+      let started = false, reads = 0, finish = false, snapshots = 0;
+      const original = window.fetch;
+      window.fetch = async (url, options) => {
+        const path = new URL(url, location.href).pathname;
+        if (path === '/api/changeset/run') {
+          started = true;
+          return Response.json({ ok: true });
+        }
+        if (path === '/api/review') return Response.json({ path: viewPath, files: [{path:'src/main.js', added:3, deleted:1}] });
+        if (path !== '/api/changeset') return original(url, options);
+        if (started) reads++;
+        const run = started ? {status: finish ? 'done' : 'running', stage: finish ? 'done' : 'evidence'} : null;
+        if (new URL(url, location.href).searchParams.has('progress')) return Response.json({path: viewPath, run});
+        if (started && !finish) snapshots++;
+        const key = reads <= 2 ? 'initial' : 'revision' + reads;
+        return Response.json({ path: viewPath, version: { key }, requirement: {text:'分页'}, run,
+          changeset: finish ? {title:'核对完成'} : null });
+      };
+      const until = async fn => {
+        const end = Date.now() + 6500;
+        while (!fn()) {
+          if (Date.now() > end) throw Error('未等到评审变化: ' + reads + ' ' + root.innerText);
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      };
+      document.querySelector('#review-tab').click();
+      await until(() => root.querySelector('.rv-generate'));
+      root.querySelector('.rv-generate').click();
+      await until(() => root.querySelector('.rv-run'));
+      const changes = [];
+      const observer = new MutationObserver(events => changes.push(...events.map(e => e.target.className || e.target.id)));
+      observer.observe(root, { attributes: true, childList: true, subtree: true });
+      await until(() => reads >= 4);
+      observer.disconnect();
+      const kept = root.innerText.includes('src/');
+      finish = true;
+      await until(() => root.innerText.includes('核对完成'));
+      return {changes, kept, snapshots, finalFiles: root.innerText.includes('src/')};
+    })()`);
+    assert.deepEqual(result, {changes: [], kept: true, snapshots: 1, finalFiles: true});
+  }, true));
+
+test('review uses the selected language without translating user data or triggering generation', () =>
+  withBoard(async evaluate => {
+    const result = await evaluate(`(async () => {
+      const payload = {path:'s.jsonl', review_language:'en', requirement:{text:'保留我的原文'}};
+      window.payloads = {'/api/changeset?base=worktree':payload};
+      const root = document.getElementById('review-board');
+      const refresh = async () => {
+        document.getElementById('review-refresh').click();
+        await new Promise(resolve => setTimeout(resolve, 30));
+        return root.innerText;
+      };
+      document.getElementById('review-tab').click();
+      const empty = await refresh();
+      payload.run = {status:'running', stage:'review'};
+      const running = await refresh();
+      payload.run = {status:'done'};
+      payload.changeset = {title:'订单', outcomes:[{name:'首页', status:'pass', expected:'通过', actual:'成功', evidence:['a']}],
+        evidence:[{id:'a',kind:'command',outcome:'passed',label:'测试',detail:'原始输出'}]};
+      payload.review = {verdict:'accept', reason:'旧结论'};
+      const ready = await refresh();
+      root.querySelector('.rv-evidence summary').click();
+      const evidence = root.innerText;
+      payload.review_language = 'zh';
+      const chinese = await refresh();
+      return {empty, running, ready, evidence, chinese, posts:window.posts};
+    })()`);
+    assert.match(result.empty, /Refresh[\s\S]*保留我的原文[\s\S]*Generate/);
+    assert.match(result.running, /Generating review[\s\S]*Independent review/);
+    assert.match(result.ready, /Expected[\s\S]*通过[\s\S]*成功[\s\S]*旧结论/);
+    assert.match(result.evidence, /原始输出/);
+    assert.match(result.chinese, /刷新[\s\S]*逐项验收[\s\S]*预期/);
+    assert.deepEqual(result.posts, []);
+  }));
+
+test('changing the output language updates the open PR view without rewriting the PR', () =>
+  withBoard(async evaluate => {
+    const result = await evaluate(`(async () => {
+      const pr = {title:'原始标题', body:'## Why\\n保留原文\\n## What changed\\n- 允许跳转\\n## Verification\\n- [pass] 第一页'};
+      window.payloads = {'/api/review?base=pr': {path:'s.jsonl', review_language:'zh', pr}};
+      const root = document.querySelector('#review-board');
+      const wait = () => new Promise(resolve => setTimeout(resolve, 30));
+      document.querySelector('#review-tab').click();
+      await wait();
+      window.board.setLanguage('en');
+      await wait();
+      const english = root.innerText;
+      document.querySelector('#review-source [value="pr"]').click();
+      await wait();
+      const description = root.innerText;
+      window.board.setLanguage('auto');
+      await wait();
+      return {english, description, chinese:root.innerText, posts:window.posts};
+    })()`);
+    assert.match(result.english, /Review workbench[\s\S]*原始标题[\s\S]*Change comparison[\s\S]*Test results/);
+    assert.match(result.description, /PR description[\s\S]*保留原文/);
+    assert.match(result.chinese, /评审工作台[\s\S]*PR 描述/);
+    assert.deepEqual(result.posts, []);
+  }));
 
 test("empty workbench shows one centered generate button that starts the builtin reviewer", () =>
   withBoard(async evaluate => {
@@ -87,8 +214,14 @@ test("empty workbench shows one centered generate button that starts the builtin
       await wait();
       const emptyCopy = document.getElementById("review-content").textContent;
       const topHidden = run.hidden;
+      window.board.updated();
+      window.board.updated();
+      document.getElementById('review-refresh').click();
+      await wait();
+      const beforeClick = window.posts.length;
       const cta = Array.from(document.querySelectorAll('#review-content button'))
         .find(el => el.innerText.includes("生成变更说明与评审"));
+      cta.click();
       cta.click();
       await wait();
       window.board.reset();
@@ -99,7 +232,7 @@ test("empty workbench shows one centered generate button that starts the builtin
       const prHidden = run.hidden;
       window.board.reset();
       return {
-        posts: window.posts.slice(),
+        beforeClick, posts: window.posts.slice(),
         runs: window.runs.slice(),
         emptyCopy,
         topHidden,
@@ -109,6 +242,7 @@ test("empty workbench shows one centered generate button that starts the builtin
         prPressed: document.querySelector('#review-source [value="pr"]').getAttribute("aria-pressed"),
       };
     })()`);
+    assert.equal(result.beforeClick, 0);
     assert.deepEqual(result.posts, [["/api/changeset/run", { base: "worktree", action: "review" }]]);
     assert.deepEqual(result.runs, []);
     assert.match(result.emptyCopy, /生成变更说明与评审/);
@@ -141,7 +275,28 @@ test("running review shows stage progress and reloads when it finishes", () =>
     assert.equal(await evaluate(`document.querySelectorAll('#review-content .rv-run-step.is-done').length`), 1);
     assert.equal(await evaluate(`document.querySelectorAll('#review-content .rv-run-step.is-current').length`), 1);
     assert.equal(await evaluate(`document.querySelector('#review-content .rv-run-track').getAttribute('aria-valuenow')`), '1');
-    assert.match(await evaluate(`document.querySelector('#review-content .rv-run-fill').style.width`), /50%|0\.5/);
+    const stability = await evaluate(`(async () => {
+      const section = document.querySelector('.rv-run');
+      let removals = 0;
+      const observer = new MutationObserver(events => {
+        for (const e of events) removals += e.removedNodes.length;
+      });
+      observer.observe(document.querySelector('#review-content'), {childList: true, subtree: true});
+      await new Promise(resolve => setTimeout(resolve, 950));
+      observer.disconnect();
+      return {removals, same: section.isConnected, posts: window.posts.length};
+    })()`);
+    assert.deepEqual(stability, {removals: 0, same: true, posts: 0});
+    await evaluate(`(async () => {
+      const payload = window.payloads['/api/changeset?base=worktree'];
+      window.progress = document.querySelector('.rv-run');
+      payload.run.stage = 'review';
+      payload.changeset = { title: '分页', outcomes: [], impact: [], evidence: [] };
+      await new Promise(resolve => setTimeout(resolve, 950));
+    })()`);
+    assert.match(await text(), /分页/);
+    assert.equal(await evaluate(`window.progress.isConnected && document.querySelector('.is-current').innerText.includes('独立评审')`), true);
+    assert.doesNotMatch(await text(), /通过评审并提 PR/);
     await evaluate(`(async () => {
       const payload = window.payloads['/api/changeset?base=worktree'];
       payload.run = { status: 'done', stage: 'done', base: 'worktree', review_only: false };
@@ -151,6 +306,61 @@ test("running review shows stage progress and reloads when it finishes", () =>
     })()`);
     assert.match(await text(), /分页/);
     assert.doesNotMatch(await text(), /正在生成评审/);
+  }));
+
+test("review-only polling preserves the selected scenario, scroll and trial through completion", () =>
+  withBoard(async evaluate => {
+    const data = {
+      path: 's.jsonl', changeset: { title: '试用', outcomes: [
+        { name: '首页', status: 'pass' }, { name: '末页', status: 'unknown', try_steps: ['跳到最后一页'] },
+      ] },
+      run: { status: 'running', stage: 'evidence', review_only: true },
+    };
+    const result = await evaluate(`(async () => {
+      const board = document.querySelector('#review-board');
+      board.style.flex = '0 0 260px';
+      const data = ${JSON.stringify(data)};
+      window.payloads = { '/api/changeset?base=worktree': data };
+      document.getElementById('review-tab').click();
+      const until = async fn => {
+        for (let n = 0; n < 100 && !fn(); n++) await new Promise(resolve => setTimeout(resolve, 25));
+        if (!fn()) throw Error('未等到阶段变化');
+      };
+      await until(() => board.querySelector('.rv-trial input'));
+      const trial = board.querySelector('.rv-trial input');
+      trial.click();
+      board.scrollTop = 80;
+      const stages = board.querySelector('.rv-run').innerText;
+      data.run.stage = 'review';
+      await until(() => board.querySelector('.is-current')?.innerText.includes('独立评审'));
+      const scroll = board.scrollTop;
+      data.run.status = 'done';
+      data.review = {verdict: 'accept', reason: '评审结束'};
+      await until(() => board.innerText.includes('评审结束'));
+      return { stages, scroll, kept: trial.isConnected && trial.checked, posts: window.posts.length };
+    })()`);
+    assert.doesNotMatch(result.stages, /记录变更说明/);
+    assert.equal(result.scroll, 80);
+    assert.equal(result.kept, true);
+    assert.equal(result.posts, 0);
+  }));
+
+test('review ignores progress from a different session and never starts a new review', () =>
+  withBoard(async evaluate => {
+    const result = await evaluate(`(async () => {
+      const data = { path: 's.jsonl', session_id: 'first', run: {status:'running', stage:'evidence'} };
+      window.payloads = { '/api/changeset?base=worktree': data };
+      document.querySelector('#review-tab').click();
+      await new Promise(resolve => setTimeout(resolve, 40));
+      window.payloads['/api/changeset?base=worktree'] = {path:'s.jsonl', session_id:'second',
+        run: {status:'done'}, changeset: {title:'其他会话'}};
+      await new Promise(resolve => setTimeout(resolve, 950));
+      return { status:document.querySelector('#review-status').innerText,
+        body:document.querySelector('#review-content').innerText, posts:window.posts };
+    })()`);
+    assert.match(result.status, /会话已变化/);
+    assert.doesNotMatch(result.body, /其他会话/);
+    assert.deepEqual(result.posts, []);
   }));
 
 test("failed review shows the reason and a retry button", () =>
@@ -206,7 +416,7 @@ test("approve starts the PR task and refuses a stale changeset", () =>
     assert.deepEqual(await evaluate('window.runs'), ['worktree:pr']);
   }));
 
-test("waterfall workbench keeps only the requirement-to-outcome line and a single score bar", () =>
+test("workbench links requirements to observed results, trials, evidence and impact", () =>
   withBoard(async evaluate => {
     const files = [{ path: 'src/list.js', added: 4, deleted: 1 }];
     const payloads = {
@@ -216,13 +426,14 @@ test("waterfall workbench keeps only the requirement-to-outcome line and a singl
           goal: '让订单列表可以按页慢慢加载',
           implementation: { summary: '改写列表查询', steps: ['读取分页参数', '按页查询数据', '渲染导航'] },
           outcomes: [
-            { name: '首页', status: 'pass', expected: '展示列表', actual: '返回第一批', evidence: ['a'] },
+            { name: '首页', status: 'pass', expected: '展示列表', actual: '返回第一批', evidence: ['a'],
+              comparison: '导航', try_steps: ['打开订单列表', '选择第一页'] },
             { name: '末页', status: 'fail', expected: '最后三条', actual: '超时', evidence: ['b'] },
           ],
-          evidence: [{ id: 'a', outcome: 'passed', label: '检查首页', detail: '20 条记录' }],
+          evidence: [{ id: 'a', kind: 'command', outcome: 'passed', label: '检查首页', detail: '20 条记录' }],
           comparisons: [{ title: '加载', before: ['取全表', '截取'], after: ['按页查询'] },
             { title: '导航', before: ['滚动'], after: ['按页跳转'] }],
-          impact: [{ name: '订单', scope: 'extra', paths: ['order.js'] }],
+          impact: [{ name: '订单', scope: 'extra', paths: ['src/list.js'], note: '改了默认排序' }],
           costs: [{ label: '数据量', baseline: '100 条', current: '20 条' }],
           reuse: [{ name: '分页组件', reused: true }],
         },
@@ -235,33 +446,22 @@ test("waterfall workbench keeps only the requirement-to-outcome line and a singl
       .find(el => el.innerText.includes(${JSON.stringify(label)}) && el.getClientRects().length).click()`);
     await evaluate(`window.payloads = ${JSON.stringify(payloads)}; document.getElementById('review-tab').click()`);
     const first = await text();
-    const order = ['让订单列表可以按页慢慢加载', '实现步骤', '前后对照', '测试结果', '智能体评分', '项目结构变化']
+    const order = ['让订单列表可以按页慢慢加载', '实现路径', '前后对照', '逐项验收', '成本变化', '项目结构变化', '独立评审']
       .map(label => first.indexOf(label));
     assert.ok(order.every(index => index >= 0), `missing section in ${first}`);
     assert.deepEqual(order, [...order].sort((a, b) => a - b));
-    assert.doesNotMatch(first, /用户原话|给列表加分页/);
-    assert.doesNotMatch(first, /改写列表查询|数据量|分页组件/);
-    assert.doesNotMatch(first, /需要限流|缺少索引|查询过慢/);
-    assert.doesNotMatch(first, /展示列表|返回第一批|20 条记录/);
-    assert.equal(await evaluate(`document.querySelectorAll('#review-content svg.rv-steps').length`), 1);
-    const diagram = await evaluate(`document.querySelector('#review-content svg.rv-steps').textContent`);
-    assert.match(diagram, /读取分页参数[\s\S]*按页查询数据[\s\S]*渲染导航/);
-    assert.equal(await evaluate(`document.querySelectorAll('#review-content svg.rv-pie').length`), 2);
-    assert.equal(await evaluate(`document.querySelectorAll('#review-content .rv-split .rv-section').length`), 2);
-    assert.match(await evaluate(`document.querySelector('#review-content .rv-outcome-pie').getAttribute('aria-label')`), /通过 1，不符合 1/);
-    assert.match(first, /不符合 · 末页/);
-    assert.doesNotMatch(first, /全部证据/);
-    assert.match(first, /目录树/);
-    assert.match(first, /增删排行/);
-    assert.match(first, /展开全部/);
-    assert.equal(await evaluate(`document.querySelectorAll('#review-content svg.rv-score-pie').length`), 1);
-    assert.equal(
-      await evaluate(`document.querySelector('#review-content svg.rv-score-pie').getAttribute('aria-label')`),
-      '智能体评分：验收 10/20，范围 11/20，风险 12/20，评审 11/20，就绪 10/20，总分 54',
-    );
-    assert.match(first, /先修改再提 · 54/);
-    const scoreLegend = await evaluate(`document.querySelector('#review-content .rv-split .rv-section:last-child .rv-legend').innerText`);
-    assert.match(scoreLegend, /验收\s*10[\s\S]*范围\s*11[\s\S]*风险\s*12[\s\S]*评审\s*11[\s\S]*就绪\s*10/);
+    assert.doesNotMatch(first, /给列表加分页|智能体评分/);
+    await click('核对需求原文');
+    assert.match(await text(), /给列表加分页/);
+    assert.match(first, /AI 判定达成\s*1 \/ 2[\s\S]*有命令结果\s*1 \/ 2/);
+    assert.match(first, /读取分页参数[\s\S]*按页查询数据[\s\S]*渲染导航/);
+    assert.match(first, /最后三条[\s\S]*超时[\s\S]*未找到证据 · b/);
+    assert.match(first, /数据量[\s\S]*100 条[\s\S]*20 条/);
+    assert.match(first, /含需求外改动[\s\S]*改了默认排序/);
+    assert.match(first, /需要限流[\s\S]*缺少索引/);
+    await click('缺少索引');
+    assert.match(await text(), /查询过慢/);
+    assert.equal(await evaluate(`document.querySelector('.rv-footer .rv-primary').innerText`), '要求修改');
     const compareText = () => evaluate(`document.querySelector('#review-content .rv-compare').innerText`);
     assert.match(await compareText(), /取全表[\s\S]*截取[\s\S]*按页查询/);
     await click('改前');
@@ -270,9 +470,25 @@ test("waterfall workbench keeps only the requirement-to-outcome line and a singl
     await click('并排');
     assert.equal(await evaluate(`document.querySelector('#review-content .rv-after').hidden`), false);
     assert.match(await compareText(), /按页查询/);
-    await click('导航');
-    assert.match(await compareText(), /滚动[\s\S]*按页跳转/);
-    assert.doesNotMatch(await compareText(), /取全表/);
+    await click('首页');
+    assert.match(await text(), /展示列表[\s\S]*返回第一批[\s\S]*滚动[\s\S]*按页跳转/);
+    await click('检查首页');
+    assert.match(await text(), /20 条记录/);
+    await evaluate(`document.querySelector('.rv-trial input').click()`);
+    await click('末页');
+    assert.doesNotMatch(await text(), /20 条记录|选择第一页/);
+    await click('首页');
+    assert.equal(await evaluate(`document.querySelector('.rv-trial input').checked`), true);
+    assert.deepEqual(await evaluate('window.posts'), []);
+    for (const width of [1080, 360]) {
+      const fits = await evaluate(`(() => {
+        const board = document.querySelector('#review-board');
+        board.style.width = '${width}px';
+        return board.scrollWidth <= board.clientWidth;
+      })()`);
+      assert.ok(fits, `workbench overflow at ${width}px`);
+    }
+    await click('目录树');
     assert.match(first, /src\//);
     assert.match(first, /\+4/);
     assert.match(first, /−1/);

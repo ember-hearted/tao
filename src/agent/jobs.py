@@ -213,6 +213,9 @@ class JobManager:
                 )
             except Exception as error:
                 return make_result(str(error), is_error=True)
+            finally:
+                # 终态只读取任务结果, 不再保留上一份输出预览。
+                job.partial = None
 
         task = asyncio.create_task(run(), name=f"job-{job_id}")
         job = _Job(job_id, tool.name, task, progress=context.on_update)

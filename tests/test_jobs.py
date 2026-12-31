@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import shutil
 import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -14,7 +16,7 @@ from agent.permissions import Permissions
 from ai.event import ToolExecutionEnd
 from ai.message import JsonValue, TextContent, ToolCall, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
-from ai.tool import ToolContext, ToolResult
+from ai.tool import ToolContext, ToolResult, ToolUpdate, make_result
 from app.profiles.default import build_profile
 from app.settings import configure_tools
 from workspace.tools import file_lock
@@ -129,6 +131,46 @@ def test_auto_yield_then_collect_once(tmp_path: Path) -> None:
         assert fields(result)["output"] == "done\n"
         assert (tmp_path / "count").read_text().splitlines() == ["once"]
         assert manager.notifications() == []
+        await manager.close()
+
+    asyncio.run(scenario())
+
+
+def test_finished_job_releases_progress_but_keeps_final_output(tmp_path: Path) -> None:
+    class Progress(str):
+        pass
+
+    class ReportingTool(BashTool):
+        async def execute(
+            self,
+            tool_call_id: str,
+            params: dict[str, JsonValue],
+            context: ToolContext,
+            on_update: ToolUpdate | None = None,
+        ) -> ToolResult:
+            assert on_update is not None
+            text = Progress("working")
+            refs.append(weakref.ref(text))
+            on_update(make_result(text))
+            return make_result("done")
+
+    refs: list[weakref.ReferenceType[Progress]] = []
+
+    async def scenario() -> None:
+        manager = JobManager()
+        context = ToolContext(cwd=str(tmp_path), signal=ManualAbort())
+        started = await manager.execute(ReportingTool(), "id", {"run_in_background": True}, context)
+        key = str(fields(started)["job_id"])
+        async with asyncio.timeout(2):
+            while manager.running:
+                await asyncio.sleep(0)
+        gc.collect()
+        assert len(refs) == 1 and refs[0]() is None
+        assert len(manager.notifications()) == 1
+        for _ in range(2):
+            result = await manager.output(key)
+            assert fields(result)["status"] == "completed"
+            assert result.content[-1] == TextContent(text="done")
         await manager.close()
 
     asyncio.run(scenario())

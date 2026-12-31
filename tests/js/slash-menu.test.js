@@ -2,7 +2,17 @@
 
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { slashTypedName, slashTarget, slashMatches, slashInsert } = require("../../src/app/static/slash-menu.js");
+const { slashTypedName, slashTarget, slashMatches, slashInsert, fileTarget } = require("../../src/app/static/slash-menu.js");
+
+test("@file targets only the exact fragment at a collapsed caret", () => {
+  assert.deepEqual(fileTarget("请看@file后文", 7, 7), { start: 2, end: 7, token: "@file" });
+  assert.equal(fileTarget("@file", 5, 5).start, 0);
+  assert.equal(fileTarget("@file", 0, 5), null);
+  for (const value of ["a@file", "@@file", "@filename", "@file.txt", "@file/path", "@file-name"]) {
+    const caret = value.lastIndexOf("@file") + 5;
+    assert.equal(fileTarget(value, caret, caret), null, value);
+  }
+});
 
 const entries = [
   { name: "/help", kind: "builtin", description: "显示帮助" },

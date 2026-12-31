@@ -44,7 +44,7 @@ function startServer() {
   });
 }
 
-test("PR mode sits after management and before the prompt group separator", { timeout: 60000 }, async () => {
+test("PR mode starts the mode rail before the prompt group separator", { timeout: 60000 }, async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
@@ -58,54 +58,69 @@ test("PR mode sits after management and before the prompt group separator", { ti
       const order = [...rail.children].map((node) => node.id || node.className);
       const sep = byId("mode-rail-sep");
       const pr = byId("pr-mode");
+      const align = byId("align-mode");
       syncMode({
-        management: false, management_available: true,
         pr: true, pr_available: true,
         brief: false, brief_available: true,
+        align: false, align_available: true,
         quick_actions: [],
       });
       const ready = [pr.disabled, pr.ariaChecked, pr.dataset.tip, order, sep.hidden];
       syncMode({
-        management: false, management_available: true,
         pr: false, pr_available: false,
         brief: false, brief_available: true,
+        align: false, align_available: true,
         quick_actions: [],
       });
       const blocked = [pr.disabled, pr.dataset.tip];
       syncMode({
-        management: false, management_available: true,
         pr: false, pr_available: true,
         brief: false, brief_available: true,
+        align: false, align_available: true,
         quick_actions: [],
       });
       const calls = [];
       postJson = async (url, body) => {
         calls.push([url, body]);
         return {
-          management: false, management_available: true,
           pr: true, pr_available: true,
           brief: false, brief_available: true,
+          align: body.align === true, align_available: true,
           quick_actions: [],
         };
       };
       pr.click();
       await new Promise((resolve) => setTimeout(resolve, 20));
-      return { ready, blocked, calls, after: [pr.ariaChecked, pr.disabled] };
+      setBusy(true);
+      align.click();
+      await Promise.resolve();
+      const enabled = [align.ariaChecked, align.disabled, byId("brief-mode").ariaChecked];
+      align.click();
+      await Promise.resolve();
+      setBusy(false);
+      return { ready, blocked, calls, after: [pr.ariaChecked, pr.disabled], enabled,
+        disabled: [align.ariaChecked, align.disabled] };
     })()`);
     assert.ok(result.ready[0] === false);
     assert.equal(result.ready[1], "true");
     assert.match(result.ready[2], /主分支/);
     assert.deepEqual(result.ready[3], [
-      "management-mode",
       "pr-mode",
       "mode-rail-sep",
       "brief-mode",
+      "align-mode",
       "mode-more-wrap",
       "worktree-mode",
     ]);
     assert.equal(result.ready[4], false);
     assert.deepEqual(result.blocked, [true, "PR 模式需要在主分支且非只读会话中使用"]);
-    assert.deepEqual(result.calls, [["/api/settings", { pr: true }]]);
+    assert.deepEqual(result.calls, [
+      ["/api/settings", { pr: true }],
+      ["/api/settings", { align: true }],
+      ["/api/settings", { align: false }],
+    ]);
+    assert.deepEqual(result.enabled, ["true", false, "false"]);
+    assert.deepEqual(result.disabled, ["false", false]);
     assert.deepEqual(result.after, ["true", false]);
     await page.cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 320, height: 720, deviceScaleFactor: 1, mobile: true,
@@ -114,18 +129,15 @@ test("PR mode sits after management and before the prompt group separator", { ti
       worktreeSwitch.hidden = false;
       layoutModeRail();
       const menu = byId("mode-more-menu");
-      const sep = byId("mode-more-sep");
       return {
         rail: [...document.querySelector(".mode-rail").children]
           .filter((node) => !node.hidden)
           .map((node) => node.id),
         menu: [...menu.children].map((node) => node.id || node.dataset.quickId),
-        sepHidden: sep.hidden,
       };
     })()`);
-    assert.deepEqual(overflow.rail, ["management-mode", "mode-more-wrap", "worktree-mode"]);
-    assert.deepEqual(overflow.menu, ["pr-mode", "mode-more-sep", "brief-mode"]);
-    assert.equal(overflow.sepHidden, false);
+    assert.deepEqual(overflow.rail, ["pr-mode", "mode-more-wrap", "worktree-mode"]);
+    assert.deepEqual(overflow.menu, ["brief-mode", "align-mode"]);
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));

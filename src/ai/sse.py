@@ -14,6 +14,8 @@ import json
 import threading
 from collections import deque
 from dataclasses import dataclass, replace
+from io import StringIO
+from itertools import islice
 from typing import Protocol
 
 from ai.event import AgentEvent
@@ -83,6 +85,7 @@ def draft_change(event: WireEvent) -> dict[str, str] | None:
     if event.type in {
         "agent_start",
         "message_start",
+        "message_reset",
         "message_end",
         "agent_end",
         "session_changed",
@@ -107,7 +110,7 @@ class EventBuffer:
     def __init__(self, size: int = DEFAULT_BUFFER_SIZE) -> None:
         self._events: deque[WireEvent] = deque(maxlen=size)
         self._condition = threading.Condition()
-        self._draft: dict[str, str] = {}
+        self._draft: dict[str, StringIO] = {}
         self._next_id = 1
         self._closed = False
 
@@ -124,19 +127,29 @@ class EventBuffer:
                     self._draft.clear()
                 else:
                     for key, value in change.items():
-                        self._draft[key] = self._draft.get(key, "") + value
+                        if key not in self._draft:
+                            self._draft[key] = StringIO()
+                        self._draft[key].write(value)
             self._events.append(assigned)
             self._condition.notify_all()
         return assigned
 
     def draft(self) -> dict[str, str]:
         with self._condition:
-            return self._draft.copy()
+            return {key: text.getvalue() for key, text in self._draft.items()}
 
     def events_since(self, event_id: int) -> list[WireEvent]:
         """id 大于 event_id 的缓冲事件, 按发布顺序."""
         with self._condition:
-            return [event for event in self._events if event.id is not None and event.id > event_id]
+            count = self._next_id - 1 - event_id
+            if count <= 0:
+                return []
+            if count >= len(self._events):
+                return list(self._events)
+            # id 连续, 从尾部取增量, 不遍历游标之前的事件。
+            pending = list(islice(reversed(self._events), count))
+            pending.reverse()
+            return pending
 
     @property
     def latest_id(self) -> int:

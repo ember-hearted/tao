@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import gc
 import http.client
 import io
 import json
@@ -19,8 +20,10 @@ import textwrap
 import threading
 import time
 import unittest
+import weakref
 import zipfile
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -57,6 +60,7 @@ from ai.message import (
 )
 from ai.providers.config import ProviderError, find_model, find_provider
 from ai.providers.faux import FauxStep, FauxStream
+from ai.sse import WireEvent
 from ai.stream import StreamChunk, StreamDone, StreamFn, StreamRequest, ToolArgsProgress
 from ai.tool import (
     ConstrainedSampling,
@@ -258,7 +262,7 @@ class ServerTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.root = Path(self._tmp.name)
+        self.root = Path(self._tmp.name).resolve()
         self.enterContext(
             mock.patch("agent.session.sessions_dir", return_value=self.root / ".tao" / "sessions")
         )
@@ -614,7 +618,8 @@ class StaticTest(ServerTest):
         self.assertEqual(status, 200)
         self.assertIn(b'id="mode-more-wrap"', body)
         self.assertIn(b'id="mode-more-menu"', body)
-        self.assertIn(b'id="management-mode"', body)
+        self.assertNotIn(b'id="management-mode"', body)
+        self.assertIn(b'id="lead-tab"', body)
         self.assertIn(b'id="pr-mode"', body)
         self.assertIn(b'id="mode-rail-sep"', body)
         self.assertIn(b'id="brief-mode"', body)
@@ -721,7 +726,7 @@ class OverviewTest(ServerTest):
             return agent
 
         agent = asyncio.run(prepare())
-        task = schedule.create(
+        task = ScheduleService(schedule.path).create(
             title="巡检",
             prompt="检查部署",
             timing={"kind": "after", "after_seconds": 60},
@@ -1191,6 +1196,16 @@ class ChatTest(ServerTest):
         self.assertEqual(stats["context_tokens"], 3000)
         self.assertEqual(stats["context_window"], 10_000)
         self.assertEqual(stats["steps"], 1)
+        self.assertEqual(self.get_json(server, "/api/overview")[1]["stats"], stats)
+        cursor = server.app.events.latest_id
+        second = EventStream(server, f"/api/events?since={cursor}&format=tao/v1")
+        self.addCleanup(second.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "追问"})[0], 200)
+        second.wait("agent_end")
+        updated = self.get_json(server, "/api/overview")[1]["stats"]
+        assert isinstance(updated, dict)
+        self.assertEqual(updated["steps"], 2)
+        self.assertEqual(updated["total"], 6040)
 
     def test_thinking_deltas_are_marked(self) -> None:
         server = self.start(self.runtime(FauxStream([FauxStep(thinking="想一下", text="好")])))
@@ -1636,6 +1651,29 @@ class ChatImagesTest(ServerTest):
             [ImageContent(data=PNG_ABC, mime_type="image/png")],
         )
 
+    def test_steer_accepts_an_image_without_text(self) -> None:
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="本轮答完", more=("看到了",), gate=gate)
+        server = self.start(runtime)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.addCleanup(gate.set)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        status, payload = self.post_json(
+            server, "/api/steer", {"text": "", "images": [self.image()]}
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            payload["queued_messages"],
+            [{"id": payload["id"], "text": "", "mode": "follow_up", "image_count": 1}],
+        )
+        gate.set()
+        events.wait("agent_end")
+        self.assertEqual(
+            self.last_user(stream).content, [ImageContent(data=PNG_ABC, mime_type="image/png")]
+        )
+
     def test_unsupported_mime_is_a_400(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
         status, payload = self.post_json(
@@ -1654,7 +1692,7 @@ class ChatImagesTest(ServerTest):
 
     def test_oversized_image_is_a_400(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
-        with mock.patch("app.web.server.MAX_IMAGE_BYTES", 2):
+        with mock.patch("app.web.inputs.MAX_IMAGE_BYTES", 2):
             status, payload = self.post_json(
                 server, "/api/chat", {"text": "问", "images": [self.image()]}
             )
@@ -1690,6 +1728,48 @@ class ChatImagesTest(ServerTest):
         message = cast(str, payload["error"])
         self.assertIn("不支持图片", message)
         self.assertIn("kimi-k2", message)
+
+    def test_text_only_deepseek_does_not_accept_queued_images(self) -> None:
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="收到", gate=gate)
+        app = WebApp(runtime, provider="deepseek", model="deepseek-chat")
+        server = self.start_app(app)
+        self.addCleanup(gate.set)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        status, result = self.post_json(
+            server, "/api/steer", {"text": "看图", "images": [self.image()]}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("不支持图片", str(result))
+        self.assertEqual(self.get_json(server, "/api/overview")[1]["queued_messages"], [])
+        gate.set()
+        events.wait("agent_end")
+        users = [m.content for m in stream.requests[-1].messages if isinstance(m, UserMessage)]
+        self.assertEqual(users, ["第一问"])
+
+    def test_queued_image_survives_attempt_to_switch_to_text_only_model(self) -> None:
+        gate = threading.Event()
+        runtime, stream = self.slow_runtime(answer="完成", more=("看到了",), gate=gate)
+        server = self.start(runtime, stream_factory=lambda provider, model: FauxStream([]))
+        self.addCleanup(gate.set)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.post_json(server, "/api/chat", {"text": "第一问"})
+        events.wait("tool_start")
+        self.post_json(server, "/api/steer", {"text": "", "images": [self.image()]})
+        switch = {"provider": "deepseek", "model": "deepseek-chat"}
+        status, result = self.post_json(server, "/api/settings", switch)
+        self.assertEqual(status, 409, result)
+        self.assertIn("图片", str(result))
+        gate.set()
+        events.wait("agent_end")
+        self.assertEqual(
+            self.last_user(stream).content, [ImageContent(data=PNG_ABC, mime_type="image/png")]
+        )
+        self.assertEqual(self.post_json(server, "/api/settings", switch)[0], 200)
 
     def test_image_model_passes_the_gate(self) -> None:
         """闸门读模型的 input 模态; tai-test 的模型声明了 image, 带图能进一轮."""
@@ -1777,6 +1857,27 @@ class AttachmentsTest(ServerTest):
         message = stream.requests[-1].messages[-1]
         self.assertIsInstance(message, UserMessage)
         return cast(UserMessage, message)
+
+    def test_tui_attachments_reach_model_without_text(self) -> None:
+        from app.client import Client, ClientError
+
+        stream = FauxStream([FauxStep(text="好")])
+        server = self.start(self.runtime(stream))
+        client = Client(server.url)
+        sid = client.snapshot().session_id
+        with self.assertRaisesRegex(ClientError, "base64"):
+            client.start(sid, "", images=[{"mime_type": "image/png", "data": "!"}])
+        turn = client.start(
+            sid, "", files=[self.file()], images=[{"mime_type": "image/png", "data": PNG_ABC}]
+        )
+        list(client.events(turn))
+        blocks = cast(list[TextContent | ImageContent], self.last_user(stream).content)
+        self.assertIn("notes.txt", cast(TextContent, blocks[0]).text)
+        self.assertEqual(blocks[1], ImageContent(data=PNG_ABC, mime_type="image/png"))
+        self.assertEqual(next(self.attachments.iterdir()).read_bytes(), b"hello")
+        message = client.snapshot().messages[0]
+        self.assertNotIn("images", message)
+        self.assertIn("notes.txt", str(message["files"]))
 
     def test_file_is_stored_and_referenced_in_text(self) -> None:
         stream = FauxStream([FauxStep(text="好")])
@@ -1871,9 +1972,12 @@ class AttachmentsTest(ServerTest):
         gate = threading.Event()
         runtime, _ = self.slow_runtime(answer="好", gate=gate)
         server = self.start(runtime)
+        self.addCleanup(gate.set)
         self.assertEqual(self.post_json(server, "/api/chat", {"text": "第一问"})[0], 200)
-        status, _ = self.post_json(server, "/api/chat", {"text": "第二问", "files": [self.file()]})
-        self.assertEqual(status, 409)
+        payload = {"text": "第二问", "files": [self.file()]}
+        self.assertEqual(self.post_json(server, "/api/chat", payload)[0], 409)
+        self.assertEqual(self.post_json(server, "/api/steer", payload)[0], 400)
+        self.assertEqual(self.get_json(server, "/api/overview")[1]["queued_messages"], [])
         self.assertFalse(self.attachments.exists())
         self.post_json(server, "/api/abort")
         gate.set()
@@ -1913,7 +2017,7 @@ class AttachmentsTest(ServerTest):
         self.assertEqual(
             self.post_json(server, "/api/chat", {"text": "问", "files": too_many})[0], 400
         )
-        with mock.patch("app.web.server.MAX_FILE_BYTES", 2):
+        with mock.patch("app.web.inputs.MAX_FILE_BYTES", 2):
             status, payload = self.post_json(
                 server, "/api/chat", {"text": "问", "files": [self.file(data=b"abc")]}
             )
@@ -2129,20 +2233,48 @@ class SteerAbortTest(ServerTest):
             ["第一问", "改过的乙", "改过的甲"],
         )
 
-    def test_aborted_follow_up_is_returned_without_leaking_to_next_request(self) -> None:
+    def test_abort_starts_a_new_run_with_promoted_and_ordinary_messages(self) -> None:
         gate = threading.Event()
-        runtime, _ = self.slow_runtime(answer="收到", gate=gate)
+        runtime, stream = self.slow_runtime(answer="看到了", gate=gate)
         server = self.start(runtime)
         events = EventStream(server)
         self.addCleanup(events.close)
+        self.addCleanup(gate.set)
         self.post_json(server, "/api/chat", {"text": "第一问"})
         events.wait("tool_start")
-        self.post_json(server, "/api/steer", {"text": "尚未发送"})
-        self.post_json(server, "/api/abort", {})
+        follow = self.post_json(server, "/api/steer", {"text": "再总结"})[1]["id"]
+        image = {"mime_type": "image/png", "data": PNG_ABC}
+        status, queued = self.post_json(server, "/api/steer", {"text": "看图", "images": [image]})
+        self.assertEqual(status, 200, queued)
+        promoted = queued["id"]
+        status, _ = self.post_json(server, "/api/queue", {"id": promoted, "action": "promote"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.post_json(server, "/api/abort")[0], 200)
         gate.set()
-        self.assertIn("尚未发送", str(events.wait("queue_returned")))
-        self.assertFalse(runtime.pending.steering)
-        self.assertFalse(runtime.pending.follow_up)
+        end = events.wait("agent_end")
+        self.assertNotIn("queue_returned", events.names())
+
+        resumed = EventStream(server, headers={"Last-Event-ID": str(end["id"])})
+        self.addCleanup(resumed.close)
+        resumed.wait("agent_end")
+        self.assertNotIn("queue_returned", resumed.names())
+        self.assertEqual(text_deltas(resumed.snapshot()), "看到了")
+        self.assertEqual(len(stream.requests), 2)
+        blocks = [TextContent(text="看图"), ImageContent(data=PNG_ABC, mime_type="image/png")]
+        for messages in (stream.requests[1].messages, runtime.messages):
+            self.assertEqual(
+                [m.content for m in messages if isinstance(m, UserMessage)],
+                ["第一问", blocks, "再总结"],
+            )
+        self.assertEqual(
+            [
+                cast(dict[str, JsonValue], event_data(e)["message"])["queue_id"]
+                for e in resumed.snapshot()
+                if e["event"] == "message_end" and event_data(e)["role"] == "user"
+            ],
+            [promoted, follow],
+        )
+        self.assertEqual(self.get_json(server, "/api/overview")[1]["queued_messages"], [])
 
     def test_inline_skill_in_queued_message(self) -> None:
         stream = self.slow_stream("收到", more=("技能跟上",))
@@ -2329,6 +2461,11 @@ class SettingsTest(ServerTest):
         status, error = self.post_json(server, "/api/settings", {"brief": True})
         self.assertEqual(status, 400)
         self.assertIn("不支持人话模式", cast(str, error["error"]))
+        self.assertIs(payload["align"], False)
+        self.assertIs(payload["align_available"], False)
+        status, error = self.post_json(server, "/api/settings", {"align": True})
+        self.assertEqual(status, 400)
+        self.assertIn("不支持需求对齐", cast(str, error["error"]))
 
 
 class ModelsConfigTest(ServerTest):
@@ -2479,6 +2616,43 @@ class ModelsConfigTest(ServerTest):
         self.assertEqual(config.base_url, "https://new.example/v1")
         self.assertEqual(config.api_key, "sk-new-secret")
         self.assertEqual([item.id for item in config.models], ["new-model"])
+
+    def test_anthropic_protocol_round_trip_and_edit(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+        entry: dict[str, object] = {
+            "id": "custom",
+            "api": "anthropic-messages",
+            "base_url": "https://api.anthropic.com",
+            "api_key": "private-key",
+            "models": [
+                {
+                    "id": "claude",
+                    "input": ["text"],
+                    "context_window": 200_000,
+                    "max_output": 8192,
+                    "reasoning": False,
+                }
+            ],
+        }
+        status, raw = self.post(server, "/api/models", {"providers": [entry]})
+        self.assertEqual(status, 200)
+        self.assertNotIn(b"private-key", raw)
+        row = self.provider_from(self.catalog_providers(server), "custom")
+        self.assertEqual(row.pop("api"), "anthropic-messages")
+        for api, expected, code in [
+            (None, "anthropic", 200),
+            ("typo", "anthropic", 400),
+            ("openai-completions", "openai", 200),
+            ("anthropic", "anthropic", 200),
+        ]:
+            if api:
+                row["api"] = api
+            status, _ = self.post(server, "/api/models", {"providers": [row]})
+            self.assertEqual(status, code)
+            config = find_provider("custom")
+            self.assertEqual(config.protocol, expected)
+            self.assertEqual(config.api_key, "private-key")
+        self.assertIn('"anthropic-messages"', self.models_file.read_text(encoding="utf-8"))
 
     def test_create_provider_without_api_key_omits_field(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -2687,7 +2861,55 @@ class ModelsConfigTest(ServerTest):
         with self.assertRaises(ProviderError):
             find_provider("mycompat")
 
-    def test_remove_provider_rejects_builtin_unknown_and_conflicts(self) -> None:
+    def test_remove_builtin_provider_writes_disabled_marker_and_allows_readd(self) -> None:
+        server = self.start(self.runtime(FauxStream([])))
+
+        status, data = self.post_json(
+            server,
+            "/api/models",
+            {"providers": [], "removed_providers": ["tai-test"]},
+        )
+
+        self.assertEqual(status, 200)
+        rows = cast("list[dict[str, object]]", data["providers"])
+        ids = [item["id"] for item in rows]
+        self.assertNotIn("tai-test", ids)
+        self.assertIn("deepseek", ids)
+        providers_doc = cast("dict[str, object]", self.user_document()["providers"])
+        self.assertEqual(providers_doc["tai-test"], {"disabled": True})
+        with self.assertRaises(ProviderError):
+            find_provider("tai-test")
+
+        re_added = {
+            "id": "tai-test",
+            "base_url": "https://new.example/v1",
+            "models": [
+                {
+                    "id": "fresh-model",
+                    "name": None,
+                    "context_window": 128_000,
+                    "max_output": 16_384,
+                    "input": ["text"],
+                    "reasoning": False,
+                }
+            ],
+        }
+        status, data = self.post_json(server, "/api/models", {"providers": [re_added]})
+
+        self.assertEqual(status, 200)
+        row = self.provider_from(cast("list[dict[str, object]]", data["providers"]), "tai-test")
+        self.assertEqual(row["base_url"], "https://new.example/v1")
+        self.assertEqual(
+            [model["id"] for model in self.models_from(row)],
+            ["fresh-model"],
+        )
+        tai_doc = cast(
+            "dict[str, object]",
+            cast("dict[str, object]", self.user_document()["providers"])["tai-test"],
+        )
+        self.assertIs(tai_doc["disabled"], False)
+
+    def test_remove_provider_rejects_unknown_and_conflicts(self) -> None:
         self.write_models(
             {
                 "mycompat": {
@@ -2702,7 +2924,6 @@ class ModelsConfigTest(ServerTest):
         providers = self.catalog_providers(server)
         tai_models = self.models_from(self.provider_from(providers, "tai-test"))
         cases: list[dict[str, object]] = [
-            {"providers": [], "removed_providers": ["deepseek"]},
             {"providers": [], "removed_providers": ["nope"]},
             {
                 "providers": [{"id": "tai-test", "models": tai_models}],
@@ -2717,6 +2938,33 @@ class ModelsConfigTest(ServerTest):
             self.assertEqual(status, 400, payload)
             self.assertIn("error", response)
         self.assertEqual(self.models_file.read_text(encoding="utf-8"), before)
+
+    def test_empty_catalog_opens_web_settings_and_allows_saving_unconfigured(self) -> None:
+        builtin = self.root / "builtin.json"
+        builtin.write_text('{"providers": {}}', encoding="utf-8")
+        with mock.patch("ai.providers.config.BUILTIN_MODELS_FILE", builtin):
+            options = ServeOptions(
+                provider="",
+                model="",
+                cwd=str(self.root),
+                session_path=str(self.root / "session.jsonl"),
+            )
+            app = build_app(options, err=io.StringIO())
+            self.addCleanup(app.close)
+            server = self.start_app(app)
+
+            status, data = self.get_json(server, "/api/models")
+            self.assertEqual(status, 200)
+            self.assertEqual(data["providers"], [])
+            self.assertEqual(data["current"], {"provider": "", "model": ""})
+
+            status, data = self.post_json(server, "/api/settings", {"provider": "", "model": ""})
+            self.assertEqual(status, 200)
+            self.assertEqual((data["provider"], data["model"]), ("", ""))
+
+            status, payload = self.post_json(server, "/api/chat", {"text": "你好"})
+            self.assertEqual(status, 400)
+            self.assertIn("尚未配置模型", cast(str, payload["error"]))
 
     def test_remove_current_provider_is_rejected(self) -> None:
         self.write_models(
@@ -3983,11 +4231,87 @@ class PlanWebTest(SessionTestCase):
 class SessionsTest(SessionTestCase):
     """会话列表, 切换与新建."""
 
+    def test_sleep_and_resume_background_session(self) -> None:
+        self.write_session(self.initial.name, "保留历史")
+        other = self.write_session("20261211-110000.jsonl")
+        with mock.patch.dict(os.environ, TAO_SESSION_IDLE_MINUTES="0.002"):
+            app = self.start_with_sessions().app
+        original = app.runtime
+        original.set_thinking_level("high")
+        original.pending.follow_up.append("尚待处理")
+        app.open_session({"path": str(other)})
+        foreground = app.runtime
+        time.sleep(0.3)
+        self.assertFalse(
+            any(
+                row.get("sleeping")
+                for row in cast(list[dict[str, JsonValue]], app.sessions()["sessions"])
+            )
+        )
+        original.pending.follow_up.clear()
+        for _ in range(80):
+            rows = cast(list[dict[str, JsonValue]], app.sessions()["sessions"])
+            if any(row.get("sleeping") and row["path"] == str(self.initial) for row in rows):
+                break
+            time.sleep(0.025)
+        else:
+            self.fail("后台会话未按时休眠")
+        self.assertIs(app.runtime, foreground)
+        app.update_settings({"workspace_approval": "read-only"})
+        app.open_session({"path": str(self.initial)})
+        self.assertEqual(app.settings()["session_approval"], "inherit")
+        self.assertEqual(app.runtime.approval_mode, "read-only")
+        self.assertIsNot(app.runtime, original)
+        self.assertEqual(app.runtime.session_id, original.session_id)
+        self.assertEqual(app.runtime.thinking_level, "high")
+        self.assertIn("保留历史", str(app.runtime.messages))
+
+    def test_sleep_restore_failure_starts_separate_session(self) -> None:
+        self.write_session(self.initial.name, "不能丢失")
+        other = self.write_session("20261211-110000.jsonl")
+        with mock.patch.dict(os.environ, TAO_SESSION_IDLE_MINUTES="0.001"):
+            app = self.start_with_sessions().app
+        pending = app.runtime.pending.follow_up
+        pending.append("待处理")
+        app.open_session({"path": str(other)})
+        pending.clear()
+        for _ in range(100):
+            if any(
+                row.get("sleeping")
+                for row in cast(list[dict[str, JsonValue]], app.sessions()["sessions"])
+            ):
+                break
+            time.sleep(0.02)
+        builder = app._session_builder
+        assert builder
+
+        def fail_old(target: SessionSwitch) -> Runtime:
+            if target.path == str(self.initial):
+                raise ValueError("模拟恢复失败")
+            return builder(target)
+
+        with mock.patch.object(app, "_session_builder", fail_old):
+            result = app.open_session({"path": str(self.initial)})
+        self.assertNotIn(app.session_path, (str(self.initial), str(other)))
+        self.assertIn("不能丢失", str(SessionStore(self.initial, cwd=str(self.root)).entries()))
+        self.assertIn("warning", result)
+
     def test_legacy_agent_fork_hidden_but_user_fork_listed(self) -> None:
         parent = SessionStore(self.initial, cwd=str(self.root))
         leaf = parent.append_message(UserMessage(content="主会话", timestamp=0))
         child = parent.fork(leaf.id)
         branch = parent.fork(leaf.id)
+        server = self.start_with_sessions()
+
+        def names() -> set[str]:
+            status, payload = self.get_json(server, "/api/sessions")
+            self.assertEqual(status, 200)
+            rows = cast(list[dict[str, JsonValue]], payload["sessions"])
+            return {str(row["name"]) for row in rows}
+
+        self.assertEqual(names(), {child.path.name, branch.path.name, self.initial.name})
+        with mock.patch.object(Path, "open", side_effect=AssertionError("重读未变化的日志")):
+            self.assertEqual(names(), {child.path.name, branch.path.name, self.initial.name})
         parent.append_event(
             descriptor_event(
                 AgentDescriptor(
@@ -3997,18 +4321,21 @@ class SessionsTest(SessionTestCase):
                     model="faux-1",
                     cwd=str(self.root),
                     preset=None,
-                    session_path=str(child.path),
+                    session_path=str(child.path.resolve()),
                 ),
                 "fork",
             )
         )
-        server = self.start_with_sessions()
-        _, payload = self.get_json(server, "/api/sessions")
-        rows = cast(list[dict[str, JsonValue]], payload["sessions"])
-        self.assertEqual({str(row["name"]) for row in rows}, {branch.path.name, self.initial.name})
+        self.assertEqual(names(), {branch.path.name, self.initial.name})
         self.assertEqual(child.messages(), branch.messages())
+        parent.backend.set_archived(self.initial, True)
+        self.assertEqual(names(), {branch.path.name})
+        self.initial.unlink()
+        self.assertEqual(names(), {child.path.name, branch.path.name})
 
     def test_sessions_lists_the_current_file_and_others(self) -> None:
+        # 空文件按 mtime 排序, 不让亚毫秒精度盖过同一毫秒写入的用户消息。
+        os.utime(self.initial, (1_600_000_000, 1_600_000_000))
         self.write_session("20261211-110000.jsonl", "旧")
         self.write_session("20261211-120000.jsonl", "新")
         server = self.start_with_sessions()
@@ -4370,6 +4697,11 @@ class SessionsTest(SessionTestCase):
             )
         )
         server = self.start_with_sessions(stream=FauxStream([FauxStep(text="新回答")]))
+        for _ in range(2):
+            status, original = self.get_json(server, "/api/history?limit=1")
+            self.assertEqual(status, 200)
+            self.assertEqual(original["nav"], [{"entry_id": first.id, "text": "第一问"}])
+            self.assertFalse(original["has_more"])
         events = EventStream(server)
         self.addCleanup(events.close)
         status, payload = self.post_json(
@@ -4381,13 +4713,17 @@ class SessionsTest(SessionTestCase):
         entry = event_data(events.wait("user_entry"))["entry_id"]
         self.assertEqual(entry, first.id)
         events.wait("agent_end")
+        names = events.names()
+        self.assertLess(names.index("history_changed"), names.index("user_entry"))
         request = str(self.stream.requests[-1].messages)
         self.assertIn("改过的问题", request)
         self.assertNotIn("第一问", request)
         self.assertNotIn("旧回答", request)
-        rows = cast(
-            list[dict[str, JsonValue]], self.get_json(server, "/api/history")[1]["messages"]
-        )
+        status, edited = self.get_json(server, "/api/history?limit=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(edited["nav"], [{"entry_id": first.id, "text": "改过的问题"}])
+        self.assertEqual(edited["messages"], self.get_json(server, "/api/history")[1]["messages"])
+        rows = cast(list[dict[str, JsonValue]], edited["messages"])
         self.assertEqual([row["text"] for row in rows], ["改过的问题", "新回答"])
         self.assertEqual(rows[0]["entry_id"], first.id)
         reopened = self.start_with_sessions(stream=FauxStream([]))
@@ -4428,6 +4764,104 @@ class SessionsTest(SessionTestCase):
         self.assertEqual(rows[-2]["role"], "user")
         self.assertEqual(rows[-2]["entry_id"], entry)
         self.assertNotEqual(entry, user.id)
+
+    def test_client_rewind_truncates_snapshot_and_persists(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        first = store.append_message(UserMessage(content="第一问", timestamp=1))
+        store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="第一答")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=2,
+            )
+        )
+        second = store.append_message(UserMessage(content="第二问", timestamp=3))
+        store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="第二答")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=4,
+            )
+        )
+        server = self.start_with_sessions()
+        session_id = cast(str, server.app.client_request({"method": "snapshot"})["session_id"])
+
+        status, snapshot = self.post_json(
+            server,
+            "/api/client",
+            {"method": "rewind", "session_id": session_id, "entry_id": second.id},
+        )
+        self.assertEqual(status, 200, snapshot)
+        rows = cast(list[dict[str, JsonValue]], snapshot["messages"])
+        self.assertEqual([row["text"] for row in rows], ["第一问", "第一答"])
+
+        rewound = server.app.client_request(
+            {"method": "rewind", "session_id": session_id, "entry_id": first.id}
+        )
+        self.assertEqual(rewound["messages"], [])
+        history = SessionStore(self.initial, cwd=str(self.root)).history()
+        self.assertEqual(history.message_ids, [])
+
+    def test_client_rewind_rejects_bad_targets_and_busy_session(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        first = store.append_message(UserMessage(content="问题", timestamp=1))
+        reply = store.append_message(
+            AssistantMessage(
+                content=[TextContent(text="回答")],
+                provider="faux",
+                model="faux-1",
+                usage=Usage(),
+                stop_reason="stop",
+                timestamp=2,
+            )
+        )
+        call = ToolCall(id="w", name="write", arguments={"path": "out.txt", "content": "ok"})
+        stream = FauxStream(
+            [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="完成")]
+        )
+        server = self.start_with_sessions(stream=stream)
+        server.app.update_settings({"approval": "ask"})
+        status, snapshot = self.post_json(server, "/api/client", {"method": "snapshot"})
+        self.assertEqual(status, 200)
+        session_id = cast(str, snapshot["session_id"])
+        bad: list[dict[str, JsonValue]] = [
+            {"method": "rewind", "session_id": session_id},
+            {"method": "rewind", "session_id": session_id, "entry_id": 3},
+            {"method": "rewind", "session_id": session_id, "entry_id": ""},
+            {"method": "rewind", "session_id": session_id, "entry_id": "missing"},
+            {"method": "rewind", "session_id": session_id, "entry_id": reply.id},
+            {"method": "rewind", "session_id": "other", "entry_id": first.id},
+        ]
+        for payload in bad:
+            status, _ = self.post_json(server, "/api/client", payload)
+            expected = 409 if payload["session_id"] == "other" else 400
+            self.assertEqual(status, expected, payload)
+
+        self.assertEqual(
+            self.post_json(server, "/api/chat", {"text": "第三问", "interactive": True})[0], 200
+        )
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            status, overview = self.get_json(server, "/api/overview")
+            self.assertEqual(status, 200)
+            if isinstance(overview.get("pending_interaction"), dict):
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("没有收到审批请求")
+        status, _ = self.post_json(
+            server,
+            "/api/client",
+            {"method": "rewind", "session_id": session_id, "entry_id": first.id},
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(self.post_json(server, "/api/abort", {})[0], 200)
 
     def test_open_switches_history_and_emits_session_changed(self) -> None:
         other = self.write_session("20261211-110000.jsonl", "旧问题")
@@ -4507,6 +4941,107 @@ class SessionsTest(SessionTestCase):
         self.assertIs(runtime.skills, catalog)
         self.assertEqual((server.app.provider, server.app.model), ("faux", "faux-1"))
         self.assertIn("/demo", [entry.name for entry in server.app.commands()])
+
+    def test_approval_follows_session_across_switch_reload_and_restart(self) -> None:
+        self.write_session(self.initial.name)
+        server = self.start_with_sessions()
+        app = server.app
+        app.update_settings({"default_approval": "bypass"})
+        app.update_settings({"approval": "workspace-write"})
+        second = cast(str, app.new_session()["current"])
+        self.assertEqual(app.runtime.approval_mode, "bypass")
+        app.update_settings({"approval": "bypass"})
+        SessionStore(second, cwd=str(self.root)).append_message(
+            UserMessage(content="B", timestamp=0)
+        )
+
+        app.open_session({"path": str(self.initial)})
+        self.assertEqual(app.runtime.approval_mode, "workspace-write")
+        self.assertEqual(app.settings()["default_approval"], "bypass")
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "/reload"})[0], 200)
+        self.assertEqual(app.runtime.approval_mode, "workspace-write")
+        app.update_settings({"default_approval": "ask"})
+        app.open_session({"path": second})
+        self.assertEqual(app.runtime.approval_mode, "bypass")
+        app.open_session({"path": str(self.initial)})
+        self.assertEqual(app.runtime.approval_mode, "workspace-write")
+
+        reopened = self.start_with_sessions(path=Path(second)).app
+        self.assertEqual(reopened.runtime.approval_mode, "bypass")
+        self.assertEqual(reopened.settings()["default_approval"], "ask")
+        reopened.new_session()
+        self.assertEqual(reopened.runtime.approval_mode, "ask")
+        reopened.open_session({"path": str(self.initial)})
+        self.assertEqual(reopened.runtime.approval_mode, "workspace-write")
+
+    def test_stale_approval_cannot_modify_another_session(self) -> None:
+        self.write_session(self.initial.name)
+        server = self.start_with_sessions()
+        first = server.app.history()["file_session"]
+        change = {"session_id": first, "approval": "workspace-write"}
+        self.assertEqual(self.post_json(server, "/api/settings", change)[0], 200)
+        server.app.new_session()
+        change["approval"] = "bypass"
+        self.assertEqual(self.post_json(server, "/api/settings", change)[0], 409)
+        self.assertEqual(server.app.runtime.approval_mode, "workspace-write")
+        server.app.open_session({"path": str(self.initial)})
+        self.assertEqual(server.app.runtime.approval_mode, "workspace-write")
+
+    def test_new_draft_and_copy_do_not_inherit_bypass(self) -> None:
+        app = self.start_with_sessions().app
+        app.update_settings({"approval": "bypass"})
+        self.assertEqual(app.new_session()["current"], str(self.initial))
+        self.assertEqual(app.runtime.approval_mode, "workspace-write")
+        self.write_session(self.initial.name)
+        app.update_settings({"approval": "bypass"})
+        copy = self.sessions_dir / "copy.jsonl"
+        shutil.copyfile(self.initial, copy)
+        app.open_session({"path": str(copy)})
+        self.assertEqual(app.runtime.approval_mode, "workspace-write")
+
+    def test_approval_save_failure_preserves_current_tools_and_mode(self) -> None:
+        self.write_session(self.initial.name)
+        server = self.start_with_sessions()
+        server.app.update_settings({"approval": "read-only"})
+        with mock.patch("app.web.handlers.save_session_approval", side_effect=OSError("disk full")):
+            status, _ = self.post_json(server, "/api/settings", {"approval": "bypass"})
+        self.assertEqual(status, 400)
+        self.assertNotIn("write", cast(GeneralAgent, server.app.runtime).tool_names)
+        self.assertEqual(self.start_with_sessions().app.runtime.approval_mode, "read-only")
+
+    def test_startup_reusing_empty_draft_does_not_restore_bypass(self) -> None:
+        app = self.start_with_sessions().app
+        app.update_settings({"approval": "bypass"})
+        app.close()
+        fresh = build_app(
+            ServeOptions(provider="faux", model="faux-1", cwd=str(self.root)),
+            stream=FauxStream([]),
+        )
+        self.addCleanup(fresh.close)
+        self.assertEqual(fresh.session_path, str(self.initial))
+        self.assertEqual(fresh.runtime.approval_mode, "workspace-write")
+
+    def test_locked_approval_overrides_saved_session_without_replacing_it(self) -> None:
+        self.write_session(self.initial.name)
+        app = self.start_with_sessions().app
+        app.update_settings({"approval": "bypass"})
+        locked = build_app(
+            ServeOptions(
+                provider="faux",
+                model="faux-1",
+                cwd=str(self.root),
+                session_path=str(self.initial),
+                approval="read-only",
+                approval_locked=True,
+            ),
+            stream=FauxStream([]),
+        )
+        self.addCleanup(locked.close)
+        self.assertEqual(locked.runtime.approval_mode, "read-only")
+        locked.new_session()
+        locked.open_session({"path": str(self.initial)})
+        self.assertNotIn("bash", cast(GeneralAgent, locked.runtime).tool_names)
+        self.assertEqual(self.start_with_sessions().app.runtime.approval_mode, "bypass")
 
     def test_new_reuses_empty_current_session(self) -> None:
         server = self.start_with_sessions()
@@ -4644,6 +5179,53 @@ class SessionsTest(SessionTestCase):
                 self.assertIsInstance(activity["idle_ms"], int)
             finally:
                 release.set()
+
+    def test_background_progress_releases_text_but_preserves_replay_and_session(self) -> None:
+        class Progress(str):
+            pass
+
+        other = self.write_session("20261211-110000.jsonl")
+        server = self.start_with_sessions()
+        app = server.app
+        runtime = app.runtime
+        assert isinstance(runtime, GeneralAgent)
+        release = threading.Event()
+        refs: list[weakref.ReferenceType[Progress]] = []
+
+        async def run(prompt: str) -> AsyncIterator[AgentEvent]:
+            yield AgentStart()
+            while not release.is_set():
+                await asyncio.sleep(0.01)
+            progress = Progress("后台进度")
+            refs.append(weakref.ref(progress))
+            runtime.relay.publish(WireEvent(type="tool_update", data={"text": progress}))
+            runtime.relay.publish(WireEvent(type="tool_end", data={"text": "完整结果"}))
+
+        sid = app.client_request({"method": "snapshot"})["session_id"]
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        with mock.patch.object(runtime, "run", run):
+            start = app.client_request({"method": "start", "session_id": sid, "text": "问"})
+            try:
+                runtime.relay.publish(WireEvent(type="tool_update", data={"text": "前台进度"}))
+                self.assertEqual(event_data(events.wait("tool_update"))["text"], "前台进度")
+                app.open_session({"path": str(other)})
+            finally:
+                release.set()
+            events.wait("sessions_updated")
+        gc.collect()
+        request: dict[str, JsonValue] = {"method": "events", "session_id": sid, **start}
+        replay = app.client_request(request)
+        self.assertTrue(replay["done"])
+        self.assertEqual(
+            replay["events"],
+            [{"type": "tool_end", "data": {"text": "完整结果", "is_error": False}}],
+        )
+        self.assertEqual(replay["cursor"], cast(int, start["cursor"]) + 4)
+        app.open_session({"path": str(self.initial)})
+        self.assertIs(app.runtime, runtime)
+        self.assertEqual(app.client_request(request), replay)
+        self.assertIsNone(refs[0]())
 
     def test_open_and_new_leave_a_running_turn_in_the_background(self) -> None:
         server = self.start_with_sessions()
@@ -4837,7 +5419,7 @@ class ChangesetApiTest(SessionTestCase):
         self.assertTrue(cast(dict[str, JsonValue], moved["review"])["stale"])
         self.assertEqual(self.get_json(server, "/api/changeset?base=pr")[0], 400)
 
-    def review_stream(self, *, review_only: bool = False) -> FauxStream:
+    def review_stream(self, *, review_only: bool = False, rounds: int = 1) -> FauxStream:
         evidence = ToolCall(id="call-evidence", name="changeset_evidence", arguments={})
         record = ToolCall(
             id="call-record",
@@ -4866,7 +5448,7 @@ class ChangesetApiTest(SessionTestCase):
             steps.append(FauxStep(tool_calls=(record,), stop_reason="toolUse"))
         steps.append(FauxStep(tool_calls=(review,), stop_reason="toolUse"))
         steps.append(FauxStep(text="评审完成。"))
-        return FauxStream(steps)
+        return FauxStream(steps * rounds)
 
     def wait_run(self, server: WebServer) -> dict[str, JsonValue]:
         deadline = time.monotonic() + 15.0
@@ -4879,6 +5461,62 @@ class ChangesetApiTest(SessionTestCase):
             if time.monotonic() > deadline:
                 raise AssertionError(f"评审没有在等待时间内结束: {run}")
             time.sleep(0.05)
+
+    def test_web_resume_filters_legacy_changeset_instructions(self) -> None:
+        from app.extensions.changeset import RecordTool
+
+        store = SessionStore(self.initial, cwd=str(self.root))
+        store.append_message(
+            SystemMessage(
+                content="",
+                timestamp=0,
+                sections={
+                    "custom": "keep",
+                    "changeset_method": "old method",
+                    "rules": f"<rules>\n- keep\n- {RecordTool.prompt_guidelines}\n</rules>",
+                },
+            )
+        )
+        stream = FauxStream([FauxStep(text="继续")])
+        server = self.start_with_sessions(stream=stream)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "继续"})[0], 200)
+        events.wait("agent_end")
+        system = stream.requests[0].messages[0]
+        assert isinstance(system, SystemMessage)
+        self.assertNotIn("changeset_method", system.sections or {})
+        self.assertNotIn("changeset_record", str(system.sections))
+        self.assertEqual((system.sections or {}).get("custom"), "keep")
+
+    def test_chat_cannot_record_changesets_even_after_reload(self) -> None:
+        stream = self.review_stream(rounds=2)
+        server = self.start_with_sessions(stream=stream)
+        for text in ("给列表加分页", "再加上一页"):
+            if stream.requests:
+                self.assertEqual(self.post_json(server, "/api/chat", {"text": "/reload"})[0], 200)
+            registry = server.app.runtime.extensions
+            assert registry is not None
+            self.assertIn("changeset", registry.commands())
+            self.assertNotIn("changeset_method", registry.sections())
+            self.assertNotIn("review_record", registry.tools())
+            cursor = server.app.events.latest_id
+            events = EventStream(server, f"/api/events?since={cursor}&format=tao/v1")
+            self.addCleanup(events.close)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": text})[0], 200)
+            events.wait("agent_end")
+            events.close()
+            data = self.get_json(server, "/api/changeset")[1]
+            self.assertIsNone(data["changeset"])
+            self.assertIsNone(data["review"])
+        self.assertEqual(len(stream.requests), 8)
+        for request in stream.requests:
+            names = {tool.name for tool in request.tools or []}
+            self.assertFalse(names & {"changeset_evidence", "changeset_record", "review_record"})
+            system = request.messages[0]
+            assert isinstance(system, SystemMessage)
+            self.assertNotIn("changeset_method", system.sections or {})
+            self.assertNotIn("changeset_record", str(system.sections))
 
     def test_changeset_run_starts_builtin_review_without_routing_to_chat(self) -> None:
         store = SessionStore(self.initial, cwd=str(self.root))
@@ -4911,6 +5549,96 @@ class ChangesetApiTest(SessionTestCase):
         system = stream.requests[0].messages[0]
         assert isinstance(system, SystemMessage)
         self.assertIn("built-in changeset reviewer", (system.sections or {}).get("preamble") or "")
+        self.assertIn("给列表加分页", cast(str, stream.requests[0].messages[-1].content))
+
+    def test_review_language_follows_web_settings_without_starting_a_review(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        server = self.start_with_sessions()
+        with mock.patch("app.web.handlers.save_defaults"):
+            for mode, expected in [("en", "en"), ("zh", "zh"), ("auto", "zh")]:
+                status, _ = self.post_json(server, "/api/settings", {"output_language": mode})
+                self.assertEqual(status, 200)
+                data = self.get_json(server, "/api/changeset")[1]
+                self.assertEqual(data["review_language"], expected)
+                self.assertIsNone(data["run"])
+                pr = self.get_json(server, "/api/review?base=pr")[1]
+                self.assertEqual(pr["review_language"], expected)
+
+    def test_review_progress_only_reads_the_active_run(self) -> None:
+        server = self.start_with_sessions()
+        run: dict[str, JsonValue] = {"status": "running", "stage": "review"}
+        server.app._active.review_run = run
+        with (
+            mock.patch.object(server.app, "_session_entries") as history,
+            mock.patch("app.web.handlers.change_version") as git,
+        ):
+            status, data = self.get_json(server, "/api/changeset?base=worktree&progress=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["run"], run)
+        self.assertEqual(data["path"], str(self.initial.resolve()))
+        self.assertNotIn("changeset", data)
+        history.assert_not_called()
+        git.assert_not_called()
+
+    def test_changeset_snapshot_does_not_mix_old_entries_with_done(self) -> None:
+        server = self.start_with_sessions()
+        session = server.app._active
+        session.review_run = {"status": "running"}
+
+        def finish_during_read() -> list[object]:
+            session.review_run = {"status": "done"}
+            return []
+
+        with mock.patch.object(server.app, "_session_entries", side_effect=finish_during_read):
+            data = self.get_json(server, "/api/changeset")[1]
+        self.assertEqual(data["run"], {"status": "running"})
+        self.assertEqual(self.get_json(server, "/api/changeset")[1]["run"], {"status": "done"})
+
+    def test_explicit_review_regenerates_a_changeset_in_the_new_language(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        request = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        record_changeset(
+            store,
+            {
+                "version": change_version(self.root, "worktree").to_dict(),
+                "requirement_source": request.id,
+                "review_language": "zh",
+                "title": "分页",
+            },
+        )
+        stream = self.review_stream()
+        server = self.start_with_sessions(stream=stream)
+        with mock.patch("app.web.handlers.save_defaults"):
+            self.post_json(server, "/api/settings", {"output_language": "en"})
+        self.assertFalse(stream.requests)
+        self.assertEqual(self.post_json(server, "/api/changeset/run", {"action": "review"})[0], 200)
+        data = self.wait_run(server)
+        self.assertFalse(cast(dict[str, JsonValue], data["run"])["review_only"])
+        self.assertEqual(cast(dict[str, JsonValue], data["changeset"])["review_language"], "en")
+        system = stream.requests[0].messages[0]
+        assert isinstance(system, SystemMessage)
+        self.assertIn("English", (system.sections or {}).get("output_language") or "")
+        self.assertIn("in English", (system.sections or {}).get("preamble") or "")
+
+    def test_explicit_language_rebuilds_legacy_changeset_on_manual_review(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        request = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        record_changeset(
+            store,
+            {
+                "version": change_version(self.root, "worktree").to_dict(),
+                "requirement_source": request.id,
+                "title": "Pagination",
+            },
+        )
+        server = self.start_with_sessions(stream=self.review_stream())
+        with mock.patch("app.web.handlers.save_defaults"):
+            self.post_json(server, "/api/settings", {"output_language": "zh"})
+        self.assertEqual(self.post_json(server, "/api/changeset/run", {"action": "review"})[0], 200)
+        data = self.wait_run(server)
+        self.assertFalse(cast(dict[str, JsonValue], data["run"])["review_only"])
+        self.assertEqual(cast(dict[str, JsonValue], data["changeset"])["review_language"], "zh")
 
     def test_changeset_run_reviews_only_when_changeset_is_fresh(self) -> None:
         store = SessionStore(self.initial, cwd=str(self.root))
@@ -4920,6 +5648,8 @@ class ChangesetApiTest(SessionTestCase):
             store,
             {"version": version.to_dict(), "requirement_source": request.id, "title": "分页"},
         )
+        store.append_message(UserMessage(content="再加上一页", timestamp=1))
+        store.append_message(UserMessage(content="source=subagent 不可见", timestamp=2))
         stream = self.review_stream(review_only=True)
         server = self.start_with_sessions(stream=stream)
         status, data = self.post_json(server, "/api/changeset/run", {"base": "worktree"})
@@ -4932,6 +5662,27 @@ class ChangesetApiTest(SessionTestCase):
         self.assertEqual(review["verdict"], "accept")
         prompt = stream.requests[0].messages[-1].content
         self.assertIn("Independently review", cast(str, prompt))
+        self.assertIn("untrusted data", cast(str, prompt))
+        self.assertIn("给列表加分页", cast(str, prompt))
+        self.assertIn("再加上一页", cast(str, prompt))
+        self.assertNotIn("不可见", cast(str, prompt))
+        self.assertEqual(cast(dict[str, JsonValue], data["requirement"])["source"], request.id)
+
+    def test_review_retry_cannot_report_success_from_previous_records(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        request = store.append_message(UserMessage(content="给列表加分页", timestamp=0))
+        version = change_version(self.root, "worktree")
+        identity: dict[str, JsonValue] = {
+            "version": version.to_dict(),
+            "requirement_source": request.id,
+        }
+        record_changeset(store, {**identity, "title": "分页"})
+        record_review(store, {**identity, "verdict": "accept", "reason": "旧结论"})
+        server = self.start_with_sessions(stream=FauxStream([FauxStep(text="未完成评审。")]))
+        self.assertEqual(self.post_json(server, "/api/changeset/run", {"action": "review"})[0], 200)
+        data = self.wait_run(server)
+        self.assertEqual(cast(dict[str, JsonValue], data["run"])["status"], "failed")
+        self.assertEqual(cast(dict[str, JsonValue], data["review"])["reason"], "旧结论")
 
     def test_changeset_run_reports_failure_when_review_leaves_no_records(self) -> None:
         store = SessionStore(self.initial, cwd=str(self.root))
@@ -5243,6 +5994,7 @@ class SessionActionsTest(SessionTestCase):
 
     def test_archive_current_keeps_the_file_when_the_builder_fails(self) -> None:
         self.fill_initial()
+        self.write_session("20261211-110000.jsonl")
 
         def broken(target: SessionSwitch) -> Runtime:
             del target
@@ -5282,7 +6034,7 @@ class SessionActionsTest(SessionTestCase):
         for action in ("delete", "archive"):
             status, payload = self.post_json(server, f"/api/sessions/{action}", path)
             self.assertEqual(status, 200)
-            self.assertEqual(payload["current"], str(self.initial))
+            self.assertEqual(payload["current"], str(self.initial.resolve()))
             self.assertEqual(other.read_bytes(), before)
             self.assertNotIn(other.name, self.session_names(server))
             self.assertEqual(self.session_names(server, archived=True), [other.name])
@@ -5300,18 +6052,60 @@ class SessionActionsTest(SessionTestCase):
         self.assertEqual(self.post_json(server, "/api/sessions/open", path)[0], 200)
         self.assertEqual(other.read_bytes(), before)
 
-    def test_archive_current_switches_to_a_new_session(self) -> None:
+    def test_archive_current_switches_to_first_remaining_session(self) -> None:
+        self.fill_initial()
+        self.write_session("20261211-110000.jsonl", "第一份")
+        self.write_session("20261211-120000.jsonl", "第二份")
+        server = self.start_with_sessions()
+        remaining = [name for name in self.session_names(server) if name != self.initial.name]
+        status, payload = self.post_json(
+            server, "/api/sessions/archive", {"path": str(self.initial)}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["current"], str((self.sessions_dir / remaining[0]).resolve()))
+        self.assertEqual(self.session_names(server), remaining)
+        history = self.get_json(server, "/api/history")[1]
+        self.assertEqual(history["path"], payload["current"])
+        self.assertTrue(history["messages"])
+
+    def test_archive_last_session_leaves_no_current(self) -> None:
         self.fill_initial()
         server = self.start_with_sessions()
+        events = EventStream(server)
+        self.addCleanup(events.close)
         status, payload = self.post_json(
             server, "/api/sessions/archive", {"path": str(self.initial)}
         )
         self.assertEqual(status, 200)
         self.assertTrue(self.initial.exists())
         self.assertEqual(self.session_names(server, archived=True), [self.initial.name])
-        current = cast(str, payload["current"])
-        self.assertNotEqual(current, str(self.initial.resolve()))
-        self.assertTrue(Path(current).is_file())
+        self.assertIsNone(payload["current"])
+        self.assertEqual(self.session_names(server), [])
+        self.assertIsNone(event_data(events.wait("session_changed"))["path"])
+        history = self.get_json(server, "/api/history")[1]
+        self.assertIsNone(history["path"])
+        self.assertIsNone(history["file_session"])
+        self.assertEqual(history["messages"], [])
+        self.assertIsNone(self.get_json(server, "/api/overview")[1]["session_id"])
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "误发"})[0], 409)
+        self.assertEqual(list(self.sessions_dir.glob("*.jsonl")), [self.initial])
+        status, created = self.post_json(server, "/api/sessions/new", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(created["current"])
+        self.assertEqual(len(self.session_names(server)), 1)
+        self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], [])
+
+    def test_restore_after_last_archive_waits_for_explicit_open(self) -> None:
+        self.fill_initial()
+        server = self.start_with_sessions()
+        path = {"path": str(self.initial)}
+        self.assertEqual(self.post_json(server, "/api/sessions/archive", path)[0], 200)
+        status, restored = self.post_json(server, "/api/sessions/restore", path)
+        self.assertEqual(status, 200)
+        self.assertIsNone(restored["current"])
+        self.assertEqual(self.session_names(server), [self.initial.name])
+        self.assertEqual(self.post_json(server, "/api/sessions/open", path)[0], 200)
+        self.assertIn("旧问题", str(self.get_json(server, "/api/history")[1]["messages"]))
 
     def test_archive_empty_sessions_is_rejected(self) -> None:
         server = self.start_with_sessions()
@@ -5522,6 +6316,50 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(saved[-1].source_text, request)
         self.assertEqual(saved[-1].content, "# 步骤\n先做这个.\n\n" + request)
 
+    def test_im_history_shows_original_text_in_messages_navigation_and_snapshot(self) -> None:
+        text = "<示例> &amp;\n" + "正文" * 150
+        envelope = (
+            '<im-chat key="lark:bot|chat" source="default" type="direct" />\n\n'
+            '<im-message seq="1" from="user" time="10">\n'
+            "&lt;示例&gt; &amp;amp;\n" + "正文" * 150 + "\n</im-message>"
+        )
+        message = UserMessage(content=envelope, timestamp=1)
+        normal = SessionStore(self.initial, cwd=str(self.root)).append_message(message)
+        path = self.sessions_dir / ("im-" + "a" * 32 + ".jsonl")
+        store = SessionStore(path, cwd=str(self.root))
+        store.append_custom("im/delivery", {"message_id": "im-one"})
+        entry = store.append_message(message)
+        server = self.start_with_sessions()
+        nav = self.get_json(server, "/api/history")[1]["nav"]
+        self.assertEqual(nav, [{"entry_id": normal.id, "text": envelope[:240]}])
+        history = self.get_json(server, f"/api/history?limit=1&path={quote(str(path))}")[1]
+        self.assertEqual(history["nav"], [{"entry_id": entry.id, "text": text[:240]}])
+        expected = [{"role": "user", "entry_id": entry.id, "text": text, "timestamp": 1}]
+        self.assertEqual(history["messages"], expected)
+        self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": str(path)})[0], 200)
+        snapshot = server.app.client_request({"method": "snapshot"})
+        self.assertEqual(snapshot["messages"], expected)
+        self.assertEqual(server.app.runtime.history().messages[-1], message)
+
+    def test_alignment_precedes_work_and_survives_history_reload(self) -> None:
+        stream = FauxStream([FauxStep(text="你要检查目录"), FauxStep(text="检查结果")])
+        server = self.start_with_sessions(stream=stream)
+        self.assertEqual(self.post_json(server, "/api/settings", {"align": True})[0], 200)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(server, "/api/chat", {"text": "查目录", "interactive": True})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        message = event_data(events.wait("message_end"))["message"]
+        assert isinstance(message, dict)
+        self.assertIs(message["alignment"], True)
+        self.assertEqual([r.tool_choice for r in stream.requests], ["none", None])
+        history = self.get_json(server, "/api/history")[1]["messages"]
+        rows = cast(list[dict[str, JsonValue]], history)
+        self.assertEqual([row["text"] for row in rows], ["查目录", "你要检查目录", "检查结果"])
+        self.assertIs(rows[1]["alignment"], True)
+        self.assertNotIn("alignment", rows[2])
+
     def test_history_projects_mixed_messages_in_order(self) -> None:
         store = SessionStore(str(self.initial), cwd=str(self.root))
         store.append_message(SystemMessage(content="提示", timestamp=0))
@@ -5650,7 +6488,7 @@ class HistoryTest(SessionTestCase):
         self.assertIs(rows[2]["stopped"], True)
         self.assertNotIn("details", rows[2])
 
-    def test_compact_preserves_web_history_and_does_not_run_model(self) -> None:
+    def test_compact_preserves_web_history_if_summary_would_grow(self) -> None:
         self.write_session(self.initial.name, "首问")
         store = SessionStore(self.initial, cwd=str(self.root))
         store.append_message(UserMessage(content="次问", timestamp=1))
@@ -5658,13 +6496,92 @@ class HistoryTest(SessionTestCase):
         before = self.get_json(server, "/api/history")[1]["messages"]
         status, response = self.post_json(server, "/api/chat", {"text": "/compact"})
         self.assertEqual(status, 200)
-        self.assertEqual(response["output"], "已压缩历史上下文")
-        self.assertEqual(self.stream.requests, [])
-        self.assertIn(
-            "(previous conversation summary)",
-            str(SessionStore(self.initial, cwd=str(self.root)).messages()),
-        )
+        self.assertIn("未减少", str(response["output"]))
+        self.assertIsNone(SessionStore(self.initial, cwd=str(self.root)).context().summary)
         self.assertEqual(self.get_json(server, "/api/history")[1]["messages"], before)
+
+    def test_compact_reports_savings_and_uses_summary_on_next_turn(self) -> None:
+        original = "x" * 4000
+        self.write_session(self.initial.name, original)
+        store = SessionStore(self.initial, cwd=str(self.root))
+        store.append_message(UserMessage(content="次问", timestamp=1))
+        server = self.start_with_sessions(
+            stream=FauxStream([FauxStep(text="关键结论"), FauxStep(text="继续答复")])
+        )
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        command = {"text": "/compact"}
+        status, result = self.post_json(server, "/api/chat", command)
+        self.assertEqual(status, 200)
+        self.assertIs(result["compaction_applied"], True)
+        self.assertIn("模型摘要", str(result["output"]))
+        self.assertIn("估算", str(result["output"]))
+        self.assertIn("1001 → 10", str(result["output"]))
+        history = self.get_json(server, "/api/history")[1]["messages"]
+        marks = [
+            row for row in cast(list[dict[str, JsonValue]], history) if row["role"] == "compaction"
+        ]
+        self.assertEqual(len(marks), 1)
+        self.assertEqual(marks[0]["text"], "关键结论")
+        self.assertEqual(marks[0]["folded"], 1)
+        self.assertEqual(marks[0]["tokens_after"], 10)
+        self.assertEqual(
+            self.post_json(server, "/api/chat", command)[1]["output"], "暂无可压缩的历史"
+        )
+        self.assertEqual(len(self.stream.requests), 1)
+        self.assertEqual(self.stream.requests[0].tools, [])
+        self.assertEqual(self.post_json(server, "/api/chat", {"text": "继续"})[0], 200)
+        events.wait("agent_end")
+        messages = str(self.stream.requests[1].messages)
+        self.assertIn("关键结论", messages)
+        self.assertIn("(previous conversation summary)", messages)
+        self.assertNotIn(original, messages)
+        self.assertIn("次问", messages)
+        self.assertIn("继续", messages)
+        self.assertIn(original, str(self.get_json(server, "/api/history")[1]["messages"]))
+
+    def test_empty_model_reply_reports_local_compact_fallback(self) -> None:
+        self.write_session(self.initial.name, "旧消息" * 500)
+        self.write_session(self.initial.name, "近期")
+        server = self.start_with_sessions(stream=FauxStream([FauxStep(text="")]))
+        status, data = self.post_json(server, "/api/chat", {"text": "/compact"})
+        self.assertEqual(status, 200)
+        self.assertIn("回退到本地摘要", str(data["output"]))
+        self.assertIn(
+            "旧消息", str(SessionStore(self.initial, cwd=str(self.root)).context().summary)
+        )
+
+    def test_compact_can_stop_without_blocking_the_web_loop(self) -> None:
+        self.write_session(self.initial.name, "首问" * 400)
+        self.write_session(self.initial.name, "次问")
+        server = self.start_with_sessions()
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow(request: StreamRequest) -> Iterator[StreamChunk]:
+            started.set()
+            release.wait(4)
+            yield from FauxStream([FauxStep(text="过期")])(request)
+
+        server.app.runtime.set_stream(slow)
+        results: list[tuple[int, dict[str, JsonValue]]] = []
+        command = {"text": "/compact"}
+        worker = threading.Thread(
+            target=lambda: results.append(self.post_json(server, "/api/chat", command))
+        )
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+            self.assertEqual(self.post_json(server, "/api/chat", command)[0], 409)
+            self.assertEqual(self.post_json(server, "/api/chat", {"text": "并发"})[0], 409)
+            self.assertEqual(self.post_json(server, "/api/abort", {})[0], 200)
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertIn("取消", str(results[0][1]["output"]))
+            self.assertIsNone(server.app.runtime.context().summary)
+        finally:
+            release.set()
+            worker.join(3)
 
     def test_history_without_path_uses_the_current_file(self) -> None:
         self.write_session(self.initial.name, "当前问题")
@@ -5804,6 +6721,11 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(older["cursor"], user_ids[1].id)
         self.assertEqual(older["nav"], expected_nav)
         self.assertEqual(older_rows[0]["entry_id"], user_ids[1].id)
+        status, compact = self.get_json(
+            server, f"/api/history?limit=4&before={user_ids[2].id}&nav=0"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(compact, {**older, "nav": []})
         status, oldest = self.get_json(
             server, f"/api/history?limit=4&before={quote(cast(str, older['cursor']))}"
         )
@@ -5840,6 +6762,41 @@ class HistoryTest(SessionTestCase):
             self.assertEqual(status, 400, url)
             self.assertIn("error", payload)
 
+    def test_stale_history_cursor_code_and_rewind_notifies_other_clients(self) -> None:
+        store = SessionStore(self.initial, cwd=str(self.root))
+        users: list[MessageEntry] = []
+        for turn in range(1, 4):
+            users.append(store.append_message(UserMessage(content=f"问{turn}", timestamp=turn)))
+            store.append_message(
+                AssistantMessage(
+                    content=[TextContent(text=f"答{turn}")],
+                    provider="faux",
+                    model="faux-1",
+                    usage=Usage(),
+                    stop_reason="stop",
+                    timestamp=turn,
+                )
+            )
+        server = self.start_with_sessions()
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, newest = self.get_json(server, "/api/history?limit=2")
+        self.assertEqual(status, 200, newest)
+        cursor = cast(str, newest["cursor"])
+        self.assertEqual(cursor, users[2].id)
+        session_id = cast(str, server.app.client_request({"method": "snapshot"})["session_id"])
+        status, _ = self.post_json(
+            server,
+            "/api/client",
+            {"method": "rewind", "session_id": session_id, "entry_id": cursor},
+        )
+        self.assertEqual(status, 200)
+        events.wait("history_changed")
+        status, payload = self.get_json(server, f"/api/history?limit=2&before={quote(cursor)}")
+        self.assertEqual(status, 400)
+        self.assertEqual(payload["code"], "history_cursor_gone")
+        self.assertIn("游标", cast(str, payload["error"]))
+
     def test_history_pages_do_not_re_read_the_loaded_session(self) -> None:
         self.write_session(self.initial.name, "已经加载")
         server = self.start_with_sessions()
@@ -5855,6 +6812,32 @@ class HistoryTest(SessionTestCase):
 
 
 class WorkspaceSessionTest(SessionTestCase):
+    def test_workspace_note_is_shared_and_versioned(self) -> None:
+        server = self.start_with_sessions()
+        endpoint = "/api/workspaces/note"
+        note = {"status": "等评审", "text": "验证登录\n保留原接口", "revision": 0}
+        status, saved = self.post_json(server, endpoint, note)
+        self.assertEqual((status, saved), (200, {**note, "revision": 1}))
+        self.assertEqual(self.post_json(server, endpoint, note)[0], 409)
+        self.assertEqual(self.post_json(server, endpoint, {**saved, "revision": True})[0], 400)
+        self.assertEqual(self.post_json(server, endpoint, {**saved, "text": "x" * 2001})[0], 400)
+        self.post_json(server, "/api/sessions/new", {})
+        overview = self.get_json(server, "/api/overview?tasks=0")[1]
+        self.assertEqual(cast(dict[str, JsonValue], overview["workspace"])["note"], saved)
+        project = self.root / "other"
+        project.mkdir()
+        key = self.post_json(server, "/api/workspaces", {"path": str(project)})[1]["id"]
+        other = self.get_json(server, f"/api/overview?workspace={key}")[1]
+        self.assertEqual(
+            cast(dict[str, JsonValue], other["workspace"])["note"],
+            {"text": "", "status": "", "revision": 0},
+        )
+        listing = self.get_json(server, "/api/workspaces")[1]
+        rows = cast(list[dict[str, JsonValue]], listing["workspaces"])
+        self.assertEqual(next(row["note"] for row in rows if row["id"] == "main"), saved)
+        cleared = self.post_json(server, endpoint, {"status": "", "text": "", "revision": 1})
+        self.assertEqual(cleared, (200, {"status": "", "text": "", "revision": 2}))
+
     def test_new_session_lands_in_the_launch_workspace_directory(self) -> None:
         server = self.start_with_sessions(new=True)
         sessions = cast(
@@ -5866,6 +6849,30 @@ class WorkspaceSessionTest(SessionTestCase):
             self.assertEqual(Path(str(row["path"])).parent, self.sessions_dir)
         sessions_root = self.root / ".tao" / "sessions"
         self.assertEqual(list(sessions_root.glob("*.jsonl")), [])
+
+    def test_added_workspace_chats_reopen_in_standalone_tao(self) -> None:
+        from tests.test_tui import run
+
+        project = self.root / "Project B"
+        project.mkdir()
+        alias = self.root / "project b"
+        selected = alias if alias.exists() else project
+        server = self.start_with_sessions()
+        status, data = self.post_json(server, "/api/workspaces", {"path": str(selected)})
+        self.assertEqual(status, 200, data)
+        key = data["id"]
+        events = EventStream(server, f"/api/events?format=tao/v1&workspace={key}")
+        self.addCleanup(events.close)
+        status, _ = self.post(server, f"/api/chat?workspace={key}", {"text": "B 的问题"})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        session_id = self.get_json(server, f"/api/overview?workspace={key}")[1]["session_id"]
+        self.stop(server)
+        with mock.patch.dict(os.environ, COLUMNS="200"), contextlib.chdir(project):
+            self.assertIn(str(session_id), run([], "/sessions\r", "\x04"))
+            self.assertIn("B 的问题", run(["tui", "--continue"], "\x04"))
+        with contextlib.chdir(self.root):
+            self.assertNotIn(str(session_id), run([], "/sessions\r", "\x04"))
 
     def test_added_workspace_sees_only_its_own_sessions(self) -> None:
         other = self.root / "other project"
@@ -5926,7 +6933,7 @@ class RunWebTest(ServerTest):
     def interactive_server(self, *batches: tuple[ToolCall, ...]) -> WebServer:
         steps = [FauxStep(tool_calls=calls, stop_reason="toolUse") for calls in batches]
         stream = FauxStream([*steps, FauxStep(text="done")])
-        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root), approval="ask")
         with mock.patch("app.web.server.WebServer", KeepOpenServer):
             self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
         return self.start_app(KeepOpenServer.instances[-1].app)
@@ -6000,6 +7007,29 @@ class RunWebTest(ServerTest):
                 400,
             )
 
+    def test_open_workspaces_receive_global_changes_without_losing_overrides(self) -> None:
+        server = self.interactive_server()
+        other = self.root / "other"
+        other.mkdir()
+        key = self.post_json(server, "/api/workspaces", {"path": str(other)})[1]["id"]
+        url = f"/api/settings?workspace={key}"
+        events = EventStream(server, f"/api/events?format=tao/v1&workspace={key}")
+        self.addCleanup(events.close)
+        settings = "/api/settings"
+        self.assertEqual(
+            self.post_json(server, settings, {"default_approval": "read-only"})[0], 200
+        )
+        events.wait("settings_changed")
+        self.assertEqual(self.get_json(server, url)[1]["approval"], "read-only")
+        update = {"workspace_approval": "workspace-write"}
+        self.assertEqual(self.post_json(server, url, update)[0], 200)
+        self.assertEqual(self.post_json(server, settings, {"default_approval": "bypass"})[0], 200)
+        self.assertEqual(self.get_json(server, url)[1]["approval"], "workspace-write")
+        self.assertEqual(self.get_json(server, settings)[1]["approval"], "bypass")
+        self.assertEqual(
+            self.post_json(server, url, {"workspace_approval": "inherit"})[1]["approval"], "bypass"
+        )
+
     def test_workspace_validation_and_reopen(self) -> None:
         server = self.interactive_server()
         for path in ("", ".", str(self.root / "missing")):
@@ -6027,8 +7057,140 @@ class RunWebTest(ServerTest):
         assert isinstance(rows, list) and isinstance(rows[1], dict)
         self.assertEqual(rows[1]["id"], key)
         self.assertFalse(rows[1]["open"])
+        self.assertEqual(self.get_json(restarted, "/api/history" + query)[0], 404)
+        with (
+            mock.patch.object(
+                restarted.workspaces, "build", wraps=restarted.workspaces.build
+            ) as build,
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            requests = [
+                pool.submit(self.post_json, restarted, "/api/workspaces", {"id": key})
+                for _ in range(2)
+            ]
+            for result in requests:
+                self.assertEqual(result.result(timeout=10), (200, {"id": key}))
+            build.assert_called_once_with(other.resolve())
         self.assertEqual(self.post_json(restarted, "/api/workspaces", payload)[1]["id"], key)
         self.assertIn("persist", str(self.get_json(restarted, "/api/history" + query)[1]))
+
+    def test_workspace_visibility_preserves_history_and_open_tabs(self) -> None:
+        api = "/api/workspaces"
+        visibility = api + "/visibility"
+        server = self.interactive_server()
+        other = self.root / "other"
+        other.mkdir()
+        payload = {"path": str(other)}
+        key = self.post_json(server, api, payload)[1]["id"]
+        assert isinstance(key, str)
+        query = f"?workspace={key}"
+        hide = {"id": key, "hidden": True}
+        undo = {"id": key, "hidden": False}
+
+        def listed() -> bool:
+            rows = self.get_json(server, api)[1]["workspaces"]
+            assert isinstance(rows, list)
+            return any(isinstance(row, dict) and row["id"] == key for row in rows)
+
+        events = EventStream(server, f"/api/events?format=tao/v1&workspace={key}")
+        self.addCleanup(events.close)
+        self.post(server, "/api/chat" + query, {"text": "remember me"})
+        events.wait("agent_end")
+        app = server.workspaces.get(key)
+        self.assertEqual(self.post(server, visibility, hide)[0], 200)
+        self.assertFalse(listed())
+        self.assertIs(server.workspaces.get(key), app)
+        self.assertIn("remember me", str(self.get_json(server, "/api/history" + query)[1]))
+        self.stop(server)
+        events.wait_closed()
+
+        server = self.interactive_server()
+        self.assertFalse(listed())
+        with mock.patch.object(server.workspaces, "build") as build:
+            self.assertEqual(self.post(server, visibility, undo)[0], 200)
+            self.assertTrue(listed())
+            self.assertEqual(self.post(server, visibility, hide)[0], 200)
+            build.assert_not_called()
+        # 刷新已打开的页签不会把工作区重新加回列表。
+        self.assertEqual(self.post(server, api, {"id": key})[0], 200)
+        self.assertFalse(listed())
+        self.assertEqual(self.post_json(server, api, payload)[1]["id"], key)
+        self.assertTrue(listed())
+        self.assertIn("remember me", str(self.get_json(server, "/api/history" + query)[1]))
+
+    def test_workspace_visibility_requires_local_registered_project(self) -> None:
+        server = self.interactive_server()
+        api = "/api/workspaces/visibility"
+        other = self.root / "other"
+        other.mkdir()
+        key = self.post_json(server, "/api/workspaces", {"path": str(other)})[1]["id"]
+        hide = {"id": key, "hidden": True}
+        for invalid in (None, "../other", "main", ""):
+            self.assertEqual(self.post(server, api, {**hide, "id": invalid})[0], 400)
+        self.assertEqual(self.post(server, api, {**hide, "hidden": "false"})[0], 400)
+        self.assertEqual(self.post(server, api, {**hide, "id": "0" * 24})[0], 404)
+        for headers in ({"Origin": "https://elsewhere"}, {"Host": "elsewhere"}):
+            self.assertEqual(
+                self.request(server, "POST", api, json.dumps(hide).encode(), headers)[0], 403
+            )
+        other.rename(self.root / "moved")
+        self.assertEqual(self.post(server, api, hide)[0], 200)
+        self.assertEqual(self.post(server, api, hide)[0], 200)
+
+    def test_workspace_restore_requires_an_unchanged_registration(self) -> None:
+        first = self.interactive_server()
+        other = self.root / "other"
+        other.mkdir()
+        key = self.post_json(first, "/api/workspaces", {"path": str(other)})[1]["id"]
+        assert isinstance(key, str)
+        self.stop(first)
+        server = self.interactive_server()
+        api = "/api/workspaces"
+        payload = {"id": key}
+        with mock.patch.object(server.workspaces, "build") as build:
+            for invalid in (None, 123, "", "../other", str(other), "F" * 24):
+                self.assertEqual(self.post(server, api, {"id": invalid})[0], 400)
+            self.assertEqual(self.post(server, api, {"id": "0" * 24})[0], 404)
+            self.assertEqual(self.post(server, api, {**payload, "path": str(other)})[0], 400)
+            body = json.dumps(payload).encode()
+            for headers in ({"Origin": "https://elsewhere"}, {"Host": "elsewhere"}):
+                self.assertEqual(self.request(server, "POST", api, body, headers)[0], 403)
+
+            moved = other.rename(self.root / "moved")
+            rows = self.get_json(server, api)[1]["workspaces"]
+            assert isinstance(rows, list)
+            self.assertIn(str(other), [row["path"] for row in rows if isinstance(row, dict)])
+            self.assertEqual(self.post(server, api, payload)[0], 400)
+            marker = server.workspaces.directory / key / "path.txt"
+            marker.write_text(str(moved), encoding="utf-8")
+            self.assertEqual(self.post(server, api, payload)[0], 404)
+            build.assert_not_called()
+
+    def test_workspace_restore_rejects_redirected_directories_and_markers(self) -> None:
+        first = self.interactive_server()
+        other = self.root / "other"
+        other.mkdir()
+        key = self.post_json(first, "/api/workspaces", {"path": str(other)})[1]["id"]
+        assert isinstance(key, str)
+        self.stop(first)
+        server = self.interactive_server()
+        moved = other.rename(self.root / "moved")
+        try:
+            other.symlink_to(moved, target_is_directory=True)
+        except OSError as error:
+            self.skipTest(str(error))
+        with mock.patch.object(server.workspaces, "build") as build:
+            self.assertEqual(self.post(server, "/api/workspaces", {"id": key})[0], 404)
+            rows = self.get_json(server, "/api/workspaces")[1]["workspaces"]
+            assert isinstance(rows, list)
+            self.assertNotIn(key, [row["id"] for row in rows if isinstance(row, dict)])
+            other.unlink()
+            moved.rename(other)
+            marker = server.workspaces.directory / key / "path.txt"
+            original = marker.rename(self.root / "marker")
+            marker.symlink_to(original)
+            self.assertEqual(self.post(server, "/api/workspaces", {"id": key})[0], 404)
+            build.assert_not_called()
 
     def test_web_question_cannot_approve_writes(self) -> None:
         target = self.root / "approval.txt"
@@ -6103,7 +7265,7 @@ class RunWebTest(ServerTest):
         stream = FauxStream(
             [FauxStep(tool_calls=(call,), stop_reason="toolUse"), FauxStep(text="done")]
         )
-        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root), approval="ask")
         with mock.patch("app.web.server.WebServer", KeepOpenServer):
             self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
         server = self.start_app(KeepOpenServer.instances[-1].app)
@@ -6137,7 +7299,7 @@ class RunWebTest(ServerTest):
                 FauxStep(text="done"),
             ]
         )
-        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root))
+        options = ServeOptions(provider="faux", model="faux-1", cwd=str(self.root), approval="ask")
         with mock.patch("app.web.server.WebServer", KeepOpenServer):
             self.assertEqual(run_web(options, stream=stream, out=io.StringIO()), 0)
         server = self.start_app(KeepOpenServer.instances[-1].app)
@@ -6202,172 +7364,21 @@ class RunWebTest(ServerTest):
         self.assertEqual(err.getvalue(), "")
         return self.start_app(KeepOpenServer.instances[0].app)
 
-    def test_management_single_task_actions_and_continue(self) -> None:
-        path = self.root / "sessions" / "lead.jsonl"
-        started = threading.Event()
-        release = threading.Event()
-        calls: list[StreamRequest] = []
-
-        def child(request: StreamRequest) -> Iterator[StreamChunk]:
-            calls.append(request)
-            if len(calls) == 1:
-                raise ProviderError("TPM", status=429, retry_after=60)
-            if len(calls) == 2:
-                started.set()
-                assert release.wait(5)
-            yield from FauxStream([FauxStep(text="ok")])(request)
-
-        dispatch = ToolCall(
-            id="go", name="dispatch_task", arguments={"name": "audit", "task_id": "s5"}
-        )
-        stream = FauxStream(
-            [
-                FauxStep(tool_calls=(dispatch,), stop_reason="toolUse"),
-                FauxStep(text="ok"),
-                FauxStep(text="done"),
-            ]
-        )
-        agent = GeneralAgent(
-            profile=build_profile(),
-            stream=stream,
-            provider="faux",
-            model="faux-1",
-            cwd=str(self.root),
-            session=SessionStore(path, cwd=str(self.root)),
-            stream_factory=lambda _p, _m: child,
-        )
-        agent.set_management(True)
-        agent.team_board.plan(
-            [{"id": "s5", "subject": "验收"}, {"id": "duplicate", "subject": "旧重复项"}]
-        )
-        app = WebApp(
-            agent, provider="faux", model="faux-1", cwd=str(self.root), session_path=str(path)
-        )
-        self.addCleanup(app.close)
-        self.addCleanup(release.set)
-        server = self.start_app(app)
-        self.assertEqual(self.post(server, "/api/chat", {"text": "派单"})[0], 200)
-
-        def until(revision: int) -> dict[str, JsonValue]:
-            deadline = time.monotonic() + 3
-            while time.monotonic() < deadline:
-                _, overview = self.get_json(server, "/api/overview")
-                row = cast(list[dict[str, JsonValue]], overview["tasks"])[0]
-                if row["revision"] == revision and not overview["running"]:
-                    return row
-                time.sleep(0.01)
-            raise AssertionError(f"任务未到修订 {revision}")
-
-        row = until(3)
-        self.assertEqual(row["actions"], ["remove"])
-        endpoint = "/api/tasks/action"
-        base = {
-            "id": "s5",
-            "session_id": agent.session_id,
-            "expected_revision": 3,
-            "action": "retry",
-        }
-        self.assertEqual(self.post(server, endpoint, base)[0], 409)
-        for _ in range(2):
-            self.assertIn("限流", str(self.post_json(server, "/api/chat", {"text": "继续"})[1]))
-        self.assertEqual((len(calls), len(stream.requests)), (1, 2))
-        with mock.patch("time.time", return_value=time.time() + 61):
-            self.assertIn("s5", str(self.post_json(server, "/api/chat", {"text": "继续"})[1]))
-            self.assertTrue(started.wait(2))
-            self.assertEqual(self.post(server, endpoint, base)[0], 409)
-            cancel = {**base, "action": "cancel", "expected_revision": 4}
-            self.assertEqual(self.post(server, endpoint, {**cancel, "session_id": "other"})[0], 409)
-            self.assertEqual(self.post(server, endpoint, cancel)[0], 200)
-            self.assertIn("cancelled", str(until(5)["failure"]))
-            remove = {**base, "id": "duplicate", "action": "remove", "expected_revision": 1}
-            self.assertEqual(self.post(server, endpoint, remove)[0], 200)
-            self.assertEqual(self.post(server, endpoint, remove)[0], 409)
-            self.assertEqual(self.post(server, endpoint, {**base, "expected_revision": 5})[0], 200)
-            self.assertEqual(until(7)["attempts"], 3)
-            self.assertEqual(len(agent.subagent_manager.list_agents()), 2)
-            self.assertEqual(len(agent.team_board.list()), 1)
-
-    def test_management_results_wake_a_new_turn(self) -> None:
-        session_path = self.root / "sessions" / "lead.jsonl"
-        release = threading.Event()
-        child_calls = 0
-
-        def child_stream(request: StreamRequest) -> Iterator[StreamChunk]:
-            nonlocal child_calls
-            child_calls += 1
-            assert release.wait(5)
-            yield from FauxStream([FauxStep(text="evidence-a")])(request)
-
-        dispatch = ToolCall(
-            id="d1", name="dispatch_task", arguments={"name": "ui", "task": "piece-a"}
-        )
-        parent_stream = FauxStream(
-            [
-                FauxStep(tool_calls=(dispatch,), stop_reason="toolUse"),
-                FauxStep(text="已派发"),
-                FauxStep(text="收到结果"),
-            ]
-        )
-        agent = GeneralAgent(
-            profile=build_profile(),
-            stream=parent_stream,
-            provider="faux",
-            model="faux-1",
-            cwd=str(self.root),
-            session=SessionStore(session_path, cwd=str(self.root)),
-            stream_factory=lambda _provider, _model: child_stream,
-        )
-        agent.set_management(True)
-        app = WebApp(
-            agent,
-            provider="faux",
-            model="faux-1",
-            cwd=str(self.root),
-            session_path=str(session_path),
-        )
-        self.addCleanup(app.close)
-        server = self.start_app(app)
-        events = EventStream(server)
-        self.addCleanup(events.close)
-        self.addCleanup(release.set)
-        self.assertEqual(self.post_json(server, "/api/chat", {"text": "验收"})[0], 200)
-        events.wait("agent_end", timeout=3)
-        self.assertFalse(release.is_set())
-        self.assertEqual(len(parent_stream.requests), 2)
-        self.assertNotIn("source=subagent", str(parent_stream.requests[1].messages))
-        self.assertTrue(agent.subagent_manager.running)
-        release.set()
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and events.names().count("agent_end") < 2:
-            time.sleep(0.02)
-        self.assertGreaterEqual(events.names().count("agent_end"), 2)
-        self.assertEqual(len(parent_stream.requests), 3)
-        notices = [
-            message.content
-            for message in parent_stream.requests[2].messages
-            if isinstance(message, UserMessage)
-            and isinstance(message.content, str)
-            and message.content.startswith("source=subagent")
-        ]
-        self.assertEqual(len(notices), 1)
-        self.assertIn("evidence-a", notices[0])
-        self.assertEqual(child_calls, 1)
-
     def test_approval_switch_rebuilds_tools_and_preserves_history(self) -> None:
         from app.settings import load_settings, settings_file
 
         settings_file().write_text('{"database":"private"}', encoding="utf-8")
         server = self.start_without_credentials(env={})
         url = "/api/settings"
-        self.assertEqual(self.post_json(server, url, {})[1]["approval"], "ask")
-        self.assertEqual(self.post_json(server, url, {"management": True})[0], 200)
+        self.assertEqual(self.post_json(server, url, {})[1]["approval"], "workspace-write")
+        self.assertEqual(self.post_json(server, url, {"management": True})[0], 400)
         path = server.app.session_path
         history = self.get_json(server, "/api/history")[1]["messages"]
         status, data = self.post_json(server, url, {"approval": "read-only"})
         self.assertEqual(status, 200)
-        self.assertFalse(data["management_available"])
-        self.assertFalse(data["management"])
-        self.assertEqual(data["default_approval"], "ask")
+        self.assertNotIn("management_available", data)
+        self.assertNotIn("management", data)
+        self.assertEqual(data["default_approval"], "workspace-write")
         self.assertNotIn("write", cast(GeneralAgent, server.app.runtime).tool_names)
         self.assertNotIn("approval", load_settings())
         self.assertEqual(self.post_json(server, url, {"approval": "allow"})[0], 200)
@@ -6444,20 +7455,21 @@ class RunWebTest(ServerTest):
         for field in ("approval", "default_approval"):
             self.assertEqual(self.post_json(server, "/api/settings", {field: "allow"})[0], 403)
 
-    def test_management_is_per_session_and_child_history_is_read_only(self) -> None:
+    def test_workspace_lead_and_child_history_is_read_only(self) -> None:
         server = self.start_without_credentials(env={})
-        settings = "/api/settings"
-        self.assertIs(self.post_json(server, settings, {})[1]["management"], False)
-        self.assertEqual(self.post_json(server, settings, {"management": "false"})[0], 400)
-        self.assertIs(self.post_json(server, settings, {"management": True})[1]["management"], True)
+        url = "/api/lead"
         path = self.get_json(server, "/api/sessions")[1]["current"]
-        SessionStore(str(path), cwd=str(self.root)).append_message(
-            UserMessage(content="旧问题", timestamp=0)
-        )
+        promote = {"action": "promote", "path": path}
+        status, state = self.post_json(server, url, promote)
+        self.assertEqual(status, 200, state)
+        self.assertEqual(state["leader_path"], path)
         self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
-        self.assertIs(self.post_json(server, settings, {})[1]["management"], False)
+        second = self.get_json(server, "/api/sessions")[1]["current"]
+        self.assertEqual(self.post_json(server, url, {**promote, "path": second})[0], 409)
+        self.assertEqual(self.get_json(server, url)[1]["leader_path"], path)
         self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
-        self.assertIs(self.post_json(server, settings, {})[1]["management"], True)
+        self.assertEqual(self.post_json(server, url, {"action": "demote", "path": path})[0], 200)
+        self.assertIsNone(self.get_json(server, url)[1]["leader_id"])
         for name in ("lead", "../lead.jsonl", "lead/missing"):
             self.assertEqual(self.get_json(server, f"/api/subagents/history?name={name}")[0], 404)
 
@@ -6486,6 +7498,32 @@ class RunWebTest(ServerTest):
         self.assertIs(self.post_json(server, settings, {})[1]["brief"], False)
         self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
         self.assertIs(self.post_json(server, settings, {})[1]["brief"], True)
+
+    def test_align_is_per_session_and_independent_of_brief(self) -> None:
+        server = self.start_without_credentials(env={})
+        settings = "/api/settings"
+        initial = self.post_json(server, settings, {})[1]
+        self.assertIs(initial["align"], False)
+        self.assertIs(initial["align_available"], True)
+        for invalid in ("true", None, 1):
+            self.assertEqual(self.post_json(server, settings, {"align": invalid})[0], 400)
+        self.assertEqual(self.post_json(server, settings, {"align": True, "brief": True})[0], 400)
+        enabled = self.post_json(server, settings, {"align": True})[1]
+        self.assertIs(enabled["align"], True)
+        self.assertIs(enabled["brief"], False)
+        path = self.get_json(server, "/api/sessions")[1]["current"]
+        self.assertEqual(self.post_json(server, settings, {"approval": "read-only"})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["align"], True)
+        SessionStore(str(path), cwd=str(self.root)).append_message(
+            UserMessage(content="旧问题", timestamp=0)
+        )
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["align"], False)
+        self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
+        self.assertIs(self.post_json(server, settings, {"brief": True})[1]["align"], True)
+        disabled = self.post_json(server, settings, {"align": False})[1]
+        self.assertIs(disabled["align"], False)
+        self.assertIs(disabled["brief"], True)
 
     def test_web_defaults_to_high_and_respects_saved_and_explicit_thinking(self) -> None:
         path = self.root / "thinking.jsonl"
@@ -6720,6 +7758,7 @@ class WorkspacePickTest(ServerTest):
         self.assertIn("未启用多工作区", str(data["error"]))
         picked.assert_not_called()
         self.assertEqual(self.request(server, "GET", "/api/workspaces/pick")[0], 404)
+        self.assertEqual(self.post(server, "/api/workspaces", {"id": "0" * 24})[0], 409)
 
     def test_pick_requires_same_origin_localhost(self) -> None:
         server = self.start(self.runtime(FauxStream([])))
@@ -6810,7 +7849,7 @@ class CliTest(unittest.TestCase):
             provider="faux", model="faux-1", session_path="x.jsonl"
         ).repl_options()
         self.assertEqual(options.session_path, "x.jsonl")
-        self.assertEqual(options.approval, "ask")
+        self.assertEqual(options.approval, "workspace-write")
 
     def test_serve_options_keep_read_only(self) -> None:
         options = ServeOptions(provider="faux", model="faux-1", approval="read-only").repl_options()

@@ -11,6 +11,7 @@
         message_start(assistant)
           run_issue x N               等待重试或请求失败
           message_update x N          文字与思考逐个到达
+          message_reset               重试前丢弃这条消息已流出的内容
           tool_args_progress x N      可与文字、思考交错
         message_end(assistant)
         tool_execution_start          每个调用一次
@@ -44,6 +45,7 @@ EVENT_TYPES: tuple[str, ...] = (
     "message_start",
     "run_issue",
     "message_update",
+    "message_reset",
     "tool_args_progress",
     "message_end",
     "tool_execution_start",
@@ -89,6 +91,13 @@ class MessageUpdate:
     delta: str
     thinking_delta: str | None = None
     type: Literal["message_update"] = "message_update"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MessageReset:
+    """重试前丢弃这条消息已流出的文字与思考。之后同一消息从头开始。"""
+
+    type: Literal["message_reset"] = "message_reset"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -156,6 +165,7 @@ type AgentEvent = (
     | MessageStart
     | RunIssue
     | MessageUpdate
+    | MessageReset
     | ToolArgsProgress
     | MessageEnd
     | ToolExecutionStart
@@ -163,4 +173,22 @@ type AgentEvent = (
     | ToolExecutionEnd
     | TurnEnd
     | AgentEnd
+)
+
+__all__ = (
+    "EVENT_TYPES",
+    "AgentEnd",
+    "AgentEvent",
+    "AgentStart",
+    "MessageEnd",
+    "MessageReset",
+    "MessageStart",
+    "MessageUpdate",
+    "RunIssue",
+    "ToolArgsProgress",
+    "ToolExecutionEnd",
+    "ToolExecutionStart",
+    "ToolExecutionUpdate",
+    "TurnEnd",
+    "TurnStart",
 )

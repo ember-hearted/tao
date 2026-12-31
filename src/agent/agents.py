@@ -15,7 +15,7 @@ SubagentManager 把注册表接上后台执行: 用 asyncio task 跑子 Runtime,
 失败与中止都收尾, 向父会话追加一条 user 角色通知并唤醒父的 wait_for_idle.
 管理器另外提供三件事: send_message 按忙闲投递消息, list_agents 给出表格行,
 wait_agent 等收尾; 已收尾或离线登记的子代理按描述符冷恢复 Runtime 再投递.
-超管模式按任务 ID 绑定会话。派单立即返回, 收尾释放运行名额, 同批结果一起回传。
+任务板按任务 ID 绑定会话。派单立即返回, 收尾释放运行名额, 同批结果一起回传。
 """
 
 from __future__ import annotations
@@ -81,10 +81,19 @@ type SubagentStatus = Literal["completed", "failed", "aborted"]
 type SubagentLifecycle = Literal["idle", "running", "completed", "failed", "aborted"]
 # wait_agent 行状态. pending 表示超时仍未收尾.
 type WaitStatus = Literal["idle", "running", "completed", "failed", "aborted", "pending"]
-# 超管模式只允许向执行中的任务插话。
+# 任务会话只允许向执行中的任务插话。
 type DeliveryMode = Literal["steered", "followed-up", "recovered", "queued", "forked"]
 # 子代理流工厂: 全名与解析后的 provider/model 造一条流.
 type SubagentStreamFactory = Callable[[str, str, str], StreamFn]
+
+
+def _available_name(base: str, reserved: set[str]) -> str:
+    name = base
+    index = 2
+    while name in reserved:
+        name = f"{base}-{index}"
+        index += 1
+    return name
 
 
 class AgentRegistryError(Exception):
@@ -360,15 +369,22 @@ class AgentRegistry:
     def recover(self, events: Sequence[Event]) -> list[AgentDescriptor]:
         """冷重载: 从父日志恢复派生的描述符, 不重建 Runtime.
 
-        同一日志里重名说明父日志被写坏, 拒绝恢复; Runtime 的重新接线由
-        调用方负责, 本模块不启动 LLM.
+        旧版本的多进程派发可能给不同任务分配同一个名字。按日志顺序给后来的
+        独立会话取别名, 预留全部原名, 不改写历史。
         """
         descriptors = descriptors_from_events(events)
+        reserved = {d.name for d in descriptors}
         seen: set[str] = set()
-        for descriptor in descriptors:
+        paths: set[str] = set()
+        for index, descriptor in enumerate(descriptors):
             if descriptor.name in seen:
-                raise AgentRegistryError(f"父日志里子代理重名: {descriptor.name!r}")
+                if not descriptor.task_id or descriptor.session_path in paths:
+                    raise AgentRegistryError(f"父日志里子代理重名: {descriptor.name!r}")
+                name = _available_name(descriptor.name, reserved)
+                descriptors[index] = replace(descriptor, name=name)
+                reserved.add(name)
             seen.add(descriptor.name)
+            paths.add(descriptor.session_path)
         return descriptors
 
     def _child_session(
@@ -436,7 +452,6 @@ class SubagentManager:
         sandbox: SandboxAdapter | None = None,
         stream_for: SubagentStreamFactory | None = None,
         board: TeamBoard | None = None,
-        on_idle_results: Callable[[], None] | None = None,
     ) -> None:
         self._registry = registry
         self._parent = parent
@@ -449,12 +464,9 @@ class SubagentManager:
         self._stream_for = stream_for if stream_for is not None else _default_stream_for
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._board = board
-        self.management = False
         self._results: deque[UserMessage] = deque()
         self._offline: dict[str, AgentDescriptor] = {}
-        self._on_idle_results = on_idle_results
         self._finished: dict[str, AgentWaitInfo] = {}
-        self._wake_pending = False
 
     @property
     def running(self) -> tuple[str, ...]:
@@ -507,8 +519,10 @@ class SubagentManager:
     def dispatch(self, name: str, task: str = "", task_id: str | None = None) -> Dispatch:
         """以任务 ID 绑定独立会话。检查通过后同步预留任务和执行名额。"""
         board = self._board
-        if not self.management or board is None or not board.enabled:
-            raise AgentRegistryError("未开启超管模式")
+        if board is None or not board.enabled:
+            raise AgentRegistryError("任务板不可用")
+        board.refresh()
+        self.restore_descriptors()
         planned = board.ready(task_id) if task_id is not None else None
         if planned is not None:
             if task:
@@ -537,32 +551,51 @@ class SubagentManager:
             raise AgentRegistryError(f"模型限流, 请在 {(remaining + 999) // 1000} 秒后重试原任务")
         if not planned and board.active_count >= board.max_tasks:
             raise AgentRegistryError("任务板已满, 请先整理已完成任务")
-        handle = self._restored_handle(descriptor) if descriptor else self._new_worker(parent, name)
+
         item = planned or board.add(subject=_limit_description(task), description=task)
-        if not descriptor:
-            handle.descriptor = replace(handle.descriptor, task_id=item.id)
-            self._parent_session().append_event(descriptor_event(handle.descriptor, "spawn"))
-        self._registry.register(handle)
-        target = handle.descriptor.name
+        revision = board.revision
+
+        def choose_owner() -> str:
+            # claim 写入之后到 descriptor 追加之前, owner 已经占名。
+            if board.revision != revision:
+                self.restore_descriptors()
+            reserved = set(self._offline)
+            reserved.update(h.descriptor.name for h in self._registry.list())
+            reserved.update(t.owner for t in board.list() if t.owner)
+            return _available_name(f"{self._parent}/{name}", reserved)
+
+        item = board.claim(
+            task_id=item.id,
+            owner=descriptor.name if descriptor else choose_owner,
+            expected_revision=item.revision,
+        ).task
+        target = item.owner
+        assert target is not None
+        try:
+            if descriptor:
+                handle = self._restored_handle(descriptor)
+            else:
+                handle = self._new_worker(parent, target, item.id)
+                self._parent_session().append_event(descriptor_event(handle.descriptor, "spawn"))
+            self._registry.register(handle)
+        except Exception:
+            board.release(task_id=item.id, owner=target, expected_revision=item.revision)
+            raise
         board.queued[item.id] = target
+        board.changed()
         handle.assignment = item
         handle.description = item.subject
         self._start(parent, handle, task)
         return Dispatch(target, item.id, 0, None)
 
-    def _new_worker(self, parent: AgentHandle, name: str) -> AgentHandle:
-        base = f"{self._parent}/{name}"
-        full_name = base
-        index = 2
-        while self._registry.get(full_name) or full_name in self._offline:
-            full_name = f"{base}-{index}"
-            index += 1
+    def _new_worker(self, parent: AgentHandle, full_name: str, task_id: str) -> AgentHandle:
         origin = parent.descriptor
         stream = self._stream_for(full_name, origin.provider, origin.model)
         root = self._parent_session()
         session = SessionStore(root.child_path(), cwd=origin.cwd, backend=root.backend)
         descriptor = replace(
             origin,
+            task_id=task_id,
             name=full_name,
             parent=self._parent,
             session_path=str(session.path),
@@ -580,30 +613,11 @@ class SubagentManager:
         raise AgentRegistryError("任务不在运行")
 
     async def collect_results(self) -> list[Message]:
-        if self.management:
-            if (
-                self.running
-                or not self._wake_pending
-                or self.cooldown_until > int(time.time() * 1000)
-            ):
-                return []
-            self._wake_pending = False
-        elif not self._results:
-            return []
         return self.flush_results()
 
     def flush_idle_results(self) -> None:
-        if self.running or self._require_parent().runtime.is_streaming:
-            return
-        wake = self._wake_pending
-        self._wake_pending = False
-        if (
+        if not self.running and not self._require_parent().runtime.is_streaming:
             self.flush_results()
-            and wake
-            and self._on_idle_results
-            and self.cooldown_until <= int(time.time() * 1000)
-        ):
-            self._on_idle_results()
 
     def flush_results(self) -> list[Message]:
         results: list[Message] = []
@@ -638,10 +652,6 @@ class SubagentManager:
         现造, 造流失败不会留下会话或描述符. 收尾时向父会话追加通知.
         """
         parent = self._require_parent()
-        if self.management:
-            if mode != "spawn" or preset is not None:
-                raise AgentRegistryError("超管模式按职责派单, 不支持手动 fork 或指定 preset")
-            return self.dispatch(name or "worker", task).name
         return self._spawn_unmanaged(
             parent, task=task, name=name, mode=mode, preset=preset, silent=False
         )
@@ -649,8 +659,7 @@ class SubagentManager:
     async def spawn_background(self, task: str, *, name: str | None = None) -> str:
         """派生一个后台专用子代理并在后台开跑, 立即返回全名.
 
-        复用 spawn 的名字、深度、活跃上限校验与 scoped context, 但不受
-        超管模式影响、不写任务板; 收尾时不向父会话追加通知.
+        复用 spawn 的校验与作用域, 不写任务板, 不通知父会话。
         """
         parent = self._require_parent()
         return self._spawn_unmanaged(
@@ -712,15 +721,12 @@ class SubagentManager:
         """
         if name == LEAD_NAME:
             raise AgentRegistryError(f"{LEAD_NAME} 不能接收 send_message")
-        if self.management:
-            handle = self._registry.get(name)
-            if handle is None or handle.assignment is None:
-                raise AgentRegistryError("只可向执行中的任务补充指令, 重试请按 task_id 派发")
+        handle = self._registry.get(name)
+        if handle and handle.assignment:
             await handle.runtime.steer(text)
             return "steered"
-        handle = self._registry.get(name)
         if name in self._offline and self._offline[name].task_id:
-            raise AgentRegistryError("超管子会话只能按任务 ID 重新派发")
+            raise AgentRegistryError("任务子会话只能按任务 ID 重新派发")
         if handle is None:
             # 离线子代理: 先按父日志里的描述符恢复并登记, 再走冷恢复投递.
             handle = self._register_restored(self._descriptor_for(name))
@@ -924,7 +930,7 @@ class SubagentManager:
             permissions=self._permissions,
         )
         runtime = Runtime(
-            stream=ThreadedStream(stream) if self.management else stream,
+            stream=ThreadedStream(stream) if descriptor.task_id else stream,
             provider=descriptor.provider,
             model=descriptor.model,
             cwd=descriptor.cwd,
@@ -971,7 +977,7 @@ class SubagentManager:
 
         task 为 None 是空闲投递: 只跑 run(None), 由排队的 follow-up 带出内容.
         """
-        from .team import TaskFailure
+        from .team import TaskFailure, TeamBoardError
 
         board = self._board
         item = handle.assignment
@@ -981,9 +987,7 @@ class SubagentManager:
         try:
             if item and board:
                 board.queued.pop(item.id, None)
-                item = board.claim(
-                    task_id=item.id, owner=name, expected_revision=item.revision
-                ).task
+                board.changed()
             error_text = None
             try:
                 async for _ in handle.runtime.run(task, trusted_input=False):
@@ -1003,7 +1007,6 @@ class SubagentManager:
                 board.complete(
                     task_id=item.id, owner=name, expected_revision=item.revision, result=summary
                 )
-                self._wake_pending = True
             else:
                 until = handle.runtime.rate_limit_until if status == "failed" else None
                 failure = TaskFailure(
@@ -1023,6 +1026,12 @@ class SubagentManager:
                 )
             notice = SubagentNotice(
                 name=name, status=status, summary=f"[{item.id}] {item.subject}\n{summary}"
+            )
+            self._results.append(notice.to_message(timestamp=int(time.time() * 1000)))
+        except TeamBoardError as error:
+            status = "failed"
+            notice = SubagentNotice(
+                name=name, status=status, summary=f"任务状态已变化, 未提交结果: {error}"
             )
             self._results.append(notice.to_message(timestamp=int(time.time() * 1000)))
         finally:

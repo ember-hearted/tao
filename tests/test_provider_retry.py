@@ -11,7 +11,7 @@ import pytest
 
 from ai.providers.config import ModelInfo, ProviderConfig, ProviderError
 from ai.providers.openai import OpenAIChatStream
-from ai.stream import RunIssue, StreamDone, StreamRequest
+from ai.stream import RunIssue, StreamDone, StreamRequest, TextDelta
 
 
 class Response:
@@ -48,7 +48,7 @@ def provider(sleeps: list[float] | None = None) -> OpenAIChatStream:
 
 @pytest.fixture
 def http() -> Iterator[MagicMock]:
-    with patch("ai.providers.openai.urlopen") as mock:
+    with patch("ai.providers._shared.urlopen") as mock:
         yield mock
 
 
@@ -91,13 +91,66 @@ def test_recover_before_output(http: MagicMock, failure: object, code: str) -> N
         b'{"content":"ok"}',
     ],
 )
-def test_no_replay_after_raw_delta(http: MagicMock, delta: bytes, reset: bool) -> None:
-    http.return_value = Response(b'data: {"choices":[{"delta":' + delta + b"}]}\n", reset=reset)
+def test_retry_after_raw_delta(http: MagicMock, delta: bytes, reset: bool) -> None:
+    http.side_effect = [
+        Response(b'data: {"choices":[{"delta":' + delta + b"}]}\n", reset=reset),
+        Response(
+            'data: {"choices":[{"delta":{"content":"重试成功"}}]}\n'.encode(),
+            b"data: [DONE]\n",
+        ),
+    ]
     sleeps: list[float] = []
+    chunks = list(provider(sleeps)(StreamRequest(messages=[], tools=[])))
+    issue = next(chunk for chunk in chunks if isinstance(chunk, RunIssue))
+    assert (issue.phase, issue.code, issue.attempt) == ("retrying", "TRANSPORT", 1)
+    assert "secret" not in repr(issue)
+    done = chunks[-1]
+    assert isinstance(done, StreamDone) and done.content == "重试成功"
+    assert sleeps == [0.5] and http.call_count == 2
+
+
+def test_stream_error_reports_upstream_detail_and_retries(http: MagicMock) -> None:
+    http.side_effect = [
+        Response(
+            'data: {"choices":[{"delta":{"content":"半截"}}]}\n'.encode(),
+            b'data: {"error":{"message":"Upstream response stream was interrupted '
+            b'with sk-secret"}}\n',
+        ),
+        Response(
+            'data: {"choices":[{"delta":{"content":"重试后的正文"}}]}\n'.encode(),
+            b"data: [DONE]\n",
+        ),
+    ]
+    sleeps: list[float] = []
+    chunks = list(provider(sleeps)(StreamRequest(messages=[], tools=[])))
+    issue = next(chunk for chunk in chunks if isinstance(chunk, RunIssue))
+    assert (issue.phase, issue.code) == ("retrying", "SERVER")
+    assert "Upstream response stream was interrupted" in issue.message
+    assert "sk-secret" not in issue.message
+    assert isinstance(chunks[0], TextDelta) and chunks[0].text == "半截"
+    done = chunks[-1]
+    assert isinstance(done, StreamDone) and done.content == "重试后的正文"
+    assert http.call_count == 2 and sleeps == [0.5]
+
+
+def test_stream_error_exhaustion_keeps_upstream_detail(http: MagicMock) -> None:
+    http.return_value = Response(
+        b'data: {"error":{"message":"Upstream response stream was interrupted with sk-secret"}}\n',
+    )
+    sleeps: list[float] = []
+    stream = provider(sleeps)(StreamRequest(messages=[], tools=[]))
+    retries: list[RunIssue] = []
     with pytest.raises(ProviderError) as caught:
-        list(provider(sleeps)(StreamRequest(messages=[], tools=[])))
-    assert caught.value.issue.attempt == 0 and caught.value.issue.phase == "failed"
-    assert not sleeps and http.call_count == 1
+        for chunk in stream:
+            if isinstance(chunk, RunIssue):
+                retries.append(chunk)
+    assert [issue.phase for issue in retries] == ["retrying"] * 3
+    assert all(issue.code == "SERVER" for issue in retries)
+    failed = caught.value.issue
+    assert (failed.phase, failed.code, failed.attempt) == ("failed", "SERVER", 3)
+    assert "Upstream response stream was interrupted" in failed.message
+    assert "sk-secret" not in failed.message
+    assert http.call_count == 4 and sleeps == [0.5, 1, 2]
 
 
 def test_exhaustion(http: MagicMock) -> None:
@@ -149,7 +202,7 @@ def test_cancel_during_sleep(http: MagicMock) -> None:
     def cancel(_delay: float) -> None:
         cancelled.set()
 
-    with patch("ai.providers.openai.time.sleep", side_effect=cancel) as sleep:
+    with patch("ai.providers._shared.time.sleep", side_effect=cancel) as sleep:
         assert not list(stream)
     sleep.assert_called_once_with(0.1)
     assert http.call_count == 1
