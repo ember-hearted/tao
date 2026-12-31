@@ -151,7 +151,7 @@ from .interactions import WebInteraction
 from .models_config import catalog as models_catalog
 from .models_config import save as save_models_config
 from .review import review_pr, review_scope
-from .stats import session_stats
+from .stats import LeadStats, session_stats
 from .system_open import open_with_system
 
 HOST = "127.0.0.1"
@@ -368,6 +368,7 @@ class BackgroundServices(Protocol):
 
 
 _SESSION_SUFFIX = ".jsonl"
+_LEAD_PAGE_SIZE = 30
 
 
 def _session_title(raw: JsonValue) -> str:
@@ -944,6 +945,7 @@ class WebApp:
         self._stop_tasks: Callable[[], None] = lambda: None
         self._task_refresh: asyncio.TimerHandle | None = None
         self._pending_role: dict[Path, str] = {}
+        self._lead_stats = LeadStats(self.session_backend)
         self._lead = LeadService(
             self.session_backend, self._deliver_lead, busy=self._busy_path, changed=self._on_lead
         )
@@ -1199,8 +1201,22 @@ class WebApp:
         self._publish(WireEvent(type="lead", data={}))
         self._publish(WireEvent(type="sessions_updated", data={}))
 
+    def lead_events(self, before: str | None, category: str) -> dict[str, JsonValue]:
+        if category not in ("all", "reports", "errors"):
+            raise WebRequestError(400, "无效的消息筛选")
+        try:
+            cursor = int(before or "")
+        except ValueError as error:
+            raise WebRequestError(400, "无效的消息游标") from error
+        if not 0 < cursor < 2**63:
+            raise WebRequestError(400, "无效的消息游标")
+        return self._lead.store.event_page(cursor, category, _LEAD_PAGE_SIZE)
+
     def lead_status(self) -> dict[str, JsonValue]:
-        state = self._lead.store.snapshot()
+        state = self._lead.store.snapshot(event_limit=_LEAD_PAGE_SIZE)
+        revision = state["revision"]
+        if state["leader_id"] and isinstance(revision, int):
+            self._lead_stats.populate(state, self._lead.store.execution_periods(revision))
         tasks = state["tasks"]
         if isinstance(tasks, list):
             for item in tasks:

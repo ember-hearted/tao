@@ -1,7 +1,12 @@
 """主会话当前分支的统计。旧记录缺少计时, 不参与均值和速率。"""
 
+from bisect import bisect_right
 from collections.abc import Iterable
+from datetime import datetime
+from pathlib import Path
 
+from agent.entry import MessageEntry
+from agent.session import SessionBackend, SessionError, SessionStore
 from ai.message import AssistantMessage, JsonValue, Message, ToolResultMessage, UserMessage
 
 
@@ -67,3 +72,59 @@ def session_stats(
         "output": output,
         "total": total,
     }
+
+
+class LeadStats:
+    """只缓存统计结果, 文件追加或执行区间改变后重新计算。"""
+
+    def __init__(self, backend: SessionBackend) -> None:
+        self.backend = backend
+        self.cache: dict[
+            tuple[str, str], tuple[float, int, list[tuple[int, int]], dict[str, JsonValue]]
+        ] = {}
+
+    def populate(
+        self, state: dict[str, JsonValue], periods: dict[str, list[tuple[int, int]]]
+    ) -> None:
+        files = {
+            str(path): (mtime, size) for mtime, _, path, size in self.backend.files(archived=None)
+        }
+
+        def usage(key: str, path: JsonValue, ident: JsonValue) -> dict[str, JsonValue] | None:
+            spans = periods.get(key)
+            if not spans:
+                return {"total": 0, "turns": 0, "steps": 0}
+            if not isinstance(path, str) or path not in files or not isinstance(ident, str):
+                return None
+            mtime, size = files[path]
+            cached = self.cache.get((key, ident))
+            if cached and cached[:3] == (mtime, size, spans):
+                return cached[3].copy()
+            try:
+                store = SessionStore(Path(path), cwd="", backend=self.backend)
+                if not store.header or store.header.id != ident:
+                    return None
+                starts = [start for start, _ in spans]
+
+                def included(entry: MessageEntry) -> bool:
+                    stamp = round(datetime.fromisoformat(entry.at).timestamp() * 1000)
+                    index = bisect_right(starts, stamp) - 1
+                    return index >= 0 and stamp <= spans[index][1]
+
+                stats = session_stats(
+                    entry.message
+                    for entry in store.branch()
+                    if isinstance(entry, MessageEntry) and included(entry)
+                )
+            except (OSError, SessionError, ValueError):
+                return None
+            result = {name: stats[name] for name in ("total", "turns", "steps")}
+            self.cache[key, ident] = (mtime, size, spans, result)
+            return result.copy()
+
+        state["leader_usage"] = usage("", state["leader_path"], state["leader_id"])
+        tasks = state["tasks"]
+        if isinstance(tasks, list):
+            for item in tasks:
+                if isinstance(item, dict):
+                    item["usage"] = usage(str(item["id"]), item["session_path"], item["session_id"])

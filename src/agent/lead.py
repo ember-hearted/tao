@@ -319,20 +319,64 @@ class LeadStore:
             body = "".join(b.text for b in entry.message.content if isinstance(b, TextContent))
         return body
 
-    def snapshot(self) -> dict[str, JsonValue]:
+    @staticmethod
+    def _events(
+        db: sqlite3.Connection, limit: int, before: int | None = None, category: str = "all"
+    ) -> dict[str, JsonValue]:
+        condition = {
+            "all": "1",
+            "reports": "r.id IS NOT NULL",
+            "errors": "e.kind IN ('failed','report_error')",
+        }[category]
+        rows = db.execute(
+            "SELECT e.*,r.id report_id,r.attempt,r.legacy FROM event e LEFT JOIN report r "
+            f"USING(seq) WHERE e.seq < ? AND {condition} ORDER BY e.seq DESC LIMIT ?",
+            (before if before is not None else 2**63 - 1, limit + 1),
+        ).fetchall()
+        return {
+            "events": [dict(row) for row in rows[:limit]],
+            "next_before": rows[limit - 1]["seq"] if len(rows) > limit else None,
+        }
+
+    def event_page(self, before: int, category: str, limit: int) -> dict[str, JsonValue]:
+        if not self.database.exists():
+            return {"events": [], "next_before": None}
+        with self._db() as db:
+            return self._events(db, limit, before, category)
+
+    def execution_periods(self, revision: int) -> dict[str, list[tuple[int, int]]]:
+        """按接单和交回的时间截取各次执行。空键代表当前领队任期, 单位与会话一致为毫秒。"""
+        periods: dict[str, list[tuple[int, int]]] = {}
+        with self._db() as db:
+            for key, kind, at in db.execute(
+                "SELECT task_id,kind,at FROM event WHERE seq<=? AND kind IN "
+                "('promote','start','completed','failed','queued','waiting','cancel') ORDER BY seq",
+                (revision,),
+            ):
+                stamp = int(at * 1000)
+                if kind == "promote":
+                    periods[""] = [(stamp, 2**63 - 1)]
+                elif kind == "start":
+                    periods.setdefault(key, []).append((stamp, 2**63 - 1))
+                elif key in periods:
+                    start, end = periods[key][-1]
+                    periods[key][-1] = (start, min(end, stamp))
+        return periods
+
+    def snapshot(self, *, event_limit: int = 100) -> dict[str, JsonValue]:
         if not self.database.exists():
             return dict(
-                leader_id=None, leader_path=None, paused=False, revision=0, tasks=[], events=[]
+                leader_id=None,
+                leader_path=None,
+                paused=False,
+                revision=0,
+                tasks=[],
+                events=[],
+                next_before=None,
             )
         with self._db() as db:
             leader, path, paused = db.execute("SELECT leader,path,paused FROM role").fetchone()
-            events: list[JsonValue] = [
-                dict(row)
-                for row in db.execute(
-                    "SELECT e.*,r.id report_id,r.attempt,r.legacy FROM event e LEFT JOIN report r "
-                    "USING(seq) ORDER BY seq DESC LIMIT 100"
-                )
-            ]
+            page = self._events(db, event_limit)
             tasks: list[JsonValue] = []
             for row in db.execute(
                 "SELECT t.id,title,label,status,session_id,session_path,"
@@ -355,8 +399,8 @@ class LeadStore:
                 leader_path=path,
                 paused=bool(paused),
                 tasks=tasks,
-                events=events,
                 revision=seq,
+                **page,
             )
 
     @contextmanager

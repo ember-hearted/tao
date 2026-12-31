@@ -144,6 +144,7 @@ let archivedSessions = [];
 let viewingArchive = false;
 let archiveRequest = 0;
 let collapsed = readCollapsed();
+let otherSessionsOpen = false;
 let commandsPromise = null;
 let menuVisible = false;
 let menuTarget = null;
@@ -1079,7 +1080,7 @@ function toggleSidebar() {
     return;
   }
   collapsed = !collapsed;
-  saveCollapsed();
+  if (!leadBoard.active) saveCollapsed();
   applyCollapse();
   syncSidebarUi();
   // 收起后侧栏变 inert, 焦点会掉到 body; 交给此刻可见的那个按钮.
@@ -1481,6 +1482,19 @@ function renderSessions() {
     groups.get(label).push(row);
   });
 
+  let others;
+  if (leadBoard.active && !viewingArchive && !query && rows.some(row => !row.leader)) {
+    others = document.createElement("details");
+    others.className = "session-others";
+    others.open = otherSessionsOpen;
+    const summary = document.createElement("summary");
+    summary.textContent = "其他会话 · " + rows.filter(row => !row.leader).length;
+    others.append(summary);
+    others.ontoggle = () => {
+      if (others.isConnected) otherSessionsOpen = others.open;
+    };
+  }
+
   groups.forEach((entries, label) => {
     const group = document.createElement("div");
     group.className = "session-group";
@@ -1498,8 +1512,10 @@ function renderSessions() {
 
     group.append(head);
     entries.forEach((row) => group.append(sessionRow(row)));
-    sessionList.append(group);
+    if (others && !entries[0].leader) others.append(group);
+    else sessionList.append(group);
   });
+  if (others) sessionList.append(others);
 }
 
 function applySessions(data) {
@@ -7016,6 +7032,7 @@ function bindEvents() {
     finishTurn();
     setBusy(false);
     reviews.updated();
+    if (leadBoard.active) leadBoard.refresh();
     loadSettingsSummary();
     loadSessions();
   });
@@ -7340,6 +7357,7 @@ document.addEventListener("keydown", (event) => {
     event.preventDefault();
     closeActivity();
     if (mobileQuery.matches && !shell.classList.contains("is-open")) openDrawer();
+    if (!mobileQuery.matches && collapsed) toggleSidebar();
     sessionSearch.focus();
     sessionSearch.select();
     return;
@@ -7420,6 +7438,12 @@ const leadBoard = createLeadBoard({
   current: () => viewPath,
   taskMarkdown,
   roleChanged() {
+    otherSessionsOpen = false;
+    collapsed = leadBoard.active || readCollapsed();
+    closeDrawer(false);
+    applyCollapse();
+    syncSidebarUi();
+    renderSessions();
     layoutModeRail();
     reviews.leave();
     selectWorktree(false);
