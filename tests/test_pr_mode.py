@@ -491,3 +491,30 @@ def test_pr_mode_shows_tools_and_tool_lists_prs(
         await agent.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 8))
+
+
+def test_worktree_cleanup_failure_preserves_session_and_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    repo = make_repo(tmp_path)
+    tree = repo / ".worktree" / "abcd1234abcd"
+    git(repo, "worktree", "add", "-b", "tao/abcd1234abcd", str(tree), "HEAD")
+    _merged_view(repo, monkeypatch)
+    _origin(repo, tmp_path)
+    backend = JsonlBackend(tmp_path / "sessions")
+    dev = backend.directory / "20260101-000000-dev.jsonl"
+    store = SessionStore(dev, cwd=str(tree), backend=backend)
+    store.append_message(UserMessage(content="开发", timestamp=0))
+    (tmp_path / ".tao").mkdir(exist_ok=True)
+    (tmp_path / ".tao" / "trusted-worktrees").write_text(str(repo.resolve()), encoding="utf-8")
+    config = repo / "tao.toml"
+    config.write_text('[worktree]\ncleanup = ["git", "not-a-command"]')
+    with pytest.raises(OSError, match="cleanup"):
+        pr.cleanup_pr(repo, backend, number=12, archive_session=True, remove_worktree=True)
+    assert tree.exists() and not backend.is_archived(dev)
+    config.write_text('[worktree]\ncleanup = ["git", "config", "--local", "test.cleaned", "yes"]')
+    pr.cleanup_pr(repo, backend, number=12, archive_session=True, remove_worktree=True)
+    assert git(repo, "config", "--local", "test.cleaned") == "yes"
+    assert not tree.exists() and backend.is_archived(dev)
