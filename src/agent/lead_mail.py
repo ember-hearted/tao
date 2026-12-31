@@ -16,6 +16,11 @@ CREATE INDEX IF NOT EXISTS mailbox ON letter(run,recipient,seen);
 ORDER = " ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 ELSE 2 END,rowid"
 
 
+RUN_TASK_IDS = (
+    "SELECT task_id FROM event WHERE seq>? AND kind IN ('assign','start','retry','message')"
+)
+
+
 def run_id(db: sqlite3.Connection) -> int:
     return db.execute("SELECT coalesce(max(seq),0) FROM event WHERE kind='promote'").fetchone()[0]
 
@@ -23,8 +28,7 @@ def run_id(db: sqlite3.Connection) -> int:
 def run_tasks(db: sqlite3.Connection, run: int) -> list[sqlite3.Row]:
     return db.execute(
         "SELECT id,session_id,session_path,parent_id,status,attempts FROM task "
-        "WHERE id IN (SELECT task_id FROM event WHERE seq>? "
-        "AND kind IN ('assign','start','retry','message'))",
+        f"WHERE id IN ({RUN_TASK_IDS})",
         (run,),
     ).fetchall()
 

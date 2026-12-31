@@ -453,11 +453,12 @@ def test_legacy_inbox_and_retry_preserve_original(tmp_path: Path) -> None:
 
 
 def test_verify_interrupted_worker_once_without_replaying(tmp_path: Path) -> None:
-    from tests.test_lead_mail import team
+    from tests.test_lead_mail import legacy_parent, team
 
     store, leader, parent, other = team(tmp_path)
     store.command(leader, {"action": "cancel", "task_id": other.key})
-    store.spawn(parent, {"task_id": "release", "title": "发布"})
+    store.command(leader, {"action": "assign", "task_id": "release", "title": "发布"})
+    legacy_parent(store, parent.key, "release")
     store.request_verification(parent, "父任务断流")
     rows = store.snapshot()["tasks"]
     assert isinstance(rows, list) and isinstance(rows[0], dict) and isinstance(rows[-1], dict)

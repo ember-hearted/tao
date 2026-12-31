@@ -366,7 +366,6 @@ _WORKSPACE_TASK_WRITES = frozenset(
         "lead_retry",
         "lead_review",
         "lead_send",
-        "lead_spawn",
         "workspace_note_update",
     }
 )

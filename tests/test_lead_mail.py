@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -140,11 +142,17 @@ def test_retry_mail_and_worktree_isolation(tmp_path: Path) -> None:
     assert retry and "must survive" in retry.text
 
 
-def test_nested_assignment_depth_cancel_and_join(tmp_path: Path) -> None:
-    store, leader, a, b = team(tmp_path)
+def legacy_parent(store: LeadStore, parent: str, child: str) -> None:
+    with closing(sqlite3.connect(store.database)) as db, db:
+        db.execute("UPDATE task SET parent_id=? WHERE id=?", (parent, child))
+
+
+def test_legacy_nested_assignment_cancel_and_join(tmp_path: Path) -> None:
+    store, leader, a, _ = team(tmp_path)
 
     def child(parent: Delivery, key: str) -> Delivery:
-        store.spawn(parent, {"task_id": key, "title": "verify"})
+        store.command(leader, {"action": "assign", "task_id": key, "title": "verify"})
+        legacy_parent(store, parent.key, key)
         rows = store.snapshot()["tasks"]
         assert isinstance(rows, list) and isinstance(rows[-1], dict)
         item = store.claim(key, Path(str(rows[-1]["session_path"])))
@@ -152,8 +160,6 @@ def test_nested_assignment_depth_cancel_and_join(tmp_path: Path) -> None:
         return item
 
     c = child(a, "child")
-    with pytest.raises(ValueError):
-        store.spawn(c, {"task_id": "grandchild", "title": "verify"})
     store.finish(a, "waiting")
     assert not store.claim("one", a.path)
     store.finish(c, "child result")
@@ -163,13 +169,12 @@ def test_nested_assignment_depth_cancel_and_join(tmp_path: Path) -> None:
     store.command(leader, {"action": "cancel", "task_id": a.key})
     store.finish(d, "stale")
     assert not store.has_work(d.path)
-    with pytest.raises(ValueError):
-        store.spawn(b, {"task_id": "child", "title": "verify"})
 
 
 def test_cancel_failed_child_keeps_report_without_duplicate_notice(tmp_path: Path) -> None:
     store, leader, parent, _ = team(tmp_path)
-    store.spawn(parent, {"task_id": "build", "title": "构建"})
+    store.command(leader, {"action": "assign", "task_id": "build", "title": "构建"})
+    legacy_parent(store, parent.key, "build")
     rows = store.command(
         leader, {"action": "assign", "task_id": "check", "title": "检查", "deps": ["build"]}
     )["tasks"]
