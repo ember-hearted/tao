@@ -440,7 +440,7 @@ class _Screen:
                 self.update(client.load(str(leader["id"])))
                 return "已进入工作区领队会话"
             result = client.lead(s.session_id, action)
-            if action == "status":
+            if action in ("status", "mail"):
                 self.panel = Panel(text, lead_text(action, result))
                 return ""
             self.update(client.snapshot())

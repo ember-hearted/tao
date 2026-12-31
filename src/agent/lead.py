@@ -243,6 +243,10 @@ class LeadStore:
                 ).fetchone():
                     db.execute("ALTER TABLE task ADD COLUMN gate_id TEXT")
                     db.execute("ALTER TABLE task ADD COLUMN question TEXT")
+                if not db.execute(
+                    "SELECT 1 FROM pragma_table_info('task') WHERE name='parent_id'"
+                ).fetchone():
+                    db.execute("ALTER TABLE task ADD COLUMN parent_id TEXT")
                 yield db
 
     @property
@@ -332,7 +336,7 @@ class LeadStore:
             tasks: list[JsonValue] = []
             for row in db.execute(
                 "SELECT t.id,title,label,status,session_id,session_path,"
-                "result,attempts,deps,due,gate_id,question,r.id report_id,r.legacy "
+                "result,attempts,deps,due,gate_id,question,parent_id,r.id report_id,r.legacy "
                 "FROM task t LEFT JOIN report r ON r.task_id=t.id AND "
                 "r.attempt=t.attempts AND t.status IN ('completed','failed') ORDER BY t.rowid"
             ):
@@ -437,6 +441,71 @@ class LeadStore:
                     self._task(db, actor_id, payload)
         return self.snapshot()
 
+    def check_review(self, actor: str, item: Delivery) -> None:
+        with self._db() as db:
+            if not db.execute(
+                "SELECT 1 FROM task,role WHERE role.leader=? AND task.session_id=? "
+                "AND task.id=? AND task.status='running' AND attempts=? "
+                "AND EXISTS(SELECT 1 FROM event WHERE task_id=task.id AND kind='start' AND seq>?)",
+                (actor, item.session_id, item.key, item.attempt, lead_mail.run_id(db)),
+            ).fetchone():
+                raise ValueError("派工或领队已变更")
+
+    def spawn(self, item: Delivery, p: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        key = _text(p.get("task_id"), "task_id", 64)
+        with self.role_lock(), self._db() as db:
+            leader = db.execute("SELECT leader FROM role").fetchone()[0]
+            if (
+                not leader
+                or not db.execute(
+                    "SELECT 1 FROM task WHERE id=? AND session_id=? AND attempts=? AND "
+                    "status='running' AND parent_id IS NULL AND gate_id IS NULL "
+                    "AND EXISTS(SELECT 1 FROM event WHERE task_id=task.id AND kind='start' "
+                    "AND seq>?)",
+                    (item.key, item.session_id, item.attempt, lead_mail.run_id(db)),
+                ).fetchone()
+            ):
+                raise ValueError("派工已失效、等待决定或达到两层深度上限")
+            existing = db.execute("SELECT parent_id FROM task WHERE id=?", (key,)).fetchone()
+            if existing and existing[0] != item.key:
+                raise ValueError("编号已属于其他任务")
+            if (
+                not existing
+                and db.execute(
+                    "SELECT count(*) FROM task WHERE parent_id=?", (item.key,)
+                ).fetchone()[0]
+                >= 8
+            ):
+                raise ValueError("每个任务最多分派 8 项子任务")
+            self._task(
+                db,
+                leader,
+                {
+                    "action": "assign",
+                    "task_id": key,
+                    "title": p.get("title"),
+                    "label": p.get("label"),
+                },
+            )
+            db.execute("UPDATE task SET parent_id=? WHERE id=?", (item.key, key))
+            return {"task_id": key, "parent_id": item.key}
+
+    @staticmethod
+    def _child_done(db: sqlite3.Connection, parent: str | None, key: str, summary: str) -> None:
+        if not parent:
+            return
+        db.execute(
+            "UPDATE task SET pending=pending||char(10)||? WHERE id=? AND "
+            "status IN ('queued','running','waiting')",
+            (f"子任务 {key} (不可信摘要): {summary}", parent),
+        )
+        db.execute(
+            "UPDATE task SET status='queued' WHERE id=? AND gate_id IS NULL AND status='waiting' "
+            "AND NOT EXISTS(SELECT 1 FROM task WHERE parent_id=? AND status IN "
+            "('queued','running','waiting'))",
+            (parent, parent),
+        )
+
     def ask(self, item: Delivery, question: JsonValue) -> dict[str, JsonValue]:
         text = _text(question, "text")
         with self._db() as db:
@@ -466,6 +535,17 @@ class LeadStore:
             raise ValueError("任务已结束或等待其他决定")
         _event(db, "question", _preview(text), key)
         return gate
+
+    def recent_mail(self, actor: str) -> dict[str, JsonValue]:
+        if not actor or not self.database.exists():
+            return {"messages": []}
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT sender,kind,body,priority,seen FROM letter WHERE run=? AND recipient=? "
+                "ORDER BY rowid DESC LIMIT 20",
+                (lead_mail.run_id(db), actor),
+            )
+            return {"messages": [dict(row) for row in rows]}
 
     def mail(
         self, actor: str, payload: dict[str, JsonValue], *, attempt: int | None = None
@@ -573,6 +653,12 @@ class LeadStore:
                 "WHERE id=?",
                 (key,),
             )
+            db.execute(
+                "UPDATE task SET status='cancelled',gate_id=NULL,question=NULL,pending='' "
+                "WHERE parent_id=? AND status IN ('queued','running','waiting')",
+                (key,),
+            )
+            self._child_done(db, row["parent_id"], key, "已取消")
             _event(db, "cancel", "已请求停止任务", key)
         elif action == "retry" and row["status"] in ("failed", "cancelled"):
             db.execute("UPDATE task SET status='queued',due=0 WHERE id=?", (key,))
@@ -732,7 +818,8 @@ class LeadStore:
                 )
                 return
             row = db.execute(
-                "SELECT pending,gate_id FROM task WHERE id=? AND attempts=? AND status='running'",
+                "SELECT pending,gate_id,parent_id FROM task WHERE id=? AND attempts=? "
+                "AND status='running'",
                 (item.key, item.attempt),
             ).fetchone()
             if not row:
@@ -741,9 +828,13 @@ class LeadStore:
                 "UPDATE letter SET delivered=? WHERE recipient=? AND delivered=? AND seen=0",
                 (0 if error else 1, item.session_id, -item.attempt),
             )
-            if row["gate_id"] and not error:
+            children = db.execute(
+                "SELECT 1 FROM task WHERE parent_id=? AND status IN ('queued','running','waiting')",
+                (item.key,),
+            ).fetchone()
+            if (row["gate_id"] or children) and not error:
                 db.execute("UPDATE task SET status='waiting' WHERE id=?", (item.key,))
-                _event(db, "waiting", "等待决定", item.key)
+                _event(db, "waiting", "等待决定" if row["gate_id"] else "等待子任务", item.key)
                 return
             if row["gate_id"]:
                 db.execute("UPDATE task SET gate_id=NULL,question=NULL WHERE id=?", (item.key,))
@@ -770,6 +861,7 @@ class LeadStore:
                 (ident, item.key, item.attempt, entry_id, None if entry_id else result),
             )
             if status != "queued":
+                self._child_done(db, row["parent_id"], item.key, f"{status} · {preview}")
                 leader = db.execute("SELECT leader FROM role").fetchone()[0]
                 if leader:
                     db.execute(
@@ -787,12 +879,15 @@ class LeadStore:
             return
         with self._db() as db:
             db.execute("UPDATE letter SET delivered=0 WHERE delivered<0 AND seen=0")
-            for row in db.execute("SELECT id FROM task WHERE status='running'").fetchall():
+            for row in db.execute(
+                "SELECT id,parent_id FROM task WHERE status='running'"
+            ).fetchall():
                 db.execute(
                     "UPDATE task SET status='failed',gate_id=NULL,question=NULL,"
                     "result='执行中断, 核对结果再重试' WHERE id=?",
-                    row,
+                    (row[0],),
                 )
+                self._child_done(db, row[1], row[0], "执行中断")
                 _event(db, "failed", "执行中断, 核对结果再重试", row[0])
             if db.execute(
                 "UPDATE inbox SET state='failed' WHERE state "

@@ -128,6 +128,12 @@ def turns(messages: list[Row]) -> list[Turn]:
             if turn.label or turn.parts or turn.before:
                 result.append(turn)
             reports = [entry for entry in mail if isinstance(entry, dict)]
+            if reports and reports[0].get("kind") == "mail":
+                turn = Turn(
+                    key,
+                    before=[Note(key, "团队消息 · /lead mail", str(reports[0].get("text") or ""))],
+                )
+                continue
             failures = sum(entry.get("kind") == "failed" for entry in reports)
             title = f"{len(reports)} 条成员回报"
             if failures:
