@@ -225,6 +225,7 @@ _MENU_COMMANDS = {
     "lead_pause": "/lead pause",
     "lead_resume": "/lead resume",
     "lead_demote": "/lead demote",
+    "lead_promote": "/lead promote",
 }
 
 
