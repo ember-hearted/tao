@@ -651,6 +651,7 @@ class ShapeTest(unittest.TestCase):
             {
                 "messages",
                 "tools",
+                "tool_choice",
                 "temperature",
                 "max_tokens",
                 "thinking_level",
@@ -660,6 +661,7 @@ class ShapeTest(unittest.TestCase):
             },
             "StreamRequest 字段集合变了",
         )
+        self.assertIsNone(request.tool_choice)
         self.assertNotIn("system", fields, "StreamRequest 不该再有 system 字段")
         self.assertEqual(request.messages[0].role, "system")
 

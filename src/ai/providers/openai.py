@@ -70,6 +70,36 @@ _FINISH_REASONS: dict[str, StopReason] = {
 
 
 class OpenAIChatStream(HTTPStream):
+    # 每个实例绑定一个模型。思考模式不同, 端点接受的工具选项也可能不同。
+    _automatic_only: frozenset[str | None] = frozenset()
+
+    def _request(self, request: StreamRequest, payload: dict[str, object]) -> Iterator[StreamChunk]:
+        if request.tool_choice != "required" or payload.get("tool_choice") != "required":
+            yield from super()._request(request, payload)
+            return
+        if request.thinking_level not in self._automatic_only:
+            chunks = super()._request(request, payload)
+            try:
+                first = next(chunks, None)
+            except ProviderError as error:
+                # 仅在首包前明确拒绝该参数时降级一次, 不能重放已输出的片段。
+                if (
+                    error.status not in (400, 422)
+                    or "tool_choice" not in (error.body or "").lower()
+                ):
+                    raise
+            else:
+                if first is not None:
+                    yield first
+                    yield from chunks
+                return
+        automatic = dict(payload)
+        del automatic["tool_choice"]
+        for chunk in super()._request(request, automatic):
+            if isinstance(chunk, StreamDone):
+                self._automatic_only |= {request.thinking_level}
+            yield chunk
+
     @staticmethod
     def _endpoint(base: str) -> str:
         return f"{base}/chat/completions"
@@ -138,6 +168,8 @@ def _payload(request: StreamRequest, model: ModelInfo) -> dict[str, object]:
             payload[field] = effort
     if tools and model.tools:
         payload["tools"] = [_tool(declaration) for declaration in tools]
+        if request.tool_choice is not None:
+            payload["tool_choice"] = request.tool_choice
     return merge_extra_body(payload, model.extra_body)
 
 

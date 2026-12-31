@@ -321,7 +321,10 @@ def _session_model(store: SessionStore, origin: _Session) -> tuple[str, str, str
     thinking = store.last_thinking_level()
     if route is None or thinking is None:
         for event in reversed(store.events()):
-            if event.type == "request/header" and event.payload.get("phase") != "final_rewrite":
+            if event.type == "request/header" and event.payload.get("phase") not in (
+                "final_answer",
+                "final_rewrite",
+            ):
                 header = RequestHeader.from_dict(event.payload)
                 route = route or (header.provider, header.model)
                 thinking = thinking or header.thinking_level

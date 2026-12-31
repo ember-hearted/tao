@@ -310,7 +310,7 @@ function syncMode(data) {
   briefSwitch.disabled = briefSaving || !briefAvailable;
   briefSwitch.setAttribute("aria-checked", String(data.brief === true));
   briefSwitch.dataset.tip = briefAvailable
-    ? "主代理完成任务后额外请求一次模型，用短句改写回答，先给结论，少用术语"
+    ? "只在主代理生成最终答复时生效，先给结论，多用短句，少用术语"
     : "当前代理不支持人话模式";
   syncQuickActions(data.quick_actions);
 }
@@ -486,7 +486,7 @@ function normalizeQuickActions(raw) {
       label: item.label,
       description: [
         typeof item.description === "string" ? item.description : "",
-        item.at_loop_end === true ? "主代理在收尾时统一改写回答" : "",
+        item.at_loop_end === true ? "只在主代理生成最终答复时生效" : "",
         item.clear_prompt_on_disable === false ? "开启一次后，关掉开关仍保留提示词" : "",
       ].filter(Boolean).join(" · "),
       icon: typeof item.icon === "string" ? item.icon : "",

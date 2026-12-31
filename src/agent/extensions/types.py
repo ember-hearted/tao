@@ -147,7 +147,7 @@ class QuickAction:
 
     kind="button" 是点击触发一次的按钮; kind="switch" 是会话级开关, 状态按
     会话保存. prompt 默认作用于主代理普通请求, at_loop_end=True 时只用于
-    收尾改写. clear_prompt_on_disable=True 时关闭开关会清掉提示里残留的这段
+    生成最终答复. clear_prompt_on_disable=True 时关闭开关会清掉提示里残留的这段
     提示词, False 时保留. handler 在点击或切换时调用, 返回文本作为输出显示.
     """
 

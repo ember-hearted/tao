@@ -103,10 +103,14 @@ class HTTPStream(ABC):
             if replacement is not None:
                 payload = replacement
         payload = merge_extra_body(payload, self._model.extra_body)
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        yield from self._request(request, body)
+        if request.tool_choice == "none":
+            # 最终答复不允许历史声明、载荷钩子或模型配置重新开启工具。
+            payload.pop("tools", None)
+            payload.pop("tool_choice", None)
+        yield from self._request(request, payload)
 
-    def _request(self, request: StreamRequest, body: bytes) -> Iterator[StreamChunk]:
+    def _request(self, request: StreamRequest, payload: dict[str, object]) -> Iterator[StreamChunk]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         # 密钥优先用请求里的, 没有则退回构造时解析好的值(显式传参、模型配置或环境变量).
         api_key = request.api_key or self._api_key
         attempt = 0
@@ -212,7 +216,7 @@ def _replay(request: StreamRequest) -> tuple[str, list[ToolDeclaration]]:
         for name in message.tools_removed or []:
             tools.pop(name, None)
     prompt = "\n\n".join(parts + list(sections.values()))
-    return prompt, list(tools.values())
+    return prompt, [] if request.tool_choice == "none" else list(tools.values())
 
 
 def _content_text(content: str | list[TextContent]) -> str:

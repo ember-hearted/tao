@@ -34,6 +34,7 @@ class StreamRequest:
 
     messages: list[Message]
     tools: list[ToolDeclaration]
+    tool_choice: Literal["auto", "required", "none"] | None = None
     temperature: float | None = None
     max_tokens: int | None = None
     # 思考档位. None 表示不指定, 由供应商默认值决定.
