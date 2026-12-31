@@ -35,11 +35,12 @@ def exchange(
     p: dict[str, JsonValue],
     attempt: int | None,
     *,
+    archived: set[str],
     scope: set[str] | None = None,
 ) -> dict[str, JsonValue]:
     leader = db.execute("SELECT leader FROM role").fetchone()[0]
     run = run_id(db)
-    rows = members(db, run)
+    rows = [row for row in members(db, run) if row["id"] not in archived]
     if not leader or not actor:
         raise ValueError("没有正在运行的团队")
     sender = "@leader"

@@ -120,7 +120,7 @@ class LeadService:
     def _schedule(self) -> None:
         if not self.store.database.exists():
             return
-        state = self.store.snapshot()
+        state = self.store.snapshot(include_archived=True)
         rev = int(str(state["revision"]))
         if self._revision != rev:
             self._revision = rev
@@ -134,7 +134,7 @@ class LeadService:
                 self._soon(3)
                 return
             self.store.recover()
-            state = self.store.snapshot()
+            state = self.store.snapshot(include_archived=True)
         rows = state["tasks"]
         assert isinstance(rows, list)
         for row in rows:

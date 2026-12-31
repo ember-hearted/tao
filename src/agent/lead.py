@@ -263,8 +263,8 @@ class LeadStore:
                 "SELECT title FROM task WHERE id=? AND EXISTS(SELECT 1 FROM role WHERE leader=?)",
                 (key, actor),
             ).fetchone()
-        if not row:
-            raise ValueError("任务不存在或领队身份已变更")
+            if not row or key in self._archived_tasks(db):
+                raise ValueError("任务不存在或领队身份已变更")
         return {"text": row["title"]}
 
     def read_report(
@@ -319,18 +319,46 @@ class LeadStore:
             body = "".join(b.text for b in entry.message.content if isinstance(b, TextContent))
         return body
 
+    def _archived_tasks(self, db: sqlite3.Connection) -> set[str]:
+        from .session import JsonlBackend
+
+        backend = self.backend or JsonlBackend(self.directory)
+        rows = db.execute("SELECT id,session_path FROM task")
+        if isinstance(backend, JsonlBackend):
+            return {key for key, path in rows if path and backend.is_archived(Path(path))}
+        paths = {str(path) for _, _, path, _ in backend.files(archived=True)}
+        return {key for key, path in rows if path in paths}
+
+    @staticmethod
+    def _release_archived_id(db: sqlite3.Connection, key: str) -> None:
+        history = f"archived-{uuid4().hex}"
+        db.execute("UPDATE task SET id=? WHERE id=?", (history, key))
+        db.execute("UPDATE report SET task_id=? WHERE task_id=?", (history, key))
+        db.execute("UPDATE event SET task_id=? WHERE task_id=?", (history, key))
+        db.execute("UPDATE task SET parent_id=? WHERE parent_id=?", (history, key))
+        db.execute(
+            "UPDATE task SET deps=replace(deps,?1,?2) WHERE instr(deps,?1)",
+            (json.dumps(key), json.dumps(history)),
+        )
+
     @staticmethod
     def _events(
-        db: sqlite3.Connection, limit: int, before: int | None = None, category: str = "all"
+        db: sqlite3.Connection,
+        archived: set[str],
+        limit: int,
+        before: int | None = None,
+        category: str = "all",
     ) -> dict[str, JsonValue]:
         condition = {
             "all": "1",
             "reports": "r.id IS NOT NULL",
             "errors": "e.kind IN ('failed','report_error')",
         }[category]
+        db.create_function("archived", 1, archived.__contains__)
         rows = db.execute(
             "SELECT e.*,r.id report_id,r.attempt,r.legacy FROM event e LEFT JOIN report r "
-            f"USING(seq) WHERE e.seq < ? AND {condition} ORDER BY e.seq DESC LIMIT ?",
+            f"USING(seq) WHERE e.seq < ? AND {condition} AND NOT archived(e.task_id) "
+            "ORDER BY e.seq DESC LIMIT ?",
             (before if before is not None else 2**63 - 1, limit + 1),
         ).fetchall()
         return {
@@ -342,7 +370,7 @@ class LeadStore:
         if not self.database.exists():
             return {"events": [], "next_before": None}
         with self._db() as db:
-            return self._events(db, limit, before, category)
+            return self._events(db, self._archived_tasks(db), limit, before, category)
 
     def execution_periods(self, revision: int) -> dict[str, list[tuple[int, int]]]:
         """按接单和交回的时间截取各次执行。空键代表当前领队任期, 单位与会话一致为毫秒。"""
@@ -363,7 +391,9 @@ class LeadStore:
                     periods[key][-1] = (start, min(end, stamp))
         return periods
 
-    def snapshot(self, *, event_limit: int = 100) -> dict[str, JsonValue]:
+    def snapshot(
+        self, *, event_limit: int = 100, include_archived: bool = False
+    ) -> dict[str, JsonValue]:
         if not self.database.exists():
             return dict(
                 leader_id=None,
@@ -376,7 +406,8 @@ class LeadStore:
             )
         with self._db() as db:
             leader, path, paused = db.execute("SELECT leader,path,paused FROM role").fetchone()
-            page = self._events(db, event_limit)
+            archived: set[str] = set() if include_archived else self._archived_tasks(db)
+            page = self._events(db, archived, event_limit)
             tasks: list[JsonValue] = []
             for row in db.execute(
                 "SELECT t.id,title,label,status,session_id,session_path,"
@@ -384,6 +415,8 @@ class LeadStore:
                 "FROM task t LEFT JOIN report r ON r.task_id=t.id AND "
                 "r.attempt=t.attempts AND t.status IN ('completed','failed') ORDER BY t.rowid"
             ):
+                if row["id"] in archived:
+                    continue
                 item: dict[str, JsonValue] = dict(row)
                 item["label"] = row["label"] or _preview(row["title"], 25)
                 if row["status"] not in ("completed", "failed"):
@@ -455,6 +488,10 @@ class LeadStore:
                 ).fetchone():
                     raise ValueError("请先结束此会话的团队任务")
                 if not old:
+                    archived = self._archived_tasks(db)
+                    count = db.execute("SELECT count(*) FROM task").fetchone()[0]
+                    if archived and len(archived) == count:
+                        db.execute("UPDATE role SET paused=0")
                     db.execute("UPDATE role SET leader=?,path=?", (actor_id, str(path)))
                     _event(db, "promote", "会话已升格为工作区领队")
         else:
@@ -510,17 +547,6 @@ class LeadStore:
                 ).fetchone()
             ):
                 raise ValueError("派工已失效、等待决定或达到两层深度上限")
-            existing = db.execute("SELECT parent_id FROM task WHERE id=?", (key,)).fetchone()
-            if existing and existing[0] != item.key:
-                raise ValueError("编号已属于其他任务")
-            if (
-                not existing
-                and db.execute(
-                    "SELECT count(*) FROM task WHERE parent_id=?", (item.key,)
-                ).fetchone()[0]
-                >= 8
-            ):
-                raise ValueError("每个任务最多分派 8 项子任务")
             self._task(
                 db,
                 leader,
@@ -530,8 +556,8 @@ class LeadStore:
                     "title": p.get("title"),
                     "label": p.get("label"),
                 },
+                parent_id=item.key,
             )
-            db.execute("UPDATE task SET parent_id=? WHERE id=?", (item.key, key))
             return {"task_id": key, "parent_id": item.key}
 
     @staticmethod
@@ -564,6 +590,7 @@ class LeadStore:
                     "text": f"{item.key} [{gate}] " + text[:3900],
                 },
                 item.attempt,
+                archived=self._archived_tasks(db),
             )
             return {"gate_id": gate, "status": "waiting"}
 
@@ -617,23 +644,39 @@ class LeadStore:
                 if actor not in roots:
                     raise ValueError("当前会话没有工作目录")
                 scope = {sid for sid, root in roots.items() if root == roots[actor]}
-            result = lead_mail.exchange(db, actor, payload, attempt, scope=scope)
+            result = lead_mail.exchange(
+                db, actor, payload, attempt, scope=scope, archived=self._archived_tasks(db)
+            )
             if "to" in payload:
                 _event(db, "mail", "成员消息已送达")
             return result
 
-    def _task(self, db: sqlite3.Connection, leader: str, p: dict[str, JsonValue]) -> None:
+    def _task(
+        self,
+        db: sqlite3.Connection,
+        leader: str,
+        p: dict[str, JsonValue],
+        *,
+        parent_id: str | None = None,
+    ) -> None:
         action = p.get("action")
         key = _text(p.get("task_id"), "task_id", 64)
         if not re.fullmatch("[A-Za-z0-9_-]+", key):
             raise ValueError("任务编号只能包含字母、数字、下划线和短横线")
         row = db.execute("SELECT * FROM task WHERE id=?", (key,)).fetchone()
+        archived: set[str] = self._archived_tasks(db) if row or p.get("deps") else set()
+        if key in archived:
+            if action != "assign":
+                raise ValueError("执行会话已归档")
+            self._release_archived_id(db, key)
+            row = None
         if action == "assign":
             title = _text(p.get("title"), "title")
             label = _preview(_text(p.get("label") or title, "label"), 25)
             deps = p.get("deps", [])
             if not isinstance(deps, list) or any(
                 not isinstance(dep, str)
+                or dep in archived
                 or not db.execute("SELECT 1 FROM task WHERE id=?", (dep,)).fetchone()
                 for dep in deps
             ):
@@ -642,6 +685,8 @@ class LeadStore:
             if target is not None and (not isinstance(target, str) or target == leader):
                 raise ValueError("不能向领队自己派工")
             if row:
+                if parent_id and row["parent_id"] != parent_id:
+                    raise ValueError("编号已属于其他任务")
                 if (row["title"], row["requested"], json.loads(row["deps"])) != (
                     title,
                     target,
@@ -649,6 +694,14 @@ class LeadStore:
                 ):
                     raise ValueError("该任务编号已用于其他内容")
                 return
+            if (
+                parent_id
+                and db.execute(
+                    "SELECT count(*) FROM task WHERE parent_id=?", (parent_id,)
+                ).fetchone()[0]
+                >= 8
+            ):
+                raise ValueError("每个任务最多分派 8 项子任务")
             sid = target or uuid4().hex
             path = str(self.directory / f"lead-{sid}.jsonl")
             if target:
@@ -666,9 +719,10 @@ class LeadStore:
             if db.execute("SELECT 1 FROM task WHERE session_id=?", (sid,)).fetchone():
                 raise ValueError("此会话已绑定其他任务, 请选择独立会话")
             db.execute(
-                "INSERT INTO task(id,title,status,session_id,session_path,deps,requested,label) "
-                "VALUES(?,?,'queued',?,?,?,?,?)",
-                (key, title, sid, path, json.dumps(deps), target, label),
+                "INSERT INTO task(id,title,status,session_id,session_path,deps,requested,"
+                "label,parent_id) "
+                "VALUES(?,?,'queued',?,?,?,?,?,?)",
+                (key, title, sid, path, json.dumps(deps), target, label, parent_id),
             )
             _event(db, "assign", "领队分派 · " + label, key)
             return
@@ -863,8 +917,8 @@ class LeadStore:
                 return
             row = db.execute(
                 "SELECT pending,gate_id,parent_id FROM task WHERE id=? AND attempts=? "
-                "AND status='running'",
-                (item.key, item.attempt),
+                "AND session_id=? AND status='running'",
+                (item.key, item.attempt, item.session_id),
             ).fetchone()
             if not row:
                 return

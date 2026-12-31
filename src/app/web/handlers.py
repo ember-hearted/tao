@@ -2327,6 +2327,8 @@ class WebApp:
             self._publish_session_changed()
         else:
             self._publish(WireEvent(type="sessions_updated", data={}))
+        if self._lead.store.database.exists():
+            self._publish(WireEvent(type="lead", data={"archive_changed": True}))
         return self.sessions()
 
     def _unselected_session(self) -> _Session:

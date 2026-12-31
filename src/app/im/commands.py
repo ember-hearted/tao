@@ -84,7 +84,7 @@ class ImCommands:
     def _lead(self, event: ImMessageEvent, record: ImSessionRecord | None, raw: str) -> str:
         if not self._authorized(event) or not self._backend:
             return "领队命令仅限获授权用户私聊。"
-        store = LeadStore(self._backend.directory)
+        store = LeadStore(self._backend.directory, backend=self._backend)
         try:
             if raw.strip() in ("", "status"):
                 return lead_text("status", store.snapshot())
