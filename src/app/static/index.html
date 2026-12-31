@@ -285,6 +285,9 @@
             <span id="workspace-name">工作区</span>
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-chevron" /></svg>
           </button>
+          <button id="workspace-note" type="button" aria-haspopup="dialog" aria-controls="note-dialog" hidden>
+            <span id="note-badge"></span><span id="note-preview"></span>
+          </button>
           <button class="new-chat" id="session-new" type="button">
             <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-plus" /></svg>
             <span>新对话</span>
@@ -600,6 +603,31 @@
         <div class="lead-actions"></div>
       </form>
     </dialog>
+    <dialog class="settings" id="note-dialog" aria-labelledby="note-title">
+      <form id="note-form">
+        <h2 id="note-title">工作区便签</h2>
+        <div class="field">
+          <label for="note-status">状态</label>
+          <input id="note-status" spellcheck="false" maxlength="24" autocomplete="off" placeholder="选择或自定义">
+          <div id="note-states" role="group" aria-label="常用状态">
+            <button type="button" class="btn btn--ghost">待办</button>
+            <button type="button" class="btn btn--ghost">进行中</button>
+            <button type="button" class="btn btn--ghost">待评审</button>
+            <button type="button" class="btn btn--ghost">已完成</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="note-text">便签 · 当前工作区的所有会话共享</label>
+          <textarea id="note-text" spellcheck="false" rows="6" maxlength="2000" placeholder="首行写明做了什么、在哪做的和下一步"></textarea>
+        </div>
+        <p id="note-error" class="settings__error" role="alert" hidden></p>
+        <div class="settings__actions">
+          <button id="note-cancel" class="btn btn--ghost" type="button">取消</button>
+          <button id="note-save" class="btn btn--primary" type="submit">保存</button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog class="settings" id="workspace-dialog" aria-labelledby="workspace-title">
       <form method="dialog" class="settings__head">
         <h2 id="workspace-title">工作区</h2>

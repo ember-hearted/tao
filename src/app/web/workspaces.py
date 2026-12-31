@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from agent.session import workspace_key, workspace_path, workspace_sessions_dir
+from agent.workspace_note import WorkspaceNotes
 from ai.message import JsonValue
 
 from .folder_dialog import FolderDialogError, pick_folder
@@ -76,6 +77,9 @@ class Workspaces:
                 "name": path.name or str(path),
                 "path": str(path),
                 "open": key in apps,
+                "note": WorkspaceNotes(
+                    apps[key].session_backend.directory if key in apps else self.directory / key
+                ).snapshot(),
                 "running": key in apps and apps[key].running,
             }
             for key, path in paths.items()

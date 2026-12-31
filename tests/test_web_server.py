@@ -6621,6 +6621,32 @@ class HistoryTest(SessionTestCase):
 
 
 class WorkspaceSessionTest(SessionTestCase):
+    def test_workspace_note_is_shared_and_versioned(self) -> None:
+        server = self.start_with_sessions()
+        endpoint = "/api/workspaces/note"
+        note = {"status": "等评审", "text": "验证登录\n保留原接口", "revision": 0}
+        status, saved = self.post_json(server, endpoint, note)
+        self.assertEqual((status, saved), (200, {**note, "revision": 1}))
+        self.assertEqual(self.post_json(server, endpoint, note)[0], 409)
+        self.assertEqual(self.post_json(server, endpoint, {**saved, "revision": True})[0], 400)
+        self.assertEqual(self.post_json(server, endpoint, {**saved, "text": "x" * 2001})[0], 400)
+        self.post_json(server, "/api/sessions/new", {})
+        overview = self.get_json(server, "/api/overview?tasks=0")[1]
+        self.assertEqual(cast(dict[str, JsonValue], overview["workspace"])["note"], saved)
+        project = self.root / "other"
+        project.mkdir()
+        key = self.post_json(server, "/api/workspaces", {"path": str(project)})[1]["id"]
+        other = self.get_json(server, f"/api/overview?workspace={key}")[1]
+        self.assertEqual(
+            cast(dict[str, JsonValue], other["workspace"])["note"],
+            {"text": "", "status": "", "revision": 0},
+        )
+        listing = self.get_json(server, "/api/workspaces")[1]
+        rows = cast(list[dict[str, JsonValue]], listing["workspaces"])
+        self.assertEqual(next(row["note"] for row in rows if row["id"] == "main"), saved)
+        cleared = self.post_json(server, endpoint, {"status": "", "text": "", "revision": 1})
+        self.assertEqual(cleared, (200, {"status": "", "text": "", "revision": 2}))
+
     def test_new_session_lands_in_the_launch_workspace_directory(self) -> None:
         server = self.start_with_sessions(new=True)
         sessions = cast(
