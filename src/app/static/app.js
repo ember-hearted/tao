@@ -1806,25 +1806,27 @@ function syncFoldToggle(pre, button) {
 
 function refreshFold(pre) {
   if (!pre.getClientRects().length) return;
-  if (pre.dataset.fold === "expanded") {
-    syncFoldToggle(pre, foldToggleFor(pre));
-    return;
-  }
+  const expanded = pre.dataset.fold === "expanded";
   pre.dataset.fold = "collapsed";
   const current = pre.nextElementSibling;
   const existing = current && current.classList.contains("fold-toggle") ? current : null;
-  if (pre.scrollHeight <= pre.clientHeight + 1) {
+  const hiddenHeight = pre.scrollHeight - pre.clientHeight;
+  const lineHeight = parseFloat(getComputedStyle(pre).lineHeight);
+  if (hiddenHeight < 3 * lineHeight) {
     delete pre.dataset.fold;
     if (existing) existing.remove();
     return;
   }
+  if (expanded) pre.dataset.fold = "expanded";
   syncFoldToggle(pre, existing || foldToggleFor(pre));
 }
 
 function setupFolds(root) {
   if (!root) return;
-  for (const pre of root.querySelectorAll("pre")) refreshFold(pre);
+  for (const pre of root.querySelectorAll(".msg--agent .text pre, .inject__body")) refreshFold(pre);
 }
+
+new ResizeObserver(() => setupFolds(threadScroll)).observe(threadScroll);
 
 function appendInjection(text, kind, thread) {
   const box = document.createElement("div");
@@ -1941,16 +1943,20 @@ function showCopied(button) {
   );
 }
 
+function messageCopyButton(text, feedback) {
+  const copy = messageIconButton("copy", "复制", async () => {
+    const ok = await copyText(text);
+    showToast(ok ? feedback : "复制失败", !ok);
+    if (ok) showCopied(copy);
+  });
+  return copy;
+}
+
 function appendReplyActions(turn, { text, entryId }) {
   if (!text.trim()) return;
   const actions = document.createElement("div");
   actions.className = "message-actions";
-  const copy = messageIconButton("copy", "复制", async () => {
-    const ok = await copyText(text);
-    showToast(ok ? "已复制回复" : "复制失败", !ok);
-    if (ok) showCopied(copy);
-  });
-  actions.append(copy);
+  actions.append(messageCopyButton(text, "已复制回复"));
   if (entryId && viewPath && isChatThread(turn.box.parentElement)) {
     const path = viewPath;
     const fork = messageIconButton("fork", "从此处分支", async () => {
@@ -1971,16 +1977,16 @@ function appendReplyActions(turn, { text, entryId }) {
   turn.body.append(actions);
 }
 
-function editMessage(row, text, saveLabel, save) {
+function editQueuedMessage(row, save) {
   const existing = row.querySelector(".message-edit");
   if (existing) return existing.querySelector("textarea").focus();
   const editor = document.createElement("div");
   editor.className = "message-edit";
   const field = document.createElement("textarea");
-  field.value = text;
+  field.value = row.dataset.text;
   field.spellcheck = false;
   field.setAttribute("aria-label", "编辑消息");
-  const submit = messageButton(saveLabel, async () => {
+  const submit = messageButton("保存", async () => {
     submit.disabled = true;
     try {
       if (await save(field.value.trim())) editor.remove();
@@ -2030,30 +2036,57 @@ function appendUser(text, images = [], thread = chatEl, sending = false, files =
   }
   appendMessageImages(box, images);
   appendMessageFiles(box, files);
-  if (text) {
-    const body = document.createElement("div");
-    body.className = "msg__body";
-    const render = () => {
-      renderSkillText(body, text);
-      window.TaoFileLinks.decorate(body);
-    };
-    render();
-    if (text.includes("/")) loadCommands().then(render);
-    box.append(body);
-  }
+  const body = document.createElement("div");
+  body.className = "msg__body";
+  const render = () => {
+    if (body.isContentEditable) return;
+    body.hidden = !text;
+    renderSkillText(body, text);
+    window.TaoFileLinks.decorate(body);
+  };
+  render();
+  if (text.includes("/")) loadCommands().then(render);
+  box.append(body);
   if (isChatThread(thread)) {
     const actions = document.createElement("div");
     actions.className = "message-actions";
     const status = document.createElement("span");
     status.setAttribute("role", "status");
     status.textContent = sending ? "发送中…" : "";
-    actions.append(
-      status,
-      messageIconButton("edit", "重新编辑", () => {
-        editMessage(box, text, "发送", value => submitMessage(value, images, files, { edit: box }));
-      }),
-      messageIconButton("resend", "重新发送", () => submitMessage(text, images, files, { edit: box })),
-    );
+    const send = value => submitMessage(value, images, files, { edit: box });
+    const edit = messageIconButton("edit", "重新编辑", () => {
+      const controls = [...actions.children];
+      body.hidden = false;
+      body.textContent = text;
+      body.contentEditable = "plaintext-only";
+      body.setAttribute("aria-label", "编辑消息");
+      const cancel = () => {
+        body.removeAttribute("contenteditable");
+        body.removeAttribute("aria-label");
+        body.onkeydown = null;
+        render();
+        actions.replaceChildren(...controls);
+        edit.focus();
+      };
+      const submit = messageButton("发送", () => send(body.innerText.trim()));
+      body.onkeydown = event => {
+        if (event.isComposing || event.keyCode === 229) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          cancel();
+        } else if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          submit.click();
+        }
+      };
+      actions.replaceChildren(status, messageButton("取消", cancel), submit);
+      body.focus();
+      window.getSelection().collapse(body, body.childNodes.length);
+    });
+    actions.append(status);
+    if (text) actions.append(messageCopyButton(text, "已复制消息"));
+    actions.append(edit, messageIconButton("resend", "重新发送", () => send(text)));
     box.dataset.delivery = sending ? "sending" : "sent";
     box.append(actions);
   }
@@ -2608,6 +2641,7 @@ function applyStreamFrame(turn, stream, frame) {
   if (stream.queue.length && !stream.throttle.due(started)) return;
   const tailEl = ensureTailEl(turn, stream);
   tailEl.innerHTML = markdown.render(frame.tail);
+  window.TaoFileLinks.decorate(tailEl);
   setupFolds(tailEl);
   stream.throttle.record(started, performance.now() - started);
 }
@@ -3122,6 +3156,7 @@ function prependHistory(messages) {
   const height = threadScroll.scrollHeight;
   const top = threadScroll.scrollTop;
   for (let index = nodes.length - 1; index >= 0; index -= 1) chatEl.prepend(nodes[index]);
+  nodes.forEach(setupFolds);
   threadScroll.scrollTop = top + (threadScroll.scrollHeight - height);
   syncScrollButton();
 }
@@ -3892,7 +3927,7 @@ function renderQueue(items) {
         }
       };
       row.append(body, messageButton("编辑", () =>
-        editMessage(row, row.dataset.text, "保存", value => change("edit", value))),
+        editQueuedMessage(row, value => change("edit", value))),
         messageButton("插队", () => change("promote")),
         messageButton("移除", () => change("remove")));
     }

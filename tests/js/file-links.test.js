@@ -53,7 +53,7 @@ test("chat prose keeps Chinese instructions outside links and preserves Windows 
   assert.equal(message.childNodes.at(-1).childNodes[1].dataset.filePath, "查看记录.md");
 });
 
-test("decorates only file references, preserving punctuation and existing controls", () => {
+test("preserves punctuation and existing controls around files and URLs", () => {
   const code = element("code", "src/a.js:8:2");
   const skip = [element("pre", element("code", "a.js")), element("a", "a.js"),
     element("button", "a.js"), element("code", "node src/a.js")];
@@ -72,6 +72,33 @@ test("decorates only file references, preserving punctuation and existing contro
   assert.deepEqual(button.dataset, { filePath: "src/a.js", line: "8", column: "2" });
   const parts = message.childNodes.slice(1, -skip.length);
   assert.deepEqual(parts.map(n => n.data ?? n.textContent),
-    ["见：", "README.md", "，", "<b>入口</b>", "。", "https://host/a.js ```\na.js\n```"]);
+    ["见：", "README.md", "，", "<b>入口</b>", "。", "", "https://host/a.js", " ```\na.js\n```"]);
   assert.deepEqual(parts[3].dataset, { filePath: "src/main.py", line: "4", column: "1" });
+});
+
+test("web links preserve queries, balanced parentheses and surrounding Chinese punctuation", () => {
+  const message = element("p", "打开https://example.org/a(b)?q=1&lang=zh#top，见 (http://localhost:8080/a.ts)。",
+    " [网站](https://example.org) www.example.org! localhost:3000",
+    " file:///tmp/a.js javascript:alert(1) https://bad:port <https://example.org/b>。");
+  const code = element("code", "https://example.org/a.js");
+  const block = element("pre", element("code", "https://example.org/sample"));
+  message.childNodes.push(code, block);
+  decorate(message);
+  const once = JSON.stringify(message);
+  decorate(message);
+  assert.equal(JSON.stringify(message), once);
+  const links = message.childNodes.filter(n => n.localName === "a");
+  assert.deepEqual(links.map(a => a.href), [
+    "https://example.org/a(b)?q=1&lang=zh#top", "http://localhost:8080/a.ts",
+    "https://example.org/", "https://www.example.org/", "http://localhost:3000/",
+    "https://example.org/b",
+  ]);
+  assert.equal(links[2].textContent, "网站");
+  assert.ok(links.every(a => a.target === "_blank" && a.rel === "noopener noreferrer"));
+  assert.equal(message.childNodes[0].data, "打开");
+  assert.equal(message.childNodes[2].data, "，见 (");
+  assert.equal(message.childNodes[4].data, ")。");
+  assert.ok(!message.childNodes.some(n => n.localName === "button"));
+  assert.equal(code.childNodes[1].href, "https://example.org/a.js");
+  assert.equal(block.childNodes[0].childNodes[0].data, "https://example.org/sample");
 });

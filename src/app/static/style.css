@@ -1345,7 +1345,7 @@ svg {
 
 .inject__body[data-fold="collapsed"],
 .msg--agent .text pre[data-fold="collapsed"] {
-  max-height: 190px;
+  max-height: clamp(7lh, 25dvh, 12lh);
   overflow: hidden;
   -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
   mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
@@ -1404,6 +1404,13 @@ svg {
   line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.msg--user .msg__body[contenteditable] {
+  min-width: min(320px, 60vw);
+  outline: none;
+  border-color: var(--accent-border);
+  box-shadow: var(--focus-ring);
 }
 
 .msg__images {
@@ -1713,6 +1720,7 @@ svg {
   font-size: 16px;
 }
 
+.msg--user .msg__body a,
 .msg--agent .text a {
   color: var(--accent-text);
   text-decoration: underline;
