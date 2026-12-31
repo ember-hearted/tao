@@ -19,6 +19,7 @@ from filelock import FileLock, Timeout
 
 from ai.message import AssistantMessage, JsonValue, TextContent, UserMessage
 
+from . import lead_mail
 from .entry import MessageEntry
 
 if TYPE_CHECKING:
@@ -220,10 +221,10 @@ class LeadStore:
             if (
                 init
                 or not db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='report'"
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='letter'"
                 ).fetchone()
             ):
-                db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + "COMMIT;")
+                db.executescript("BEGIN IMMEDIATE;" + _SCHEMA + lead_mail.SCHEMA + "COMMIT;")
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 if not db.execute(
@@ -426,6 +427,17 @@ class LeadStore:
                 else:
                     self._task(db, actor_id, payload)
         return self.snapshot()
+
+    def mail(
+        self, actor: str, payload: dict[str, JsonValue], *, attempt: int | None = None
+    ) -> dict[str, JsonValue]:
+        if not self.database.exists():
+            raise ValueError("没有正在运行的团队")
+        with self._db() as db:
+            result = lead_mail.exchange(db, actor, payload, attempt)
+            if "to" in payload:
+                _event(db, "mail", "成员消息已送达")
+            return result
 
     def _task(self, db: sqlite3.Connection, leader: str, p: dict[str, JsonValue]) -> None:
         action = p.get("action")
