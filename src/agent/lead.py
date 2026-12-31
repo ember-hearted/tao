@@ -688,6 +688,20 @@ class LeadStore:
             ).rowcount:
                 _event(db, "report_error", "领队处理消息中断, 请核对历史")
 
+    def has_work(self, path: Path) -> bool:
+        if not self.database.exists():
+            return False
+        with self._db() as db:
+            return bool(
+                db.execute(
+                    "SELECT 1 FROM role WHERE EXISTS (SELECT 1 FROM task WHERE "
+                    "status IN ('queued','running') AND (session_path=? OR role.path=?)) "
+                    "OR (path=? AND EXISTS(SELECT 1 FROM inbox WHERE leader=role.leader "
+                    "AND state='queued'))",
+                    (str(path), str(path), str(path)),
+                ).fetchone()
+            )
+
     def has_mail(self) -> bool:
         with self._db() as db:
             return (

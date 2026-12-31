@@ -4226,6 +4226,68 @@ class PlanWebTest(SessionTestCase):
 class SessionsTest(SessionTestCase):
     """会话列表, 切换与新建."""
 
+    def test_sleep_and_resume_background_session(self) -> None:
+        self.write_session(self.initial.name, "保留历史")
+        other = self.write_session("20261211-110000.jsonl")
+        with mock.patch.dict(os.environ, TAO_SESSION_IDLE_MINUTES="0.002"):
+            app = self.start_with_sessions().app
+        original = app.runtime
+        original.set_thinking_level("high")
+        original.pending.follow_up.append("尚待处理")
+        app.open_session({"path": str(other)})
+        foreground = app.runtime
+        time.sleep(0.3)
+        self.assertFalse(
+            any(
+                row.get("sleeping")
+                for row in cast(list[dict[str, JsonValue]], app.sessions()["sessions"])
+            )
+        )
+        original.pending.follow_up.clear()
+        for _ in range(80):
+            rows = cast(list[dict[str, JsonValue]], app.sessions()["sessions"])
+            if any(row.get("sleeping") and row["path"] == str(self.initial) for row in rows):
+                break
+            time.sleep(0.025)
+        else:
+            self.fail("后台会话未按时休眠")
+        self.assertIs(app.runtime, foreground)
+        app.open_session({"path": str(self.initial)})
+        self.assertIsNot(app.runtime, original)
+        self.assertEqual(app.runtime.session_id, original.session_id)
+        self.assertEqual(app.runtime.thinking_level, "high")
+        self.assertIn("保留历史", str(app.runtime.messages))
+
+    def test_sleep_restore_failure_starts_separate_session(self) -> None:
+        self.write_session(self.initial.name, "不能丢失")
+        other = self.write_session("20261211-110000.jsonl")
+        with mock.patch.dict(os.environ, TAO_SESSION_IDLE_MINUTES="0.001"):
+            app = self.start_with_sessions().app
+        pending = app.runtime.pending.follow_up
+        pending.append("待处理")
+        app.open_session({"path": str(other)})
+        pending.clear()
+        for _ in range(100):
+            if any(
+                row.get("sleeping")
+                for row in cast(list[dict[str, JsonValue]], app.sessions()["sessions"])
+            ):
+                break
+            time.sleep(0.02)
+        builder = app._session_builder
+        assert builder
+
+        def fail_old(target: SessionSwitch) -> Runtime:
+            if target.path == str(self.initial):
+                raise ValueError("模拟恢复失败")
+            return builder(target)
+
+        with mock.patch.object(app, "_session_builder", fail_old):
+            result = app.open_session({"path": str(self.initial)})
+        self.assertNotIn(app.session_path, (str(self.initial), str(other)))
+        self.assertIn("不能丢失", str(SessionStore(self.initial, cwd=str(self.root)).entries()))
+        self.assertIn("warning", result)
+
     def test_legacy_agent_fork_hidden_but_user_fork_listed(self) -> None:
         parent = SessionStore(self.initial, cwd=str(self.root))
         leaf = parent.append_message(UserMessage(content="主会话", timestamp=0))

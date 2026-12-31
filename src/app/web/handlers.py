@@ -12,6 +12,8 @@ import contextlib
 import inspect
 import io
 import logging
+import math
+import os
 import re
 import sqlite3
 import threading
@@ -740,6 +742,7 @@ class _Session:
     review_run: dict[str, JsonValue] | None = None
     review_task: asyncio.Task[None] | None = None
     compact_task: asyncio.Task[None] | None = None
+    idle_since: float | None = None
     compact_seq: int = 0
     compact_result: str = ""
 
@@ -765,6 +768,27 @@ class _Session:
                 and bool(self.runtime.subagent_manager.running or self.runtime.jobs.running)
             )
         )
+
+    def can_sleep(self) -> bool:
+        runtime = self.runtime
+        if (
+            self.busy
+            or self.pending()
+            or (self.review_task and not self.review_task.done())
+            or runtime.is_streaming
+            or runtime.pending.steering
+            or runtime.pending.follow_up
+            or runtime.pending_tool_calls
+            or not runtime.session
+            or not runtime.session.header
+        ):
+            return False
+        if isinstance(runtime, GeneralAgent):
+            board = runtime.team_board
+            board.refresh()
+            if board.queued or any(t.status in ("pending", "in_progress") for t in board.list()):
+                return False
+        return True
 
     def stats(self) -> dict[str, JsonValue]:
         # 用量取自原始分支而非可见历史。模型切换也可能改变窗口大小。
@@ -859,6 +883,13 @@ class WebApp:
         self.events: EventRelay = relay if relay is not None else EventBuffer(buffer_size)
         self._buffer_size = buffer_size
         self._background: dict[Path, _Session] = {}
+        self._sleeping: dict[Path, tuple[str, str, str | None, ApprovalMode]] = {}
+        self._idle_task: asyncio.Task[None] | None = None
+        self._idle_seconds = 15 * 60.0
+        with contextlib.suppress(ValueError):
+            minutes = float(os.getenv("TAO_SESSION_IDLE_MINUTES", "15"))
+            if math.isfinite(minutes) and minutes > 0:
+                self._idle_seconds = max(0.05, minutes * 60)
         self._completed: deque[tuple[str, _Run, _SessionEvents]] = deque(maxlen=8)
         self._active = _Session(
             runtime,
@@ -1011,6 +1042,9 @@ class WebApp:
         self._thread = None
 
     async def _close_sessions(self) -> None:
+        if self._idle_task:
+            self._idle_task.cancel()
+            await asyncio.gather(self._idle_task, return_exceptions=True)
         await self._lead.stop()
         for session in (self._active, *self._background.values()):
             session.events.foreground = None
@@ -1127,6 +1161,8 @@ class WebApp:
                 row["leader"] = True
                 row["empty"] = False
             session = self._active if row["current"] else self._background.get(path)
+            if path in self._sleeping:
+                row["sleeping"] = True
             if session and session.busy:
                 row["running"] = True
                 if session.pending():
@@ -1238,7 +1274,8 @@ class WebApp:
             session = self._background.get(path)
             if session is None:
                 session = self._build_session(str(path), failure="无法打开执行会话", resume=True)
-                self._background[path] = session
+                self._sleeping.pop(path, None)
+                self._keep_background(path, session)
         self._check_turn(session)
         run = _Run(session.events.latest_id, False)
         session.latest = run
@@ -2248,6 +2285,10 @@ class WebApp:
             if replacement is not None and cached is None:
                 await self._retire(replacement)
             raise WebRequestError(400, f"更新归档状态失败: {error}") from error
+        if archived:
+            self._sleeping.pop(source, None)
+            if evicted := self._background.pop(source, None):
+                await self._retire(evicted)
         if replacement is not None:
             if replacement.path is not None:
                 self._background.pop(Path(replacement.path), None)
@@ -2300,6 +2341,45 @@ class WebApp:
                     backend.discard(resolved, protect_tasks=True)
                 self._session_cache.pop(resolved, None)
 
+    def _keep_background(self, path: Path, session: _Session) -> None:
+        self._background[path] = session
+        if self._idle_task is None or self._idle_task.done():
+            self._idle_task = asyncio.create_task(self._expire_idle())
+
+    async def _expire_idle(self) -> None:
+        while self._background and not self._closed:
+            await asyncio.sleep(min(30.0, self._idle_seconds / 2))
+            for path, session in list(self._background.items()):
+                if self._background.get(path) is not session:
+                    continue
+                try:
+                    if not session.can_sleep() or self._lead.store.has_work(path):
+                        session.idle_since = None
+                        continue
+                    now = time.monotonic()
+                    if session.idle_since is None:
+                        session.idle_since = now
+                    if now - session.idle_since < self._idle_seconds:
+                        continue
+                    backend = self.session_backend
+                    if not backend.exists(path) or backend.is_archived(path):
+                        continue
+                    store = SessionStore(path, cwd=self.cwd, backend=backend)
+                    if not store.header or store.header.id != session.runtime.session_id:
+                        continue
+                    self._background.pop(path)
+                    self._sleeping[path] = (
+                        session.provider,
+                        session.model,
+                        session.runtime.thinking_level,
+                        session.runtime.approval_mode,
+                    )
+                    await self._retire(session)
+                    self._publish(WireEvent(type="sessions_updated", data={}))
+                except Exception:
+                    session.idle_since = None
+                    logging.exception("无法休眠会话 %s", path)
+
     async def _activate(self, target: _Session) -> None:
         previous = self._active
         current = self._session_file()
@@ -2308,16 +2388,28 @@ class WebApp:
         self._active = target
         target.events.foreground = self.events
         self._watch_tasks()
-        retired = [state for state in self._background.values() if not state.busy]
-        self._background = {path: state for path, state in self._background.items() if state.busy}
-        if previous.busy and current is not None:
-            self._background[current] = previous
-        else:
-            retired.append(previous)
+        target.idle_since = None
+        if target.path:
+            self._sleeping.pop(Path(target.path).resolve(), None)
+        if (
+            current
+            and current != self._session_file()
+            and (
+                previous.busy
+                or (
+                    previous.runtime.session
+                    and previous.runtime.session.header
+                    and self.session_backend.exists(current)
+                    and not self.session_backend.is_archived(current)
+                    and not previous.can_sleep()
+                )
+            )
+        ):
+            self._keep_background(current, previous)
+            return
         self._switching = True
         try:
-            for state in retired:
-                await self._retire(state)
+            await self._retire(previous)
         finally:
             self._switching = False
 
@@ -2342,7 +2434,13 @@ class WebApp:
         try:
             if resume:
                 store = SessionStore(path, cwd=self.cwd, backend=self.session_backend)
-                provider, model, thinking = _session_model(store, origin)
+                saved = self._sleeping.get(Path(path))
+                if saved:
+                    provider, model, thinking, previous_mode = saved
+                    if self._default_approval != "read-only":
+                        approval = approval or previous_mode
+                else:
+                    provider, model, thinking = _session_model(store, origin)
             switch = SessionSwitch(
                 path=path,
                 provider=provider,
@@ -2452,9 +2550,16 @@ class WebApp:
         if new and cached is not None:
             await self._retire(cached)
             cached = None
-        await self._activate(
-            cached or self._build_session(target, failure="切换会话失败", resume=not new)
-        )
+        try:
+            selected = cached or self._build_session(target, failure="切换会话失败", resume=not new)
+        except WebRequestError:
+            if new or Path(target) not in self._sleeping:
+                raise
+            result = await self._switch_session({}, new=True, keep_empty=True)
+            result["warning"] = "恢复失败, 已打开新会话。原会话仍保留在历史中。"
+            self._publish(WireEvent(type="run_error", data={"message": result["warning"]}))
+            return result
+        await self._activate(selected)
         if new:
             self.session_backend.touch(Path(target))
         if not keep_empty:
