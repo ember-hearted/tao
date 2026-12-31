@@ -181,6 +181,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     stream.write("event: lead\ndata: {}\n\n");
     await wait('byId("lead-events").innerText.includes("恢复通过")');
     assert.ok(await run('document.querySelector(".lead-completed .lead-task").innerText.includes("验证 <b>恢复</b>")'));
+    assert.equal(await run('byId("lead-tasks").innerText.includes("工作区 ·")'), false);
     const savedTask = state.tasks.pop();
     const savedEvent = state.events.pop();
     stream.write('event: lead\ndata: {"archive_changed":true}\n\n');
@@ -394,6 +395,16 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     })()`);
     assert.deepEqual(layout, { aligned: true, grouped: true, edges: 8, hitsCard: false });
     await click("#lead-fit");
+    const failedZone = await bounds(".lead-failures");
+    const doneZone = await bounds(".lead-completed");
+    const leader = await bounds(".lead-root");
+    const work = await run(`[...document.querySelectorAll("#lead-tasks .lead-task:not(.lead-completed .lead-task)")]
+      .map(node => node.getBoundingClientRect().toJSON())`);
+    assert.ok(failedZone.bottom < leader.top && leader.bottom < doneZone.top);
+    assert.equal(failedZone.left, doneZone.left);
+    assert.ok(work.every(rect => rect.left > Math.max(failedZone.right, doneZone.right, leader.right) &&
+      rect.top >= failedZone.top && rect.bottom <= doneZone.bottom));
+    assert.ok(await run('byId("lead-tasks").innerText.includes("工作区 · 7")'));
     await mouse("mouseMoved", { x: 1, y: 1 });
     const wireOpacity = '[...document.querySelectorAll("#lead-tasks path")].map(p => Number(getComputedStyle(p).opacity))';
     const idle = await run(wireOpacity);
@@ -435,6 +446,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     assert.equal(await run('document.querySelectorAll("#lead-tasks [data-state=cancelled]").length'), 0);
     await click("#lead-group");
     await wait('byId("lead-group").ariaPressed === "false" && !document.querySelector(".lead-completed")');
+    assert.equal(await run('byId("lead-tasks").innerText.includes("工作区 ·")'), false);
     assert.equal(await run('document.querySelectorAll("#lead-tasks .lead-task[data-state=failed]").length'), 1);
     assert.equal(await run('document.querySelectorAll("#lead-tasks .lead-task[data-state=cancelled]").length'), 1);
     assert.equal(await run('document.querySelectorAll("#lead-tasks path.is-running").length'), 2);

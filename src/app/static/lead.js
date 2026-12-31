@@ -967,7 +967,7 @@ function createLeadBoard({
     wires.setAttribute("aria-hidden", "true");
     const graph = new Map();
     for (const t of remaining) bindFlowHover(graph, nodes.get(t.id), [t]);
-    const start = element("div", "", "lead-lane");
+    const start = element("div", "", "lead-sources");
     if (failed.length) {
       const summary = button("失败 · " + failed.length, () => {
         collapsed.delete("failed");
@@ -996,7 +996,15 @@ function createLeadBoard({
       t, t.deps.length ? [...new Set(t.deps.map(id => nodes.get(id)).filter(Boolean))] : [root],
     ]));
     const ranks = new Map([...start.children].map((node, i) => [node, (i + .5) / start.childElementCount]));
-    container.append(wires, start, ...columns.map(column => flowLane(column, nodes, inputs, ranks)));
+    container.append(wires, start);
+    const lanes = columns.map(column => flowLane(column, nodes, inputs, ranks));
+    if (grouped && lanes.length) {
+      const workspace = element("section", "", "lead-workspace");
+      workspace.append(element("strong", "工作区 · " + remaining.length), ...lanes);
+      container.append(workspace);
+    } else {
+      container.append(...lanes);
+    }
     const style = getComputedStyle(container);
     const gap = parseFloat(style.columnGap);
     const inset = parseFloat(style.paddingTop) / 2;
