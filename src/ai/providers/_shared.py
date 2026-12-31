@@ -54,6 +54,27 @@ def _failure(code: str, message: str) -> ProviderError:
     return ProviderError(message, issue=RunIssue(phase="failed", code=code, message=message))
 
 
+def _network_failure(error: OSError | EOFError | IncompleteRead, stage: str) -> ProviderError:
+    # 异常原文可能含请求地址、凭据或响应内容。只记录类型和数值。
+    reason = error.reason if isinstance(error, URLError) else error
+    detail = type(error).__name__
+    if reason is not error and isinstance(reason, BaseException):
+        detail += f"({type(reason).__name__})"
+    if isinstance(reason, OSError) and isinstance(reason.errno, int):
+        detail += f" errno={reason.errno}"
+    if isinstance(reason, IncompleteRead):
+        detail += f", 已读 {len(reason.partial)} 字节"
+        if isinstance(reason.expected, int):
+            detail += f", 还需 {reason.expected} 字节"
+    if isinstance(reason, TimeoutError):
+        code, message = "TIMEOUT", "模型请求超时"
+    elif isinstance(reason, (SSLCertVerificationError, PermissionError, FileNotFoundError)):
+        code, message = "CONFIG", "无法验证模型服务或访问被拒绝"
+    else:
+        code, message = "TRANSPORT", "模型服务连接中断"
+    return _failure(code, f"{message} ({stage}, {detail})")
+
+
 class HTTPStream(ABC):
     """一个流函数. 构造时固定供应商与模型; 密钥可在构造时给, 也可由每轮请求覆盖."""
 
@@ -115,11 +136,13 @@ class HTTPStream(ABC):
         api_key = request.api_key or self._api_key
         attempt = 0
         while not request.cancelled():
+            stage = "连接或等待响应头"
             try:
                 http_request = Request(self._url, data=body, method="POST")
                 for name, value in self._headers(api_key).items():
                     http_request.add_unredirected_header(name, value)
                 with urlopen(http_request, timeout=self._timeout) as response:
+                    stage = "读取响应流"
                     self._notify(response.status, _response_headers(response.headers))
                     yield from self._parse_sse(response, api_key)
                 return
@@ -138,15 +161,7 @@ class HTTPStream(ABC):
             except ProviderError as error:
                 failure = error
             except (OSError, EOFError, IncompleteRead) as error:
-                reason = error.reason if isinstance(error, URLError) else error
-                if isinstance(reason, TimeoutError):
-                    failure = _failure("TIMEOUT", "模型请求超时")
-                elif isinstance(
-                    reason, (SSLCertVerificationError, PermissionError, FileNotFoundError)
-                ):
-                    failure = _failure("CONFIG", "无法验证模型服务或访问被拒绝")
-                else:
-                    failure = _failure("TRANSPORT", "模型服务连接中断")
+                failure = _network_failure(error, stage)
             except (InvalidURL, UnicodeEncodeError):
                 failure = _failure("CONFIG", "模型服务地址或请求头无效")
             except (ValueError, HTTPException):

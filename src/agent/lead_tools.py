@@ -103,12 +103,15 @@ _ACTIONS = {
     ),
     "decide": (
         "答复成员",
-        "Resolve a pending decision using the exact gate_id in lead_status.",
+        "Resolve a pending decision using the exact gate_id in lead_status. "
+        "Only for verification=true, set verified=true with evidence in text to close "
+        "a confirmed task without rerunning it. Otherwise text resumes the worker.",
         JsonSchemaObject(
             properties={
                 "task_id": _TASK_ID,
                 "gate_id": {"type": "string"},
                 "text": {"type": "string"},
+                "verified": {"type": "boolean"},
             },
             required=("task_id", "gate_id", "text"),
         ),

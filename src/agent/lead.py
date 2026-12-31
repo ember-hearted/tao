@@ -269,6 +269,10 @@ class LeadStore:
                     db.execute("ALTER TABLE task ADD COLUMN gate_id TEXT")
                     db.execute("ALTER TABLE task ADD COLUMN question TEXT")
                 if not db.execute(
+                    "SELECT 1 FROM pragma_table_info('task') WHERE name='verification_input'"
+                ).fetchone():
+                    db.execute("ALTER TABLE task ADD COLUMN verification_input TEXT")
+                if not db.execute(
                     "SELECT 1 FROM pragma_table_info('task') WHERE name='parent_id'"
                 ).fetchone():
                     db.execute("ALTER TABLE task ADD COLUMN parent_id TEXT")
@@ -493,13 +497,15 @@ class LeadStore:
             tasks: list[JsonValue] = []
             for row in db.execute(
                 "SELECT t.id,title,label,status,session_id,session_path,"
-                "result,attempts,deps,due,gate_id,question,parent_id,r.id report_id,r.legacy "
+                "result,attempts,deps,due,gate_id,question,parent_id,r.id report_id,r.legacy,"
+                "verification_input IS NOT NULL AS verification "
                 "FROM task t LEFT JOIN report r ON r.task_id=t.id AND "
                 "r.attempt=t.attempts AND t.status IN ('completed','failed') ORDER BY t.rowid"
             ):
                 if row["id"] in archived:
                     continue
                 item: dict[str, JsonValue] = dict(row)
+                item["verification"] = bool(row["verification"])
                 item["label"] = row["label"] or _preview(row["title"], 25)
                 if row["status"] not in ("completed", "failed"):
                     item["result"] = ""
@@ -691,19 +697,22 @@ class LeadStore:
         text = _text(question, "text")
         with self._db() as db:
             gate = self._block(db, item.key, text, attempt=item.attempt)
-            lead_mail.exchange(
-                db,
-                item.session_id,
-                {
-                    "to": "@leader",
-                    "kind": "question",
-                    "priority": "high",
-                    "text": f"{item.key} [{gate}] " + text[:3900],
-                },
-                item.attempt,
-                archived=self._archived_tasks(db),
-            )
+            self._send_question(db, item, gate, text)
             return {"gate_id": gate, "status": "waiting"}
+
+    def _send_question(self, db: sqlite3.Connection, item: Delivery, gate: str, text: str) -> None:
+        lead_mail.exchange(
+            db,
+            item.session_id,
+            {
+                "to": "@leader",
+                "kind": "question",
+                "priority": "high",
+                "text": f"{item.key} [{gate}] " + text[:3900],
+            },
+            item.attempt,
+            archived=self._archived_tasks(db),
+        )
 
     @staticmethod
     def _block(db: sqlite3.Connection, key: str, text: str, *, attempt: int | None = None) -> str:
@@ -850,20 +859,37 @@ class LeadStore:
             if not row["gate_id"] or row["gate_id"] != p.get("gate_id"):
                 raise ValueError("决定已过期")
             text = _text(p.get("text"), "text")
+            verified = p.get("verified", False)
+            if not isinstance(verified, bool):
+                raise ValueError("verified 必须为布尔值")
+            if verified:
+                if row["status"] != "waiting" or row["verification_input"] is None:
+                    raise ValueError("仅待核验任务可以直接确认完成")
+                if (
+                    row["pending"]
+                    or lead_mail.waiting(db, row["session_id"])
+                    or self._has_active_children(db, key)
+                ):
+                    raise ValueError("仍有新消息或子任务, 请答复成员继续处理")
+                self._record_result(db, row, text, "completed")
+                return
             db.execute(
-                "UPDATE task SET gate_id=NULL,question=NULL,pending=pending||char(10)||?,"
+                "UPDATE task SET gate_id=NULL,question=NULL,verification_input=NULL,"
+                "pending=coalesce(verification_input||char(10),'')||pending||char(10)||?,"
                 "status=CASE WHEN status='running' THEN 'running' ELSE 'queued' END WHERE id=?",
                 ("领队答复(不授予权限): " + text, key),
             )
             _event(db, "decide", _preview(text), key)
         elif action == "cancel" and row["status"] in ("running", "queued", "waiting"):
             db.execute(
-                "UPDATE task SET status='cancelled',gate_id=NULL,question=NULL,pending='' "
+                "UPDATE task SET status='cancelled',gate_id=NULL,question=NULL,"
+                "verification_input=NULL,pending='' "
                 "WHERE id=?",
                 (key,),
             )
             db.execute(
-                "UPDATE task SET status='cancelled',gate_id=NULL,question=NULL,pending='' "
+                "UPDATE task SET status='cancelled',gate_id=NULL,question=NULL,"
+                "verification_input=NULL,pending='' "
                 "WHERE parent_id=? AND status IN ('queued','running','waiting')",
                 (key,),
             )
@@ -1034,61 +1060,111 @@ class LeadStore:
                     "领队处理消息失败" if error else "领队已处理消息",
                 )
                 return
-            row = db.execute(
-                "SELECT pending,gate_id,parent_id FROM task WHERE id=? AND attempts=? "
-                "AND session_id=? AND status='running'",
-                (item.key, item.attempt, item.session_id),
-            ).fetchone()
+            row = self._running(db, item)
             if not row:
                 return
             db.execute(
                 "UPDATE letter SET delivered=? WHERE recipient=? AND delivered=? AND seen=0",
                 (0 if error else 1, item.session_id, -item.attempt),
             )
-            children = db.execute(
-                "SELECT 1 FROM task WHERE parent_id=? AND status IN ('queued','running','waiting')",
-                (item.key,),
-            ).fetchone()
-            if (row["gate_id"] or children) and not error:
+            if not error and (row["gate_id"] or self._has_active_children(db, item.key)):
                 db.execute("UPDATE task SET status='waiting' WHERE id=?", (item.key,))
                 _event(db, "waiting", "等待决定" if row["gate_id"] else "等待子任务", item.key)
                 return
-            if row["gate_id"]:
-                db.execute("UPDATE task SET gate_id=NULL,question=NULL WHERE id=?", (item.key,))
             status = "failed" if error else "completed"
-            if cooldown or (not error and (row[0] or lead_mail.waiting(db, item.session_id))):
+            if cooldown or (
+                not error and (row["pending"] or lead_mail.waiting(db, item.session_id))
+            ):
                 status = "queued"
-            preview = _preview(result)
-            pending = (item.pending + "\n" + row[0]).strip() if error else row[0]
+            pending = (item.pending + "\n" + row["pending"]).strip() if error else row["pending"]
+            self._record_result(db, row, result, status, pending, cooldown, entry_id)
+
+    @staticmethod
+    def _running(db: sqlite3.Connection, item: Delivery) -> sqlite3.Row | None:
+        return db.execute(
+            "SELECT * FROM task WHERE id=? AND attempts=? AND session_id=? AND status='running'",
+            (item.key, item.attempt, item.session_id),
+        ).fetchone()
+
+    @staticmethod
+    def _has_active_children(db: sqlite3.Connection, key: str) -> bool:
+        return (
             db.execute(
-                "UPDATE task SET result=?,status=?,due=?,pending=? WHERE id=?",
-                (
-                    preview,
-                    status,
-                    time.time() + cooldown if cooldown else 0,
-                    pending,
-                    item.key,
-                ),
-            )
-            _event(db, status, preview, item.key)
-            ident = uuid4().hex
+                "SELECT 1 FROM task WHERE parent_id=? AND status IN ('queued','running','waiting')",
+                (key,),
+            ).fetchone()
+            is not None
+        )
+
+    def request_verification(self, item: Delivery, reason: str) -> None:
+        """断流后保留本轮输入, 等领队核验结果或指示原会话继续。"""
+        with self._db() as db:
+            row = self._running(db, item)
+            if not row or item.report:
+                return
+            if row["gate_id"] or self._has_active_children(db, item.key):
+                db.execute(
+                    "UPDATE letter SET delivered=0 WHERE recipient=? AND delivered=? AND seen=0",
+                    (item.session_id, -item.attempt),
+                )
+                db.execute(
+                    "UPDATE task SET status='waiting',pending=? WHERE id=?",
+                    ((item.pending + "\n" + row["pending"]).strip(), item.key),
+                )
+                _event(db, "waiting", "等待决定" if row["gate_id"] else "等待子任务", item.key)
+                return
+            gate = self._block(db, item.key, reason, attempt=item.attempt)
+            if db.execute(
+                "SELECT 1 FROM role,event WHERE leader IS NOT NULL AND task_id=? "
+                "AND kind='start' AND seq>?",
+                (item.key, lead_mail.run_id(db)),
+            ).fetchone():
+                self._send_question(db, item, gate, reason)
+            # 已交给本轮的消息可随核验结果结案, 后到的消息必须留给下一轮。
+            original = [item.pending]
+            original.extend(str(m["text"]) for m in item.mail or [] if isinstance(m, dict))
             db.execute(
-                "INSERT INTO report(id,seq,task_id,attempt,entry_id,fallback) "
-                "VALUES(?,last_insert_rowid(),?,?,?,?)",
-                (ident, item.key, item.attempt, entry_id, None if entry_id else result),
+                "UPDATE letter SET delivered=1 WHERE recipient=? AND delivered=?",
+                (item.session_id, -item.attempt),
             )
-            if status != "queued":
-                self._child_done(db, row["parent_id"], item.key, f"{status} · {preview}")
-                leader = db.execute("SELECT leader FROM role").fetchone()[0]
-                if leader:
-                    db.execute(
-                        "INSERT INTO inbox(id,leader,text) VALUES(?,?,?)",
-                        (
-                            ident,
-                            leader,
-                            _notice(item.key, status, ident, preview),
-                        ),
-                    )
+            db.execute(
+                "UPDATE task SET status='waiting',verification_input=? WHERE id=?",
+                ("\n".join(original).strip(), item.key),
+            )
+            _event(db, "waiting", "等待核验", item.key)
+
+    def _record_result(
+        self,
+        db: sqlite3.Connection,
+        row: sqlite3.Row,
+        result: str,
+        status: str,
+        pending: str = "",
+        cooldown: float = 0,
+        entry_id: str | None = None,
+    ) -> None:
+        key = row["id"]
+        preview = _preview(result)
+        db.execute(
+            "UPDATE task SET result=?,status=?,due=?,pending=?,"
+            "gate_id=NULL,question=NULL,verification_input=NULL WHERE id=?",
+            (preview, status, time.time() + cooldown if cooldown else 0, pending, key),
+        )
+        _event(db, status, preview, key)
+        ident = uuid4().hex
+        db.execute(
+            "INSERT INTO report(id,seq,task_id,attempt,entry_id,fallback) "
+            "VALUES(?,last_insert_rowid(),?,?,?,?)",
+            (ident, key, row["attempts"], entry_id, None if entry_id else result),
+        )
+        if status != "queued":
+            self._child_done(db, row["parent_id"], key, f"{status} · {preview}")
+            leader = db.execute("SELECT leader FROM role").fetchone()[0]
+            if leader:
+                db.execute(
+                    "INSERT INTO inbox(id,leader,text) VALUES(?,?,?)",
+                    (ident, leader, _notice(key, status, ident, preview)),
+                )
 
     def recover(self) -> None:
         """仅持有工作区调度锁的新宿主可执行。中断的外部操作结果未知, 不自动重放。"""

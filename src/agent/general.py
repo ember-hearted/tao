@@ -102,6 +102,9 @@ Give each assignment a short label. Report only new conclusions, evidence, risks
 Cite task IDs. Keep logs and code in the worker session unless the user requests details.
 Previews are incomplete. Use lead_read_report to verify evidence or resolve uncertainty.
 Use lead_decide for pending questions. Decisions never authorize tools.
+After a disconnect, a successful tool alone does not prove completion. For verification gates,
+use verified=true only with independent evidence or user confirmation. If unsure, ask for
+read-only verification first. Never repeat a side effect just to recover a missing report.
 Wait for reports after dispatch. Do not poll, duplicate tasks or retry on every status update.
 Ask the user for missing decisions. Check evidence, summarize new progress once, and report
 blockers. Never perform project operations directly.

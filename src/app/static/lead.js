@@ -268,6 +268,7 @@ function createLeadBoard({
   const collapsed = new Set(["completed", "cancelled"]);
   const marks = { mail: "✉", waiting: "?", completed: "✓", failed: "!", cancelled: "−", running: "●", queued: "○", assign: "→" };
   const short = t => t.label || Array.from(t.title || t.id).slice(0, 25).join("");
+  const taskStatus = t => t.verification ? "待核验" : labels[t.status];
   const member = t => {
     if (t.kind === "mail") return t.label || "团队消息";
     const row = sessions().find(s => (t.session_id && s.id === t.session_id) || (t.session_path && s.path === t.session_path));
@@ -422,11 +423,12 @@ function createLeadBoard({
     const key = draftKey(activePath, t.id);
     const active = ["queued", "running", "waiting"].includes(t.status);
     const canSend = (active && (t.status !== "waiting" || !!t.gate_id)) || t.status === "completed";
-    openForm("任务详情", t.gate_id ? "答复成员" : canSend ? "发送补充" : "", canSend ? () => ({ ...target, action: t.gate_id ? "decide" : "message", gate_id: t.gate_id, text: goal.value.trim() }) : null);
+    const submit = t.verification ? "让成员继续" : t.gate_id ? "答复成员" : canSend ? "发送补充" : "";
+    openForm("任务详情", submit, canSend ? () => ({ ...target, action: t.gate_id ? "decide" : "message", gate_id: t.gate_id, text: goal.value.trim() }) : null);
     dialog.classList.add("lead-panel");
-    fields.append(element("strong", short(t)), element("p", labels[t.status] + " · 尝试 " + t.attempts + " 次 · " + t.id));
+    fields.append(element("strong", short(t)), element("p", taskStatus(t) + " · 尝试 " + t.attempts + " 次 · " + t.id));
     if (t.parent_id) fields.append(element("p", "父任务 · " + t.parent_id));
-    if (t.question) fields.append(element("p", "待决定 · " + t.question));
+    if (t.question) fields.append(element("p", t.verification ? t.question : "待决定 · " + t.question));
     if (t.session_id) fields.append(element("p", member(t)), element("p", usageText(t.usage), "lead-member-usage"));
     if (t.result && !active && !t.legacy) fields.append(element("div", t.result, "lead-summary"));
     loadText("完整任务描述", { action: "read_task", task_id: t.id });
@@ -446,6 +448,16 @@ function createLeadBoard({
     if (goal) goal.value = drafts.get(key) || "";
     panelTask = { task: t, key, goal };
     openWorker(t);
+    if (t.verification) actions.prepend(button("核验完成", () => {
+      openForm("确认任务已完成", "确认完成", () => ({
+        ...target, action: "decide", gate_id: t.gate_id, verified: true, text: evidence.value.trim(),
+      }));
+      panelTask = { task: t, key };
+      fields.append(element("strong", short(t)), element("p", "将核验结果作为任务回报，后续依赖任务可以开始。执行会话不会重跑。"));
+      const evidence = goalInput("核验结果", "写下已核对的结果和依据");
+      actions.prepend(button("返回", () => detail(t), "btn"));
+      evidence.focus();
+    }, "btn"));
     if (active) actions.prepend(button("取消任务", () => {
       openForm("取消任务", "确认取消", () => ({ ...target, action: "cancel" }));
       panelTask = { task: t, key };
@@ -463,11 +475,11 @@ function createLeadBoard({
     const label = short(t);
     if (compact) {
       node.dataset.tip = label;
-      node.setAttribute("aria-label", labels[t.status] + " · " + label);
+      node.setAttribute("aria-label", taskStatus(t) + " · " + label);
       node.append(element("span", marks[t.status]), element("b", label));
       return node;
     }
-    node.append(element("span", marks[t.status] + " " + labels[t.status]), element("b", label),
+    node.append(element("span", marks[t.status] + " " + taskStatus(t)), element("b", label),
       element("small", t.attempts ? member(t) + " · 第 " + t.attempts + " 次" : "待接单"));
     if (t.usage) {
       const stats = element("small", null, "lead-task-usage");

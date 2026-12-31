@@ -16,7 +16,7 @@ from agent.entry import MessageEntry
 from agent.lead import Delivery, LeadStore, TurnBusy, dispatch, reserve_turn
 from agent.runtime import Runtime
 from agent.session import SessionBackend, SessionStore
-from ai.message import AssistantMessage, TextContent
+from ai.message import AssistantMessage, Message, RunIssue, TextContent, ToolResultMessage
 from ai.providers import ProviderError
 
 from .event_bus import event_bus_factory, watch_events
@@ -31,16 +31,34 @@ class LeadResult:
     entry_id: str | None
 
 
+class _RunFailure(ProviderError):
+    def __init__(self, issue: RunIssue, tools: list[str]) -> None:
+        super().__init__(issue.message, issue=issue)
+        self.tools = tools
+
+
+def _successful_batch(messages: list[Message]) -> list[str]:
+    # 只看本次报错前紧邻的工具批。不能跨过用户输入或上一轮答复借用旧结果。
+    names: list[str] = []
+    for message in reversed(messages[:-1]):
+        if not isinstance(message, ToolResultMessage):
+            break
+        if message.is_error:
+            return []
+        names.append(message.tool_name)
+    return list(dict.fromkeys(reversed(names)))
+
+
 def result_text(runtime: Runtime) -> LeadResult:
     if runtime.aborted:
         raise ValueError(runtime.error_message or "本次执行已终止")
+    messages = runtime.messages
     if runtime.error_message:
-        messages = runtime.messages
         last = messages[-1] if messages else None
         if isinstance(last, AssistantMessage) and last.issue and last.stop_reason == "error":
-            raise ProviderError(runtime.error_message, issue=last.issue)
+            raise _RunFailure(last.issue, _successful_batch(messages))
         raise ValueError(runtime.error_message)
-    for msg in reversed(runtime.messages):
+    for msg in reversed(messages):
         if isinstance(msg, AssistantMessage):
             text = "".join(b.text for b in msg.content if isinstance(b, TextContent))
             entries = runtime.session.entries() if runtime.session else []
@@ -223,7 +241,23 @@ class LeadService:
                     raise
                 except Exception as exc:
                     reason = str(exc) or type(exc).__name__
-                    limited = re.search(r"\b429\b|\bTPM\b|rate.limit|限流", reason, re.I)
+                    if isinstance(exc, _RunFailure):
+                        if (
+                            not item.report
+                            and exc.issue.phase == "failed"
+                            and exc.issue.code == "TRANSPORT"
+                            and exc.tools
+                        ):
+                            tools = "、".join(exc.tools)[:200]
+                            self.store.request_verification(
+                                item,
+                                f"{tools} 执行成功后, {reason}。请核对执行会话中的结果, "
+                                "确认任务已完成或告知还需做什么。不要重复已完成的操作。",
+                            )
+                            return
+                        limited = exc.issue.code == "RATE_LIMIT"
+                    else:
+                        limited = bool(re.search(r"\b429\b|\bTPM\b|rate.limit|限流", reason, re.I))
                     delay = 30 * item.attempt if limited and item.attempt < 3 else 0
                     issue = exc.issue if isinstance(exc, ProviderError) else None
                     self.store.finish(item, reason, error=True, cooldown=delay, issue=issue)
