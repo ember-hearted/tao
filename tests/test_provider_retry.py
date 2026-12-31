@@ -153,6 +153,32 @@ def test_stream_error_exhaustion_keeps_upstream_detail(http: MagicMock) -> None:
     assert http.call_count == 4 and sleeps == [0.5, 1, 2]
 
 
+def test_transport_errors_keep_safe_diagnostics_per_attempt(http: MagicMock) -> None:
+    http.side_effect = [
+        Response(b'data: {"choices":[{"delta":{"content":"ok"}}]}\n', reset=True),
+        URLError(ConnectionResetError(54, "secret")),
+        URLError("secret"),
+        IncompleteRead(b"secret", 12),
+    ]
+    retries: list[RunIssue] = []
+    with pytest.raises(ProviderError) as caught:
+        for chunk in provider([])(StreamRequest(messages=[], tools=[])):
+            if isinstance(chunk, RunIssue):
+                retries.append(chunk)
+    stream, connect, wrapped = retries
+    assert "读取响应流" in stream.message and "ConnectionResetError" in stream.message
+    assert "等待响应头" in connect.message
+    assert "URLError" in connect.message and "ConnectionResetError" in connect.message
+    assert "errno=54" in connect.message and "URLError" in wrapped.message
+    failed = caught.value.issue
+    assert "IncompleteRead" in failed.message and "已读 6 字节" in failed.message
+    assert "还需 12 字节" in failed.message
+    for issue in [*retries, failed]:
+        assert issue.code == "TRANSPORT"
+        assert "secret" not in str(issue.to_dict())
+    assert "secret" not in str(caught.value)
+
+
 def test_exhaustion(http: MagicMock) -> None:
     http.side_effect = URLError("secret")
     sleeps: list[float] = []

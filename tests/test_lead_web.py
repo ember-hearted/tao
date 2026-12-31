@@ -405,3 +405,91 @@ def test_worker_question_resumes_once_after_human_decision(
         assert "已按要求生成" in str(stream.requests[4].messages)
     finally:
         app.close()
+
+
+@pytest.mark.parametrize(
+    ("code", "batch", "expected"),
+    [
+        ("TRANSPORT", "success", "waiting"),
+        ("TRANSPORT", "mixed", "failed"),
+        ("TRANSPORT", "none", "failed"),
+        ("AUTH", "success", "failed"),
+        ("RATE_LIMIT", "success", "queued"),
+    ],
+)
+def test_worker_disconnect_after_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str, batch: str, expected: str
+) -> None:
+    from ai.stream import RunIssue, ThinkingDelta
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    calls = [ToolCall(id="w", name="write", arguments={"path": "result", "content": "done"})]
+    if batch == "mixed":
+        calls.insert(0, ToolCall(id="r", name="read", arguments={"path": "missing"}))
+    steps = [] if batch == "none" else [FauxStep(tool_calls=tuple(calls), stop_reason="toolUse")]
+    disconnect_at = len(steps)
+
+    class Interrupted(FauxStream):
+        def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+            if len(self.requests) == disconnect_at:
+                self.requests.append(request)
+                yield ThinkingDelta(text="private fragment")
+                yield RunIssue(
+                    phase="failed",
+                    code=code,
+                    message="模型异常 (已读 429 字节)" if batch == "none" else "模型异常",
+                )
+                return
+            yield from super().__call__(request)
+
+    stream = Interrupted([*steps, FauxStep(text="收到"), FauxStep(text="已核验")])
+    app = build_app(
+        ServeOptions(
+            provider="faux",
+            model="faux-1",
+            cwd=str(tmp_path),
+            session_backend=JsonlBackend(tmp_path / "sessions"),
+        ),
+        stream=stream,
+    )
+    try:
+        path = app.session_path
+        assert path
+        app.lead_command({"action": "promote", "path": path})
+        app.lead_command({"action": "assign", "path": path, "task_id": "save", "title": "保存"})
+        deadline = time.monotonic() + 5
+        while True:
+            rows = app.lead_status()["tasks"]
+            assert isinstance(rows, list) and isinstance(rows[0], dict)
+            task = rows[0]
+            if task["attempts"] and task["status"] != "running":
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        if batch != "none":
+            assert (tmp_path / "result").read_text() == "done"
+        assert task["status"] == expected
+        if expected != "waiting":
+            return
+        assert task["verification"] and "write" in str(task["question"])
+        wait_for_turns(app, stream, 3)
+        assert "private fragment" not in str(stream.requests[2].messages)
+        assert "write" in str(stream.requests[2].messages)
+        app.lead_command(
+            {
+                "action": "decide",
+                "task_id": "save",
+                "path": path,
+                "gate_id": task["gate_id"],
+                "verified": True,
+                "text": "已核对文件内容",
+            }
+        )
+        wait_for_turns(app, stream, 4)
+        rows = app.lead_status()["tasks"]
+        assert isinstance(rows, list) and isinstance(rows[0], dict)
+        assert rows[0]["status"] == "completed" and rows[0]["attempts"] == 1
+        assert "已核对文件内容" in str(stream.requests[3].messages)
+        assert all("lead_status" in {t.name for t in r.tools} for r in stream.requests[2:])
+    finally:
+        app.close()
