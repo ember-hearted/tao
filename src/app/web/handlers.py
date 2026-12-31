@@ -15,7 +15,6 @@ import logging
 import math
 import os
 import re
-import sqlite3
 import threading
 import time
 from collections import deque
@@ -59,7 +58,7 @@ from agent.skills import SkillCatalog
 from agent.task_notify import watch_tasks
 from agent.team import TeamBoardError
 from agent.titles import normalize_title, title_from_entries
-from agent.workspace_note import NoteConflict, WorkspaceNotes
+from agent.workspace_note import WorkspaceNotes
 from ai.event import MessageEnd, ToolExecutionEnd
 from ai.message import (
     AssistantMessage,
@@ -1207,7 +1206,15 @@ class WebApp:
             for item in tasks:
                 if isinstance(item, dict):
                     item.pop("title", None)
-        state["available"] = isinstance(self.runtime, GeneralAgent) and self.runtime.lead_available
+        runtime = self.runtime
+        state["available"] = isinstance(runtime, GeneralAgent) and runtime.lead_available
+        if (
+            isinstance(runtime, GeneralAgent)
+            and state["leader_id"]
+            and state["leader_id"] == runtime.session_id
+            and runtime.workspace_notes_enabled
+        ):
+            state["note"] = WorkspaceNotes(self._sessions_dir).summary()
         for path, action in self._pending_role.copy().items():
             state.update(pending_path=str(path), pending_action=action)
         return state
@@ -1307,16 +1314,6 @@ class WebApp:
             if self._background.get(path) is session and not session.busy:
                 self._background.pop(path)
                 await self._retire(session)
-
-    def save_workspace_note(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        try:
-            return WorkspaceNotes(self._sessions_dir).save(payload).payload()
-        except NoteConflict as error:
-            raise WebRequestError(409, str(error)) from error
-        except ValueError as error:
-            raise WebRequestError(400, str(error)) from error
-        except (OSError, sqlite3.Error) as error:
-            raise WebRequestError(503, "无法保存工作区便签") from error
 
     def overview(self, *, tasks: bool = True) -> dict[str, JsonValue]:
         """当前会话的运行现场: 子代理, 定时任务, 任务树."""
@@ -2094,7 +2091,6 @@ class WebApp:
             "pending_interaction": self._active.pending(),
             "issue": self._active.events.issue,
             "workspace": {
-                "note": WorkspaceNotes(self._sessions_dir).snapshot(),
                 "name": workspace.name or str(workspace),
                 "path": str(workspace),
             },

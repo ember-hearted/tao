@@ -27,6 +27,20 @@
 #lead-heading {font-size:17px;letter-spacing:-.02em}
 #lead-board h3 {margin:16px 0 8px;font-size:14px}
 #lead-board p {margin:4px 0;font-size:12px;color:var(--muted)}
+#lead-board #lead-note:not([hidden]) {
+  flex:none;
+  margin-top:10px;
+  padding:8px 12px;
+  border-left:3px solid var(--accent-border);
+  background:var(--surface-2);
+  color:var(--ink);
+  line-height:1.6;
+  overflow-wrap:anywhere;
+  display:-webkit-box;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:2;
+  overflow:hidden;
+}
 #lead-board .btn {padding:6px 10px;min-height:32px;font-size:12px}
 .lead-bar {justify-content:space-between;margin:14px 0 10px}
 .lead-bar button,.lead-root {padding:5px 10px;border-radius:7px;font-size:12px;color:var(--muted)}

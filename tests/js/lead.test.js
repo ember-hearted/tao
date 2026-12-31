@@ -75,6 +75,12 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click(lead + '[aria-label="升格为领队"]');
     await click('#lead-dialog .btn--primary');
     await wait('!byId("lead-board").hidden && !byId("lead-add").disabled');
+    assert.equal(await run('byId("lead-note").checkVisibility()'), false);
+    state.note = { status: "待评审", text: "已验证 <b>登录</b>，等待确认" };
+    stream.write('event: tool_end\ndata: {"name":"workspace_note_update","status":"ok"}\n\n');
+    await wait('byId("lead-note").checkVisibility()');
+    assert.equal(await run('byId("lead-note").innerText'), "待评审 · 已验证 <b>登录</b>，等待确认");
+    assert.equal(await run('byId("lead-note").isContentEditable'), false);
     assert.equal(await run('sessionList.querySelector(".conv").dataset.path'), "/a.jsonl");
     assert.equal(await run('!!sessionList.querySelector(".conv [aria-label=归档会话]")'), true);
     assert.equal(await run('!!sessionList.querySelector(".conv:first-child [aria-label=升格为领队]")'), false);
@@ -209,6 +215,8 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     assert.equal(await run('byId("lead-goal").value'), "只属于第一项");
     await click('#lead-dialog .icon-btn');
     await page.cdp.send("Emulation.setDeviceMetricsOverride", { width: 360, height: 720, deviceScaleFactor: 1, mobile: true });
+    state.note = { status: "", text: "验收".repeat(300) };
+    await run('leadBoard.refresh()');
     await click('#chat-tab');
     assert.equal(await run('byId("input").checkVisibility()'), true);
     await click('#lead-tab');
@@ -219,9 +227,11 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     assert.equal(await run('byId("lead-dialog").offsetWidth === innerWidth'), true);
     await click('#lead-dialog .icon-btn');
     await click(lead + '[data-act="more"]');
+    assert.equal(await run('byId("lead-note").innerText'), state.note.text);
     await click(lead + '[aria-label="降格为普通会话"]');
     await click('#lead-dialog .btn--primary');
     await wait('byId("lead-tab").hidden && byId("lead-board").hidden');
+    assert.equal(await run('byId("lead-note").textContent'), "");
     await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 2');
     assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "demote"]);
   } finally {

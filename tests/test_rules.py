@@ -57,6 +57,7 @@ def test_special_calls(tmp_path: Path) -> None:
     check(tmp_path, "write", "team_plan", {}, True)
     check(tmp_path, "write", "team_task_complete", {}, True)
     check(tmp_path, "write", "team_task_unknown", {}, False)
+    check(tmp_path, "write", "workspace_note_update", {}, True)
     check(tmp_path, "write", "lead_assign", {}, True)
     check(tmp_path, "write", "lead_unknown", {}, False)
     check(tmp_path, "write", "write", {"temporary": True, "path": "demo.py"}, True)

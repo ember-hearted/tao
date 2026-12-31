@@ -1,4 +1,4 @@
-"""每个工作区的会话共用一份有版本的便签。"""
+"""领队维护工作区便签, 执行成员只读。"""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ from ai.tool import (
     ToolUpdate,
     make_result,
 )
+
+from .lead import LeadStore
 
 
 class NoteConflict(ValueError):
@@ -53,11 +55,14 @@ class WorkspaceNotes:
             row = db.execute("SELECT status, text, revision FROM note WHERE id=1").fetchone()
             return WorkspaceNote(*row) if row else WorkspaceNote()
 
-    def snapshot(self) -> dict[str, JsonValue] | None:
+    def summary(self) -> dict[str, JsonValue] | None:
         try:
-            return self.read().payload()
+            note = self.read()
         except (OSError, sqlite3.Error):
             return None
+        if not note.status and not note.text:
+            return None
+        return {"status": note.status, "text": note.text.splitlines()[0] if note.text else ""}
 
     def save(self, params: dict[str, JsonValue]) -> WorkspaceNote:
         status, text, revision = params.get("status"), params.get("text"), params.get("revision")
@@ -113,15 +118,27 @@ class WorkspaceNoteTool:
                 required=("status", "text", "revision"),
             )
             self.prompt_guidelines = (
-                "At milestones, blockers or review handoffs, use workspace_note_read before "
-                "workspace_note_update. Keep user goals and constraints. Replace stale details. "
-                "Start with what changed, where and what comes next. Re-read on conflict."
+                "Maintain the workspace status and note for the team. On milestones, blockers "
+                "or review handoffs, use workspace_note_read before workspace_note_update. "
+                "Summarize verified progress and next steps on the first line. Keep user goals "
+                "and constraints. Replace stale details. Re-read on conflict."
             )
 
     def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
         if not isinstance(args, dict) or args.keys() - self.parameters.properties.keys():
             raise ValueError("便签参数无效")
         return args
+
+    def _update(self, actor: str | None, args: dict[str, JsonValue]) -> WorkspaceNote:
+        store = LeadStore(self.notes.database.parent)
+        with store.role_lock():
+            if not actor or store.leader_id != actor:
+                raise ValueError("只有当前工作区领队可以更新便签")
+            if self.notes.last_read is None or args.get("revision") != self.notes.last_read:
+                raise NoteConflict()
+            note = self.notes.save(args)
+            self.notes.last_read = None
+            return note
 
     async def execute(
         self,
@@ -136,10 +153,7 @@ class WorkspaceNoteTool:
                 note = await asyncio.to_thread(self.notes.read)
                 self.notes.last_read = note.revision
             else:
-                if self.notes.last_read is None or args.get("revision") != self.notes.last_read:
-                    raise NoteConflict()
-                note = await asyncio.to_thread(self.notes.save, args)
-                self.notes.last_read = None
+                note = await asyncio.to_thread(self._update, context.session_id, args)
         except ValueError as error:
             return make_result(str(error), is_error=True)
         except (OSError, sqlite3.Error):

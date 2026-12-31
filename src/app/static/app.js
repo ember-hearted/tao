@@ -3048,6 +3048,9 @@ function settleTool(entry, data) {
 }
 
 function finishTool(data) {
+  if (data.name === "workspace_note_update" && data.status === "ok" && leadBoard.active) {
+    leadBoard.refresh();
+  }
   const entry = data.id ? toolLines.get(data.id) : undefined;
   if (!entry) return;
   if (data.name) {
@@ -3394,8 +3397,6 @@ function onEvent(name, handler) {
     }
   });
 }
-
-const updateWorkspaceNote = createWorkspaceNote({ byId, getJson, postJson });
 
 const workspaces = createWorkspacePicker({
   list: () => getJson("/api/workspaces"),
@@ -6717,7 +6718,6 @@ async function refreshActivity({ poll = false } = {}) {
     renderGit(raw.git);
     renderStats(raw.stats);
     if (version === queueVersion) renderQueue(raw.queued_messages || []);
-    updateWorkspaceNote(raw.workspace?.note);
     const workspaceName = raw.workspace?.name || "工作区";
     byId("workspace-name").textContent = workspaceName;
     byId("workspace-switch").setAttribute("aria-label", "切换或添加工作区，当前 " + workspaceName);

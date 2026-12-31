@@ -33,6 +33,7 @@ from urllib.parse import quote, urlencode
 
 from agent.agents import AgentDescriptor, descriptor_event
 from agent.general import GeneralAgent
+from agent.lead import LeadStore
 from agent.permissions import Permissions
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
@@ -45,6 +46,7 @@ from agent.session import (
     workspace_sessions_dir,
 )
 from agent.team import TeamBoard
+from agent.workspace_note import WorkspaceNotes
 from ai.event import AgentEvent, AgentStart, RunIssue
 from ai.message import (
     AssistantMessage,
@@ -6812,31 +6814,43 @@ class HistoryTest(SessionTestCase):
 
 
 class WorkspaceSessionTest(SessionTestCase):
-    def test_workspace_note_is_shared_and_versioned(self) -> None:
+    def test_leader_promoted_by_another_client_sees_note_before_first_turn(self) -> None:
+        path = self.write_session(self.initial.name)
         server = self.start_with_sessions()
-        endpoint = "/api/workspaces/note"
-        note = {"status": "等评审", "text": "验证登录\n保留原接口", "revision": 0}
-        status, saved = self.post_json(server, endpoint, note)
-        self.assertEqual((status, saved), (200, {**note, "revision": 1}))
-        self.assertEqual(self.post_json(server, endpoint, note)[0], 409)
-        self.assertEqual(self.post_json(server, endpoint, {**saved, "revision": True})[0], 400)
-        self.assertEqual(self.post_json(server, endpoint, {**saved, "text": "x" * 2001})[0], 400)
-        self.post_json(server, "/api/sessions/new", {})
-        overview = self.get_json(server, "/api/overview?tasks=0")[1]
-        self.assertEqual(cast(dict[str, JsonValue], overview["workspace"])["note"], saved)
-        project = self.root / "other"
-        project.mkdir()
-        key = self.post_json(server, "/api/workspaces", {"path": str(project)})[1]["id"]
-        other = self.get_json(server, f"/api/overview?workspace={key}")[1]
+        notes = WorkspaceNotes(self.sessions_dir)
+        notes.save({"status": "待办", "text": "检查配置", "revision": 0})
+        store = LeadStore(self.sessions_dir)
+        actor = SessionStore(path, cwd=str(self.root)).ensure_id()
+        store.command(actor, {"action": "promote", "path": str(path)})
         self.assertEqual(
-            cast(dict[str, JsonValue], other["workspace"])["note"],
-            {"text": "", "status": "", "revision": 0},
+            self.get_json(server, "/api/lead")[1].get("note"),
+            {"status": "待办", "text": "检查配置"},
         )
+        store.command(actor, {"action": "demote"})
+        self.assertNotIn("note", self.get_json(server, "/api/lead")[1])
+
+    def test_only_leader_board_shows_read_only_workspace_summary(self) -> None:
+        server = self.start_with_sessions()
+        notes = WorkspaceNotes(self.sessions_dir)
+        saved = notes.save({"status": "等评审", "text": "验证登录\n保留原接口", "revision": 0})
+        path = self.get_json(server, "/api/sessions")[1]["current"]
+        self.assertNotIn("note", self.get_json(server, "/api/lead")[1])
+        self.assertEqual(
+            self.post_json(server, "/api/lead", {"action": "promote", "path": path})[0], 200
+        )
+        self.assertEqual(
+            self.get_json(server, "/api/lead")[1]["note"], {"status": "等评审", "text": "验证登录"}
+        )
+        edit = {"status": "已完成", "text": "", "revision": 1}
+        self.assertEqual(self.post(server, "/api/workspaces/note", edit)[0], 404)
+        self.assertEqual(notes.read(), saved)
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        self.assertNotIn("note", self.get_json(server, "/api/lead")[1])
+        overview = self.get_json(server, "/api/overview?tasks=0")[1]
+        self.assertNotIn("note", cast(dict[str, JsonValue], overview["workspace"]))
         listing = self.get_json(server, "/api/workspaces")[1]
         rows = cast(list[dict[str, JsonValue]], listing["workspaces"])
-        self.assertEqual(next(row["note"] for row in rows if row["id"] == "main"), saved)
-        cleared = self.post_json(server, endpoint, {"status": "", "text": "", "revision": 1})
-        self.assertEqual(cleared, (200, {"status": "", "text": "", "revision": 2}))
+        self.assertTrue(rows and all("note" not in row for row in rows))
 
     def test_new_session_lands_in_the_launch_workspace_directory(self) -> None:
         server = self.start_with_sessions(new=True)

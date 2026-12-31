@@ -121,12 +121,6 @@ function createWorkspacePicker({ list, open, pick, setHidden, icon }) {
     directory.append(fullPath);
     directory.dataset.tip = item.path;
     detail.append(heading, directory);
-    if (item.note?.status || item.note?.text) {
-      const preview = document.createElement("small");
-      preview.className = "workspace-note-preview";
-      preview.textContent = [item.note.status, item.note.text.split("\n")[0]].filter(Boolean).join(" · ");
-      detail.append(preview);
-    }
     anchor.append(icon("folder"), detail);
     line.append(anchor, newTab(item.id, item.name));
     if (item.id !== "main") {
@@ -285,67 +279,4 @@ function createWorkspacePicker({ list, open, pick, setHidden, icon }) {
 
   document.getElementById("workspace-switch").onclick = () => show();
   return { get id() { return id ?? "main"; }, prepare };
-}
-
-function createWorkspaceNote({ byId, getJson, postJson }) {
-  const button = byId("workspace-note");
-  const dialog = byId("note-dialog");
-  const status = byId("note-status");
-  const text = byId("note-text");
-  const error = byId("note-error");
-  const save = byId("note-save");
-  let latest;
-  let revision;
-
-  function update(note) {
-    if (!note || note.revision < latest?.revision) return;
-    latest = note;
-    button.hidden = false;
-    byId("note-badge").textContent = note.status;
-    byId("note-preview").textContent = note.text.split("\n")[0] || "工作区便签";
-    button.setAttribute("aria-label", "编辑工作区便签 " + button.textContent.trim());
-  }
-
-  button.onclick = () => {
-    if (save.disabled) return;
-    revision = latest.revision;
-    status.value = latest.status;
-    text.value = latest.text;
-    error.hidden = true;
-    save.textContent = "保存";
-    dialog.showModal();
-  };
-  for (const preset of byId("note-states").children) {
-    preset.onclick = () => {
-      if (!status.disabled) status.value = preset.textContent;
-    };
-  }
-  byId("note-cancel").onclick = () => dialog.close();
-  dialog.oncancel = event => { if (save.disabled) event.preventDefault(); };
-  byId("note-form").onsubmit = async event => {
-    event.preventDefault();
-    if (save.disabled) return;
-    save.disabled = status.disabled = text.disabled = byId("note-cancel").disabled = true;
-    try {
-      update(await postJson("/api/workspaces/note", {
-        status: status.value, text: text.value, revision,
-      }, AbortSignal.timeout(15000)));
-      dialog.close();
-    } catch (cause) {
-      error.hidden = false;
-      error.textContent = cause.message;
-      if (cause.status === 409) {
-        const data = await getJson("/api/overview?tasks=0", { signal: AbortSignal.timeout(15000) }).catch(() => null);
-        update(data?.workspace?.note);
-        if (latest.revision > revision) {
-          revision = latest.revision;
-          error.textContent = "便签有更新，请在上方合并修改。\n最新状态：" + latest.status + "\n最新便签：" + latest.text;
-          save.textContent = "合并后保存";
-        }
-      }
-    } finally {
-      save.disabled = status.disabled = text.disabled = byId("note-cancel").disabled = false;
-    }
-  };
-  return update;
 }
