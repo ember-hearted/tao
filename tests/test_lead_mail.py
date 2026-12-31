@@ -61,3 +61,20 @@ def test_member_mail_priority_ack_and_scope(tmp_path: Path) -> None:
     store.finish(a, "done")
     with pytest.raises(ValueError):
         send("two", "late")
+
+
+def test_wake_running_idle_and_leader(tmp_path: Path) -> None:
+    store, leader, a, b = team(tmp_path)
+    store.mail(a.session_id, {"to": "two", "text": "during"}, attempt=1)
+    assert store.claim("two", b.path) is None
+    store.finish(b, "old")
+    follow = store.claim("two", b.path)
+    assert follow and "during" in follow.text
+    store.finish(follow, "new")
+    store.mail(a.session_id, {"to": "@idle", "text": "wake"}, attempt=1)
+    resumed = store.claim("two", b.path)
+    assert resumed and "wake" in resumed.text and "during" not in resumed.text
+    assert store.claim("two", b.path) is None
+    store.mail(a.session_id, {"to": "@leader", "text": "urgent"}, attempt=1)
+    item = store.claim("", Path(str(store.snapshot()["leader_path"])))
+    assert item and item.session_id == leader and "urgent" in item.text

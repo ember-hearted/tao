@@ -13,7 +13,7 @@ from pathlib import Path
 from filelock import FileLock, Timeout
 
 from agent.entry import MessageEntry
-from agent.lead import Delivery, LeadStore, TurnBusy, reserve_turn
+from agent.lead import Delivery, LeadStore, TurnBusy, dispatch, reserve_turn
 from agent.runtime import Runtime
 from agent.session import SessionBackend, SessionStore
 from agent.task_notify import watch_file
@@ -203,7 +203,11 @@ class LeadService:
                         raise ValueError("会话身份已变更")
                     if not header and (item.report or path.name != f"lead-{item.session_id}.jsonl"):
                         raise ValueError("找不到原会话")
-                    result = await self._deliver(item)
+                    token = dispatch.set(item)
+                    try:
+                        result = await self._deliver(item)
+                    finally:
+                        dispatch.reset(token)
                 except asyncio.CancelledError:
                     self.store.finish(item, "执行中断, 请核对结果后重试", error=True)
                     raise
