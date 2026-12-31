@@ -1,8 +1,8 @@
 """定时任务的持久存储, 规则推进与后台投递循环.
 
 服务不创建会话也不驱动模型: 调用方给一个异步投递回调, 回调拿到到期的任务,
-把提醒送进会话并返回实际使用的会话路径 (新建目标时由宿主分配). 投递成功后
-服务才推进 scheduled_at 并落盘; 投递失败保留任务, 由下一轮循环重试.
+把提醒送进会话并返回实际使用的会话路径 (新建目标时由宿主分配). 投递成功或前置检查跳过后
+服务推进 scheduled_at 并落盘; 投递失败保留任务, 由下一轮循环重试.
 """
 
 from __future__ import annotations
@@ -15,8 +15,10 @@ import secrets
 import threading
 from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
+from types import EllipsisType
 from typing import Literal, cast
 
 from filelock import FileLock, Timeout
@@ -24,13 +26,14 @@ from filelock import FileLock, Timeout
 from ai.message import JsonValue
 
 from .model import (
+    HISTORY_LIMIT,
     ScheduledTask,
     ScheduleError,
+    SchedulePrecheck,
     ScheduleTarget,
     ScheduleTiming,
     TaskStatus,
     format_instant,
-    parse_instant,
     utc_now,
     validate_title,
 )
@@ -60,10 +63,12 @@ class ScheduleService:
         *,
         now: Callable[[], datetime] | None = None,
         poll_interval: float = 1.0,
+        run_precheck: Callable[[ScheduledTask], Awaitable[str | None]] | None = None,
         default_tool_target: Literal["new_once", "session"] = "new_once",
     ) -> None:
         self.path = Path(path)
         self.default_tool_target = default_tool_target
+        self.run_precheck = run_precheck
         self._now = now or utc_now
         self._poll_interval = max(0.01, poll_interval)
         self._lock = threading.RLock()
@@ -148,6 +153,8 @@ class ScheduleService:
         prompt: str,
         timing: ScheduleTiming | JsonValue,
         target: ScheduleTarget | JsonValue = None,
+        paused: JsonValue = False,
+        precheck: JsonValue = None,
     ) -> ScheduledTask:
         current = _utc(self._now())
         parsed_timing = (
@@ -156,6 +163,9 @@ class ScheduleService:
         parsed_target = (
             target if isinstance(target, ScheduleTarget) else ScheduleTarget.from_payload(target)
         )
+        if not isinstance(paused, bool):
+            raise ScheduleError("invalid_input", "paused 必须是布尔值")
+        check = SchedulePrecheck.from_payload(precheck)
         clean_title = validate_title(title)
         clean_prompt = prompt.strip()
         if not clean_prompt:
@@ -170,39 +180,14 @@ class ScheduleService:
                 timing=parsed_timing,
                 scheduled_at=format_instant(first),
                 target=parsed_target,
-                status="active",
+                status="paused" if paused else "active",
+                precheck=check,
                 created_at=stamp,
                 updated_at=stamp,
             )
             self._tasks[task.id] = task
             self._save()
             return task
-
-    def _rebuild(
-        self,
-        task: ScheduledTask,
-        *,
-        title: str,
-        prompt: str,
-        timing: ScheduleTiming,
-        scheduled_at: str,
-        target: ScheduleTarget,
-        status: TaskStatus,
-        updated_at: str,
-        last_delivery: dict[str, JsonValue] | JsonValue = None,
-    ) -> ScheduledTask:
-        return ScheduledTask(
-            id=task.id,
-            title=title,
-            prompt=prompt,
-            timing=timing,
-            scheduled_at=scheduled_at,
-            target=target,
-            status=status,
-            created_at=task.created_at,
-            updated_at=updated_at,
-            last_delivery=cast(dict[str, JsonValue] | None, last_delivery),
-        )
 
     def update(
         self,
@@ -212,6 +197,7 @@ class ScheduleService:
         prompt: str | None = None,
         timing: ScheduleTiming | JsonValue | None = None,
         target: ScheduleTarget | JsonValue | None = None,
+        precheck: JsonValue | EllipsisType = ...,
     ) -> ScheduledTask:
         current = _utc(self._now())
         stamp = format_instant(current)
@@ -237,16 +223,17 @@ class ScheduleService:
                     if isinstance(target, ScheduleTarget)
                     else ScheduleTarget.from_payload(target)
                 )
-            updated = self._rebuild(
+            updated = replace(
                 task,
                 title=clean_title,
                 prompt=clean_prompt,
                 timing=new_timing,
                 scheduled_at=scheduled_at,
                 target=new_target,
-                status=task.status,
+                precheck=task.precheck
+                if precheck is ...
+                else SchedulePrecheck.from_payload(precheck),
                 updated_at=stamp,
-                last_delivery=task.last_delivery,
             )
             self._tasks[task_id] = updated
             self._save()
@@ -258,16 +245,10 @@ class ScheduleService:
             task = self._get(task_id)
             if task.status == "ended":
                 raise ScheduleError("invalid_state", "已结束的任务不能暂停")
-            updated = self._rebuild(
+            updated = replace(
                 task,
-                title=task.title,
-                prompt=task.prompt,
-                timing=task.timing,
-                scheduled_at=task.scheduled_at,
-                target=task.target,
                 status="paused",
                 updated_at=stamp,
-                last_delivery=task.last_delivery,
             )
             self._tasks[task_id] = updated
             self._save()
@@ -284,17 +265,12 @@ class ScheduleService:
             if scheduled_at <= current:
                 if task.timing.kind in ("after", "at"):
                     raise ScheduleError("invalid_state", "一次性任务已过期, 请先用 update 换新时间")
-                scheduled_at = _future_occurrence(task.timing, current)
-            updated = self._rebuild(
+                scheduled_at = task.timing.first_occurrence(current)
+            updated = replace(
                 task,
-                title=task.title,
-                prompt=task.prompt,
-                timing=task.timing,
                 scheduled_at=format_instant(scheduled_at),
-                target=task.target,
                 status="active",
                 updated_at=stamp,
-                last_delivery=task.last_delivery,
             )
             self._tasks[task_id] = updated
             self._save()
@@ -314,39 +290,81 @@ class ScheduleService:
         occurrence: str,
         session_path: str | None = None,
     ) -> ScheduledTask:
-        """投递成功: 记录回执, 推进下次发生时点, new_once 目标转成固定会话."""
+        return self._record(task_id, occurrence, "delivered", session_path=session_path)
+
+    def _record(
+        self,
+        task_id: str,
+        occurrence: str,
+        result: Literal["delivered", "skipped_precheck", "failed"],
+        *,
+        session_path: str | None = None,
+        reason: str | None = None,
+        expected: ScheduledTask | None = None,
+    ) -> ScheduledTask:
         current = _utc(self._now())
         stamp = format_instant(current)
-        occurrence_dt = parse_instant(occurrence)
         with self._write():
             task = self._get(task_id)
             if task.status != "active" or task.scheduled_at != occurrence:
                 return task
-            occurred, next_dt = task.timing.next_after_due(occurrence_dt, current)
-            status: TaskStatus = "active" if next_dt is not None else "ended"
-            target = task.target
-            if target.kind == "new_once" and session_path:
-                target = ScheduleTarget(kind="session", session_path=session_path, cwd=target.cwd)
-            receipt: dict[str, JsonValue] = {
+            if expected is not None and task != expected:
+                return task
+            occurred, next_dt = task.timing.next_after_due(task.scheduled_dt, current)
+            record: dict[str, JsonValue] = {
                 "scheduled_at": format_instant(occurred),
-                "delivered_at": stamp,
+                "recorded_at": stamp,
+                "status": result,
             }
-            if session_path is not None:
-                receipt["session_path"] = session_path
-            updated = self._rebuild(
+            if reason is not None:
+                record["reason"] = reason
+            target = task.target
+            receipt = task.last_delivery
+            status: TaskStatus = "active" if next_dt is not None else "ended"
+            if result == "failed":
+                if (
+                    task.history
+                    and task.history[-1].get("status") == "failed"
+                    and task.history[-1].get("reason") == reason
+                    and task.history[-1].get("scheduled_at") == record["scheduled_at"]
+                ):
+                    return task
+                next_dt = task.scheduled_dt
+                status = "active"
+            elif result == "delivered":
+                receipt = {"scheduled_at": record["scheduled_at"], "delivered_at": stamp}
+                if session_path:
+                    receipt["session_path"] = session_path
+                    if target.kind == "new_once":
+                        target = ScheduleTarget(
+                            kind="session", session_path=session_path, cwd=target.cwd
+                        )
+            updated = replace(
                 task,
-                title=task.title,
-                prompt=task.prompt,
-                timing=task.timing,
-                scheduled_at=format_instant(next_dt if next_dt is not None else occurred),
+                scheduled_at=format_instant(next_dt or occurred),
                 target=target,
                 status=status,
                 updated_at=stamp,
                 last_delivery=receipt,
+                history=(*task.history[1 - HISTORY_LIMIT :], record),
             )
             self._tasks[task_id] = updated
             self._save()
             return updated
+
+    async def _check(self, task: ScheduledTask) -> str | None:
+        if self.run_precheck is None:
+            return "宿主没有配置前置检查"
+        assert task.precheck is not None
+        try:
+            async with asyncio.timeout(task.precheck.timeout_seconds):
+                return await self.run_precheck(task)
+        except SkipDelivery:
+            raise
+        except TimeoutError:
+            return f"前置检查超时 ({task.precheck.timeout_seconds} 秒)"
+        except Exception as error:
+            return f"前置检查出错 ({type(error).__name__})"
 
     def _delay_until_due(self) -> float:
         current = _utc(self._now())
@@ -373,7 +391,33 @@ class ScheduleService:
             try:
                 if self.get(task.id) != task:
                     continue
-                session_path = await deliver(task)
+                if task.precheck is not None:
+                    reason = await self._check(task)
+                    if self.get(task.id) != task:
+                        continue
+                    if reason is not None:
+                        self._record(
+                            task.id,
+                            task.scheduled_at,
+                            "skipped_precheck",
+                            reason=reason,
+                            expected=task,
+                        )
+                        self.last_error = None
+                        return True
+                try:
+                    session_path = await deliver(task)
+                except SkipDelivery:
+                    raise
+                except Exception as error:
+                    self._record(
+                        task.id,
+                        task.scheduled_at,
+                        "failed",
+                        reason=type(error).__name__,
+                        expected=task,
+                    )
+                    raise
                 self.complete_delivery(
                     task.id, occurrence=task.scheduled_at, session_path=session_path
                 )
@@ -397,22 +441,6 @@ class ScheduleService:
                 self.last_error = f"{type(error).__name__}: {error}"
             delay = self._poll_interval if self.last_error is not None else self._delay_until_due()
             await asyncio.sleep(max(0.01, delay))
-
-
-def _future_occurrence(timing: ScheduleTiming, now: datetime) -> datetime:
-    """暂停恢复: 求一个严格晚于 now 的发生时点."""
-    if timing.kind == "every":
-        assert timing.every_seconds is not None
-        return now + timedelta(seconds=timing.every_seconds)
-    if timing.kind == "cron":
-        assert timing.expression is not None
-        from .model import cron_next
-
-        nxt = cron_next(timing.expression, now)
-        if nxt is None:
-            raise ScheduleError("invalid_timing", "cron 规则没有可表示的未来发生时点")
-        return nxt
-    raise ScheduleError("invalid_state", "一次性任务已过期, 请先用 update 换新时间")
 
 
 __all__ = ("Deliver", "ScheduleService", "SkipDelivery")

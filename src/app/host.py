@@ -35,6 +35,7 @@ from ai.stream import StreamFn
 
 from .agents import build_general_agent
 from .lead import LeadResult, LeadService, result_text
+from .schedule import run_precheck
 from .settings import auto_title_config
 
 type StreamFactory = Callable[[str, str], StreamFn]
@@ -78,7 +79,9 @@ class AgentHost:
         self._stream_factory = stream_factory
         root = Path(cwd).resolve() / ".tao"
         self.schedule = ScheduleService(
-            root / "schedule.json", default_tool_target=default_schedule_target
+            root / "schedule.json",
+            default_tool_target=default_schedule_target,
+            run_precheck=self._check_schedule,
         )
         self.im_root = root / "im"
         self.im = ImService(self.im_root, session_dir=self.session_backend.directory)
@@ -249,6 +252,21 @@ class AgentHost:
             if self.session_backend.exists(path):
                 return path
         return None
+
+    async def check_schedule_command(self, task: ScheduledTask) -> str | None:
+        assert task.precheck is not None
+        return await run_precheck(
+            task.precheck,
+            cwd=self.cwd,
+            profile=self.profile,
+            approval=self.approval,
+            sandbox=self.sandbox,
+        )
+
+    async def _check_schedule(self, task: ScheduledTask) -> str | None:
+        if self.im_schedule_path(task) is not None:
+            raise SkipDelivery
+        return await self.check_schedule_command(task)
 
     async def _deliver_schedule(self, task: ScheduledTask) -> str:
         if self.im_schedule_path(task) is not None:

@@ -81,6 +81,7 @@ class ImEntry:
         self.options = options
         self.config = config
         self.agent_host = agent_host
+        agent_host.schedule.run_precheck = self._check_schedule
         self.im_host = im_host
         self.agents = agents
         self.adapter = adapter
@@ -115,7 +116,7 @@ class ImEntry:
             )
         self._started = True
 
-    async def _deliver_schedule(self, task: ScheduledTask) -> str:
+    def _prepare_schedule(self, task: ScheduledTask) -> tuple[Path, str, ImDelivery]:
         path = self.agent_host.im_schedule_path(task)
         if path is None:
             raise SkipDelivery
@@ -140,7 +141,15 @@ class ImEntry:
         )
         if not allows_delivery(self.im_host.sources, record, delivery):
             raise SkipDelivery
-        await sessions.deliver(record.session_id, delivery)
+        return path, record.session_id, delivery
+
+    async def _check_schedule(self, task: ScheduledTask) -> str | None:
+        self._prepare_schedule(task)
+        return await self.agent_host.check_schedule_command(task)
+
+    async def _deliver_schedule(self, task: ScheduledTask) -> str:
+        path, session_id, delivery = self._prepare_schedule(task)
+        await self.im_host.sessions.deliver(session_id, delivery)
         return str(path)
 
     async def stop(self) -> None:

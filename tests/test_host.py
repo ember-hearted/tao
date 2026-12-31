@@ -9,6 +9,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 
+import pytest
+
 from agent.im import ImInbound
 from agent.profile import AgentProfile
 from agent.runtime import Runtime
@@ -239,3 +241,71 @@ def test_web_app_starts_and_stops_background_services(tmp_path: Path) -> None:
     finally:
         app.close()
     assert services.stopped == 1
+
+
+def test_host_precheck_is_scoped_and_skips_before_session_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.profiles.default import build_profile
+
+    home = tmp_path / "home"
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    registry = home / ".tao" / "prechecks.json"
+    registry.parent.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    calls: list[str] = []
+
+    def factory(_provider: str, model: str) -> StreamFn:
+        calls.append(model)
+        return cast(StreamFn, FauxStream([FauxStep(text="完成")]))
+
+    host = AgentHost(
+        profile=build_profile(),
+        provider="faux",
+        model="faux-1",
+        cwd=str(workspace),
+        approval="allow",
+        stream_factory=factory,
+    )
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    host.schedule._now = lambda: now
+
+    def fire(command: str) -> str:
+        nonlocal now
+        task = host.schedule.create(
+            title="检查",
+            prompt="查收",
+            timing={"kind": "after", "after_seconds": 1},
+            precheck={"command": command, "timeout_seconds": 1},
+        )
+        now += timedelta(seconds=2)
+        assert asyncio.run(host.schedule.process_due(host._deliver_schedule))
+        done = host.schedule.get(task.id)
+        assert done.status == "ended"
+        result = done.history[-1]
+        if result["status"] == "delivered":
+            return "delivered"
+        assert result["status"] == "skipped_precheck"
+        assert done.target.kind == "new_once"
+        return str(result["reason"])
+
+    marker = workspace / "marker"
+    command = "test -e marker"
+    registry.write_text(json.dumps({str(home): ["touch marker"]}))
+    assert "授权" in fire("touch marker")
+    assert not marker.exists()
+    registry.write_text(
+        json.dumps({str(workspace.resolve()): [command, "sleep 30", "touch marker"]})
+    )
+    assert "退出码 1" in fire(command)
+    assert "超时" in fire("sleep 30")
+    host.approval = "read-only"
+    assert "拒绝" in fire("touch marker")
+    assert not marker.exists()
+    assert not calls
+    marker.touch()
+    host.approval = "allow"
+    assert fire(command) == "delivered"
+    assert calls == ["faux-1"]

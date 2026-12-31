@@ -529,3 +529,33 @@ test("collapsed running turns show live activity in the message head", { timeout
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("scheduled activity shows the latest skip and previous deliveries", async () => {
+  const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
+  const server = await startServer();
+  let page;
+  try {
+    page = await launchPage({ url: listen(server), readyExpression: "typeof renderSchedule === 'function'" });
+    const result = await evaluate(page.cdp, `(() => {
+      renderSchedule({ schedule: [{
+        id: "sch-1", status: "active", title: "巡检",
+        timing: {kind:"cron", expression:"@weekdays", timezone:"Asia/Shanghai"},
+        history: [
+          {status:"delivered", recorded_at:"2026-01-02T01:00:00Z"},
+          {status:"skipped_precheck", recorded_at:"2026-01-05T01:00:00Z", reason:"前置检查退出码 1"},
+        ],
+      }] });
+      const pane = document.querySelector("#activity-pane-schedule");
+      const summary = pane.querySelector("summary");
+      summary.click();
+      return [pane.textContent, summary.textContent, pane.querySelector("details").open];
+    })()`);
+    assert.match(result[0], /@weekdays Asia\/Shanghai/);
+    assert.match(result[0], /已投递/);
+    assert.match(result[1], /跳过（前置检查未通过）.*退出码 1/);
+    assert.equal(result[2], true);
+  } finally {
+    await page?.dispose();
+    server.close();
+  }
+});

@@ -7,6 +7,7 @@
 from .model import (
     ScheduledTask,
     ScheduleError,
+    SchedulePrecheck,
     ScheduleTarget,
     ScheduleTiming,
     cron_next,
@@ -25,6 +26,7 @@ __all__ = (
     "ScheduleEditTool",
     "ScheduleError",
     "ScheduleListTool",
+    "SchedulePrecheck",
     "ScheduleService",
     "ScheduleTarget",
     "ScheduleTiming",

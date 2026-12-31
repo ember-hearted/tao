@@ -24,7 +24,8 @@ _TIMING_SCHEMA: dict[str, JsonValue] = {
     "description": (
         "Time rule. kind=after uses after_seconds; kind=at uses an ISO 8601 time with an "
         "offset in at; kind=every uses every_seconds (at least 60); kind=cron uses a "
-        "five-field expression (host local time)."
+        "five-field expression, @hourly, @daily, @weekdays (09:00 Mon-Fri), @weekly or @monthly. "
+        "Optional IANA timezone defaults to host local time."
     ),
     "properties": {
         "kind": {"type": "string", "enum": ["after", "at", "every", "cron"]},
@@ -32,8 +33,23 @@ _TIMING_SCHEMA: dict[str, JsonValue] = {
         "at": {"type": "string"},
         "every_seconds": {"type": "integer"},
         "expression": {"type": "string"},
+        "timezone": {"type": "string"},
     },
     "required": ["kind"],
+}
+
+_PRECHECK_SCHEMA: dict[str, JsonValue] = {
+    "type": ["object", "null"],
+    "description": (
+        "Optional host-approved Bash command before scheduled delivery only. "
+        "Only exit code 0 delivers. Requires a matching local prechecks.json entry "
+        "and noninteractive Bash permission. Pass null on update to remove."
+    ),
+    "properties": {
+        "command": {"type": "string"},
+        "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300, "default": 10},
+    },
+    "required": ["command"],
 }
 
 _TARGET_SCHEMA: dict[str, JsonValue] = {
@@ -139,6 +155,8 @@ class ScheduleCreateTool(_ScheduleTool):
             },
             "timing": _TIMING_SCHEMA,
             "target": _TARGET_SCHEMA,
+            "precheck": _PRECHECK_SCHEMA,
+            "paused": {"type": "boolean", "description": "Create disabled until resumed"},
         },
         required=("title", "prompt", "timing"),
     )
@@ -174,6 +192,8 @@ class ScheduleCreateTool(_ScheduleTool):
                 prompt=prompt,
                 timing=timing,
                 target=target,
+                paused=params.get("paused", False),
+                precheck=params.get("precheck"),
             )
         except (ScheduleError, ValueError) as error:
             return _error(error)
@@ -217,7 +237,9 @@ class ScheduleListTool(_ScheduleTool):
 
 class ScheduleViewTool(_ScheduleTool):
     name: str = "schedule_view"
-    description: str = "View a scheduled task's time rule, target, and latest delivery receipt."
+    description: str = (
+        "View a scheduled task's time rule, target, latest delivery and recent run history."
+    )
     prompt_snippet: str | None = "schedule_view: view a scheduled task"
     prompt_guidelines: str | None = None
     read_only: bool = True
@@ -262,6 +284,7 @@ class ScheduleEditTool(_ScheduleTool):
             "prompt": {"type": "string"},
             "timing": _TIMING_SCHEMA,
             "target": _TARGET_SCHEMA,
+            "precheck": _PRECHECK_SCHEMA,
         },
         required=("id", "action"),
     )
@@ -320,6 +343,7 @@ class ScheduleEditTool(_ScheduleTool):
                 prompt=prompt,
                 timing=clean_timing,
                 target=clean_target,
+                precheck=params.get("precheck", ...),
             )
         except (ScheduleError, ValueError) as error:
             return _error(error)

@@ -379,3 +379,161 @@ def test_schedule_tools_create_list_view_edit(tmp_path: Path) -> None:
     assert deleted.is_error is False
     with pytest.raises(ScheduleError):
         service.get(task_id)
+
+
+def test_cron_timezone_aliases_and_dst() -> None:
+    fri = datetime(2026, 1, 2, 2, tzinfo=UTC)
+    assert cron_next("@weekdays", fri, "Asia/Shanghai") == datetime(2026, 1, 5, 1, tzinfo=UTC)
+    assert cron_next("@hourly", fri, "Asia/Kathmandu") == datetime(2026, 1, 2, 2, 15, tzinfo=UTC)
+    assert cron_next("@daily", fri, "Asia/Shanghai") == datetime(2026, 1, 2, 16, tzinfo=UTC)
+    gap = datetime(2026, 3, 8, 5, tzinfo=UTC)
+    assert cron_next("30 2 * * *", gap, "America/New_York") == datetime(
+        2026, 3, 9, 6, 30, tzinfo=UTC
+    )
+    fold = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
+    assert cron_next("30 1 * * *", fold, "America/New_York") == datetime(
+        2026, 11, 2, 6, 30, tzinfo=UTC
+    )
+    with pytest.raises(ScheduleError):
+        cron_next("@hourly", fri, "unknown/zone")
+
+
+def test_paused_precheck_tools_and_history(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 1, 1, tzinfo=UTC))
+    outcomes = iter(["exit 1", None, None])
+    calls: list[str] = []
+
+    async def check(item: ScheduledTask) -> str | None:
+        assert item.precheck is not None
+        calls.append(item.precheck.command)
+        return next(outcomes)
+
+    async def deliver(item: ScheduledTask) -> str:
+        calls.append(item.prompt)
+        if len(calls) == 3:
+            raise ConnectionError("sensitive")
+        return "/tmp/session.jsonl"
+
+    service = ScheduleService(tmp_path / "schedule.json", now=clock, run_precheck=check)
+    context = _context(tmp_path)
+    result = asyncio.run(
+        ScheduleCreateTool(service).execute(
+            "create",
+            {
+                "title": "巡检",
+                "prompt": "查收",
+                "paused": True,
+                "timing": {"kind": "cron", "expression": "@weekdays", "timezone": "Asia/Shanghai"},
+                "precheck": {"command": "test -f pending"},
+            },
+            context,
+        )
+    )
+    assert not result.is_error
+    [task] = service.list()
+    assert task.precheck and task.precheck.timeout_seconds == 10
+    assert task.status == "paused"
+    clock.advance(3600)
+    assert not asyncio.run(service.process_due(deliver))
+    assert not calls
+    assert service.resume(task.id).scheduled_at == "2026-01-02T01:00:00.000Z"
+    clock.advance(86400)
+    assert asyncio.run(service.process_due(deliver))
+    skipped = service.get(task.id)
+    assert skipped.last_delivery is None and skipped.target.kind == "new_once"
+    assert skipped.scheduled_at == "2026-01-05T01:00:00.000Z"
+    assert skipped.history[-1]["reason"] == "exit 1"
+    assert not asyncio.run(service.process_due(deliver))
+    clock.advance(3 * 86400)
+    assert not asyncio.run(service.process_due(deliver))
+    assert service.get(task.id).scheduled_at == skipped.scheduled_at
+    assert asyncio.run(service.process_due(deliver))
+    assert calls == ["test -f pending", "test -f pending", "查收", "test -f pending", "查收"]
+    reloaded = ScheduleService(service.path).get(task.id)
+    assert [row["status"] for row in reloaded.history] == [
+        "skipped_precheck",
+        "failed",
+        "delivered",
+    ]
+    assert "sensitive" not in str(reloaded.history)
+    assert reloaded.target.kind == "session"
+    service.update(task.id, title="新标题")
+    assert service.get(task.id).precheck == task.precheck
+    edited = asyncio.run(
+        ScheduleEditTool(service).execute(
+            "edit", {"id": task.id, "action": "update", "precheck": None}, context
+        )
+    )
+    assert not edited.is_error
+    assert service.get(task.id).precheck is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "x",
+        {},
+        {"command": "  "},
+        {"command": "x", "timeout_seconds": True},
+        {"command": "x", "timeout_seconds": 301},
+    ],
+)
+def test_invalid_precheck(tmp_path: Path, bad: JsonValue) -> None:
+    service = ScheduleService(tmp_path / "schedule.json")
+    with pytest.raises(ScheduleError):
+        service.create(
+            title="提醒", prompt="检查", timing={"kind": "after", "after_seconds": 1}, precheck=bad
+        )
+    assert not service.list()
+
+
+def test_pause_while_precheck_running_does_not_consume_occurrence(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 1, 1, tzinfo=UTC))
+    other = ScheduleService(tmp_path / "schedule.json", now=clock)
+
+    async def check(item: ScheduledTask) -> str | None:
+        other.pause(item.id)
+        return None
+
+    async def deliver(item: ScheduledTask) -> str:
+        pytest.fail("paused task delivered")
+
+    service = ScheduleService(other.path, now=clock, run_precheck=check)
+    task = service.create(
+        title="巡检",
+        prompt="查收",
+        timing={"kind": "every", "every_seconds": 60},
+        precheck={"command": "true"},
+    )
+    clock.advance(60)
+    assert not asyncio.run(service.process_due(deliver))
+    paused = service.get(task.id)
+    assert paused.status == "paused"
+    assert not paused.history
+    assert paused.scheduled_at == task.scheduled_at
+
+
+def test_precheck_exception_skips_and_history_is_bounded(tmp_path: Path) -> None:
+    clock = _Clock(datetime(2026, 1, 1, tzinfo=UTC))
+
+    async def check(item: ScheduledTask) -> str | None:
+        raise OSError("sensitive")
+
+    async def deliver(item: ScheduledTask) -> str:
+        pytest.fail("precheck failed")
+
+    service = ScheduleService(tmp_path / "schedule.json", now=clock, run_precheck=check)
+    task = service.create(
+        title="巡检",
+        prompt="查收",
+        timing={"kind": "every", "every_seconds": 60},
+        precheck={"command": "false"},
+    )
+    for _ in range(21):
+        clock.advance(60)
+        assert asyncio.run(service.process_due(deliver))
+    history = service.get(task.id).history
+    assert len(history) == 20
+    assert history[0]["scheduled_at"] == "2026-01-01T00:02:00.000Z"
+    assert "OSError" in str(history[-1]["reason"])
+    assert "sensitive" not in str(history)
