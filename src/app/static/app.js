@@ -837,7 +837,7 @@ function setupMessageNav() {
     let answer = "";
     let row = entry.element?.nextElementSibling;
     while (row && !row.classList.contains("msg--user")) {
-      for (const block of row.querySelectorAll(":scope > .turn__body > .text")) {
+      for (const block of row.querySelectorAll(":scope:not([hidden]) > .turn__body > .text")) {
         if (block.textContent.trim()) answer = block.textContent;
       }
       row = row.nextElementSibling;
@@ -2486,6 +2486,7 @@ function finishProcess(turn) {
   const last = turn.entries.at(-1);
   const stopped = turn.stopped || last?.box.dataset.status === "stopped";
   const state = stopped ? "aborted" : turn.failed ? "failed" : "completed";
+  if (turn.failed || stopped) turn.box.dataset.interrupted = "true";
   window.clearInterval(turn.phaseTimer);
   turn.phaseTimer = 0;
   turn.phase = null;
@@ -2650,6 +2651,7 @@ function createTurn(streaming = true, index = null, thread = chatEl) {
 
   box.append(process, body);
   appendChatBox(thread, box);
+  if (streaming && box.previousElementSibling?.dataset.turnId) leadBoard.updateReportVisibility();
   if (streaming) startPhase(turn, "waiting");
   refreshLiveStatus(turn);
   return turn;
@@ -3129,6 +3131,7 @@ function finishTurn(failed = false) {
   foldFinalStep(current);
   current.box.dataset.streaming = "false";
   finishProcess(current);
+  if (current.box.previousElementSibling?.dataset.turnId) leadBoard.updateReportVisibility();
   refreshLiveStatus(current);
   if (!current.failed && !current.stopped && !current.body.childElementCount && current.thinking.hidden && !current.box.querySelector(".text--alignment")) {
     current.box.remove();
@@ -3278,6 +3281,7 @@ function renderHistory(messages, thread = chatEl, running = false, { indexBase =
 
   if (thread !== chatEl) return;
   pending.forEach((node) => chatEl.appendChild(node));
+  leadBoard.updateReportVisibility();
   if (count > 0) {
     scrollToEnd(true);
   }
@@ -3293,6 +3297,7 @@ function prependHistory(messages) {
   const height = threadScroll.scrollHeight;
   const top = threadScroll.scrollTop;
   for (let index = nodes.length - 1; index >= 0; index -= 1) chatEl.prepend(nodes[index]);
+  leadBoard.updateReportVisibility();
   nodes.forEach(setupFolds);
   threadScroll.scrollTop = top + (threadScroll.scrollHeight - height);
   syncScrollButton();
@@ -6968,6 +6973,7 @@ function bindEvents() {
   onEvent("user_entry", (data) => {
     if (data.lead_mail?.length) {
       chatEl.insertBefore(leadBoard.mailCard(data.lead_mail), current?.box || null);
+      leadBoard.updateReportVisibility();
       return;
     }
     if (!liveEntryBox || typeof data.entry_id !== "string" || !data.entry_id) return;
@@ -7466,7 +7472,7 @@ async function start() {
 }
 
 const leadBoard = createLeadBoard({
-  getJson, postJson, showToast, sessionTitleText, switchSession, loadSessions,
+  getJson, postJson, showToast, sessionTitleText, switchSession, loadSessions, scrollToEnd,
   sessions: () => sessions,
   current: () => viewPath,
   taskMarkdown,

@@ -69,6 +69,18 @@
 .session-others summary:hover,#lead-usage:hover {color:var(--ink);background:var(--row-hover)}
 #lead-usage {align-self:start;font-size:12px;padding:4px 0;color:var(--accent-text);font-variant-numeric:tabular-nums;text-align:left}
 #lead-usage::after {content:"  ›"}
+.lead-mode {margin-left:auto;color:var(--muted);font-size:12px}
+.lead-mode select {padding:3px 5px;border-radius:6px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;cursor:pointer}
+.lead-work {
+  display:flex;align-items:center;gap:8px;width:100%;padding:10px 14px;
+  border:1px solid var(--line);border-radius:12px;background:var(--surface);color:var(--muted);font-size:13px;
+}
+.lead-work:hover {background:var(--row-hover);color:var(--ink)}
+.lead-work::after {content:"›";margin-left:auto;font-size:18px}
+.lead-work[aria-expanded=true]::after {transform:rotate(90deg)}
+.lead-work.has-error {color:var(--error)}
+.turn[data-notice=blocked] .msg__brand::after {content:"遇到阻塞";color:var(--error)}
+.turn[data-notice=decision] .msg__brand::after {content:"需要你决定";color:var(--accent-text)}
 .lead-breakdown {width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px;font-variant-numeric:tabular-nums}
 .lead-breakdown :is(td,th) {border-bottom:1px solid var(--line);text-align:right;padding:9px 2px;overflow-wrap:anywhere}
 .lead-breakdown :is(td,th):first-child {text-align:left;width:42%}

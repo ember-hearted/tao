@@ -1,7 +1,7 @@
 "use strict";
 
 function createLeadBoard({
-  getJson, postJson, showToast, sessions, sessionTitleText, current, switchSession, loadSessions, roleChanged, taskMarkdown,
+  getJson, postJson, showToast, sessions, sessionTitleText, current, switchSession, loadSessions, roleChanged, taskMarkdown, scrollToEnd,
 }) {
   const $ = id => document.getElementById(id);
   const main = $("main");
@@ -99,6 +99,7 @@ function createLeadBoard({
       viewport = null;
     }
     snapshot = data;
+    if (updateReportVisibility()) scrollToEnd();
     $("lead-error").hidden = true;
     if (availabilityChanged || (leader?.path || null) !== data.leader_path) loadSessions();
     if (!board.hidden) render();
@@ -349,6 +350,7 @@ function createLeadBoard({
 
   function mailCard(mail) {
     const card = element("details", null, "lead-mail");
+    if (mail[0].turn_id) card.dataset.turnId = mail[0].turn_id;
     const head = element("summary");
     const failures = mail.filter(m => m.kind === "failed");
     card.classList.toggle("has-error", !!failures.length);
@@ -376,6 +378,68 @@ function createLeadBoard({
       }
     };
     return card;
+  }
+
+  const mode = $("lead-mode");
+  const modeKey = "tao.leadNotifications";
+  try {
+    const saved = localStorage.getItem(modeKey);
+    if ([...mode.options].some(option => option.value === saved)) mode.value = saved;
+  } catch {}
+  mode.onchange = () => {
+    try { localStorage.setItem(modeKey, mode.value); } catch {}
+    if (updateReportVisibility()) scrollToEnd();
+  };
+
+  function workButton() {
+    const toggle = button("", () => {
+      toggle.setAttribute("aria-expanded", String(toggle.getAttribute("aria-expanded") !== "true"));
+      updateReportVisibility();
+    }, "lead-work");
+    toggle.setAttribute("aria-expanded", "false");
+    return toggle;
+  }
+
+  function updateReportVisibility() {
+    const verbose = mode.value === "verbose" || (snapshot && snapshot.leader_path !== current());
+    let group = null;
+    let last = null;
+    let revealed = false;
+    for (const card of $("chat").querySelectorAll(":scope > .lead-mail[data-turn-id]")) {
+      const notice = snapshot?.notices?.[card.dataset.turnId];
+      const next = card.nextElementSibling;
+      const turn = next?.classList.contains("turn") ? next : null;
+      const visible = verbose || turn?.dataset.interrupted ||
+        (notice?.show && (mode.value !== "quiet" || notice.kind !== "progress"));
+      const previous = card.previousElementSibling;
+      const toggle = previous?.classList.contains("lead-work") ? previous : null;
+      if (verbose) {
+        toggle?.remove();
+        card.hidden = false;
+      } else {
+        if (!group || (toggle || card).previousElementSibling !== last) {
+          group = { button: toggle || workButton(), count: 0, failures: 0 };
+          if (!toggle) card.before(group.button);
+        } else {
+          toggle?.remove();
+        }
+        group.count++;
+        if (card.classList.contains("has-error")) group.failures++;
+        const running = turn?.dataset.streaming === "true";
+        group.button.textContent = (running ? "领队处理中" : "工作过程") + " · " + group.count + " 轮" +
+          (group.failures ? " · " + group.failures + " 轮有失败" : "");
+        group.button.classList.toggle("has-error", !!group.failures);
+        card.hidden = group.button.getAttribute("aria-expanded") !== "true";
+      }
+      if (turn) {
+        if (visible && turn.hidden) revealed = true;
+        turn.hidden = !visible && card.hidden;
+        turn.dataset.notice = notice?.kind || "";
+      }
+      last = turn || card;
+      if (visible) group = null;
+    }
+    return revealed;
   }
 
   const number = value => value == null ? "—" : value.toLocaleString("zh-CN");
@@ -879,7 +943,7 @@ function createLeadBoard({
   pause.onclick = () => command({ action: snapshot.paused ? "resume" : "pause", path: activePath });
   groupButton.onclick = () => command({ action: snapshot.group_completed === false ? "group" : "ungroup", path: activePath });
   add.onclick = assign;
-  return { sync, refresh, changeRole, mailCard,
+  return { sync, refresh, changeRole, mailCard, updateReportVisibility,
     get active() { return !!activePath; },
     get available() { return snapshot?.available !== false; }
   };

@@ -363,6 +363,50 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     assert.ok(await run('document.querySelector(".lead-completed-items").scrollTop > 0'));
     state.tasks.splice(1);
     await click("#lead-list");
+    const mail = turn_id => ({ role: "user", lead_mail: [{ ...success, turn_id }] });
+    const reply = text => ({ role: "assistant", text });
+    const changeMode = value => run(`byId("lead-mode").value = "${value}"; byId("lead-mode").dispatchEvent(new Event("change"))`);
+    const visible = () => run(`[...chatEl.querySelectorAll(".turn:not([hidden]) .text--answer")].map(node => node.textContent.trim())`);
+    state.notices = {
+      a: { kind: "silent", show: false },
+      b: { kind: "progress", show: false },
+      c: { kind: "progress", show: true },
+      d: { kind: "decision", show: true },
+      e: { kind: "blocked", show: true },
+    };
+    await run("leadBoard.refresh()");
+    await run(`chatEl.replaceChildren(); renderHistory(${JSON.stringify([
+      mail("a"), reply("内部过程"), mail("b"), reply("重复进度"), mail("c"), reply("阶段完成"),
+      { role: "user", text: "目前如何？" }, reply("直接答复"), mail("d"), reply("请决定"),
+      mail("e"), reply("无法继续"), mail("f"), { ...reply("处理失败"), failed: true },
+    ])})`);
+    assert.equal(await run('byId("lead-mode").value'), "standard");
+    assert.ok(await run('chatEl.querySelector(".lead-work").innerText.includes("3 轮")'));
+    assert.deepEqual(await visible(), ["阶段完成", "直接答复", "请决定", "无法继续", "处理失败"]);
+    await click(".lead-work");
+    assert.equal(await run('chatEl.innerText.includes("内部过程")'), true);
+    await click(".lead-work");
+    await changeMode("verbose");
+    assert.deepEqual(await visible(), ["内部过程", "重复进度", "阶段完成", "直接答复", "请决定", "无法继续", "处理失败"]);
+    await changeMode("quiet");
+    assert.equal(await run('localStorage.getItem("tao.leadNotifications")'), "quiet");
+    assert.deepEqual(await visible(), ["直接答复", "请决定", "无法继续", "处理失败"]);
+    assert.equal(await run('getComputedStyle(chatEl.querySelector("[data-notice=decision] .msg__brand"), "::after").content'), '"需要你决定"');
+    assert.equal(await run('getComputedStyle(chatEl.querySelector("[data-notice=blocked] .msg__brand"), "::after").content'), '"遇到阻塞"');
+    const send = (event, data) => stream.write("event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n");
+    send("agent_start", {});
+    send("user_entry", mail("g"));
+    send("message_start", { role: "assistant" });
+    send("message_update", { delta: "完整交付" });
+    send("message_end", { role: "assistant", message: { stop_reason: "endTurn", content: [{ type: "text", text: "完整交付" }] } });
+    send("agent_end", {});
+    await wait('chatEl.textContent.includes("完整交付") && !current');
+    assert.equal(await run('chatEl.innerText.includes("完整交付")'), false);
+    state.notices.g = { kind: "final", show: true };
+    state.revision++;
+    send("lead", {});
+    await wait('chatEl.innerText.includes("完整交付")');
+    assert.equal(await run('chatEl.innerText.includes("重复进度")'), false);
     await run('leadBoard.refresh()');
     await wait('document.querySelector(".is-list details").open');
     for (let i = 1; i < 50; i++) {
@@ -460,6 +504,8 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await wait('byId("lead-tab").hidden && byId("lead-board").hidden');
     assert.equal(await run('byId("lead-chat-toggle").checkVisibility()'), false);
     assert.equal(await run('byId("input").checkVisibility()'), true);
+    await wait('chatEl.innerText.includes("内部过程")');
+    assert.equal(await run('!!chatEl.querySelector(".lead-work")'), false);
     assert.equal(await run('byId("lead-note").textContent'), "");
     await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 4');
     assert.equal(await run('collapsed || !!document.querySelector(".session-others, .session-children")'), false);
