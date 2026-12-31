@@ -378,14 +378,16 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click('.lead-mail summary');
     await wait('document.querySelectorAll(".lead-mail button").length === 0');
     await click("#lead-flow");
-    const review = { id: "review", label: "复核", status: "completed", attempts: 1, deps: [task.id] };
+    const review = { id: "review", label: "复核", status: "completed", report_seq: 22, attempts: 1, deps: [task.id] };
     const release = { id: "release", label: "发布", status: "running", attempts: 1, deps: [task.id, review.id] };
     state.tasks.push(review, release);
-    await updateTask({});
+    await updateTask({ report_seq: 21 });
     assert.equal(await run('document.querySelectorAll(".lead-completed .lead-task").length'), 2);
+    const doneLabels = '[...document.querySelectorAll(".lead-completed .lead-task b")].map(b => b.textContent)';
+    assert.deepEqual(await run(doneLabels), ["复核", "核验配置"]);
     assert.equal(await run('document.querySelectorAll(".lead-completed [data-state=running]").length'), 0);
     assert.equal(await run('document.querySelectorAll("#lead-tasks path.is-running").length'), 1);
-    await click(".lead-completed .lead-task");
+    await click(".lead-completed .lead-task:last-child");
     assert.ok(await run('byId("lead-fields").innerText.includes("最终结果") && !!byId("lead-goal")'));
     await click("#lead-dialog .icon-btn");
     const failed = { id: "build", label: "构建", status: "failed", attempts: 1, deps: [], result: "构建失败" };
@@ -494,17 +496,49 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await updateTask({});
     assert.equal(await run('document.querySelectorAll(".lead-completed .lead-task").length'), 1);
     assert.ok(await run('document.querySelector("#lead-tasks [data-state=queued]").innerText.includes("复核")'));
-    for (let i = 0; i < 12; i++) {
-      state.tasks.push({ ...review, id: "done" + i, status: "completed", label: "检查 " + i });
+    for (let i = 0; i < 60; i++) {
+      state.tasks.push({ ...review, id: "done" + i, status: "completed", label: "检查 " + i, report_seq: 30 + i });
     }
+    const latest = state.tasks.find(t => t.id === "done0");
+    latest.label = "复核本周供应商库存和采购计划";
+    latest.report_seq = 90;
     await updateTask({});
+    const initial = await run(doneLabels);
+    assert.deepEqual(initial.slice(0, 3), [latest.label, "检查 59", "检查 58"]);
+    assert.ok(initial.length < 61);
+    const waterfall = await run(`[...document.querySelectorAll(".lead-completed .lead-task")].slice(0, 3)
+      .map(node => node.getBoundingClientRect().toJSON())`);
+    assert.ok(waterfall[0].left < waterfall[1].left && waterfall[1].left === waterfall[2].left);
+    assert.ok(waterfall[2].top >= waterfall[1].bottom && waterfall[2].top < waterfall[0].bottom);
     const items = await bounds(".lead-completed-items");
     await wheel({ x: items.left + 24, y: items.top + 40 }, 120);
     await wait('document.querySelector(".lead-completed-items").scrollTop > 0');
-    await run('leadBoard.refresh()');
-    assert.ok(await run('document.querySelector(".lead-completed-items").scrollTop > 0'));
-    state.tasks.splice(1);
+    const scrollEnd = 'document.querySelector(".lead-completed-items").scrollTo(0, 100000)';
+    await run(scrollEnd);
+    await wait(`(${doneLabels}).length > ${initial.length}`);
+    const visibleDone = `(() => {
+      const list = document.querySelector(".lead-completed-items");
+      return [...list.children].filter(card => card.offsetTop + card.offsetHeight > list.scrollTop)
+        .map(card => [card.querySelector("b").textContent, card.offsetTop - list.scrollTop]);
+    })()`;
+    const anchor = (await run(visibleDone))[0];
+    Object.assign(review, { status: "completed", report_seq: 91 });
+    await updateTask({});
+    assert.ok((await run(visibleDone)).some(([label, top]) => label === anchor[0] && top === anchor[1]));
+    const expected = ["复核", latest.label, ...Array.from({ length: 59 }, (_, i) => "检查 " + (59 - i)), "核验配置"];
+    let loaded = await run(doneLabels);
+    while (loaded.length < expected.length) {
+      await run(scrollEnd);
+      await wait(`(${doneLabels}).length > ${loaded.length}`);
+      loaded = await run(doneLabels);
+    }
+    assert.deepEqual(loaded, expected);
+    await click(".lead-completed .lead-task:last-child");
+    assert.ok(await run('byId("lead-fields").innerText.includes("最终结果")'));
+    await click("#lead-dialog .icon-btn");
     await click("#lead-list");
+    assert.deepEqual(await run('[...document.querySelectorAll(".is-list [data-state=completed] b")].map(b => b.textContent)'), expected);
+    state.tasks.splice(1);
     const mail = turn_id => ({ role: "user", lead_mail: [{ ...success, turn_id }] });
     const reply = text => ({ role: "assistant", text });
     const changeMode = async value => {
