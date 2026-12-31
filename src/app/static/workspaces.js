@@ -199,7 +199,6 @@ function createWorkspacePicker({ list, open, pick, setHidden, icon }) {
     results.style.height = "";
     results.replaceChildren();
     if (!dialog.open) dialog.showModal();
-    search.focus();
     try {
       data ??= await list();
       updateRows(data);

@@ -74,6 +74,7 @@ test("workspace picker restores tabs, hides and restores entries, and opens new 
     });
     await waitUntil(page.cdp, ready, 5000, "first load");
     assert.deepEqual(requests, [{ id: selected }, selected]);
+    assert.notEqual(await evaluate(page.cdp, "document.activeElement.id"), "session-search");
     workspaces[1].open = false;
     const loaded = page.cdp.once("Page.loadEventFired");
     await page.cdp.send("Page.reload");
