@@ -18,7 +18,7 @@ from ai.tool import (
     make_result,
 )
 
-from .lead import LeadStore, dispatch
+from .lead import LeadStore, dispatch, followup_action
 from .lead_review import review
 from .session import SessionStore
 from .session_index import SessionIndex
@@ -119,8 +119,9 @@ _ACTIONS = {
     **_MAIL,
     "status": (
         "团队进度",
-        "Read workspace tasks, recent events and available session IDs.",
-        JsonSchemaObject(properties={}),
+        "List tasks, follow-up actions, recent events and unbound sessions. "
+        "Pass task_id for the original assignment.",
+        JsonSchemaObject(properties={"task_id": _TASK_ID}),
     ),
     "read_report": (
         "读取成员回报",
@@ -135,7 +136,8 @@ _ACTIONS = {
     ),
     "assign": (
         "分派任务",
-        "Queue work with a stable task_id. Omit target for a new session.",
+        "Start independent work or a context handoff. Otherwise use lead_message, "
+        "even for completed tasks. Omit target to create a session.",
         JsonSchemaObject(
             properties={
                 "task_id": _TASK_ID,
@@ -146,7 +148,15 @@ _ACTIONS = {
                 "title": {"type": "string", "description": "Task, scope and acceptance checks."},
                 "target": {
                     "type": "string",
-                    "description": "Existing session ID from lead_status.",
+                    "description": "Unbound ID from lead_status.sessions only.",
+                },
+                "new_reason": {
+                    "type": "string",
+                    "description": "Why independent? Required after first task unless handing off.",
+                },
+                "continue_from": {
+                    **_TASK_ID,
+                    "description": "If can_handoff, wait for this task and inherit its report.",
                 },
                 "deps": {"type": "array", "items": _TASK_ID},
             },
@@ -155,7 +165,8 @@ _ACTIONS = {
     ),
     "message": (
         "转达消息",
-        "Send a follow-up to the owning session of an existing task.",
+        "Continue a queued, running or completed task in the same session. "
+        "Send only what changed. Running members receive it after the current turn.",
         JsonSchemaObject(
             properties={"task_id": _TASK_ID, "text": {"type": "string"}},
             required=("task_id", "text"),
@@ -166,19 +177,28 @@ _ACTIONS = {
 }
 
 
-def _sessions(session: SessionStore, actor: str, tasks: JsonValue) -> list[JsonValue]:
-    reserved = {actor}
-    if isinstance(tasks, list):
-        reserved.update(str(row.get("session_id")) for row in tasks if isinstance(row, dict))
+def _sessions(
+    session: SessionStore, actor: str, tasks: JsonValue, store: LeadStore
+) -> list[JsonValue]:
+    assert isinstance(tasks, list)
+    reserved = {str(row["session_id"]): row for row in tasks if isinstance(row, dict)}
+    remaining = {sid: row for sid, row in reserved.items() if not row["continued_by"]}
     rows: list[JsonValue] = []
     for target in SessionIndex(session.backend).members():
         header = target.header
-        if header is None or header.id in reserved:
+        if header is None or header.id == actor:
+            continue
+        if task := reserved.get(header.id):
+            if header.id in remaining and task["session_path"] == str(target.path):
+                del remaining[header.id]
+                task.update(store.worker_context(task, target))
             continue
         title = title_from_entries(target.entries())
         rows.append({"id": header.id, "title": title.text if title else None})
         if len(rows) == 50:
             break
+    for task in remaining.values():
+        task.update(store.worker_context(task))
     return rows
 
 
@@ -220,20 +240,43 @@ class LeadTool:
             )
         if self._action == "read_report":
             return store.read_report(actor, params.get("report_id"), params.get("offset", 0))
+        key = params.get("task_id")
         if self.read_only:
-            data = store.snapshot()
+            data = store.snapshot(event_limit=5)
             if data["leader_id"] != actor:
                 raise ValueError("当前会话已不是工作区领队")
-            data["sessions"] = _sessions(self._session, actor, data["tasks"])
+            if key is None:
+                data["sessions"] = _sessions(self._session, actor, data["tasks"], store)
         else:
-            data = store.command(actor, {**params, "action": self._action})
-        # 工具返回任务和成员身份即可, 无需暴露宿主会话目录。
+            data = store.command(
+                actor,
+                {**params, "action": self._action},
+                require_new_reason=self._action == "assign",
+            )
+        # 普通派工只回传本次任务。完整说明按需读取, 避免每次把历史任务重新送入上下文。
         data.pop("leader_path", None)
-        tasks = data.get("tasks")
-        if isinstance(tasks, list):
-            for task in tasks:
-                if isinstance(task, dict):
-                    task.pop("session_path", None)
+        if key is not None:
+            data.pop("events", None)
+        data.pop("next_before", None)
+        tasks = data["tasks"]
+        assert isinstance(tasks, list)
+        selected: list[JsonValue] = []
+        for task in tasks:
+            if not isinstance(task, dict) or (key is not None and task["id"] != key):
+                continue
+            if self.read_only and key is not None and not task["continued_by"]:
+                task.update(store.worker_context(task))
+            if not self.read_only or key is None:
+                task.pop("title", None)
+            task.pop("session_path", None)
+            if not task.get("continued_by") or task["status"] != "completed":
+                task["followup"] = followup_action(str(task["status"]), task.get("gate_id"))
+            selected.append(
+                {k: v for k, v in task.items() if v or k in ("attempts", "can_handoff")}
+            )
+        if self.read_only and key is not None and not selected:
+            raise ValueError("找不到团队任务")
+        data["tasks"] = selected
         return data
 
     async def execute(
