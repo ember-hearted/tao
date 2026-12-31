@@ -1459,6 +1459,24 @@ function selectSessionList(archived) {
   if (archived) loadArchive();
 }
 
+function sessionChildren(parent, children, nested) {
+  const members = children.get(parent.id);
+  if (!members) return null;
+  const list = document.createElement("ul");
+  list.className = "session-children";
+  list.setAttribute("aria-label", sessionTitleText(parent) + " 的成员会话");
+  for (const member of members) {
+    if (nested.has(member)) continue;
+    nested.add(member);
+    const item = document.createElement("li");
+    item.append(sessionRow(member));
+    const branch = sessionChildren(member, children, nested);
+    if (branch) item.append(branch);
+    list.append(item);
+  }
+  return list;
+}
+
 function renderSessions() {
   const query = sessionSearch.value.trim().toLowerCase();
   const list = viewingArchive ? archivedSessions : sessions;
@@ -1475,20 +1493,34 @@ function renderSessions() {
   }
 
   sessionsEmpty.hidden = true;
+  const leader = !viewingArchive && !query && rows.find(row => row.leader);
+  const children = new Map();
+  const nested = new Set();
+  if (leader?.id) {
+    for (const row of rows) {
+      const parent = row.lead_parent_id;
+      if (!parent || row.leader) continue;
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent).push(row);
+    }
+  }
+  const branch = leader && sessionChildren(leader, children, nested);
   const groups = new Map();
   rows.forEach((row) => {
+    if (nested.has(row)) return;
     const label = row.leader ? "工作区领队" : groupLabel(rowDate(row));
     if (!groups.has(label)) groups.set(label, []);
     groups.get(label).push(row);
   });
 
   let others;
-  if (leadBoard.active && !viewingArchive && !query && rows.some(row => !row.leader)) {
+  const otherCount = rows.length - nested.size - 1;
+  if (leadBoard.active && leader && otherCount > 0) {
     others = document.createElement("details");
     others.className = "session-others";
     others.open = otherSessionsOpen;
     const summary = document.createElement("summary");
-    summary.textContent = "其他会话 · " + rows.filter(row => !row.leader).length;
+    summary.textContent = "其他会话 · " + otherCount;
     others.append(summary);
     others.ontoggle = () => {
       if (others.isConnected) otherSessionsOpen = others.open;
@@ -1507,11 +1539,12 @@ function renderSessions() {
     text.textContent = label;
     const count = document.createElement("span");
     count.className = "session-group__count";
-    count.textContent = String(entries.length);
+    count.textContent = String(entries.length + (entries[0].leader ? nested.size : 0));
     head.append(text, count);
 
     group.append(head);
     entries.forEach((row) => group.append(sessionRow(row)));
+    if (entries[0].leader && branch) group.append(branch);
     if (others && !entries[0].leader) others.append(group);
     else sessionList.append(group);
   });
