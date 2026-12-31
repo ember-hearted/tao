@@ -423,7 +423,14 @@
           <div class="lead-space">
             <div id="lead-tasks"></div>
           </div>
-          <h3>消息流</h3>
+          <div class="lead-bar">
+            <h3>消息流</h3>
+            <div id="lead-filter" role="group" aria-label="筛选消息">
+              <button type="button" data-filter="all" aria-pressed="true">全部</button>
+              <button type="button" data-filter="reports" aria-pressed="false">成员回报</button>
+              <button type="button" data-filter="errors" aria-pressed="false">仅异常</button>
+            </div>
+          </div>
           <div id="lead-events"></div>
         </section>
         <section id="review-board" aria-label="评审工作台" hidden>

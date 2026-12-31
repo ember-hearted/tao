@@ -166,6 +166,7 @@ class UserMessage:
     source_text: str | None = None
     queue_id: str | None = None
     settings_notice: bool = False
+    lead_mail: JsonValue = None
 
     @property
     def original_text(self) -> str:
@@ -180,6 +181,7 @@ class UserMessage:
         return {
             "role": self.role,
             **({"source_text": self.source_text} if self.source_text is not None else {}),
+            **({"lead_mail": self.lead_mail} if self.lead_mail else {}),
             **({"settings_notice": True} if self.settings_notice else {}),
             **({"queue_id": self.queue_id} if self.queue_id else {}),
             "content": self.content
@@ -193,6 +195,7 @@ class UserMessage:
         return cls(
             source_text=_optional_str(data, "source_text", lineno),
             queue_id=_optional_str(data, "queue_id", lineno),
+            lead_mail=data.get("lead_mail"),
             settings_notice=_bool_or(data, "settings_notice", False, lineno),
             content=_user_content_from_dict(data.get("content"), lineno),
             timestamp=_expect_int(data, "timestamp", lineno),

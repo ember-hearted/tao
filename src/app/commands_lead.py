@@ -46,9 +46,8 @@ def lead_text(action: str, state: dict[str, JsonValue]) -> str:
         for item in tasks:
             if isinstance(item, dict):
                 status = str(item.get("status"))
-                lines.append(
-                    f"{_STATUS.get(status, status)} · {item.get('title')}  [{item.get('id')}]"
-                )
+                label = item.get("label") or item.get("title")
+                lines.append(f"{_STATUS.get(status, status)} · {label}  [{item.get('id')}]")
     if len(lines) == 1:
         lines.append("暂无团队任务")
     return "\n".join(lines)

@@ -25,6 +25,7 @@ def build_profile() -> AgentProfile:
             "job_list": "allow",
             "job_output": "allow",
             "lead_status": "allow",
+            "lead_read_report": "allow",
             "lead_assign": "allow",
             "lead_message": "allow",
             "lead_cancel": "allow",

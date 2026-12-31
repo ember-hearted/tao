@@ -74,7 +74,7 @@ from ai.providers.config import ProviderError, find_model, find_provider, load_p
 from ai.relay import RelayEncoder, tool_metrics
 from ai.sse import DEFAULT_BUFFER_SIZE, EventBuffer, EventRelay, WireEvent
 from ai.stream import RunIssue, StreamFn
-from app.lead import LeadService, result_text
+from app.lead import LeadResult, LeadService, result_text
 
 from ..changeset import (
     ChangeVersion,
@@ -371,7 +371,7 @@ def _last_user_at(entries: Sequence[SessionEntry]) -> float | None:
         if not isinstance(entry, MessageEntry):
             continue
         message = entry.message
-        if not isinstance(message, UserMessage) or message.settings_notice:
+        if not isinstance(message, UserMessage) or message.settings_notice or message.lead_mail:
             continue
         try:
             stamp = datetime.fromisoformat(entry.at).timestamp()
@@ -436,6 +436,13 @@ def _history_message(
         case UserMessage():
             if message.settings_notice:
                 return None
+            if message.lead_mail:
+                return {
+                    "role": "user",
+                    "lead_mail": message.lead_mail,
+                    "text": "",
+                    "timestamp": message.timestamp,
+                }
             text = (
                 message.content
                 if isinstance(message.content, str)
@@ -499,7 +506,7 @@ def _history_message(
                 "name": message.tool_name,
                 **tool_metrics(message),
                 "text": ""
-                if message.tool_name == "skill" and not message.is_error
+                if message.tool_name in ("skill", "lead_read_report") and not message.is_error
                 else _joined_text(message.content),
                 "is_error": message.is_error,
                 "timestamp": message.timestamp,
@@ -576,7 +583,7 @@ def _history_nav(
     """完整会话的用户消息索引, 供前端在不加载全部页时也能展示全量导航."""
     nav: list[JsonValue] = []
     for index, message in enumerate(messages):
-        if not isinstance(message, UserMessage) or message.settings_notice:
+        if not isinstance(message, UserMessage) or message.settings_notice or message.lead_mail:
             continue
         entry_id = entry_ids[index] if index < len(entry_ids) else None
         if not isinstance(entry_id, str):
@@ -1138,6 +1145,11 @@ class WebApp:
 
     def lead_status(self) -> dict[str, JsonValue]:
         state = self._lead.store.snapshot()
+        tasks = state["tasks"]
+        if isinstance(tasks, list):
+            for item in tasks:
+                if isinstance(item, dict):
+                    item.pop("title", None)
         state["available"] = isinstance(self.runtime, GeneralAgent) and self.runtime.lead_available
         for path, action in self._pending_role.copy().items():
             state.update(pending_path=str(path), pending_action=action)
@@ -1153,6 +1165,8 @@ class WebApp:
         action = payload.get("action")
         path = self._session_path_from(payload)
         if path.parent != self._sessions_dir or action not in (
+            "read_task",
+            "read_report",
             "promote",
             "demote",
             "assign",
@@ -1187,6 +1201,12 @@ class WebApp:
             raise WebRequestError(400, "找不到绑定会话")
         try:
             ident = store.ensure_id()
+            if action == "read_task":
+                return self._lead.store.read_task(ident, payload.get("task_id"))
+            if action == "read_report":
+                return self._lead.store.read_report(
+                    ident, payload.get("report_id"), payload.get("offset", 0)
+                )
             if action == "assign" and payload.get("target"):
                 target = self._session_path_from({"path": payload["target"]})
                 header = SessionStore(target, cwd=self.cwd, backend=self.session_backend).header
@@ -1203,7 +1223,7 @@ class WebApp:
         except (ValueError, SessionError, OSError) as error:
             raise WebRequestError(409, str(error)) from error
 
-    async def _deliver_lead(self, item: Delivery) -> str:
+    async def _deliver_lead(self, item: Delivery) -> LeadResult:
         path = item.path
         if path == self._session_file():
             session = self._active
@@ -1220,7 +1240,7 @@ class WebApp:
         session.interaction.enabled = False
         self._publish(WireEvent(type="sessions_updated", data={}))
         try:
-            await self._drive(session, item.text, delegated=True)
+            await self._drive(session, item.prompt(), delegated=True)
             if run.error or run.cancelled:
                 raise ValueError(run.error or "执行已停止")
             return result_text(session.runtime)
@@ -2939,7 +2959,14 @@ class WebApp:
                         # 原位编辑会删掉后面的旧消息, 别的页面手里的分页游标跟着失效。
                         events.publish(WireEvent(type="history_changed", data={}))
                     entry = runtime.last_user_entry_id
-                    if isinstance(prompt, UserMessage) and prompt.queue_id:
+                    if isinstance(prompt, UserMessage) and prompt.lead_mail:
+                        events.publish(
+                            WireEvent(
+                                type="user_entry",
+                                data={"entry_id": entry, "lead_mail": prompt.lead_mail},
+                            )
+                        )
+                    elif isinstance(prompt, UserMessage) and prompt.queue_id:
                         events.publish(
                             self._encoder.translate(MessageEnd(message=prompt, entry_id=entry))
                         )
