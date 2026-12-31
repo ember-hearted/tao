@@ -398,6 +398,117 @@ def decode_frame_safe(data: bytes) -> Frame | None:
         return None
 
 
+def test_leader_progress_card_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent import lead_notice
+
+    monkeypatch.setattr(lead_notice, "_PROGRESS_INTERVAL", 0)
+
+    class ProgressHttp(EntryHttp):
+        next_error = 0
+
+        async def send(self, request: HttpRequest) -> HttpResponse:
+            if request.method == "PATCH" and self.next_error:
+                error, self.next_error = self.next_error, 0
+                return json_response({"code": error, "msg": "patch failed"})
+            return await super().send(request)
+
+    async def scenario() -> None:
+        options = replace(make_options(tmp_path), approval="allow")
+        assert options.config_path
+        config = json.loads(options.config_path.read_text(encoding="utf-8"))
+        config["source"]["lead_users"] = ["ou_user"]
+        config["host"] = {"retry_interval_ms": 25}
+        options.config_path.write_text(json.dumps(config), encoding="utf-8")
+        steps = [FauxStep(text="已就绪")]
+        for key, kind in enumerate(("progress", "progress", "progress", "final")):
+            notice = ToolCall(
+                id=f"notice{key}",
+                name="lead_notify",
+                arguments={"kind": kind, "goal": "release", "key": f"stage{key}"},
+            )
+            steps.extend(
+                [
+                    FauxStep(text="成员内部记录"),
+                    FauxStep(tool_calls=(notice,), stop_reason="toolUse"),
+                    FauxStep(text=f"发布阶段{key}"),
+                ]
+            )
+        http = ProgressHttp()
+        connector = FakeConnector()
+        stream = FauxStream(steps)
+        entry = build_im_entry(
+            options,
+            stream_factory=lambda _p, _m: cast(StreamFn, stream),
+            http=http,
+            connector=connector,
+        )
+        await entry.start()
+        try:
+            await wait_until(lambda: bool(connector.sockets))
+            socket = connector.sockets[0]
+            socket.push(event_frame(text="准备"))
+            await wait_until(lambda: "已就绪" in http.sent_text())
+            socket.push(event_frame(message_id="om_promote", event_id="ev_p", text="/lead promote"))
+            await wait_until(lambda: "已升格" in http.sent_text())
+            socket.push(
+                event_frame(message_id="om_mode", event_id="ev_m", text="/lead notify standard")
+            )
+            await wait_until(lambda: "领队通知为标准" in http.sent_text())
+            store = entry.agent_host.lead_service.store
+            leader = store.leader_id
+            assert leader
+            start = len(http.message_posts())
+            for key, error in enumerate((0, 230020, 230075, 0)):
+                http.next_error = error
+                store.command(
+                    leader, {"action": "assign", "task_id": f"step{key}", "title": "发布"}
+                )
+                await wait_until(lambda key=key: f"发布阶段{key}" in http.sent_text(), timeout=5)
+                await wait_until(lambda: not store.pending_im_reply())
+                if key == 0:
+                    pause = prompt_button(http, "发布阶段0", "暂停派工")
+                    status = prompt_button(http, "发布阶段0", "查看详情")
+                    assert pause and status
+                    socket.push(click_frame("other", *pause, "oc_1", user="ou_other"))
+                    assert await toast(socket, "other") == "warning"
+                    socket.push(click_frame("wrong", *pause, "oc_2"))
+                    assert await toast(socket, "wrong") == "warning"
+                    assert not store.snapshot()["paused"]
+                    socket.push(click_frame("pause", *pause, "oc_1"))
+                    assert await toast(socket, "pause") == "success"
+                    assert store.snapshot()["paused"]
+                    socket.push(click_frame("details", *status, "oc_1"))
+                    assert await toast(socket, "details") == "success"
+                    assert "step0" in http.sent_text()
+                    store.command(leader, {"action": "resume"})
+            posts = http.message_posts()[start:]
+            assert len(posts) == 4
+            assert "发布阶段0" in str(posts[0]["content"])
+            assert "step0" in str(posts[1]["content"])
+            assert "发布阶段2" in str(posts[2]["content"])
+            assert "发布阶段3" in str(posts[3]["content"])
+            expired = prompt_button(http, "发布阶段2", "暂停派工")
+            assert expired
+            socket.push(click_frame("expired", *expired, "oc_1"))
+            assert await toast(socket, "expired") == "warning"
+            assert not store.snapshot()["paused"]
+            patches = [
+                r
+                for r in http.requests
+                if r.method == "PATCH"
+                and ("发布阶段".encode() in (r.body or b"") or "已结束".encode() in (r.body or b""))
+            ]
+            assert len(patches) == 2
+            assert patches[0].url != patches[1].url
+            assert "发布阶段1".encode() in (patches[0].body or b"")
+            assert "已结束".encode() in (patches[1].body or b"")
+            assert "成员内部记录" not in http.sent_text()
+        finally:
+            await entry.stop()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("owner", ["im", "web", "web_live", "revoked", "retry"])
 @pytest.mark.parametrize("disconnect", [False, True], ids=["reply", "disconnect"])
 def test_im_leader_receives_background_reply(tmp_path: Path, owner: str, disconnect: bool) -> None:

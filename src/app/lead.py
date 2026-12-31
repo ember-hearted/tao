@@ -172,8 +172,12 @@ class LeadService:
                     task.cancel()
         if not state["leader_path"]:
             return
-        if self.store.has_mail():
-            self._launch("", Path(str(state["leader_path"])))
+        delay = self.store.mail_delay()
+        if delay is not None:
+            if delay > 0:
+                self._soon(delay)
+            else:
+                self._launch("", Path(str(state["leader_path"])))
         if state["paused"]:
             return
         complete = {

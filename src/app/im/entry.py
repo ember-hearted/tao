@@ -23,9 +23,10 @@ from agent.schedule import ScheduledTask
 from agent.schedule.service import SkipDelivery
 from agent.session import JsonlBackend, SessionBackend, SessionStore
 from agent.skills import SkillCatalog
-from ai.message import AssistantMessage
+from ai.message import AssistantMessage, JsonValue
 
 from ..agents import resolve_agent_skills, resolve_profile
+from ..commands_lead import lead_text
 from ..host import AgentHost, schedule_prompt
 from ..repl import StreamFactory, live_stream_factory
 from ..session_layout import scope_session_backend
@@ -47,7 +48,9 @@ from .host import ImHost
 from .intake import ImInboundEvent, ImMessageEvent
 from .interaction import ImInteraction
 from .lark.adapter import LarkAdapter
-from .lark.errors import classify
+from .lark.card import render_card, render_lead_card
+from .lark.decode import LarkCardAction
+from .lark.errors import LarkApiError, LarkPlatformError, classify
 from .lark.http import LarkHttp
 from .lark.menu import LarkMenu, is_menu
 from .lark.prompt import LarkPromptTransport
@@ -167,6 +170,65 @@ class ImEntry:
             return assistant_text(entry.message)
         return ""
 
+    async def lead_card_action(self, action: LarkCardAction) -> dict[str, JsonValue]:
+        stale: dict[str, JsonValue] = {
+            "toast": {"type": "warning", "content": "卡片已失效或无权操作。"}
+        }
+        store = self.agent_host.lead_service.store
+        if not action.message_id or not action.chat_id or not action.user_id:
+            return stale
+        owner = store.im_card_owner(action.message_id)
+        if not owner:
+            return stale
+        leader, origin = owner
+        if (
+            self._lead_chat(leader, origin) != action.chat_id
+            or ImMessage.from_payload(json.loads(origin)).sender.id != action.user_id
+        ):
+            return stale
+        if action.value == {"action": "lead_pause"}:
+            if self.agent_host.effective_approval() == "read-only":
+                return stale
+            try:
+                store.command(leader, {"action": "pause"}, card_id=action.message_id)
+            except ValueError:
+                return stale
+            message = "已暂停派工。发送 /lead resume 恢复。"
+        else:
+            state = store.snapshot()
+            if state["leader_id"] != leader:
+                return stale
+            await self.adapter.send_text(
+                action.chat_id, lead_text("status", state), uuid=action.event_id
+            )
+            message = "已发送团队状态。"
+        return {"toast": {"type": "success", "content": message}}
+
+    async def _send_lead_reply(
+        self, chat_id: str, text: str, *, uuid: str, kind: str, card_id: str
+    ) -> str:
+        if kind == "progress":
+            card = render_lead_card(text, callbacks=self.adapter.config.callbacks)
+            if card_id:
+                try:
+                    await self.adapter.patch_card(card_id, card)
+                    return card_id
+                except Exception as error:
+                    if classify(error).retryable:
+                        raise
+            return (await self.adapter.send_card(chat_id, card, uuid=uuid)).id
+
+        titles = {"decision": "需要你决定", "blocked": "需要你协助", "final": "领队汇报"}
+        await self.adapter.send_markdown(chat_id, text, uuid=uuid, title=titles.get(kind))
+        if kind == "final" and card_id:
+            try:
+                await self.adapter.patch_card(
+                    card_id, render_card("请查看最终汇报。", title="已结束", template="green")
+                )
+            except (LarkApiError, LarkPlatformError) as error:
+                _log.debug("领队汇报已发送, 旧进度卡片未能关闭: %s", classify(error).kind)
+        return ""
+
     async def _drain_lead_replies(self) -> None:
         store = self.agent_host.lead_service.store
         while pending := store.pending_im_reply():
@@ -175,16 +237,23 @@ class ImEntry:
             if not chat_id:
                 return
             text = self._lead_text(leader, entry_id, notice)
+            card_id = ""
             if text:
+                info = store.im_reply_info(entry_id)
+                if info is None:
+                    continue
+                kind, previous_card = info
                 try:
                     uuid = entry_id if notice is not None else f"{leader}-{entry_id}"
-                    await self.adapter.send_markdown(chat_id, text, uuid=uuid)
+                    card_id = await self._send_lead_reply(
+                        chat_id, text, uuid=uuid, kind=kind, card_id=previous_card
+                    )
                 except Exception as error:
                     failure = classify(error)
                     if failure.retryable:
                         raise
                     _log.warning("飞书拒绝领队回复 %s: %s", entry_id, failure.kind)
-            store.ack_im_reply(entry_id)
+            store.ack_im_reply(entry_id, card_id)
 
     async def _send_lead_replies(self) -> None:
         store = self.agent_host.lead_service.store
@@ -491,7 +560,12 @@ def build_im_entry(
             im_host.intake.release()
         await im_host.intake.receive(event)
 
-    menu = LarkMenu(im_host, bundle.lark.bot_id, source.id, interaction.on_card_action)
+    async def on_action(action: LarkCardAction) -> dict[str, JsonValue]:
+        if action.value in ({"action": "lead_pause"}, {"action": "lead_status"}):
+            return await entry.lead_card_action(action)
+        return await interaction.on_card_action(action)
+
+    menu = LarkMenu(im_host, bundle.lark.bot_id, source.id, on_action)
     adapter = LarkAdapter(
         bundle.lark,
         on_inbound=on_inbound,
@@ -505,7 +579,7 @@ def build_im_entry(
     im_host.intake.on_message(dispatcher.handle)
     adapter_box[0] = adapter
     transport.adapter = adapter
-    return ImEntry(
+    entry = ImEntry(
         options=options,
         config=bundle,
         agent_host=agent_host,
@@ -517,6 +591,7 @@ def build_im_entry(
         interaction=interaction,
         source=source,
     )
+    return entry
 
 
 async def run_im(

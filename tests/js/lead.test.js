@@ -190,9 +190,19 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     state.leader_usage = { total: 1200, turns: 2, steps: 4 };
     state.tasks[0].usage = { total: 540, turns: 1, steps: 3 };
     await run("leadBoard.refresh()");
-    assert.match(await run('byId("lead-usage").textContent'), /1,740 Token · 3 轮 · 7 步/);
+    assert.equal(await run('byId("lead-usage").dataset.tip'), "合计 1,740 Token · 3 轮 · 7 步");
+    assert.equal(await run('byId("lead-usage").querySelector("strong").textContent'), "1.7K");
     await click("#lead-usage");
     assert.equal(await run('document.querySelector(".lead-breakdown tbody tr:last-child").cells[1].textContent'), "540");
+    await click("#lead-dialog .icon-btn");
+    state.leader_usage = { total: 3058455, turns: 8, steps: 90 };
+    state.tasks[0].usage = { total: 27526092, turns: 32, steps: 400 };
+    await run("leadBoard.refresh()");
+    assert.deepEqual(await run('[...byId("lead-usage").children].map(el => el.textContent)'),
+      ["合计 30.6M Token", "40 轮", "490 步", "用量明细"]);
+    await click("#lead-usage");
+    assert.equal(await run('document.querySelector(".lead-breakdown tbody td:nth-child(2)").textContent'), "30,584,547");
+    assert.deepEqual(await run('[...document.querySelectorAll(".lead-share")].map(el => el.textContent)'), ["10%", "90%"]);
     await click("#lead-dialog .icon-btn");
     const frame = await bounds(".lead-space");
     const controls = await bounds("#lead-zoom");
@@ -246,6 +256,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click('.is-list summary');
     await wait('document.querySelector(".is-list .lead-task")?.innerText.includes("核验配置")');
     assert.equal(await run('byId("lead-tasks").textContent.includes("详细的验收目标")'), false);
+    assert.equal(await run('document.querySelector(".is-list .lead-task-usage span").textContent'), "27.5M Token");
     await click('.is-list .lead-task');
     assert.equal(await run('byId("lead-fields").textContent.includes("修复已通过")'), true);
     assert.equal(await run('byId("lead-fields").textContent.includes("详细的验收目标")'), false);
@@ -363,6 +374,56 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     assert.ok(await run('document.querySelector(".lead-completed-items").scrollTop > 0'));
     state.tasks.splice(1);
     await click("#lead-list");
+    const mail = turn_id => ({ role: "user", lead_mail: [{ ...success, turn_id }] });
+    const reply = text => ({ role: "assistant", text });
+    const changeMode = async value => {
+      await click("#lead-mode");
+      await wait('byId("lead-mode-options").checkVisibility()');
+      await click(`#lead-mode-options [data-value="${value}"]`);
+      assert.equal(await run('byId("lead-mode").ariaExpanded'), "false");
+      assert.equal(await run('byId("lead-mode-options").querySelector("[aria-selected=true]").dataset.value'), value);
+    };
+    const visible = () => run(`[...chatEl.querySelectorAll(".turn:not([hidden]) .text--answer")].map(node => node.textContent.trim())`);
+    state.notices = {
+      a: { kind: "silent", show: false },
+      b: { kind: "progress", show: false },
+      c: { kind: "progress", show: true },
+      d: { kind: "decision", show: true },
+      e: { kind: "blocked", show: true },
+    };
+    await run("leadBoard.refresh()");
+    await run(`chatEl.replaceChildren(); renderHistory(${JSON.stringify([
+      mail("a"), reply("内部过程"), mail("b"), reply("重复进度"), mail("c"), reply("阶段完成"),
+      { role: "user", text: "目前如何？" }, reply("直接答复"), mail("d"), reply("请决定"),
+      mail("e"), reply("无法继续"), mail("f"), { ...reply("处理失败"), failed: true },
+    ])})`);
+    assert.equal(await run('byId("lead-mode").value'), "standard");
+    assert.ok(await run('chatEl.querySelector(".lead-work").innerText.includes("3 轮")'));
+    assert.deepEqual(await visible(), ["阶段完成", "直接答复", "请决定", "无法继续", "处理失败"]);
+    await click(".lead-work");
+    assert.equal(await run('chatEl.innerText.includes("内部过程")'), true);
+    await click(".lead-work");
+    await changeMode("verbose");
+    assert.deepEqual(await visible(), ["内部过程", "重复进度", "阶段完成", "直接答复", "请决定", "无法继续", "处理失败"]);
+    await changeMode("quiet");
+    assert.equal(await run('localStorage.getItem("tao.leadNotifications")'), "quiet");
+    assert.deepEqual(await visible(), ["直接答复", "请决定", "无法继续", "处理失败"]);
+    assert.equal(await run('getComputedStyle(chatEl.querySelector("[data-notice=decision] .msg__brand"), "::after").content'), '"需要你决定"');
+    assert.equal(await run('getComputedStyle(chatEl.querySelector("[data-notice=blocked] .msg__brand"), "::after").content'), '"遇到阻塞"');
+    const send = (event, data) => stream.write("event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n");
+    send("agent_start", {});
+    send("user_entry", mail("g"));
+    send("message_start", { role: "assistant" });
+    send("message_update", { delta: "完整交付" });
+    send("message_end", { role: "assistant", message: { stop_reason: "endTurn", content: [{ type: "text", text: "完整交付" }] } });
+    send("agent_end", {});
+    await wait('chatEl.textContent.includes("完整交付") && !current');
+    assert.equal(await run('chatEl.innerText.includes("完整交付")'), false);
+    state.notices.g = { kind: "final", show: true };
+    state.revision++;
+    send("lead", {});
+    await wait('chatEl.innerText.includes("完整交付")');
+    assert.equal(await run('chatEl.innerText.includes("重复进度")'), false);
     await run('leadBoard.refresh()');
     await wait('document.querySelector(".is-list details").open');
     for (let i = 1; i < 50; i++) {
@@ -450,6 +511,11 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     assert.equal(await run('byId("lead-board").checkVisibility()'), true);
     assert.equal(await run('document.documentElement.scrollWidth <= innerWidth'), true);
     assert.equal(await run('document.querySelector(".lead-space").scrollWidth <= document.querySelector(".lead-space").clientWidth'), true);
+    assert.equal(await run('byId("lead-usage").scrollWidth <= byId("lead-usage").clientWidth'), true);
+    assert.match(await run('byId("lead-usage").dataset.tip'), /^已统计 30,584,547 Token/);
+    await click("#lead-usage");
+    assert.equal(await run('byId("lead-dialog").scrollWidth <= byId("lead-dialog").clientWidth'), true);
+    await click("#lead-dialog .icon-btn");
     await click('.lead-event[data-state=failed]');
     assert.equal(await run('byId("lead-dialog").offsetWidth === innerWidth'), true);
     await click('#lead-dialog .icon-btn');
@@ -460,6 +526,8 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await wait('byId("lead-tab").hidden && byId("lead-board").hidden');
     assert.equal(await run('byId("lead-chat-toggle").checkVisibility()'), false);
     assert.equal(await run('byId("input").checkVisibility()'), true);
+    await wait('chatEl.innerText.includes("内部过程")');
+    assert.equal(await run('!!chatEl.querySelector(".lead-work")'), false);
     assert.equal(await run('byId("lead-note").textContent'), "");
     await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 4');
     assert.equal(await run('collapsed || !!document.querySelector(".session-others, .session-children")'), false);

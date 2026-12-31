@@ -20,6 +20,8 @@ type CommandReply = Callable[[ImMessageEvent, str], Awaitable[None]]
 type CancelInteraction = Callable[[str], None]
 
 _COMMANDS = frozenset({"stop", "new", "status", "compact", "lead"})
+_NOTIFY_MODES = {"quiet": "安静", "standard": "标准", "verbose": "详细"}
+_NOTIFY_ALIASES = {label: name for name, label in _NOTIFY_MODES.items()}
 
 
 class ImCommands:
@@ -87,10 +89,23 @@ class ImCommands:
             return "领队命令仅限获授权用户私聊。"
         store = LeadStore(self._backend.directory, backend=self._backend)
         try:
-            if raw.strip() in ("", "status"):
+            raw = raw.strip()
+            if raw in ("", "status"):
                 return lead_text("status", store.snapshot())
-            if self._read_only:
+            action, _, argument = raw.partition(" ")
+            if self._read_only and raw != "notify":
                 return "只读模式不允许修改领队或派工。"
+            if action == "notify":
+                if not record or record.owner != "dispatcher":
+                    return "请在已绑定领队的私聊中设置通知。"
+                mode = argument.strip().lower()
+                mode = _NOTIFY_ALIASES.get(mode, mode)
+                if mode and mode not in _NOTIFY_MODES:
+                    return "用法 /lead notify quiet|standard|verbose (安静、标准、详细)"
+                current = store.im_mode(
+                    record.session_id.removeprefix("im-"), event.message.chat.key, mode or None
+                )
+                return f"领队通知为{_NOTIFY_MODES[current]}。用 /lead notify 安静、标准或详细切换。"
             if raw.startswith("send "):
                 leader = store.leader_id
                 if not leader:

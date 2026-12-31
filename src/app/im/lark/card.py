@@ -116,6 +116,27 @@ def render_card(
     return card
 
 
+def render_lead_card(text: str, *, callbacks: bool) -> dict[str, JsonValue]:
+    if not callbacks:
+        text += "\n\n查看团队 `/lead status` · 暂停派工 `/lead pause`"
+    card = render_card(text, title="领队进度", template="blue")
+    if callbacks:
+        body = card["body"]
+        assert isinstance(body, dict)
+        elements = body["elements"]
+        assert isinstance(elements, list)
+        for label, action in (("查看详情", "lead_status"), ("暂停派工", "lead_pause")):
+            elements.append(
+                {
+                    "tag": "button",
+                    "text": _plain_text(label),
+                    "type": "default",
+                    "behaviors": [{"type": "callback", "value": {"action": action}}],
+                }
+            )
+    return card
+
+
 def render_prompt_card(
     text: str,
     choices: Sequence[tuple[str | None, str, bool]],
@@ -695,6 +716,7 @@ __all__ = (
     "escape_card_markdown",
     "render_activity_card",
     "render_card",
+    "render_lead_card",
     "render_prompt_card",
     "render_prompt_receipt",
     "render_steer_card",

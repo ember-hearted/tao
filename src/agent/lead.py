@@ -10,7 +10,7 @@ import time
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
@@ -19,7 +19,7 @@ from filelock import FileLock, Timeout
 
 from ai.message import AssistantMessage, JsonValue, RunIssue, TextContent, UserMessage
 
-from . import lead_mail
+from . import lead_mail, lead_notice
 from .entry import MessageEntry
 
 if TYPE_CHECKING:
@@ -238,16 +238,38 @@ class Delivery:
     pending: str = ""
     mail: list[JsonValue] | None = None
     display: str | None = None
+    notice: lead_notice.Notice = field(
+        default_factory=lambda: lead_notice.Notice("auto"), compare=False
+    )
 
     def prompt(self) -> str | UserMessage:
-        if self.mail or self.display:
+        mail: list[JsonValue] | None = self.mail
+        if self.report and mail and isinstance(mail[0], dict):
+            mail = [{**mail[0], "turn_id": self.key}, *mail[1:]]
+        if mail or self.display:
             return UserMessage(
                 content=self.text,
                 timestamp=int(time.time() * 1000),
-                lead_mail=self.mail,
+                lead_mail=mail,
                 source_text=self.display,
             )
         return self.text
+
+
+def _report_notice(db: sqlite3.Connection, item: Delivery) -> lead_notice.Notice:
+    if item.notice.kind != "auto":
+        return item.notice
+    first = item.mail[0] if item.mail else None
+    if not isinstance(first, dict) or not first.get("task_id"):
+        return lead_notice.Notice()
+    if db.execute(
+        "SELECT 1 FROM task WHERE status IN ('queued','running','waiting') "
+        "UNION ALL SELECT 1 FROM inbox JOIN report USING(id) "
+        "WHERE leader=? AND state='queued' LIMIT 1",
+        (item.session_id,),
+    ).fetchone():
+        return lead_notice.Notice()
+    return lead_notice.Notice("final", str(first["task_id"]), str(first["report_id"]))
 
 
 dispatch: ContextVar[Delivery | None] = ContextVar("dispatch", default=None)
@@ -316,6 +338,7 @@ class LeadStore:
                     db.execute(
                         "ALTER TABLE role ADD COLUMN group_completed INTEGER NOT NULL DEFAULT 1"
                     )
+                lead_notice.migrate(db)
                 yield db
 
     @property
@@ -522,7 +545,7 @@ class LeadStore:
         return periods
 
     def snapshot(
-        self, *, event_limit: int = 100, include_archived: bool = False
+        self, *, event_limit: int = 100, include_archived: bool = False, notices: bool = False
     ) -> dict[str, JsonValue]:
         if not self.database.exists():
             return dict(
@@ -537,6 +560,7 @@ class LeadStore:
             )
         with self._db() as db:
             role = db.execute("SELECT leader,path,paused,group_completed FROM role").fetchone()
+            leader = role["leader"]
             archived: set[str] = set() if include_archived else self._archived_tasks(db)
             page = self._events(db, archived, event_limit)
             tasks: list[JsonValue] = []
@@ -564,12 +588,13 @@ class LeadStore:
                 tasks.append(item)
             seq = db.execute("SELECT max(seq) FROM event").fetchone()[0] or 0
             return dict(
-                leader_id=role["leader"],
+                leader_id=leader,
                 leader_path=role["path"],
                 paused=bool(role["paused"]),
                 group_completed=bool(role["group_completed"]),
                 tasks=tasks,
                 revision=seq,
+                **({"notices": lead_notice.web_notices(db, leader)} if notices and leader else {}),
                 **page,
             )
 
@@ -608,6 +633,7 @@ class LeadStore:
         *,
         im_origin: str | None = None,
         require_new_reason: bool = False,
+        card_id: str | None = None,
     ) -> dict[str, JsonValue]:
         action = payload.get("action")
         if not actor_id:
@@ -650,10 +676,12 @@ class LeadStore:
                 leader, path, paused = db.execute("SELECT leader,path,paused FROM role").fetchone()
                 if leader != actor_id:
                     raise ValueError("只有当前工作区领队可以执行此操作")
+                if card_id is not None and not lead_notice.card_owner(db, card_id):
+                    raise ValueError("进度卡片已失效")
                 if action == "demote":
                     with turn_guard(Path(path)):
                         db.execute("UPDATE role SET leader=NULL,path=NULL,paused=1,im_origin=NULL")
-                        db.execute("DELETE FROM im_reply")
+                        lead_notice.reset(db)
                         db.execute("UPDATE inbox SET state='retired' WHERE state='queued'")
                         _event(db, "demote", "领队已降格, 新派工已暂停")
                 elif action in ("pause", "resume"):
@@ -688,9 +716,32 @@ class LeadStore:
             ).fetchone()
             return (row[0], row[1], row[2], row[3]) if row else None
 
-    def ack_im_reply(self, entry_id: str) -> None:
+    def im_mode(self, leader: str, chat_key: str, mode: str | None = None) -> str:
+        if not self.database.exists():
+            raise ValueError("工作区暂无领队")
         with self._db() as db:
-            db.execute("DELETE FROM im_reply WHERE entry_id=?", (entry_id,))
+            row = db.execute("SELECT im_origin FROM role WHERE leader=?", (leader,)).fetchone()
+            origin: JsonValue = json.loads(row[0]) if row and row[0] else None
+            chat = origin.get("chat") if isinstance(origin, dict) else None
+            if not isinstance(chat, dict) or not chat_key or chat.get("key") != chat_key:
+                raise ValueError("仅限已绑定的领队私聊")
+            if mode is not None:
+                lead_notice.set_mode(db, mode)
+            return lead_notice.mode(db)
+
+    def im_card_owner(self, card_id: str) -> tuple[str, str] | None:
+        if not self.database.exists():
+            return None
+        with self._db() as db:
+            return lead_notice.card_owner(db, card_id)
+
+    def im_reply_info(self, entry_id: str) -> tuple[str, str] | None:
+        with self._db() as db:
+            return lead_notice.info(db, entry_id)
+
+    def ack_im_reply(self, entry_id: str, card_id: str = "") -> None:
+        with self._db() as db:
+            lead_notice.ack(db, entry_id, card_id)
 
     def check_review(self, actor: str, item: Delivery) -> None:
         with self._db() as db:
@@ -1143,12 +1194,21 @@ class LeadStore:
                     "UPDATE inbox SET state=? WHERE state=?",
                     ("failed" if error else "done", item.key),
                 )
-                if error or (entry_id and result.strip()):
-                    notice = _failure_notice(issue) if error else None
+                if error:
                     db.execute(
                         "INSERT OR IGNORE INTO im_reply(entry_id,notice) SELECT ?,? FROM role "
                         "WHERE leader=? AND path=? AND im_origin IS NOT NULL",
-                        (item.key if error else entry_id, notice, item.session_id, str(item.path)),
+                        (item.key, _failure_notice(issue), item.session_id, str(item.path)),
+                    )
+                elif entry_id and result.strip():
+                    lead_notice.record(
+                        db,
+                        leader=item.session_id,
+                        path=str(item.path),
+                        turn_id=item.key,
+                        entry_id=entry_id,
+                        text=result,
+                        notice=_report_notice(db, item) if item.mail else None,
                     )
                 _event(
                     db,
@@ -1299,13 +1359,19 @@ class LeadStore:
             )
 
     def has_mail(self) -> bool:
+        return self.mail_delay() is not None
+
+    def mail_delay(self) -> float | None:
+        """从最早回报起合并半秒。用户输入、审批和团队消息无需等待。"""
         with self._db() as db:
             leader = db.execute("SELECT leader FROM role").fetchone()[0]
             if leader and lead_mail.waiting(db, leader):
-                return True
-            return (
-                db.execute(
-                    "SELECT 1 FROM inbox JOIN role USING(leader) WHERE state='queued' LIMIT 1"
-                ).fetchone()
-                is not None
-            )
+                return 0
+            row = db.execute(
+                "SELECT min(coalesce(e.at,0)) FROM inbox i LEFT JOIN report r ON i.id=r.id "
+                "LEFT JOIN event e ON r.seq=e.seq WHERE i.leader=? AND i.state='queued'",
+                (leader,),
+            ).fetchone()
+            if row[0] is None:
+                return None
+            return max(0.0, min(0.5, row[0] + 0.5 - time.time()))

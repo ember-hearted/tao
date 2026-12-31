@@ -1,7 +1,7 @@
 "use strict";
 
 function createLeadBoard({
-  getJson, postJson, showToast, sessions, sessionTitleText, current, switchSession, loadSessions, roleChanged, taskMarkdown,
+  getJson, postJson, showToast, sessions, sessionTitleText, current, switchSession, loadSessions, roleChanged, taskMarkdown, scrollToEnd, createPicker,
 }) {
   const $ = id => document.getElementById(id);
   const main = $("main");
@@ -99,6 +99,7 @@ function createLeadBoard({
       viewport = null;
     }
     snapshot = data;
+    if (updateReportVisibility()) scrollToEnd();
     $("lead-error").hidden = true;
     if (availabilityChanged || (leader?.path || null) !== data.leader_path) loadSessions();
     if (!board.hidden) render();
@@ -349,6 +350,7 @@ function createLeadBoard({
 
   function mailCard(mail) {
     const card = element("details", null, "lead-mail");
+    if (mail[0].turn_id) card.dataset.turnId = mail[0].turn_id;
     const head = element("summary");
     const failures = mail.filter(m => m.kind === "failed");
     card.classList.toggle("has-error", !!failures.length);
@@ -378,6 +380,75 @@ function createLeadBoard({
     return card;
   }
 
+  const mode = $("lead-mode");
+  const modeKey = "tao.leadNotifications";
+  const modes = [
+    { value: "quiet", label: "安静" },
+    { value: "standard", label: "标准" },
+    { value: "verbose", label: "详细" },
+  ];
+  let initialMode = "standard";
+  try {
+    const saved = localStorage.getItem(modeKey);
+    if (modes.some(option => option.value === saved)) initialMode = saved;
+  } catch {}
+  createPicker(mode)(modes, initialMode);
+  mode.onchange = () => {
+    try { localStorage.setItem(modeKey, mode.value); } catch {}
+    if (updateReportVisibility()) scrollToEnd();
+  };
+
+  function workButton() {
+    const toggle = button("", () => {
+      toggle.setAttribute("aria-expanded", String(toggle.getAttribute("aria-expanded") !== "true"));
+      updateReportVisibility();
+    }, "lead-work");
+    toggle.setAttribute("aria-expanded", "false");
+    return toggle;
+  }
+
+  function updateReportVisibility() {
+    const verbose = mode.value === "verbose" || (snapshot && snapshot.leader_path !== current());
+    let group = null;
+    let last = null;
+    let revealed = false;
+    for (const card of $("chat").querySelectorAll(":scope > .lead-mail[data-turn-id]")) {
+      const notice = snapshot?.notices?.[card.dataset.turnId];
+      const next = card.nextElementSibling;
+      const turn = next?.classList.contains("turn") ? next : null;
+      const visible = verbose || turn?.dataset.interrupted ||
+        (notice?.show && (mode.value !== "quiet" || notice.kind !== "progress"));
+      const previous = card.previousElementSibling;
+      const toggle = previous?.classList.contains("lead-work") ? previous : null;
+      if (verbose) {
+        toggle?.remove();
+        card.hidden = false;
+      } else {
+        if (!group || (toggle || card).previousElementSibling !== last) {
+          group = { button: toggle || workButton(), count: 0, failures: 0 };
+          if (!toggle) card.before(group.button);
+        } else {
+          toggle?.remove();
+        }
+        group.count++;
+        if (card.classList.contains("has-error")) group.failures++;
+        const running = turn?.dataset.streaming === "true";
+        group.button.textContent = (running ? "领队处理中" : "工作过程") + " · " + group.count + " 轮" +
+          (group.failures ? " · " + group.failures + " 轮有失败" : "");
+        group.button.classList.toggle("has-error", !!group.failures);
+        card.hidden = group.button.getAttribute("aria-expanded") !== "true";
+      }
+      if (turn) {
+        if (visible && turn.hidden) revealed = true;
+        turn.hidden = !visible && card.hidden;
+        turn.dataset.notice = notice?.kind || "";
+      }
+      last = turn || card;
+      if (visible) group = null;
+    }
+    return revealed;
+  }
+
   const number = value => value == null ? "—" : value.toLocaleString("zh-CN");
   const usageText = usage => usage
     ? number(usage.total) + " Token · " + number(usage.turns) + " 轮 · " + number(usage.steps) + " 步"
@@ -393,7 +464,13 @@ function createLeadBoard({
     const partial = rows.some(row => !row);
     const summary = $("lead-usage");
     summary.hidden = false;
-    summary.textContent = (partial ? "已统计 " : "合计 ") + usageText(total) + "　用量明细";
+    const label = partial ? "已统计" : "合计";
+    const tokens = element("span", label + " ");
+    tokens.append(element("strong", compactTokens(total.total)), " Token");
+    summary.replaceChildren(tokens, element("span", number(total.turns) + " 轮"),
+      element("span", number(total.steps) + " 步"), element("span", "用量明细"));
+    summary.dataset.tip = label + " " + usageText(total);
+    summary.setAttribute("aria-label", "用量明细，" + summary.dataset.tip);
     if (!showBreakdown) return;
     const table = element("table", null, "lead-breakdown");
     const heading = table.createTHead().insertRow();
@@ -404,9 +481,17 @@ function createLeadBoard({
       const name = tr.insertCell();
       name.textContent = label;
       if (task) name.append(element("small", short(task)));
+      if (usage && usage !== total && total.total > 0) {
+        const percent = 100 * usage.total / total.total;
+        const text = percent > 0 && percent < 0.1 ? "<0.1" :
+          percent < 100 && percent > 99.9 ? ">99.9" : Number(percent.toFixed(1));
+        const share = element("small", text + "%", "lead-share");
+        share.style.setProperty("--share", percent + "%");
+        name.append(share);
+      }
       for (const key of ["total", "turns", "steps"]) tr.insertCell().textContent = number(usage?.[key]);
     }
-    addRow(partial ? "已统计" : "合计", total);
+    addRow(label, total);
     addRow("领队", snapshot.leader_usage);
     for (const task of snapshot.tasks) addRow(member(task), task.usage, task);
     fields.replaceChildren(element("p", "领队从本次升格起统计，成员累计各次执行。每轮可包含多次模型调用，每次调用计一步。" +
@@ -483,7 +568,7 @@ function createLeadBoard({
       element("small", t.attempts ? member(t) + " · 第 " + t.attempts + " 次" : "待接单"));
     if (t.usage) {
       const stats = element("small", null, "lead-task-usage");
-      stats.append(element("span", number(t.usage.total) + " Token"),
+      stats.append(element("span", compactTokens(t.usage.total) + " Token"),
         element("span", number(t.usage.turns) + "轮 · " + number(t.usage.steps) + "步"));
       node.append(stats);
     }
@@ -879,7 +964,7 @@ function createLeadBoard({
   pause.onclick = () => command({ action: snapshot.paused ? "resume" : "pause", path: activePath });
   groupButton.onclick = () => command({ action: snapshot.group_completed === false ? "group" : "ungroup", path: activePath });
   add.onclick = assign;
-  return { sync, refresh, changeRole, mailCard,
+  return { sync, refresh, changeRole, mailCard, updateReportVisibility,
     get active() { return !!activePath; },
     get available() { return snapshot?.available !== false; }
   };

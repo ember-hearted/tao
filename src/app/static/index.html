@@ -410,7 +410,14 @@
             <button id="lead-add" type="button" class="btn btn--primary" disabled>分派任务</button>
           </div>
           <p id="lead-progress" role="status"></p>
-          <button id="lead-usage" type="button" aria-haspopup="dialog" hidden></button>
+          <div class="lead-heading">
+            <button id="lead-usage" type="button" aria-haspopup="dialog" hidden></button>
+            <div class="lead-mode">
+              <label for="lead-mode">对话汇报</label>
+              <button id="lead-mode" type="button" role="combobox" class="picker" aria-expanded="false"
+                aria-label="领队对话汇报" aria-description="安静仅显示决策、阻塞和结果。标准增加阶段进展。详细显示每轮回复。"></button>
+            </div>
+          </div>
           <p id="lead-note" aria-label="工作区进展" hidden></p>
           <p id="lead-error" role="alert" hidden></p>
           <div class="lead-bar">

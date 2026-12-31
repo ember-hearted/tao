@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Literal
 
 from ai.message import JsonValue
@@ -80,7 +81,30 @@ _WORKER = {
         JsonSchemaObject(properties={"text": {"type": "string"}}, required=("text",)),
     ),
 }
+_NOTICE_KINDS = ("silent", "progress", "decision", "blocked", "final")
 _ACTIONS = {
+    "notify": (
+        "标记领队汇报",
+        "Choose how to deliver this background turn's final answer. No immediate send. "
+        "Use the same goal ID across all tasks for one user request and the same key "
+        "for the same unresolved question, blocker or milestone, even when reworded.",
+        JsonSchemaObject(
+            properties={
+                "kind": {"type": "string", "enum": list(_NOTICE_KINDS)},
+                "goal": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,64}$",
+                    "description": "Stable user goal ID. Use the first task ID for this goal.",
+                },
+                "key": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,64}$",
+                    "description": "Stable issue or milestone ID, distinct for new facts.",
+                },
+            },
+            required=("kind", "goal"),
+        ),
+    ),
     "review": (
         "检查成员审批",
         "Inspect a request. Deny with reason or allow once only if explicitly delegated.",
@@ -226,6 +250,25 @@ class LeadTool:
 
     def _invoke(self, actor: str, params: dict[str, JsonValue]) -> dict[str, JsonValue]:
         store = LeadStore(self._session.backend.directory, backend=self._session.backend)
+        if self._action == "notify":
+            item = dispatch.get()
+            if (
+                not item
+                or not item.report
+                or not item.mail
+                or item.session_id != actor
+                or store.leader_id != actor
+            ):
+                raise ValueError("仅能在处理成员回报时标记汇报")
+            kind, goal, key = params.get("kind"), params.get("goal"), params.get("key", "")
+            if not isinstance(kind, str) or kind not in _NOTICE_KINDS:
+                raise ValueError("无效的汇报类型")
+            if not isinstance(goal, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", goal):
+                raise ValueError("无效的目标编号")
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{0,64}", key):
+                raise ValueError("无效的汇报编号")
+            item.notice.kind, item.notice.goal, item.notice.key = kind, goal, key
+            return {"kind": kind, "goal": goal, "key": key}
         if self._action in ("ask", "spawn"):
             item = dispatch.get()
             if not item or item.report or item.session_id != actor:
