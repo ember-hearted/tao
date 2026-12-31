@@ -1167,7 +1167,12 @@ class WebApp:
             )
         ordered.sort(key=lambda item: item[0], reverse=True)
         rows.extend(row for _key, row in ordered)
-        leader = self._lead.store.leader_id
+        visible = {
+            sid: str(row["path"])
+            for row in rows
+            if isinstance(row, dict) and isinstance(sid := row.get("id"), str)
+        }
+        leader, parents = self._lead.store.session_tree(visible)
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -1175,6 +1180,8 @@ class WebApp:
             if leader and row.get("id") == leader:
                 row["leader"] = True
                 row["empty"] = False
+            elif parent := parents.get(str(row.get("id"))):
+                row["lead_parent_id"] = parent
             session = self._active if row["current"] else self._background.get(path)
             if path in self._sleeping:
                 row["sleeping"] = True

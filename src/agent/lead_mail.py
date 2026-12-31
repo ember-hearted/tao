@@ -20,10 +20,10 @@ def run_id(db: sqlite3.Connection) -> int:
     return db.execute("SELECT coalesce(max(seq),0) FROM event WHERE kind='promote'").fetchone()[0]
 
 
-def members(db: sqlite3.Connection, run: int) -> list[sqlite3.Row]:
+def run_tasks(db: sqlite3.Connection, run: int) -> list[sqlite3.Row]:
     return db.execute(
-        "SELECT id,session_id,status,attempts FROM task WHERE status NOT IN ('cancelled','failed') "
-        "AND EXISTS(SELECT 1 FROM event WHERE task_id=task.id AND seq>? "
+        "SELECT id,session_id,session_path,parent_id,status,attempts FROM task "
+        "WHERE id IN (SELECT task_id FROM event WHERE seq>? "
         "AND kind IN ('assign','start','retry','message'))",
         (run,),
     ).fetchall()
@@ -40,7 +40,11 @@ def exchange(
 ) -> dict[str, JsonValue]:
     leader = db.execute("SELECT leader FROM role").fetchone()[0]
     run = run_id(db)
-    rows = [row for row in members(db, run) if row["id"] not in archived]
+    rows = [
+        row
+        for row in run_tasks(db, run)
+        if row["id"] not in archived and row["status"] not in ("cancelled", "failed")
+    ]
     if not leader or not actor:
         raise ValueError("没有正在运行的团队")
     sender = "@leader"

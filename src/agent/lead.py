@@ -256,6 +256,25 @@ class LeadStore:
         with self._db() as db:
             return db.execute("SELECT leader FROM role").fetchone()[0]
 
+    def session_tree(self, visible: dict[str, str]) -> tuple[str | None, dict[str, str]]:
+        if not self.database.exists():
+            return None, {}
+        with self._db() as db:
+            leader, path = db.execute("SELECT leader,path FROM role").fetchone()
+            if not leader or visible.get(leader) != path:
+                return None, {}
+            tasks = lead_mail.run_tasks(db, lead_mail.run_id(db))
+        members = {
+            row["id"]: row["session_id"]
+            for row in tasks
+            if row["session_id"] != leader and visible.get(row["session_id"]) == row["session_path"]
+        }
+        return leader, {
+            members[row["id"]]: members.get(row["parent_id"], leader)
+            for row in tasks
+            if row["id"] in members
+        }
+
     def read_task(self, actor: str, task_id: JsonValue) -> dict[str, JsonValue]:
         key = _text(task_id, "task_id", 64)
         with self._db() as db:

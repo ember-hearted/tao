@@ -272,6 +272,63 @@ def test_assign_existing_session_preserves_foreground_and_latest_history(
         app.close()
 
 
+def test_session_tree_follows_current_leader_and_visible_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    options = ServeOptions(
+        provider="faux", model="faux-1", cwd=str(tmp_path), session_backend=JsonlBackend(tmp_path)
+    )
+    spawn = ToolCall(id="s", name="lead_spawn", arguments={"task_id": "sub", "title": "验证"})
+    stream = FauxStream(
+        [FauxStep(tool_calls=(spawn,), stop_reason="toolUse")] + [FauxStep(text="完成")] * 6
+    )
+    app = build_app(options, stream=stream)
+
+    def parents() -> dict[str, JsonValue]:
+        rows = app.sessions()["sessions"]
+        assert isinstance(rows, list)
+        return {
+            str(row["id"]): row["lead_parent_id"]
+            for row in rows
+            if isinstance(row, dict) and "lead_parent_id" in row
+        }
+
+    try:
+        leader = app.session_path
+        assert leader
+        state = app.lead_command({"action": "promote", "path": leader})
+        app.lead_command({"action": "assign", "path": leader, "task_id": "main", "title": "实现"})
+        wait_for_turns(app, stream, 5)
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and len(tasks) == 2
+        member, child = tasks
+        assert isinstance(member, dict) and isinstance(child, dict)
+        path = str(member["session_path"])
+        parent_id, child_id = str(member["session_id"]), str(child["session_id"])
+        expected = {parent_id: state["leader_id"], child_id: parent_id}
+        assert parents() == expected
+        app.open_session({"path": str(child["session_path"])})
+        assert parents() == expected
+        app.archive_session({"path": path}, archived=True)
+        assert parents() == {child_id: state["leader_id"]}
+        app.archive_session({"path": path}, archived=False)
+        assert parents() == expected
+        app.lead_command({"action": "demote", "path": leader})
+        assert parents() == {}
+        app.new_session()
+        successor = app.session_path
+        assert successor
+        new = app.lead_command({"action": "promote", "path": successor})
+        assert parents() == {}
+        app.lead_command(
+            {"action": "message", "path": successor, "task_id": "main", "text": "继续"}
+        )
+        assert parents() == {parent_id: new["leader_id"]}
+    finally:
+        app.close()
+
+
 def test_worker_question_resumes_once_after_human_decision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
