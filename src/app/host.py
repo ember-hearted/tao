@@ -36,7 +36,7 @@ from ai.stream import StreamFn
 from .agents import build_general_agent
 from .lead import LeadResult, LeadService, result_text
 from .schedule import run_precheck
-from .settings import auto_title_config
+from .settings import DEFAULT_APPROVAL, ApprovalDefaults, auto_title_config
 
 type StreamFactory = Callable[[str, str], StreamFn]
 
@@ -56,7 +56,8 @@ class AgentHost:
         model: str,
         cwd: str,
         system: str = "",
-        approval: ApprovalMode = "ask",
+        approval: ApprovalMode = DEFAULT_APPROVAL,
+        approval_locked: bool = False,
         sandbox: bool = False,
         extensions: Sequence[str] = (),
         skills: SkillCatalog | None = None,
@@ -72,6 +73,7 @@ class AgentHost:
         self.cwd = cwd
         self.system = system
         self.approval: ApprovalMode = approval
+        self.approval_locked = approval_locked
         self.sandbox = sandbox
         self.extensions = tuple(extensions)
         self.skills = skills
@@ -187,6 +189,11 @@ class AgentHost:
             if runtime.error_message is not None:
                 self.last_error = runtime.error_message
 
+    def effective_approval(self, cwd: str | None = None) -> ApprovalMode:
+        if self.approval_locked:
+            return self.approval
+        return ApprovalDefaults.load(cwd or self.cwd, self.approval).effective
+
     def build_runtime_with(
         self,
         session: SessionStore,
@@ -217,7 +224,7 @@ class AgentHost:
             model=resolved_model,
             cwd=resolved_cwd,
             system=resolved_system,
-            approval=self.approval,
+            approval=self.effective_approval(resolved_cwd),
             sandbox=self.sandbox,
             extensions=self.extensions,
             skills=self.skills if skills is None else skills,
@@ -259,7 +266,7 @@ class AgentHost:
             task.precheck,
             cwd=self.cwd,
             profile=self.profile,
-            approval=self.approval,
+            approval=self.effective_approval(),
             sandbox=self.sandbox,
         )
 

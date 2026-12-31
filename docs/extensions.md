@@ -123,7 +123,7 @@ def activate(api: ExtensionAPI) -> None:
 这个文件注册了只读工具 `hello`、命令 `ping`、提示段 `hello_hint` 和 `before_tool_call` 钩子.
 
 1. 启动 `tao run`, 输入 `/commands` 会列出 `ping`, 输入 `/cmd ping hi` 输出 `pong: hi`.
-2. 让模型调用 `hello`. 默认 `ask` 模式下, `hello` 不在 default profile 的 `approvals` 里, 终端会先问 `[y/N]`. 内置网页会显示审批卡片，`print` 没有确认通道，会直接拒绝这次调用。 想不确认直接运行, 可以加 `--approval allow`, 或在外部 profile 里写 `approvals={"hello": "allow"}`.
+2. 让模型调用 `hello`. 显式使用 `--approval ask` 时, `hello` 不在 default profile 的 `approvals` 里, 终端会先问 `[y/N]`. 内置网页会显示审批卡片，`print` 没有确认通道，会直接拒绝这次调用。 想不确认直接运行, 可以加 `--approval allow`, 或在外部 profile 里写 `approvals={"hello": "allow"}`.
 3. 模型会在系统提示里看到 `hello_hint` 段. 当 `hello` 的 `name` 参数是 `blocked` 时, 钩子拦下调用并返回 `扩展不允许这个名字`.
 
 ## activate(api)

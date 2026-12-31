@@ -266,6 +266,7 @@ class SettingsParityTest(unittest.TestCase):
         current = self.api(server, "POST", "/api/settings", {})[1]
         commands = {
             "approval": "/settings approval allow",
+            "workspace_approval": "/settings workspace_approval read-only",
             "auto_review": "/settings auto_review on",
             "sandbox": "/settings sandbox on",
             "auto_title": "/settings auto_title on",

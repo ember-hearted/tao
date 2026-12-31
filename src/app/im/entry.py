@@ -22,6 +22,7 @@ from ..agents import resolve_agent_skills, resolve_profile
 from ..host import AgentHost, schedule_prompt
 from ..repl import StreamFactory, live_stream_factory
 from ..session_layout import scope_session_backend
+from ..settings import DEFAULT_APPROVAL
 from .agent_runtime import ImTurnOutput, TaoImAgentHost, schedule_origin
 from .binding import ImFirstBind
 from .commands import ImCommands
@@ -53,7 +54,8 @@ class ImEntryOptions:
     agent: str | AgentProfile = "default"
     cwd: str = "."
     system: str = ""
-    approval: ApprovalMode = "ask"
+    approval: ApprovalMode = DEFAULT_APPROVAL
+    approval_locked: bool = False
     sandbox: bool = False
     extensions: tuple[str, ...] = ()
     skills: SkillCatalog | Sequence[str | Path] | None = None
@@ -108,7 +110,7 @@ class ImEntry:
             finally:
                 await self.im_host.stop()
             raise
-        if self.source.lead_users and self.agent_host.approval != "read-only":
+        if self.source.lead_users and self.agent_host.effective_approval() != "read-only":
             self.agent_host.lead_service.start()
         if self.agent_host.profile.schedule:
             self._schedule_task = asyncio.create_task(
@@ -271,6 +273,7 @@ def build_im_entry(
         cwd=dispatch.cwd,
         system=options.system,
         approval=options.approval,
+        approval_locked=options.approval_locked,
         sandbox=options.sandbox,
         extensions=options.extensions,
         skills=base_skills,
@@ -364,7 +367,7 @@ def build_im_entry(
         reply,
         activity=im_host.activity,
         backend=agent_host.session_backend,
-        read_only=options.approval == "read-only",
+        read_only=agent_host.effective_approval() == "read-only",
         cancel_interaction=interaction.cancel_chat,
     )
     im_host.intake.on_message(commands.handle)

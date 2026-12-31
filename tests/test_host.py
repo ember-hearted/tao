@@ -19,6 +19,7 @@ from ai.message import Message, TextContent
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamFn
 from app.host import AgentHost
+from app.settings import save_defaults
 from app.web.handlers import WebApp
 
 
@@ -301,7 +302,11 @@ def test_host_precheck_is_scoped_and_skips_before_session_creation(
     )
     assert "退出码 1" in fire(command)
     assert "超时" in fire("sleep 30")
+    save_defaults(workspace_approval=(str(workspace), "read-only"))
+    assert "拒绝" in fire("touch marker")
+    save_defaults(workspace_approval=(str(workspace), "allow"))
     host.approval = "read-only"
+    host.approval_locked = True
     assert "拒绝" in fire("touch marker")
     assert not marker.exists()
     assert not calls

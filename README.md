@@ -103,7 +103,7 @@ uv run tao web --port 8001
 
 运行中用 `/settings model 供应商/模型` 或 `/settings thinking high`。下一次模型请求就会使用新设置，不打断当前输出。
 
-常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|bypass`。未配置审批时沿用 `ask`。详见[审批与提问](docs/internals/ask-user.md)。
+常用开关：`--agent`（缺省 `default`）、`--approval read-only|workspace-write|bypass`。全局默认 `workspace-write`。会话可继承工作区设置，工作区可继承全局设置。详见[审批与提问](docs/internals/ask-user.md)。
 
 ### 本地配置与数据目录（`~/.tao/`）
 

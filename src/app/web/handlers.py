@@ -111,15 +111,19 @@ from ..repl import (
 from ..reviewer import Stage, review_language, run_review, verify_records
 from ..session_layout import SessionIndex
 from ..settings import (
+    DEFAULT_APPROVAL,
     OUTPUT_LANGUAGE_USAGE,
     WORKTREE_USAGE,
+    ApprovalDefaults,
     approval_mode,
+    approval_override,
     auto_review_choice,
     auto_review_config,
     auto_review_flag,
     auto_title_choice,
     auto_title_config,
     auto_title_flag,
+    clear_session_approval,
     output_language_choice,
     output_language_config,
     output_language_mode,
@@ -127,6 +131,8 @@ from ..settings import (
     sandbox_choice,
     sandbox_flag,
     save_defaults,
+    save_session_approval,
+    session_approval,
     worktree_choice,
     worktree_config,
     worktree_mode,
@@ -276,7 +282,7 @@ class ServeOptions:
     system: str = ""
     thinking: str | None = None
     session_backend: SessionBackend = field(default_factory=JsonlBackend)
-    approval: ApprovalMode = "ask"
+    approval: ApprovalMode = DEFAULT_APPROVAL
     sandbox: bool = False
     approval_locked: bool = False
     extensions: tuple[str, ...] = ()
@@ -318,10 +324,11 @@ class SessionSwitch:
     model: str
     thinking: str | None
     skills: SkillCatalog | None
-    approval: ApprovalMode = "ask"
+    approval: ApprovalMode = DEFAULT_APPROVAL
     sandbox: bool = False
     interaction: WebInteraction = field(default_factory=WebInteraction)
     store: SessionStore | None = None
+    approval_override: ApprovalMode | None = None
 
 
 def _session_model(store: SessionStore, origin: _Session) -> tuple[str, str, str | None]:
@@ -737,6 +744,7 @@ class _Session:
     stats_snapshot: tuple[str, dict[str, JsonValue]] | None = None
     latest: _Run | None = None
     turn: asyncio.Task[None] | None = None
+    approval_override: ApprovalMode | None = None
     pending_approval: ApprovalMode | None = None
     pending_sandbox: bool | None = None
     approval_waiter: asyncio.Task[None] | None = None
@@ -871,6 +879,8 @@ class WebApp:
         session_path: str | None = None,
         session_builder: SessionBuilder | None = None,
         approval_locked: bool = False,
+        approval_defaults: ApprovalDefaults | None = None,
+        session_approval_override: ApprovalMode | None = None,
         sandbox: bool = False,
         session_backend: SessionBackend | None = None,
         services: BackgroundServices | None = None,
@@ -878,6 +888,7 @@ class WebApp:
         sessions_root: Path | None = None,
     ) -> None:
         self.workspace_builder: Callable[[Path], WebApp] | None = None
+        self.on_global_approval_change: Callable[[WebApp], None] | None = None
         self.cwd = cwd
         self.session_backend = session_backend or JsonlBackend()
         self._session_index = SessionIndex(self.session_backend)
@@ -885,7 +896,7 @@ class WebApp:
         self.events: EventRelay = relay if relay is not None else EventBuffer(buffer_size)
         self._buffer_size = buffer_size
         self._background: dict[Path, _Session] = {}
-        self._sleeping: dict[Path, tuple[str, str, str | None, ApprovalMode]] = {}
+        self._sleeping: dict[Path, tuple[str, str, str | None]] = {}
         self._idle_task: asyncio.Task[None] | None = None
         self._idle_seconds = 15 * 60.0
         with contextlib.suppress(ValueError):
@@ -901,6 +912,7 @@ class WebApp:
             interaction or WebInteraction(),
             _SessionEvents(buffer_size),
         )
+        self._active.approval_override = session_approval_override
         self._active.events.foreground = self.events
         self._bind(self._active)
         self._encoder = RelayEncoder()
@@ -910,7 +922,7 @@ class WebApp:
         self.default_format = create_format(format_name)
         self._factory = stream_factory
         self._session_builder = session_builder
-        self._default_approval: ApprovalMode = runtime.approval_mode
+        self._approvals = approval_defaults or ApprovalDefaults(runtime.approval_mode)
         self._approval_locked = approval_locked or session_builder is None
         self._sandbox = sandbox
         self._default_sandbox = sandbox
@@ -1764,7 +1776,7 @@ class WebApp:
             "model": self.model,
             "provider": self.provider,
             "thinking": self.runtime.thinking_level or "",
-            "approval": self.runtime.approval_mode,
+            **self._approval_payload(),
             "auto_review": self._auto_review,
             "sandbox": self._sandbox,
             "commands": commands,
@@ -1801,6 +1813,7 @@ class WebApp:
         ident = payload.get("session_id")
         include_skills = payload.get("include_skills") is True
         if method == "snapshot":
+            await self._refresh_approvals()
             return self._client_snapshot(
                 payload.get("revision"),
                 include_skills=include_skills,
@@ -2344,6 +2357,7 @@ class WebApp:
             if self._session_fields_at(resolved, mtime, size).get("empty"):
                 with contextlib.suppress(OSError):
                     backend.discard(resolved, protect_tasks=True)
+                    clear_session_approval(self.cwd, resolved)
                 self._session_cache.pop(resolved, None)
 
     def _keep_background(self, path: Path, session: _Session) -> None:
@@ -2377,7 +2391,6 @@ class WebApp:
                         session.provider,
                         session.model,
                         session.runtime.thinking_level,
-                        session.runtime.approval_mode,
                     )
                     await self._retire(session)
                     self._publish(WireEvent(type="sessions_updated", data={}))
@@ -2428,6 +2441,7 @@ class WebApp:
         resume: bool = False,
         interaction: WebInteraction | None = None,
         refresh_skills: bool = False,
+        store: SessionStore | None = None,
     ) -> tuple[Runtime, SessionSwitch]:
         origin = source or self._active
         builder = self._session_builder
@@ -2435,24 +2449,22 @@ class WebApp:
             raise WebRequestError(400, "没有可用的会话装配器, 不能切换会话")
         provider, model = origin.provider, origin.model
         thinking = origin.runtime.thinking_level
-        store = None
+        override = None
         try:
             if resume:
                 store = SessionStore(path, cwd=self.cwd, backend=self.session_backend)
                 saved = self._sleeping.get(Path(path))
-                if saved:
-                    provider, model, thinking, previous_mode = saved
-                    if self._default_approval != "read-only":
-                        approval = approval or previous_mode
-                else:
-                    provider, model, thinking = _session_model(store, origin)
+                provider, model, thinking = saved or _session_model(store, origin)
+                if approval is None and not self._approval_locked:
+                    override = session_approval(self.cwd, store)
             switch = SessionSwitch(
                 path=path,
                 provider=provider,
                 model=model,
                 thinking=thinking,
                 skills=None if refresh_skills else origin.runtime.skills,
-                approval=approval or self._default_approval,
+                approval=approval or override or self._approvals.effective,
+                approval_override=override,
                 sandbox=self._sandbox,
                 store=store,
                 interaction=interaction or WebInteraction(),
@@ -2481,6 +2493,7 @@ class WebApp:
             switch.model,
             switch.interaction,
             _SessionEvents(self._buffer_size),
+            approval_override=switch.approval_override,
         )
         self._bind(session)
         return session
@@ -2495,6 +2508,7 @@ class WebApp:
         runtime, switch = self._assemble(
             str(path),
             failure="重新加载失败",
+            approval=session.runtime.approval_mode,
             source=session,
             resume=True,
             interaction=session.interaction,
@@ -2519,6 +2533,7 @@ class WebApp:
     ) -> dict[str, JsonValue]:
         if self._switching or (self._active.busy and self.session_path is None):
             raise WebRequestError(409, "当前会话无法切换")
+        await self._refresh_approvals()
         if new:
             current = self._session_file()
             reused = None
@@ -2545,6 +2560,7 @@ class WebApp:
             if reused is not None and Path(target) == reused:
                 try:
                     self.session_backend.discard(reused, protect_tasks=True)
+                    clear_session_approval(self.cwd, reused)
                 except OSError as error:
                     raise WebRequestError(409, "会话已变化, 请重新选择") from error
         else:
@@ -2756,6 +2772,9 @@ class WebApp:
         auto_review = "开" if self._auto_review else "关"
         return (
             f"provider: {self.provider}\nmodel: {self.model}\nthinking: {thinking}\n"
+            f"default_approval: {self._approvals.global_mode}\n"
+            f"workspace_approval: {self._approvals.workspace or 'inherit'}\n"
+            f"session_approval: {self._active.approval_override or 'inherit'}\n"
             f"approval: {approval}\nsandbox: {sandbox}\nauto_title: {auto_title}\n"
             f"auto_title_rounds: {self._auto_title_rounds}\nworktree: {self._worktree}\n"
             f"auto_review: {auto_review}\n"
@@ -2868,6 +2887,7 @@ class WebApp:
             raise WebRequestError(409, "会话已切换或正在切换, 请刷新后重试")
         if self.runtime.compacting:
             raise WebRequestError(409, "正在压缩上下文, 请稍后再试")
+        await self._refresh_approvals()
         message = text.strip()
         command = message.split(maxsplit=1)[0] if message else ""
         attached = bool(images or files)
@@ -2910,8 +2930,8 @@ class WebApp:
                     case [_, "model", target] if "/" in target:
                         provider, model = target.split("/", 1)
                         await self._update_settings({"provider": provider, "model": model})
-                    case [_, "approval", mode]:
-                        await self._update_settings({"approval": mode})
+                    case [_, ("approval" | "workspace_approval" | "default_approval") as key, mode]:
+                        await self._update_settings({key: mode})
                     case [_, "sandbox", choice]:
                         try:
                             enabled = sandbox_choice(choice)
@@ -2948,7 +2968,9 @@ class WebApp:
                         raise WebRequestError(
                             400,
                             "用法: /settings thinking <档位>、/settings model <供应商>/<模型>、"
-                            "/settings approval <模式>、/settings sandbox <on|off>、"
+                            "/settings approval <模式|inherit>、"
+                            "/settings workspace_approval <模式|inherit>、"
+                            "/settings default_approval <模式>、/settings sandbox <on|off>、"
                             "/settings auto_title <on|off>、/settings auto_title_rounds <1-99>、"
                             f"/settings worktree {WORKTREE_USAGE}、"
                             f"/settings output_language {OUTPUT_LANGUAGE_USAGE} 或 "
@@ -3015,6 +3037,7 @@ class WebApp:
             raise WebRequestError(409, "此会话已有消息, 请新建对话")
         # 空会话也可能已写入模式、思考档位和原目录提示。只继承设置, 重新生成提示。
         header = draft.header
+        saved = self._active.approval_override
         if header is not None:
             backend.discard(path, protect_tasks=True)
         try:
@@ -3029,6 +3052,13 @@ class WebApp:
             if Path(target.runtime.cwd).resolve() != cwd.resolve():
                 await self._retire(target)
                 raise WebRequestError(400, "当前服务不支持独立工作目录")
+            if saved is not None:
+                try:
+                    save_session_approval(self.cwd, fresh, saved)
+                    target.approval_override = saved
+                except OSError:
+                    await self._retire(target)
+                    raise
             return target
         except Exception:
             backend.discard(path, protect_tasks=True)
@@ -3392,16 +3422,26 @@ class WebApp:
         self._publish(WireEvent(type="settings_changed", data={}))
 
     def settings(self) -> dict[str, JsonValue]:
+        return self.update_settings({})
+
+    def _approval_payload(self) -> dict[str, JsonValue]:
+        return {
+            "approval": self.runtime.approval_mode,
+            "session_approval": self._active.approval_override or "inherit",
+            "workspace_approval": self._approvals.workspace or "inherit",
+            "default_approval": self._approvals.global_mode,
+            "pending_approval": self._active.pending_approval,
+            "approval_locked": self._approval_locked,
+        }
+
+    def _settings_payload(self) -> dict[str, JsonValue]:
         return {
             "provider": self.provider,
             "model": self.model,
             "thinking": self.runtime.thinking_level,
             "format": self.default_format.name,
             "formats": list(format_names()),
-            "approval": self.runtime.approval_mode,
-            "pending_approval": self._active.pending_approval,
-            "default_approval": self._default_approval,
-            "approval_locked": self._approval_locked,
+            **self._approval_payload(),
             "sandbox": self._sandbox,
             "pending_sandbox": self._active.pending_sandbox,
             "default_sandbox": self._default_sandbox,
@@ -3466,7 +3506,7 @@ class WebApp:
         if session.pending_approval is None:
             return
         try:
-            await self._apply_approval(session, session.pending_approval)
+            await self._apply_approval(session, session.approval_override)
         except WebRequestError as error:
             session.pending_approval = None
             session.events.publish(WireEvent(type="settings_changed", data={}))
@@ -3481,20 +3521,60 @@ class WebApp:
         finally:
             session.approval_waiter = None
 
-    async def _apply_approval(self, session: _Session, mode: ApprovalMode) -> None:
+    async def _refresh_approvals(self) -> None:
+        if self._approval_locked or self._switching:
+            return
+        try:
+            defaults = ApprovalDefaults.load(self.cwd, self._approvals.global_mode)
+        except (OSError, ValueError) as error:
+            raise WebRequestError(400, f"读取审批设置失败: {error}") from error
+        changed = self._approvals != defaults
+        self._approvals = defaults
+        for session in [self._active, *self._background.values()]:
+            if session.unselected:
+                continue
+            desired = session.approval_override or defaults.effective
+            if desired != (session.pending_approval or session.runtime.approval_mode):
+                await self._apply_approval(session, session.approval_override)
+        if changed:
+            self._publish(WireEvent(type="settings_changed", data={}))
+
+    async def _apply_approval(
+        self,
+        session: _Session,
+        override: ApprovalMode | None,
+        *,
+        persist: bool = False,
+    ) -> None:
         if session.path is None:
             raise WebRequestError(400, "未绑定会话文件")
-        fresh = self._build_session(
-            session.path, failure="切换审批模式失败", approval=mode, source=session
-        )
+        mode = override or self._approvals.effective
+        store = SessionStore(session.path, cwd=self.cwd, backend=self.session_backend)
         previous = session.runtime
-        session.runtime = fresh.runtime
-        session.interaction = fresh.interaction
-        session.pending_approval = None
-        self._bind(session)
+        deferred = mode != previous.approval_mode and session.executing
+        runtime, interaction = previous, session.interaction
+        if mode != previous.approval_mode and not deferred:
+            runtime, switch = self._assemble(
+                session.path, failure="切换审批模式失败", approval=mode, source=session, store=store
+            )
+            interaction = switch.interaction
+        if persist:
+            try:
+                save_session_approval(self.cwd, store, override)
+            except (OSError, SessionError, ValueError) as error:
+                if runtime is not previous:
+                    await self._close_runtime(runtime)
+                raise WebRequestError(400, f"保存会话审批模式失败: {error}") from error
+        session.approval_override = override
+        session.pending_approval = mode if deferred else None
+        if runtime is not previous:
+            session.runtime, session.interaction = runtime, interaction
+            self._bind(session)
         session.events.publish(WireEvent(type="settings_changed", data={}))
-        if isinstance(previous, GeneralAgent):
-            await previous.close()
+        if runtime is not previous:
+            await self._close_runtime(previous)
+        if deferred and session.turn is None:
+            await self._finish_approval(session)
 
     async def _finish_sandbox(self, session: _Session) -> None:
         if session.executing:
@@ -3576,8 +3656,9 @@ class WebApp:
         await self._apply_sandbox(self._active, enabled)
 
     async def _update_settings(self, payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        await self._refresh_approvals()
         if not payload:
-            return self.settings()
+            return self._settings_payload()
         if self._switching:
             raise WebRequestError(409, "请等会话切换完成后再修改设置")
         if "sandbox" in payload:
@@ -3587,7 +3668,7 @@ class WebApp:
                 raise WebRequestError(400, str(error)) from error
             if len(payload) == 1:
                 await self._set_sandbox(enabled)
-                return self.settings()
+                return self._settings_payload()
         if "auto_title" in payload:
             try:
                 auto_title = auto_title_flag(payload["auto_title"])
@@ -3623,31 +3704,27 @@ class WebApp:
                 raise WebRequestError(400, str(error)) from error
         else:
             output_language = self._output_language
-        if "approval" in payload or "default_approval" in payload:
+        default = self._approvals.global_mode
+        workspace = self._approvals.workspace
+        if payload.keys() & {"approval", "default_approval", "workspace_approval"}:
             if self._approval_locked:
                 raise WebRequestError(403, "审批模式已由启动配置锁定")
             try:
-                default = approval_mode(payload.get("default_approval", self._default_approval))
-                mode = approval_mode(payload.get("approval", self.runtime.approval_mode))
+                if "default_approval" in payload:
+                    default = approval_mode(payload["default_approval"])
+                if "workspace_approval" in payload:
+                    workspace = approval_override(payload["workspace_approval"])
+                if "approval" in payload:
+                    if payload.keys() - {"approval", "session_id"} or self.session_path is None:
+                        raise WebRequestError(400, "当前会话审批模式需要单独提交")
+                    if payload.get("session_id", self._active.client_id) != self._active.client_id:
+                        raise WebRequestError(409, "会话已切换, 请在目标会话重新选择审批模式")
+                    await self._apply_approval(
+                        self._active, approval_override(payload["approval"]), persist=True
+                    )
+                    return self._settings_payload()
             except ValueError as error:
                 raise WebRequestError(400, str(error)) from error
-            if "approval" in payload:
-                if len(payload) != 1 or self.session_path is None:
-                    raise WebRequestError(400, "当前会话审批模式需要单独提交")
-                if mode == self.runtime.approval_mode:
-                    self._active.pending_approval = None
-                    self._publish(WireEvent(type="settings_changed", data={}))
-                    return self.settings()
-                if self._active.executing:
-                    self._active.pending_approval = mode
-                    self._publish(WireEvent(type="settings_changed", data={}))
-                    if not self.running:
-                        await self._finish_approval(self._active)
-                else:
-                    await self._apply_approval(self._active, mode)
-                return self.settings()
-        else:
-            default = self._default_approval
         if "management" in payload:
             raise WebRequestError(400, "请从会话菜单升格为领队")
         if "pr" in payload:
@@ -3662,7 +3739,7 @@ class WebApp:
                 self.runtime.set_pr(enabled)
             except ValueError as error:
                 raise WebRequestError(400, str(error)) from error
-            return self.settings()
+            return self._settings_payload()
         for mode_key, label in (("brief", "人话模式"), ("align", "需求对齐")):
             if mode_key not in payload:
                 continue
@@ -3678,7 +3755,7 @@ class WebApp:
                     self.runtime.set_align(enabled)
             except ValueError as error:
                 raise WebRequestError(400, str(error)) from error
-            return self.settings()
+            return self._settings_payload()
         wire = payload.get("format", self.default_format.name)
         if not isinstance(wire, str) or wire not in format_names():
             raise WebRequestError(400, "未知 SSE 格式")
@@ -3702,7 +3779,8 @@ class WebApp:
                 raise WebRequestError(400, "provider 与 model 必须一起给")
             target = (provider, model) if provider and model else None
         change_format = wire != self.default_format.name
-        change_approval = default != self._default_approval
+        change_approval = default != self._approvals.global_mode
+        change_workspace = workspace != self._approvals.workspace
         change_auto = (auto_title, auto_title_rounds) != (self._auto_title, self._auto_title_rounds)
         change_worktree = worktree != self._worktree
         change_output_language = output_language != self._output_language
@@ -3711,6 +3789,7 @@ class WebApp:
         if (
             change_format
             or change_approval
+            or change_workspace
             or change_auto
             or change_worktree
             or change_output_language
@@ -3720,6 +3799,7 @@ class WebApp:
                 save_defaults(
                     wire=wire if change_format else None,
                     approval=default if change_approval else None,
+                    workspace_approval=(self.cwd, workspace) if change_workspace else None,
                     auto_title=auto_title if change_auto else None,
                     auto_title_rounds=auto_title_rounds if change_auto else None,
                     worktree=worktree if change_worktree else None,
@@ -3728,7 +3808,10 @@ class WebApp:
                 )
             except (OSError, ValueError) as error:
                 raise WebRequestError(400, str(error)) from error
-            self._default_approval = default
+            if change_approval and self.on_global_approval_change is not None:
+                self.on_global_approval_change(self)
+            if change_approval or change_workspace:
+                await self._refresh_approvals()
             if change_format:
                 self.default_format = create_format(wire)
             if change_auto:
@@ -3756,7 +3839,7 @@ class WebApp:
             or change_auto_review
         ):
             self._publish(WireEvent(type="settings_changed", data={}))
-        return self.settings()
+        return self._settings_payload()
 
     def _set_auto_title(self, enabled: bool, rounds: int) -> None:
         """把新的自动标题配置同步给当前与后台会话. 下一轮结束时按新值决定."""
@@ -3875,7 +3958,12 @@ class WebApp:
                 general.set_quick_action_active(action.id, target)
             except (ValueError, SessionError) as error:
                 raise WebRequestError(400, str(error)) from error
-        return {"ok": True, "output": output, "send": list(sends), "settings": self.settings()}
+        return {
+            "ok": True,
+            "output": output,
+            "send": list(sends),
+            "settings": self._settings_payload(),
+        }
 
     def _model_stream(self, provider: str, model: str) -> StreamFn | None:
         """先用工厂造新流, 成功才动 Runtime; 失败保留当前模型与流."""

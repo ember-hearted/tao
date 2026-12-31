@@ -1636,8 +1636,10 @@ async function switchSession(path) {
 
 async function createSession() {
   try {
+    const seq = historySeq;
     const data = await postJson("/api/sessions/new", {});
     selectWorktree(false);
+    if (seq === historySeq && data.current === viewPath) showSession(viewPath);
     afterSwitch(data);
     inputEl.focus();
   } catch (error) {
@@ -4529,8 +4531,10 @@ function createPicker(button, signal) {
 
 const approvalPicker = byId("approval");
 const defaultApproval = byId("default-approval");
+const workspaceApproval = byId("workspace-approval");
 const fillApproval = createPicker(approvalPicker);
 const fillDefaultApproval = createPicker(defaultApproval);
+const fillWorkspaceApproval = createPicker(workspaceApproval);
 const approvalOptions = [
   { value: "read-only", label: "只读", title: "不允许写文件和执行命令" },
   { value: "workspace-write", label: "工作区放行", title: "工作区内完全放行，工作区外非读取操作直接拒绝" },
@@ -4547,29 +4551,50 @@ function approvalMode(value) {
   return legacyApprovals[value] || value;
 }
 
-let autoReviewEnabled = false;
-
-function approvalChoices(value, enabled = autoReviewEnabled) {
-  const mode = approvalMode(value);
+function approvalChoices(mode, enabled, inherited, parent) {
   const primary = approvalOptions.filter(item =>
     item.value !== "auto-review" || enabled || mode === "auto-review");
-  return primary.concat(compatibleApprovals.filter(item => item.value === mode));
+  const choices = primary.concat(compatibleApprovals.filter(item => item.value === mode));
+  if (inherited) {
+    const source = approvalOptions.concat(compatibleApprovals).find(item => item.value === inherited);
+    choices.unshift({
+      value: "inherit", label: "继承 · " + (source?.label || inherited),
+      title: "继承" + parent + "审批模式，" + (source?.title || inherited),
+    });
+  }
+  return choices;
 }
+
+function renderApprovalDefaults(globalMode, workspaceMode, locked) {
+  const enabled = byId("auto-review").checked;
+  fillDefaultApproval(approvalChoices(globalMode, enabled), globalMode);
+  fillWorkspaceApproval(approvalChoices(workspaceMode, enabled, globalMode, "全局"), workspaceMode);
+  defaultApproval.disabled = workspaceApproval.disabled = locked;
+}
+
+for (const control of [defaultApproval, byId("auto-review")]) {
+  control.addEventListener("change", () => {
+    renderApprovalDefaults(defaultApproval.value, workspaceApproval.value, defaultApproval.disabled);
+  });
+}
+
 let approvalLocked = true;
 let approvalSaving = false;
-let currentApproval = "ask";
+let currentApproval;
 
 function syncApproval(data) {
   toolLabels = data.tool_labels || {};
-  autoReviewEnabled = data.auto_review === true;
-  currentApproval = approvalMode(data.pending_approval || data.approval);
   approvalLocked = data.approval_locked;
-  const choices = approvalChoices(currentApproval);
-  fillApproval(choices, currentApproval);
+  const effective = approvalMode(data.pending_approval || data.approval);
+  const value = approvalLocked ? effective : approvalMode(data.session_approval) || effective;
+  const inherited = data.workspace_approval === "inherit" ? data.default_approval : data.workspace_approval;
+  const choices = approvalChoices(value, data.auto_review, approvalMode(inherited), "工作区");
+  currentApproval = { choices, value };
+  fillApproval(choices, value);
   approvalPicker.disabled = approvalLocked || approvalSaving;
   approvalPicker.dataset.mode = approvalMode(data.approval);
   approvalPicker.dataset.tip = data.pending_approval ? "本轮和后台任务结束后切换审批模式" : approvalLocked ? "启动配置已锁定审批模式" :
-    choices.find(item => item.value === currentApproval)?.title || "当前会话审批模式";
+    choices.find(item => item.value === value)?.title || "当前会话审批模式";
 }
 
 approvalPicker.addEventListener("change", async () => {
@@ -4577,7 +4602,9 @@ approvalPicker.addEventListener("change", async () => {
   approvalSaving = true;
   approvalPicker.disabled = true;
   try {
-    const data = await postJson("/api/settings", { approval: approvalPicker.value });
+    const data = await postJson("/api/settings", {
+      approval: approvalPicker.value, session_id: fileSession,
+    });
     if (seq !== historySeq) return;
     syncApproval(data);
     syncMode(data);
@@ -4585,7 +4612,7 @@ approvalPicker.addEventListener("change", async () => {
     scheduleActivityRefresh(0);
   } catch (error) {
     if (seq === historySeq) {
-      fillApproval(approvalChoices(currentApproval), currentApproval);
+      fillApproval(currentApproval.choices, currentApproval.value);
       showToast(error.message, true);
     }
   } finally {
@@ -4826,13 +4853,6 @@ async function openSettings(tab = "general") {
       { value: "compact", label: "简洁" },
       { value: "detailed", label: "详细" },
     ], detailedStats ? "detailed" : "compact");
-    autoReviewEnabled = data.auto_review === true;
-    fillDefaultApproval(
-      approvalChoices(data.default_approval, autoReviewEnabled),
-      approvalMode(data.default_approval),
-    );
-    defaultApproval.disabled = data.approval_locked;
-    defaultApproval.dataset.initial = data.default_approval;
     const sandboxToggle = byId("sandbox");
     sandboxToggle.checked = data.pending_sandbox ?? data.sandbox ?? data.default_sandbox;
     sandboxToggle.dataset.initial = sandboxToggle.checked ? "1" : "0";
@@ -4845,6 +4865,9 @@ async function openSettings(tab = "general") {
     const autoReviewToggle = settingsPanel.querySelector('[data-setting="auto_review"]');
     autoReviewToggle.checked = data.auto_review === true;
     autoReviewToggle.dataset.initial = autoReviewToggle.checked ? "1" : "0";
+    defaultApproval.dataset.initial = approvalMode(data.default_approval) || "workspace-write";
+    workspaceApproval.dataset.initial = approvalMode(data.workspace_approval) || "inherit";
+    renderApprovalDefaults(defaultApproval.dataset.initial, workspaceApproval.dataset.initial, data.approval_locked);
     fillThinking(
       ["", "off", "low", "medium", "high"].map((value) => ({ value, label: value || "未指定" })),
       data.thinking || "",
@@ -5050,6 +5073,9 @@ async function saveSettings() {
   if (!defaultApproval.disabled && defaultApproval.value !== defaultApproval.dataset.initial) {
     payload.default_approval = defaultApproval.value;
   }
+  if (!workspaceApproval.disabled && workspaceApproval.value !== workspaceApproval.dataset.initial) {
+    payload.workspace_approval = workspaceApproval.value;
+  }
   if (thinkingEl.value) payload.thinking = thinkingEl.value;
   const worktreeLocation = byId("worktree-location");
   if (worktreeLocation.value !== worktreeLocation.dataset.initial) {
@@ -5114,8 +5140,9 @@ async function saveSettings() {
     } catch { /* 仅本次生效。 */ }
     renderStats(sessionStats);
     settingsPanel.close();
-    if (payload.default_approval) {
-      showToast("默认审批模式已保存，新建或打开会话后生效");
+    if (payload.default_approval || payload.workspace_approval) {
+      syncMode(data);
+      showToast(data.pending_approval ? "审批模式已保存，本轮和后台任务结束后生效" : "审批模式已保存");
       return;
     }
     if (data.pending_sandbox === true || data.pending_sandbox === false) {
@@ -6990,6 +7017,7 @@ function bindEvents() {
       renderGit(null);
       fileViewer.close();
       currentPath = next;
+      loadSettingsSummary();
     }
     commandsPromise = null;
     closeDrawer(false);

@@ -21,6 +21,7 @@ from .print_mode import PrintOptions, run_print
 from .repl import THINKING_LEVELS, ReplOptions, run_repl
 from .settings import (
     APPROVAL_WARNING,
+    DEFAULT_APPROVAL,
     approval_mode,
     configure_tools,
     event_relay,
@@ -106,9 +107,9 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         choices=APPROVAL_MODES,
         default=None,
         help=(
-            "read-only 只读, workspace-write 工作区放行, "
+            "read-only 只读, workspace-write 工作区放行 (默认), "
             f"{APPROVAL_WARNING} 显式指定将锁定审批模式。"
-            "兼容 ask (默认)、allow; 旧值 full-access、danger-full-access 并入 bypass。"
+            "兼容 ask、allow; 旧值 full-access、danger-full-access 并入 bypass。"
         ),
     )
     parser.add_argument(
@@ -248,6 +249,7 @@ def _print_options(args: _ShellArgs) -> PrintOptions:
         cwd=args.cwd,
         system=args.system,
         approval=args.approval,
+        approval_locked=args.approval_locked,
         sandbox=args.sandbox,
         extensions=tuple(args.extension),
         skills=_skills_option(args),
@@ -333,7 +335,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             config = load_settings()
             args.approval_locked = args.approval_arg is not None
-            args.approval = args.approval_arg or approval_mode(config.get("approval", "ask"))
+            args.approval = args.approval_arg or approval_mode(
+                config.get("approval", DEFAULT_APPROVAL)
+            )
             args.sandbox = bool(args.sandbox or config.get("sandbox", False))
             args.backend = session_backend(
                 args.session_backend or config.get("session_backend", "jsonl"),
@@ -403,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
                 cwd=args.cwd,
                 system=args.system,
                 approval=args.approval,
+                approval_locked=args.approval_locked,
                 sandbox=args.sandbox,
                 extensions=tuple(args.extension),
                 skills=_skills_option(args),

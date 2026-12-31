@@ -260,7 +260,9 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
         choices = [Choice(level, level) for level in THINKING_LEVELS]
         current = snapshot.thinking
     elif command == "/approval":
-        current = snapshot.approval
+        if snapshot.approval_locked:
+            raise ClientError("审批模式已由启动配置锁定")
+        current = snapshot.session_approval or snapshot.approval
         details = {
             "read-only": "只读, 禁止写入和执行",
             "workspace-write": "工作区放行, 工作区外非读取直接拒绝",
@@ -273,7 +275,12 @@ def picker(client: Client, snapshot: Snapshot, command: str) -> Picker:
             if mode != "auto-review" or snapshot.auto_review or current == "auto-review"
         ]
         choices = [Choice(mode, mode, details[mode]) for mode in modes]
-        if current and current not in PRIMARY_MODES:
+        if snapshot.session_approval:
+            parent = snapshot.workspace_approval
+            if parent == "inherit":
+                parent = snapshot.default_approval
+            choices.insert(0, Choice("inherit", "inherit", f"继承工作区 · {parent}"))
+        if current and current != "inherit" and current not in PRIMARY_MODES:
             choices.append(Choice(current, current))
     elif command == "/actions":
         for item in client.quick_actions(session):

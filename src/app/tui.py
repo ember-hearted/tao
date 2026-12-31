@@ -60,7 +60,9 @@ _HELP = f"""/resume 继续会话 · /model 选择模型 · /help 查看快捷键
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
 领队   {LEAD_HELP}
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
-审批   /approval 选择模式   /settings approval <模式>   运行中审批和沙箱等本轮结束后生效
+审批   /approval 选择会话模式   /settings approval inherit 恢复继承
+       /settings workspace_approval <模式|inherit>   /settings default_approval <模式>
+       运行中审批和沙箱等本轮结束后生效
 扩展   /actions 快捷动作   /cmd 名字   /skill:名字   /commands 查看目录
 重载   /reload 重新加载扩展与技能
 执行   /tasks 任务   /allow 仅允许本次   /deny 拒绝   /skip 跳过问题

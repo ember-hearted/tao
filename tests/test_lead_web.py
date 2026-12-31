@@ -229,9 +229,16 @@ def test_worker_question_resumes_once_after_human_decision(
         app.lead_command({"action": "promote", "path": path})
         app.lead_command({"action": "assign", "path": path, "task_id": "format", "title": "导出"})
         wait_for_turns(app, stream, 3)
-        tasks = app.lead_status()["tasks"]
-        assert isinstance(tasks, list) and isinstance(tasks[0], dict)
-        task = tasks[0]
+        # 领队可先收到提问, 后台成员结束本轮时才将任务标为 waiting。
+        deadline = time.monotonic() + 5
+        while True:
+            tasks = app.lead_status()["tasks"]
+            assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+            task = tasks[0]
+            if task["status"] != "running":
+                break
+            assert time.monotonic() < deadline, task
+            time.sleep(0.01)
         assert task["status"] == "waiting" and task["question"] == "请确认格式"
         assert "请确认格式" in str(stream.requests[2].messages)
         answer: dict[str, JsonValue] = {

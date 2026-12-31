@@ -10,6 +10,7 @@ from pathlib import Path
 from agent.session import workspace_key, workspace_path, workspace_sessions_dir
 from agent.workspace_note import WorkspaceNotes
 from ai.message import JsonValue
+from ai.sse import WireEvent
 
 from .folder_dialog import FolderDialogError, pick_folder
 from .handlers import WebApp, WebRequestError
@@ -20,6 +21,7 @@ _HIDDEN = ".web-hidden"
 class Workspaces:
     def __init__(self, main: WebApp) -> None:
         self.main = main
+        main.on_global_approval_change = self._notify_peers
         self.build: Callable[[Path], WebApp] | None = None
         self._apps = {"main": main}
         self._creation = threading.Lock()
@@ -57,6 +59,11 @@ class Workspaces:
             return resolved
         except (OSError, ValueError, RuntimeError):
             return None
+
+    def _notify_peers(self, source: WebApp) -> None:
+        for app in self._apps.values():
+            if app is not source:
+                app.events.publish(WireEvent(type="settings_changed", data={}))
 
     def listing(self) -> dict[str, JsonValue]:
         apps = self._apps
@@ -164,6 +171,7 @@ class Workspaces:
                         raise ValueError("工作区会话目录不能是符号链接")
                     marker = directory / "path.txt"
                     app = self.build(path)
+                    app.on_global_approval_change = self._notify_peers
                     try:
                         if not marker.exists():
                             with marker.open("x", encoding="utf-8") as file:

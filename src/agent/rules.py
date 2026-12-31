@@ -346,10 +346,36 @@ def _foreign_path(value: str) -> bool:
     return os.name != "nt" and (bool(PureWindowsPath(value).drive) or "\\" in value)
 
 
+_WORKSPACE_TASK_WRITES = frozenset(
+    {
+        "team_plan",
+        "team_task_add",
+        "team_task_claim",
+        "team_task_complete",
+        "team_task_release",
+        "team_task_reopen",
+        "team_task_reassign",
+        "lead_ack",
+        "lead_ask",
+        "lead_assign",
+        "lead_cancel",
+        "lead_decide",
+        "lead_gate",
+        "lead_message",
+        "lead_retry",
+        "lead_review",
+        "lead_send",
+        "lead_spawn",
+    }
+)
+
+
 def _workspace_write(call: RuleCall, root: Path) -> tuple[RuleDecision, str | None]:
     if call.category == "read":
         return "allow", None
     if call.category == "write":
+        if call.name in _WORKSPACE_TASK_WRITES:
+            return "allow", None
         target = write_target(call)
         if target is None:
             return "deny", "无法确认写入目标在工作区内, 已拒绝"

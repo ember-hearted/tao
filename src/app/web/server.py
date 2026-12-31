@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from agent.loop import ThreadedStream
 from agent.runtime import Runtime
+from agent.session import SessionStore
 from ai.message import JsonValue
 from ai.providers.config import ProviderError
 from ai.stream import StreamChunk, StreamFn, StreamRequest
@@ -33,6 +34,7 @@ from ..files.reader import RawFile
 from ..host import AgentHost
 from ..repl import StreamFactory, _build_runtime, _session_path, live_stream_factory
 from ..session_layout import scope_session_backend
+from ..settings import initial_approvals
 from .handlers import (
     HOST,
     ServeOptions,
@@ -485,6 +487,10 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                 return self.app.respond(payload)
         if path == "/api/chat":
             text, images, files = chat_request(payload)
+            if text.split(maxsplit=1)[:1] == ["/settings"] and (
+                self.headers.get_content_type() != "application/json" or not self._same_origin()
+            ):
+                raise WebRequestError(403, "设置只能通过同源 JSON 请求修改")
             display = require_display(payload.get("display"))
             interactive = payload.get("interactive", False)
             if not isinstance(interactive, bool):
@@ -541,10 +547,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.abort()
         if path == "/api/settings":
             if (
-                "approval" in payload or "default_approval" in payload or "sandbox" in payload
+                payload.keys() & {"approval", "default_approval", "workspace_approval", "sandbox"}
             ) and (
-                self.headers.get_content_type() != "application/json"
-                or self.headers.get("Sec-Fetch-Site") == "cross-site"
+                self.headers.get_content_type() != "application/json" or not self._same_origin()
             ):
                 raise WebRequestError(403, "审批模式与沙箱只能通过同源 JSON 请求修改")
             return self.app.update_settings(payload)
@@ -678,6 +683,15 @@ def build_app(
     settings = replace(settings, session_backend=backend)
     profile = resolve_profile(settings.agent, options.cwd)
     skills = resolve_agent_skills(profile, settings.skills, cwd=options.cwd)
+    session_path = _session_path(settings)
+    store = SessionStore(session_path, cwd=settings.cwd, backend=backend)
+    defaults, saved = initial_approvals(
+        settings.cwd,
+        store,
+        options.approval,
+        locked=options.approval_locked,
+        resume=settings.session_path is not None or settings.continue_latest,
+    )
     host = AgentHost(
         session_backend=settings.session_backend,
         profile=profile,
@@ -685,16 +699,15 @@ def build_app(
         model=settings.model,
         cwd=settings.cwd,
         system=settings.system,
-        approval=settings.approval,
+        approval=defaults.global_mode,
+        approval_locked=options.approval_locked,
         sandbox=settings.sandbox,
         extensions=settings.extensions,
         skills=skills,
         thinking=settings.thinking,
         stream_factory=factory,
     )
-    # 会话落点只取一次: --continue 取最近文件与新建时间戳都要稳定, 不能前后各算一次.
-    session_path = _session_path(settings)
-    settings = replace(settings, session_path=session_path)
+    settings = replace(settings, session_path=session_path, approval=saved or defaults.effective)
     interaction = WebInteraction()
     runtime = _build_runtime(
         settings,
@@ -707,6 +720,7 @@ def build_app(
         resolved_skills=skills,
         default_thinking="high",
         manual_review=manual_review,
+        session=store,
     )
     write_extension_errors(runtime, err)
     fallback_stream = stream
@@ -723,7 +737,12 @@ def build_app(
             skills=target.skills if target.skills is not None else settings.skills,
             session_path=target.path,
         )
-        new_stream = fallback_stream if factory is None else factory(target.provider, target.model)
+        if factory is None:
+            new_stream = fallback_stream
+        elif target.provider and target.model:
+            new_stream = factory(target.provider, target.model)
+        else:
+            new_stream = _unconfigured_stream
         runtime = _build_runtime(
             switched,
             new_stream,
@@ -750,6 +769,8 @@ def build_app(
         session_builder=build_session,
         interaction=interaction,
         approval_locked=options.approval_locked,
+        approval_defaults=defaults,
+        session_approval_override=saved,
         sandbox=options.sandbox,
         session_backend=settings.session_backend,
         services=host if factory is not None and host.can_start else None,
