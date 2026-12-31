@@ -577,10 +577,15 @@ function createLeadBoard({
     return node;
   }
 
+  function sortCompleted(rows) {
+    rows.reverse().sort((a, b) => (b.report_seq ?? 0) - (a.report_seq ?? 0));
+  }
+
   function taskList(rows) {
     for (const state of ["failed", "waiting", "running", "queued", "completed", "cancelled"]) {
       const group = rows.filter(t => t.status === state);
       if (!group.length) continue;
+      if (state === "completed") sortCompleted(group);
       const section = element("details");
       section.open = !collapsed.has(state);
       section.append(element("summary", labels[state] + " · " + group.length));
@@ -842,7 +847,10 @@ function createLeadBoard({
     ].join(" · ");
     renderUsage();
     const { scrollTop, scrollLeft } = space;
-    const completedScroll = tasks.querySelector(".lead-completed-items")?.scrollTop;
+    const completed = tasks.querySelector(".lead-completed-items");
+    const anchor = completed?.scrollTop && [...completed.children].find(item =>
+      item.offsetTop + item.offsetHeight > completed.scrollTop);
+    const position = anchor && { id: anchor.dataset.id, offset: anchor.offsetTop - completed.scrollTop };
     tasks.replaceChildren();
     tasks.classList.toggle("is-list", list);
     if (!rows.length) {
@@ -850,8 +858,7 @@ function createLeadBoard({
     } else if (list) {
       taskList(rows);
     } else {
-      drawFlow(tasks, rows, grouped);
-      if (completedScroll) tasks.querySelector(".lead-completed-items")?.scrollTo(0, completedScroll);
+      drawFlow(tasks, rows, grouped, position);
     }
     sizeFlow();
     space.scrollTo(scrollLeft, scrollTop);
@@ -906,8 +913,8 @@ function createLeadBoard({
 
   function bindFlowHover(graph, node, group) {
     const seeds = group.map(t => {
-      const entry = { node, up: [], down: [] };
-      graph.set(t.id, entry);
+      const entry = graph.get(t.id);
+      entry.node = node;
       return entry;
     });
     const related = new Set();
@@ -916,7 +923,7 @@ function createLeadBoard({
       for (const direction of ["up", "down"]) {
         const tasks = new Set(seeds);
         for (const task of tasks) {
-          related.add(task.node);
+          if (task.node) related.add(task.node);
           for (const { next, path } of task[direction]) {
             tasks.add(next);
             if (path) related.add(path);
@@ -931,14 +938,48 @@ function createLeadBoard({
     });
   }
 
+  function completedFlow(start, rows, nodes, graph, position) {
+    sortCompleted(rows);
+    const section = element("section", "", "lead-completed");
+    const items = element("div", "", "lead-completed-items");
+    section.append(element("strong", "已完成 · " + rows.length), items);
+    start.append(section);
+    for (const t of rows) nodes.set(t.id, section);
+
+    const page = 24;
+    function append(count) {
+      const first = items.childElementCount;
+      const cards = rows.slice(first, first + count).map(t => {
+        const item = taskNode(t, true);
+        item.dataset.id = t.id;
+        bindFlowHover(graph, item, [t]);
+        return item;
+      });
+      items.append(...cards);
+      const heights = cards.map(card => card.offsetHeight);
+      cards.forEach((card, i) => { card.style.gridRowEnd = "span " + (heights[i] + 3); });
+    }
+    const index = position ? rows.findIndex(t => t.id === position.id) : -1;
+    append(Math.max(0, index) + page);
+    if (index >= 0) items.scrollTop = items.children[index].offsetTop - position.offset;
+    items.onscroll = () => {
+      if (items.childElementCount < rows.length && items.scrollHeight - items.scrollTop < 2 * items.clientHeight) {
+        append(page);
+      }
+    };
+  }
+
   // 各列按前置任务深度排列。连线始终用节点的实际位置，兼容多行标题和侧栏收放。
-  function drawFlow(container, rows, grouped) {
+  function drawFlow(container, rows, grouped, position) {
     const root = element("div", "领队", "lead-root");
     const completed = [], failed = [], remaining = [];
+    const graph = new Map();
     for (const t of rows) {
+      if (grouped && t.status === "cancelled") continue;
+      graph.set(t.id, { node: null, up: [], down: [] });
       if (grouped && t.status === "completed") completed.push(t);
       else if (grouped && t.status === "failed") failed.push(t);
-      else if (!grouped || t.status !== "cancelled") remaining.push(t);
+      else remaining.push(t);
     }
     const nodes = new Map(remaining.map(t => [t.id, taskNode(t)]));
     const depths = new Map();
@@ -965,7 +1006,6 @@ function createLeadBoard({
     }
     const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     wires.setAttribute("aria-hidden", "true");
-    const graph = new Map();
     for (const t of remaining) bindFlowHover(graph, nodes.get(t.id), [t]);
     const start = element("div", "", "lead-sources");
     if (failed.length) {
@@ -980,23 +1020,12 @@ function createLeadBoard({
       for (const t of failed) nodes.set(t.id, summary);
     }
     start.append(root);
-    if (completed.length) {
-      const section = element("section", "", "lead-completed");
-      const items = element("div", "", "lead-completed-items");
-      section.append(element("strong", "已完成 · " + completed.length), items);
-      for (const t of completed) {
-        const item = taskNode(t, true);
-        items.append(item);
-        bindFlowHover(graph, item, [t]);
-        nodes.set(t.id, section);
-      }
-      start.append(section);
-    }
+    container.append(wires, start);
+    if (completed.length) completedFlow(start, completed, nodes, graph, position);
     const inputs = new Map(remaining.map(t => [
       t, t.deps.length ? [...new Set(t.deps.map(id => nodes.get(id)).filter(Boolean))] : [root],
     ]));
     const ranks = new Map([...start.children].map((node, i) => [node, (i + .5) / start.childElementCount]));
-    container.append(wires, start);
     const lanes = columns.map(column => flowLane(column, nodes, inputs, ranks));
     if (grouped && lanes.length) {
       const workspace = element("section", "", "lead-workspace");

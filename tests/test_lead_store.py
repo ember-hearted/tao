@@ -242,6 +242,7 @@ def test_report_history_survives_retry_and_separates_im(tmp_path: Path) -> None:
     )["tasks"]
     assert isinstance(tasks, list) and isinstance(tasks[0], dict)
     assert tasks[0]["label"] == "核验结果"
+    assert tasks[0]["report_seq"] is None
     path = Path(str(tasks[0]["session_path"]))
     first = store.claim("job", path)
     assert first and "详细要求" * 500 in first.text
@@ -274,9 +275,11 @@ def test_report_history_survives_retry_and_separates_im(tmp_path: Path) -> None:
     before = head["next_before"]
     assert isinstance(before, int)
     reports = restarted.event_page(before, "reports", 1)
-    assert reports["events"] == [
-        next(e for e in events if isinstance(e, dict) and e["report_id"] == ids[0])
-    ]
+    completed = next(e for e in events if isinstance(e, dict) and e["report_id"] == ids[0])
+    assert reports["events"] == [completed]
+    tasks = head["tasks"]
+    assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+    assert tasks[0]["report_seq"] == completed["seq"]
     cursor = reports["next_before"]
     assert isinstance(cursor, int)
     errors = restarted.event_page(cursor, "errors", 1)

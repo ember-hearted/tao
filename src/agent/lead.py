@@ -595,7 +595,8 @@ class LeadStore:
             tasks: list[JsonValue] = []
             for row in db.execute(
                 "SELECT t.id,title,label,status,session_id,session_path,continued_by,"
-                "result,attempts,deps,due,gate_id,question,parent_id,r.id report_id,r.legacy,"
+                "result,attempts,deps,due,gate_id,question,parent_id,"
+                "r.id report_id,r.seq report_seq,r.legacy,"
                 "verification_input IS NOT NULL AS verification, pending!='' AS has_pending "
                 "FROM task t LEFT JOIN report r ON r.task_id=t.id AND "
                 "r.attempt=t.attempts AND t.status IN ('completed','failed') ORDER BY t.rowid"
