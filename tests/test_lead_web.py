@@ -314,7 +314,13 @@ def test_session_tree_follows_current_leader_and_visible_parents(
         assert parents() == {child_id: state["leader_id"]}
         app.archive_session({"path": path}, archived=False)
         assert parents() == expected
-        app.lead_command({"action": "demote", "path": leader})
+        # 领队可能仍在处理后台回报, 降格会等到该轮结束才生效。
+        status = app.lead_command({"action": "demote", "path": leader})
+        if status.get("pending_action") == "demote":
+            deadline = time.monotonic() + 5
+            while app.lead_status()["leader_id"] is not None:
+                assert time.monotonic() < deadline, app.lead_status()
+                time.sleep(0.01)
         assert parents() == {}
         app.new_session()
         successor = app.session_path
