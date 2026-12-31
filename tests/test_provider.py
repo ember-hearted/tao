@@ -539,6 +539,67 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(done.tool_calls[0].arguments, {})
         self.assertIsNotNone(done.tool_calls[0].arguments_error)
 
+    def test_required_choice_falls_back_once_only_for_choice_errors(self) -> None:
+        request = StreamRequest(messages=[], tools=[declaration("finish")], tool_choice="required")
+        with fake_server(statuses=[400, 200], error_body=b"tool_choice is not supported") as server:
+            stream = stream_for(server, max_retries=0)
+            list(stream(request))
+            list(stream(request))
+            list(stream(replace(request, thinking_level="high")))
+            forced, automatic, cached, thinking = server.bodies
+            self.assertEqual(cached, automatic)
+            self.assertEqual(thinking["tool_choice"], "required")
+            self.assertEqual(forced["tool_choice"], "required")
+            self.assertNotIn("tool_choice", automatic)
+            self.assertEqual(forced["tools"], automatic["tools"])
+        with fake_server(statuses=[422, 422], error_body=b"invalid tool_choice") as server:
+            with self.assertRaises(ProviderError):
+                list(stream_for(server)(request))
+            self.assertEqual(len(server.bodies), 2)
+        with fake_server(statuses=[400], error_body=b"invalid messages") as server:
+            with self.assertRaises(ProviderError):
+                list(stream_for(server)(request))
+            self.assertEqual(len(server.bodies), 1)
+
+    def test_final_answer_keeps_deepseek_reasoning_and_blocks_replayed_tools(self) -> None:
+        history: list[Message] = [
+            SystemMessage(content="task", tools_added=[declaration("read")], timestamp=1),
+            UserMessage(content="question", timestamp=2),
+            AssistantMessage(
+                content=[
+                    ThinkingContent(thinking="reason"),
+                    ToolCall(id="done", name="finish", arguments={}),
+                ],
+                stop_reason="toolUse",
+                usage=Usage(),
+                provider="deepseek",
+                model="test",
+                timestamp=3,
+            ),
+            ToolResultMessage(
+                tool_call_id="done",
+                tool_name="finish",
+                content=[TextContent(text="ready")],
+                is_error=False,
+                timestamp=4,
+            ),
+        ]
+        with fake_server() as server:
+            config = config_for(server, compat=Compat(reasoning_field="reasoning_content"))
+            model = replace(
+                config.models[0],
+                extra_body={"tools": [{"name": "read"}], "tool_choice": "required"},
+            )
+            stream = OpenAIChatStream(config=config, model=model)
+            list(stream(StreamRequest(messages=history, tools=[], tool_choice="none")))
+            body = server.bodies[0]
+        self.assertNotIn("tools", body)
+        self.assertNotIn("tool_choice", body)
+        messages = [as_dict(item) for item in as_list(body["messages"])]
+        self.assertEqual(messages[-2]["reasoning_content"], "reason")
+        self.assertEqual(messages[-1]["tool_call_id"], "done")
+        self.assertIn("question", str(messages[-3]["content"]))
+
     def test_request_body_replays_system_and_tools(self) -> None:
         second_system = SystemMessage(
             content="",
@@ -612,6 +673,7 @@ class ProviderTest(unittest.TestCase):
         self.assertEqual(tool["tool_call_id"], "call_1")
         self.assertEqual(tool["content"], "ok")
 
+        self.assertNotIn("tool_choice", body)
         raw_tools = as_list(body["tools"])
         names = [as_dict(as_dict(item)["function"])["name"] for item in raw_tools]
         self.assertEqual(names, ["write"])

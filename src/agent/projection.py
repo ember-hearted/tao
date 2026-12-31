@@ -212,6 +212,7 @@ class RequestHeader:
     context_window: int | None = None
     adapter: AdapterDefaults | None = None
     system_message: SystemMessage | None = None
+    phase: Literal["final_answer", "final_rewrite"] | None = None
 
     def to_dict(self) -> dict[str, JsonValue]:
         return {
@@ -225,7 +226,10 @@ class RequestHeader:
             "adapter": self.adapter.to_dict() if self.adapter is not None else None,
             "reason": self.reason,
             **(
-                {"phase": "final_rewrite", "system_message": self.system_message.to_dict()}
+                {
+                    "phase": self.phase or "final_answer",
+                    "system_message": self.system_message.to_dict(),
+                }
                 if self.system_message is not None
                 else {}
             ),
@@ -248,11 +252,14 @@ class RequestHeader:
             case _:
                 raise ValueError(f"字段 reason 非法: {raw_reason!r}")
         system_message = None
-        if data.get("phase") == "final_rewrite":
-            raw_system = data.get("system_message")
-            if not isinstance(raw_system, dict):
-                raise ValueError("收尾请求缺少 system_message 对象")
-            system_message = SystemMessage.from_dict(cast(dict[str, JsonValue], raw_system))
+        match data.get("phase"):
+            case "final_answer" | "final_rewrite" as phase:
+                raw_system = data.get("system_message")
+                if not isinstance(raw_system, dict):
+                    raise ValueError("收尾请求缺少 system_message 对象")
+                system_message = SystemMessage.from_dict(cast(dict[str, JsonValue], raw_system))
+            case _:
+                phase = None
         raw_adapter = data.get("adapter")
         if raw_adapter is not None and not isinstance(raw_adapter, dict):
             raise ValueError("字段 adapter 应为对象或 null")
@@ -272,6 +279,7 @@ class RequestHeader:
             context_window=_header_optional_int(data, "context_window"),
             adapter=adapter,
             system_message=system_message,
+            phase=phase,
         )
 
 

@@ -8,7 +8,7 @@
 4. 发请求, 文字与思考增量变成 message_update.
 5. 有工具调用就按 sequential / parallel 跑批: before_tool_call -> 执行 -> after_tool_call.
 6. finish_turn 决定继续还是结束. 没有决定时, 有工具结果或排队消息就再来一轮.
-7. 自然结束前, 非空的 final_prompt 触发一次无工具改写. 改写期间的插话恢复普通循环.
+7. 开启 final_prompt 时, finish 信号触发无工具答复. 答复期间的插话恢复普通循环.
 
 事件顺序: agent_start -> (turn_start -> message_start -> (message_update | message_reset |
 tool_args_progress)* -> message_end -> tool_execution_start -> tool_execution_update* ->
@@ -70,7 +70,7 @@ from ai.stream import (
     ThinkingDelta,
     tool_declarations,
 )
-from ai.tool import AbortHandle, Tool, ToolContext, ToolResult
+from ai.tool import AbortHandle, JsonSchemaObject, Tool, ToolContext, ToolDeclaration, ToolResult
 
 from .permissions import Permissions
 from .review import ReviewResult, review_action
@@ -299,6 +299,7 @@ class _StreamState:
 
 @dataclass(slots=True)
 class _BatchState:
+    ready_to_answer: bool = False
     messages: list[ToolResultMessage] = field(default_factory=lambda: list[ToolResultMessage]())
     terminate: bool = False
 
@@ -393,6 +394,20 @@ def run_loop_sync(
     return iter(asyncio.run(collect()))
 
 
+def _finish_declaration(tools: Mapping[str, Tool]) -> ToolDeclaration:
+    name = "finish"
+    while name in tools:
+        name = "tao_" + name
+    return ToolDeclaration(
+        name=name,
+        description=(
+            "When ready to answer the user, even for a simple question, call this tool "
+            "alone with {} before writing any answer. Do not include a draft or other calls."
+        ),
+        parameters=JsonSchemaObject(properties={}),
+    )
+
+
 async def _run_loop(
     *, config: LoopConfig, messages: list[Message], pending: PendingMessages
 ) -> AsyncIterator[AgentEvent]:
@@ -403,7 +418,7 @@ async def _run_loop(
     yield AgentStart()
     turn = 0
     injected: list[Message] = []
-    final_request: list[Message] | None = None
+    finalizing = False
     while True:
         if config.signal.aborted:
             # 准备下轮期间可能中止, 将还没有 message_end 的排队消息退回外壳。
@@ -435,7 +450,9 @@ async def _run_loop(
             config = current
 
         # prepare_request 看到的是追加之后的状态, 返回的字段覆盖这一次及其后的请求.
-        if final_request is None and config.prepare_request is not None:
+        prompt = config.final_prompt().strip() if config.final_prompt else ""
+        finalizing = finalizing and bool(prompt)
+        if not finalizing and config.prepare_request is not None:
             request_state = RequestContext(messages=list(messages), tools=tools, model=model)
             update = cast(
                 RequestUpdate | None,
@@ -449,28 +466,35 @@ async def _run_loop(
                 if update.model is not None:
                     model = update.model
 
-        if final_request is None:
-            request_messages = list(messages)
-            if config.transform_context is not None:
-                request_messages = cast(
-                    list[Message],
-                    await _maybe_await(config.transform_context(request_messages, config.signal)),
-                )
+        request_messages = list(messages)
+        if config.transform_context is not None:
             request_messages = cast(
                 list[Message],
-                await _maybe_await((config.to_llm or _identity)(request_messages)),
+                await _maybe_await(config.transform_context(request_messages, config.signal)),
             )
-            request_messages = _with_fallback_system(config, request_messages)
-            if config.permissions.mode == "read-only":
-                tools = {name: tool for name, tool in tools.items() if tool.category == "read"}
-            request_tools = tools
-        else:
-            request_messages = final_request
-            request_tools = None
+        request_messages = cast(
+            list[Message],
+            await _maybe_await((config.to_llm or _identity)(request_messages)),
+        )
+        request_messages = _with_fallback_system(config, request_messages)
+        if config.permissions.mode == "read-only":
+            tools = {name: tool for name, tool in tools.items() if tool.category == "read"}
+        finish = _finish_declaration(tools) if prompt and not finalizing else None
+        final_system = None
+        if finalizing:
+            # 只修改请求副本。放在最后一份完整系统提示之后, 避免被 complete 重置。
+            final_system = SystemMessage(
+                content=prompt, timestamp=config.now_ms(), sections={"tools": None}
+            )
+            index = max(
+                (i + 1 for i, m in enumerate(request_messages) if isinstance(m, SystemMessage)),
+                default=0,
+            )
+            request_messages = [*request_messages[:index], final_system, *request_messages[index:]]
 
         stream_state = _StreamState()
         async for event in _stream_turn(
-            config, request_messages, model, request_tools, stream_state
+            config, request_messages, model, tools, stream_state, finish, final_system
         ):
             yield event
         assistant = stream_state.assistant
@@ -482,7 +506,7 @@ async def _run_loop(
         if assistant.stop_reason == "error":
             yield TurnEnd(turn=turn, message=assistant, tool_results=[])
             break
-        if final_request is not None:
+        if finalizing:
             yield TurnEnd(turn=turn, message=assistant, tool_results=[])
             if config.signal.aborted:
                 break
@@ -491,7 +515,7 @@ async def _run_loop(
             )
             if not injected:
                 break
-            final_request = None
+            finalizing = False
             continue
 
         batch = _BatchState()
@@ -508,7 +532,9 @@ async def _run_loop(
                 tool_config = replace(
                     config, review_input=review_input, stream=stream_state.stream or config.stream
                 )
-            async for event in _run_tools(tool_config, calls, tools, messages, model, batch):
+            async for event in _run_tools(
+                tool_config, calls, tools, messages, model, batch, finish
+            ):
                 yield event
             messages.extend(batch.messages)
 
@@ -542,17 +568,9 @@ async def _run_loop(
             model = await _prepare_next_turn(config, assistant, batch, messages, produced, model)
             injected = await _drain_steering(config, pending)
             continue
-        if config.signal.aborted or calls or assistant.stop_reason != "stop":
+        if not batch.ready_to_answer:
             break
-        if config.final_prompt is None:
-            break
-        text = "".join(block.text for block in assistant.content if isinstance(block, TextContent))
-        if not text.strip() or not (prompt := config.final_prompt().strip()):
-            break
-        final_request = [
-            SystemMessage(content=prompt, timestamp=config.now_ms()),
-            UserMessage(content=text, timestamp=config.now_ms()),
-        ]
+        finalizing = True
 
     yield AgentEnd(messages=produced)
 
@@ -653,8 +671,10 @@ async def _stream_turn(
     config: LoopConfig,
     messages: list[Message],
     model: str,
-    tools: Mapping[str, Tool] | None,
+    tools: Mapping[str, Tool],
     state: _StreamState,
+    finish: ToolDeclaration | None,
+    final_system: SystemMessage | None,
 ) -> AsyncIterator[AgentEvent]:
     """发一次请求, 把流翻译成事件, 把定稿消息放进 state.
 
@@ -673,9 +693,13 @@ async def _stream_turn(
         if resolved is not None:
             stream = resolved
     state.stream = stream
+    declarations = tool_declarations(tools) if final_system is None else []
+    if finish is not None:
+        declarations.append(finish)
     request = StreamRequest(
         messages=messages,
-        tools=tool_declarations(tools) if tools is not None else [],
+        tools=declarations,
+        tool_choice="required" if finish else "none" if final_system else None,
         temperature=config.temperature,
         max_tokens=config.max_tokens,
         thinking_level=config.thinking_level,
@@ -696,10 +720,8 @@ async def _stream_turn(
     yield MessageStart(message=partial)
     text = ""
     thinking = ""
-    if tools is None and config.on_final_request is not None:
-        system = request.messages[0]
-        assert isinstance(system, SystemMessage)
-        config.on_final_request(config.provider, model, system)
+    if final_system is not None and config.on_final_request is not None:
+        config.on_final_request(config.provider, model, final_system)
     chunks = iter(stream(request))
     while True:
         # 在取下一片之前查中止: 消费者刚在上一片的事件里按了停止, 这里立即收尾.
@@ -755,11 +777,11 @@ async def _stream_turn(
                 state.assistant = final
                 return
             case ToolArgsProgress():
-                if tools is not None:
+                if final_system is None and (not finish or chunk.name != finish.name):
                     yield chunk
             case StreamDone():
                 content: list[AssistantContent] = []
-                include_calls = tools is not None and chunk.stop_reason in ("stop", "toolUse")
+                include_calls = final_system is None and chunk.stop_reason in ("stop", "toolUse")
                 if chunk.content_blocks:
                     content.extend(
                         block
@@ -851,6 +873,7 @@ async def _run_tools(
     messages: list[Message],
     model: str,
     batch: _BatchState,
+    finish: ToolDeclaration | None,
 ) -> AsyncIterator[AgentEvent]:
     """按调用顺序跑一个工具批, 把结果消息填进 batch."""
     if len(calls) > 1 and any(
@@ -869,19 +892,46 @@ async def _run_tools(
             batch.messages.append(message)
         return
 
-    def parallel(call: ToolCall) -> bool:
+    def execution(call: ToolCall) -> Literal["finish", "parallel", "sequential"]:
+        if finish is not None and call.name == finish.name:
+            return "finish"
         tool = tools.get(call.name)
-        return (
+        if (
             config.tool_execution == "parallel"
             and tool is not None
             and tool.read_only
             and tool.execution_mode == "parallel"
-        )
+        ):
+            return "parallel"
+        return "sequential"
 
     # 串行调用隔开前后的只读组。每组完成后才能启动下一组。
     terminate = bool(calls)
-    for concurrent, group in groupby(calls, parallel):
-        run = _run_parallel if concurrent else _run_sequential
+    for mode, group in groupby(calls, execution):
+        if mode == "finish":
+            # 控制信号也要配对结果, 但不走扩展、审批或后台任务。
+            for call in group:
+                ready = len(calls) == 1 and not call.arguments and not call.arguments_error
+                batch.ready_to_answer = ready
+                result = ToolResultMessage(
+                    tool_call_id=call.id,
+                    tool_name=call.name,
+                    timestamp=config.now_ms(),
+                    is_error=not ready,
+                    content=[
+                        TextContent(
+                            text="Ready to answer."
+                            if ready
+                            else f"Call {call.name} alone with {{}} when all work is complete."
+                        )
+                    ],
+                )
+                batch.messages.append(result)
+                yield MessageStart(message=result)
+                yield MessageEnd(message=result)
+                terminate = terminate and ready
+            continue
+        run = _run_parallel if mode == "parallel" else _run_sequential
         async for event in run(config, list(group), tools, messages, model, batch):
             yield event
         terminate = terminate and batch.terminate

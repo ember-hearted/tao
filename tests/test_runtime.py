@@ -13,7 +13,7 @@ from agent.projection import AdapterDefaults, RequestHeader, SessionView
 from agent.runtime import Runtime
 from agent.session import SessionStore
 from ai.event import AgentEvent
-from ai.message import AssistantMessage, SystemMessage, UserMessage
+from ai.message import AssistantMessage, SystemMessage, ToolCall, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
 from ai.stream import StreamChunk, StreamFn, StreamRequest
 
@@ -305,15 +305,22 @@ class RuntimeRequestHeaderTest(unittest.TestCase):
             self.assertNotIn("api_key", payload)
             self.assertNotIn("key_env", payload)
 
-    def test_failed_rewrite_logs_system_before_provider_call_without_credentials(self) -> None:
-        first = FauxStream([FauxStep(text="原答复")])
+    def test_failed_final_answer_logs_system_before_provider_call_without_credentials(self) -> None:
+        first = FauxStream(
+            [
+                FauxStep(
+                    tool_calls=(ToolCall(id="done", name="finish", arguments={}),),
+                    stop_reason="toolUse",
+                )
+            ]
+        )
         secret = "test-key-for-rewrite"
         snapshots: list[str] = []
 
         def stream(request: StreamRequest) -> Iterator[StreamChunk]:
             if first.requests:
                 snapshots.append(path.read_text(encoding="utf-8"))
-                raise RuntimeError("改写失败")
+                raise RuntimeError("收尾失败")
             return first(request)
 
         with TemporaryDirectory() as tmp:
@@ -325,14 +332,14 @@ class RuntimeRequestHeaderTest(unittest.TestCase):
                 stream=stream,
                 session=SessionStore(path, cwd=tmp),
                 get_api_key=lambda _: secret,
-                final_prompt=lambda: "只输出改写正文",
+                final_prompt=lambda: "只输出正文",
             )
             asyncio.run(collect(runtime.run("问题")))
-            self.assertIn("改写失败", str(runtime.error_message))
+            self.assertIn("收尾失败", str(runtime.error_message))
             self.assertEqual(len(snapshots), 1)
-            self.assertIn("只输出改写正文", snapshots[0].splitlines()[-1])
+            self.assertIn("只输出正文", snapshots[0].splitlines()[-1])
             self.assertNotIn(secret, path.read_text(encoding="utf-8"))
-            self.assertNotIn("只输出改写正文", str(runtime.messages))
+            self.assertNotIn("只输出正文", str(runtime.messages))
 
     def test_header_is_log_only_and_does_not_move_leaf(self) -> None:
         with TemporaryDirectory() as tmp:
