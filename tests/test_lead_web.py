@@ -98,6 +98,15 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         tasks = app.lead_status()["tasks"]
         assert isinstance(tasks, list) and isinstance(tasks[0], dict)
         assert tasks[0]["status"] == "completed"
+        assert app.lead_status()["group_completed"] is True
+        ungrouped = app.lead_command({"action": "ungroup", "path": path})
+        assert ungrouped["group_completed"] is False
+        assert ungrouped["tasks"] == tasks
+        with pytest.raises(WebRequestError, match="只有当前工作区领队"):
+            app.lead_command({"action": "group", "path": tasks[0]["session_path"]})
+        grouped = app.lead_command({"action": "group", "path": path})
+        assert grouped["group_completed"] is True
+        assert grouped["tasks"] == tasks
         assert tasks[0]["usage"] == {"total": 24, "turns": 1, "steps": 1}
         assert app.lead_status()["leader_usage"] == {"total": 24, "turns": 2, "steps": 3}
         assert "title" not in tasks[0]

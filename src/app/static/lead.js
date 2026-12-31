@@ -12,6 +12,7 @@ function createLeadBoard({
   const actions = dialog.querySelector(".lead-actions");
   const form = dialog.querySelector("form");
   const pause = $("lead-pause");
+  const groupButton = $("lead-group");
   const add = $("lead-add");
   const labels = { mail: "消息", waiting: "等待决定", queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消" };
   let snapshot = null;
@@ -77,6 +78,9 @@ function createLeadBoard({
     if (snapshot && data.revision < snapshot.revision) return;
     const leader = sessions().find(row => row.leader);
     const availabilityChanged = (snapshot?.available !== false) !== (data.available !== false);
+    if (snapshot && snapshot.group_completed !== data.group_completed && viewport?.mode === "manual") {
+      viewport = null;
+    }
     snapshot = data;
     $("lead-error").hidden = true;
     if (availabilityChanged || (leader?.path || null) !== data.leader_path) loadSessions();
@@ -116,7 +120,7 @@ function createLeadBoard({
 
   function updateControls() {
     const disabled = posting || !activePath || snapshot?.leader_path !== activePath;
-    pause.disabled = add.disabled = disabled;
+    pause.disabled = add.disabled = groupButton.disabled = disabled;
     for (const control of actions.children) control.disabled = posting;
   }
 
@@ -436,10 +440,17 @@ function createLeadBoard({
     }
   }
 
-  function taskNode(t) {
+  function taskNode(t, compact = false) {
     const node = button("", () => detail(t), "lead-task");
     node.dataset.state = t.status;
-    node.append(element("span", marks[t.status] + " " + labels[t.status]), element("b", short(t)),
+    const label = short(t);
+    if (compact) {
+      node.dataset.tip = label;
+      node.setAttribute("aria-label", labels[t.status] + " · " + label);
+      node.append(element("span", marks[t.status]), element("b", label));
+      return node;
+    }
+    node.append(element("span", marks[t.status] + " " + labels[t.status]), element("b", label),
       element("small", t.attempts ? member(t) + " · 第 " + t.attempts + " 次" : "待接单"));
     if (t.usage) {
       const stats = element("small", null, "lead-task-usage");
@@ -458,7 +469,7 @@ function createLeadBoard({
       section.open = !collapsed.has(state);
       section.append(element("summary", labels[state] + " · " + group.length));
       const fill = () => {
-        if (section.open && section.childElementCount === 1) section.append(...group.map(taskNode));
+        if (section.open && section.childElementCount === 1) section.append(...group.map(t => taskNode(t)));
         if (!section.open) section.querySelectorAll("button").forEach(node => node.remove());
       };
       section.ontoggle = () => {
@@ -612,6 +623,8 @@ function createLeadBoard({
 
   canvas.addEventListener("wheel", event => {
     if (zoomBar.hidden || !event.deltaY) return;
+    const items = event.target.closest(".lead-completed-items");
+    if (items && items.scrollHeight > items.clientHeight) return;
     event.preventDefault();
     const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
     const delta = Math.max(-240, Math.min(240, event.deltaY * unit));
@@ -625,6 +638,7 @@ function createLeadBoard({
 
   canvas.addEventListener("pointerdown", event => {
     if (zoomBar.hidden || drag || !event.isPrimary || event.button > 2) return;
+    if (event.button === 0 && event.target.closest(".lead-completed-items")) return;
     const onTask = event.button === 0 && event.target.closest(".lead-task");
     if (onTask && event.pointerType !== "touch") return;
     drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
@@ -684,6 +698,9 @@ function createLeadBoard({
     updateControls();
     $("lead-flow").setAttribute("aria-pressed", String(!list));
     $("lead-list").setAttribute("aria-pressed", String(list));
+    const grouped = snapshot?.group_completed !== false;
+    groupButton.hidden = list;
+    groupButton.setAttribute("aria-pressed", String(grouped));
     const summary = snapshot?.leader_path === activePath ? snapshot.note : null;
     note.textContent = [summary?.status, summary?.text].filter(Boolean).join(" · ");
     note.hidden = !note.textContent;
@@ -709,6 +726,7 @@ function createLeadBoard({
     ].join(" · ");
     renderUsage();
     const { scrollTop, scrollLeft } = space;
+    const completedScroll = tasks.querySelector(".lead-completed-items")?.scrollTop;
     tasks.replaceChildren();
     tasks.classList.toggle("is-list", list);
     if (!rows.length) {
@@ -716,7 +734,8 @@ function createLeadBoard({
     } else if (list) {
       taskList(rows);
     } else {
-      drawFlow(tasks, rows, taskNode);
+      drawFlow(tasks, rows, grouped);
+      if (completedScroll) tasks.querySelector(".lead-completed-items")?.scrollTo(0, completedScroll);
     }
     sizeFlow();
     space.scrollTo(scrollLeft, scrollTop);
@@ -734,12 +753,14 @@ function createLeadBoard({
   }
 
   // 各列按前置任务深度排列。连线始终用节点的实际位置，兼容多行标题和侧栏收放。
-  function drawFlow(container, rows, makeNode) {
+  function drawFlow(container, rows, grouped) {
     const root = element("div", "领队", "lead-root");
-    const nodes = new Map(rows.map(t => [t.id, makeNode(t)]));
+    const completed = grouped ? rows.filter(t => t.status === "completed") : [];
+    const remaining = grouped ? rows.filter(t => t.status !== "completed") : rows;
+    const nodes = new Map(remaining.map(t => [t.id, taskNode(t)]));
     const depths = new Map();
     const columns = [];
-    for (let pending = rows; pending.length;) {
+    for (let pending = remaining; pending.length;) {
       const wait = [];
       for (const t of pending) {
         const deps = t.deps.filter(id => nodes.has(id));
@@ -753,7 +774,7 @@ function createLeadBoard({
         columns[depth].append(nodes.get(t.id));
       }
       if (wait.length === pending.length) {
-        container.append(...rows.map(t => nodes.get(t.id)));
+        taskList(rows);
         container.classList.add("is-list");
         return;
       }
@@ -761,11 +782,23 @@ function createLeadBoard({
     }
     const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     wires.setAttribute("aria-hidden", "true");
-    container.append(wires, root, ...columns);
-    for (const t of rows) {
+    const start = element("div", "", "lead-lane");
+    start.append(root);
+    if (completed.length) {
+      const section = element("section", "", "lead-completed");
+      const items = element("div", "", "lead-completed-items");
+      section.append(element("strong", "已完成 · " + completed.length), items);
+      for (const t of completed) {
+        items.append(taskNode(t, true));
+        nodes.set(t.id, section);
+      }
+      start.append(section);
+    }
+    container.append(wires, start, ...columns);
+    for (const t of remaining) {
       const target = nodes.get(t.id);
-      const sources = t.deps.map(id => nodes.get(id)).filter(Boolean);
-      if (!sources.length) sources.push(root);
+      const sources = new Set(t.deps.map(id => nodes.get(id)).filter(Boolean));
+      if (!sources.size) sources.add(root);
       for (const source of sources) {
         const path = document.createElementNS(wires.namespaceURI, "path");
         const x = source.offsetLeft + source.offsetWidth, y = source.offsetTop + source.offsetHeight / 2;
@@ -805,6 +838,7 @@ function createLeadBoard({
     form.onsubmit = null;
   };
   pause.onclick = () => command({ action: snapshot.paused ? "resume" : "pause", path: activePath });
+  groupButton.onclick = () => command({ action: snapshot.group_completed === false ? "group" : "ungroup", path: activePath });
   add.onclick = assign;
   return { sync, refresh, changeRole, mailCard,
     get active() { return !!activePath; },

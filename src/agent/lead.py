@@ -259,6 +259,12 @@ class LeadStore:
                 ).fetchone():
                     db.execute("ALTER TABLE role ADD COLUMN im_origin TEXT")
                     db.execute("CREATE TABLE im_reply(entry_id TEXT PRIMARY KEY)")
+                if not db.execute(
+                    "SELECT 1 FROM pragma_table_info('role') WHERE name='group_completed'"
+                ).fetchone():
+                    db.execute(
+                        "ALTER TABLE role ADD COLUMN group_completed INTEGER NOT NULL DEFAULT 1"
+                    )
                 yield db
 
     @property
@@ -452,13 +458,14 @@ class LeadStore:
                 leader_id=None,
                 leader_path=None,
                 paused=False,
+                group_completed=True,
                 revision=0,
                 tasks=[],
                 events=[],
                 next_before=None,
             )
         with self._db() as db:
-            leader, path, paused = db.execute("SELECT leader,path,paused FROM role").fetchone()
+            role = db.execute("SELECT leader,path,paused,group_completed FROM role").fetchone()
             archived: set[str] = set() if include_archived else self._archived_tasks(db)
             page = self._events(db, archived, event_limit)
             tasks: list[JsonValue] = []
@@ -481,9 +488,10 @@ class LeadStore:
                 tasks.append(item)
             seq = db.execute("SELECT max(seq) FROM event").fetchone()[0] or 0
             return dict(
-                leader_id=leader,
-                leader_path=path,
-                paused=bool(paused),
+                leader_id=role["leader"],
+                leader_path=role["path"],
+                paused=bool(role["paused"]),
+                group_completed=bool(role["group_completed"]),
                 tasks=tasks,
                 revision=seq,
                 **page,
@@ -571,6 +579,12 @@ class LeadStore:
                     if bool(paused) != (action == "pause"):
                         db.execute("UPDATE role SET paused=?", (action == "pause",))
                         _event(db, str(action), "暂停派工" if action == "pause" else "恢复派工")
+                elif action in ("group", "ungroup"):
+                    group = action == "group"
+                    if db.execute(
+                        "UPDATE role SET group_completed=? WHERE group_completed!=?", (group, group)
+                    ).rowcount:
+                        _event(db, str(action), "归纳已完成任务" if group else "取消归纳已完成任务")
                 elif action == "inbox":
                     key = "im-" + _text(payload.get("message_id"), "message_id", 512)
                     text = _text(payload.get("text"), "text")

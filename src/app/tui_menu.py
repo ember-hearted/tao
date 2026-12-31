@@ -31,7 +31,7 @@ _LOCAL = {
     "/queue": "编辑、插队或移除排队消息  Ctrl+↑ 取回队尾",
     "/session": "当前会话和用量",
     "/tasks": "查看任务",
-    "/lead": "进入领队 · status / promote / demote / pause / resume",
+    "/lead": "进入领队 · status / promote / demote / pause / resume / group / ungroup",
     "/sessions": "列出会话编号",
     "/load": "切换到指定编号或 ID",
     "/settings": "查看或修改模型、审批、沙箱、输出语言、自动标题与自动审批",

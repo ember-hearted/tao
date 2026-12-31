@@ -11,7 +11,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
   const calls = [];
   const reads = [];
   let rejectMessage = false;
-  const state = { leader_id: null, leader_path: null, tasks: [], events: [], revision: 0, paused: false };
+  const state = { leader_id: null, leader_path: null, tasks: [], events: [], revision: 0, paused: false, group_completed: true };
   const rows = [
     { path: "/b.jsonl", id: "b", name: "b.jsonl", title: "测试", bytes: 123 },
     { path: "/a.jsonl", id: "a", name: "a.jsonl", title: "项目统筹", bytes: 40 },
@@ -50,6 +50,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
         if (cmd.action === "promote") Object.assign(state, { leader_id: "a", leader_path: cmd.path });
         if (cmd.action === "demote") Object.assign(state, { leader_id: null, leader_path: null });
         if (cmd.action === "pause" || cmd.action === "resume") state.paused = cmd.action === "pause";
+        if (cmd.action === "group" || cmd.action === "ungroup") state.group_completed = cmd.action === "group";
         if (cmd.action === "assign") {
           state.tasks.push({
             id: cmd.task_id, title: cmd.title, session_path: cmd.target, status: "running", deps: cmd.deps || [], attempts: 1,
@@ -143,6 +144,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     state.events.push({ seq: ++state.revision, at: Date.now() / 1000, kind: "completed", text: "恢复通过", task_id: calls[1].task_id });
     stream.write("event: lead\ndata: {}\n\n");
     await wait('byId("lead-events").innerText.includes("恢复通过")');
+    assert.ok(await run('document.querySelector(".lead-completed .lead-task").innerText.includes("验证 <b>恢复</b>")'));
     const savedTask = state.tasks.pop();
     const savedEvent = state.events.pop();
     stream.write('event: lead\ndata: {"archive_changed":true}\n\n');
@@ -193,6 +195,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click("#lead-fit");
     assert.ok(Math.abs((await bounds(".lead-task")).left - first.left) < 1);
     await click('#lead-list');
+    assert.equal(await run('byId("lead-group").checkVisibility()'), false);
     assert.equal(await run('byId("lead-zoom").checkVisibility()'), false);
     assert.ok(await run('byId("lead-tasks").innerText.includes("已完成")'));
     assert.equal(await run('byId("input").value'), "保留领队草稿");
@@ -287,6 +290,37 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click('#lead-dialog .icon-btn');
     await click('.lead-mail summary');
     await wait('document.querySelectorAll(".lead-mail button").length === 0');
+    await click("#lead-flow");
+    const review = { id: "review", label: "复核", status: "completed", attempts: 1, deps: [task.id] };
+    const release = { id: "release", label: "发布", status: "running", attempts: 1, deps: [task.id, review.id] };
+    state.tasks.push(review, release);
+    await updateTask({});
+    assert.equal(await run('document.querySelectorAll(".lead-completed .lead-task").length'), 2);
+    assert.equal(await run('document.querySelectorAll(".lead-completed [data-state=running]").length'), 0);
+    assert.equal(await run('document.querySelectorAll("#lead-tasks path.is-running").length'), 1);
+    await click(".lead-completed .lead-task");
+    assert.ok(await run('byId("lead-fields").innerText.includes("最终结果") && !!byId("lead-goal")'));
+    await click("#lead-dialog .icon-btn");
+    await click("#lead-group");
+    await wait('byId("lead-group").ariaPressed === "false" && !document.querySelector(".lead-completed")');
+    assert.equal(await run('document.querySelectorAll("#lead-tasks path.is-running").length'), 2);
+    await click("#lead-group");
+    await wait('byId("lead-group").ariaPressed === "true" && !!document.querySelector(".lead-completed")');
+    review.status = "queued";
+    await updateTask({});
+    assert.equal(await run('document.querySelectorAll(".lead-completed .lead-task").length'), 1);
+    assert.ok(await run('document.querySelector("#lead-tasks [data-state=queued]").innerText.includes("复核")'));
+    for (let i = 0; i < 12; i++) {
+      state.tasks.push({ ...review, id: "done" + i, status: "completed", label: "检查 " + i });
+    }
+    await updateTask({});
+    const items = await bounds(".lead-completed-items");
+    await wheel({ x: items.left + 24, y: items.top + 40 }, 120);
+    await wait('document.querySelector(".lead-completed-items").scrollTop > 0');
+    await run('leadBoard.refresh()');
+    assert.ok(await run('document.querySelector(".lead-completed-items").scrollTop > 0'));
+    state.tasks.splice(1);
+    await click("#lead-list");
     await run('leadBoard.refresh()');
     await wait('document.querySelector(".is-list details").open');
     for (let i = 1; i < 50; i++) {
@@ -381,7 +415,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 4');
     assert.equal(await run('collapsed || !!document.querySelector(".session-others, .session-children")'), false);
     assert.equal(await run('sessionList.querySelectorAll(".session-group > .conv").length'), 4);
-    assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "demote"]);
+    assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "ungroup", "group", "demote"]);
   } finally {
     if (page) await page.dispose();
     server.closeAllConnections();

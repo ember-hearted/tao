@@ -505,6 +505,16 @@ def test_im_leader_receives_background_reply(tmp_path: Path, owner: str) -> None
             assert http.attempts[0]["uuid"] == http.attempts[-1]["uuid"]
             assert http.sent_text().count("领队最终答复") == 1
             assert "成员内部记录" not in http.sent_text()
+            if owner == "web_live":
+                assert web
+                events = web.events
+                cursor = events.latest_id
+                connector.sockets[-1].push(
+                    event_frame(message_id="om_ungroup", event_id="ev_u", text="/lead ungroup")
+                )
+                await wait_until(lambda: "归纳" in http.sent_text())
+                await wait_until(lambda: any(e.type == "lead" for e in events.events_since(cursor)))
+                assert web.lead_status()["group_completed"] is False
             assert len(stream.requests) == 5
         finally:
             await entry.stop()
