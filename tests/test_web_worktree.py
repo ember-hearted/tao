@@ -257,3 +257,78 @@ def test_unborn_detached_and_stale_request(options: ServeOptions) -> None:
         assert not status(app)["worktree"]
     finally:
         app.close()
+
+
+def trust(repo: Path) -> None:
+    folder = Path.home() / ".tao"
+    folder.mkdir(exist_ok=True)
+    (folder / "trusted-worktrees").write_text(str(repo.resolve()) + "\n", encoding="utf-8")
+
+
+def test_workspace_files_and_hooks(options: ServeOptions) -> None:
+    repo = Path(options.cwd)
+    (repo / ".gitignore").write_text("/cache\n/.env\n/.ready\n/private\n", encoding="utf-8")
+    (repo / "tao.toml").write_text(
+        '[worktree]\nshared = ["cache", 5, "tracked", "../escape", ".git"]\n'
+        'setup = ["git", "config", "--local", "test.setup", "yes"]\n'
+        'cleanup = ["git", "config", "--local", "test.cleaned", "yes"]\n',
+        encoding="utf-8",
+    )
+    (repo / ".worktreeinclude").write_text("# private\n.env\nfile\nprivate\n../escape\n")
+    (repo / "cache").mkdir()
+    (repo / ".env").write_text("local")
+    git(repo, "add", "tao.toml", ".worktreeinclude", ".gitignore")
+    commit(repo)
+    (repo / "file").write_text("uncommitted")
+    app = build_app(options, stream=FauxStream([FauxStep(text="one"), FauxStep(text="two")]))
+    try:
+        app.chat("one", worktree_session=str(status(app)["session"]))
+        wait_turn(app)
+        first = Path(str(status(app)["cwd"]))
+        assert not (first / ".env").exists() and not (first / "cache").exists()
+        assert "test.setup" not in git(repo, "config", "--local", "--list")
+        trust(repo)
+        app.new_session()
+        app.chat("two", worktree_session=str(status(app)["session"]))
+        wait_turn(app)
+        tree = Path(str(status(app)["cwd"]))
+        assert git(repo, "config", "--local", "test.setup") == "yes"
+        assert (tree / "file").read_text() == "base"
+        assert (tree / ".env").read_text() == "local"
+        (tree / ".env").write_text("changed")
+        assert (repo / ".env").read_text() == "local"
+        assert (tree / "cache").samefile(repo / "cache")
+        assert git(tree, "status", "--porcelain") == ""
+        app.archive_session({"path": app.session_path}, archived=True)
+        assert git(repo, "config", "--local", "test.cleaned") == "yes"
+    finally:
+        app.close()
+
+
+def test_invalid_paths_and_setup_rollback(options: ServeOptions) -> None:
+    from app.worktrees import create_worktree
+
+    repo = Path(options.cwd)
+    trust(repo)
+    (repo / ".gitignore").write_text("private\n.env\ncache\n*.tmp\n")
+    git(repo, "add", ".gitignore")
+    commit(repo)
+    (repo / ".env").write_text("secret")
+    (repo / ".worktreeinclude").write_text(".env\nprivate\n../secret.tmp\n")
+    (repo / "tao.toml").write_text('[worktree]\nsetup = ["git", "not-a-command"]\n')
+    with pytest.raises(OSError, match="setup"):
+        create_worktree(str(repo))
+    assert len(git(repo, "worktree", "list").splitlines()) == 1
+    assert git(repo, "branch", "--list", "tao/*") == ""
+    plain = create_worktree(str(repo), configure=False)
+    assert not (plain / ".env").exists()
+    (repo / "tao.toml").write_text('[worktree]\nsetup = false\nshared = ["cache"]')
+    outside = repo.parent / "secret.tmp"
+    outside.write_text("private")
+    (repo / "private").symlink_to(outside)
+    (repo / "cache").symlink_to(repo.parent, target_is_directory=True)
+    tree = create_worktree(str(repo))
+    assert not (tree / "private").exists()
+    assert not (tree / "cache").exists()
+    assert not (tree.parent / "secret.tmp").exists()
+    assert (tree / ".env").read_text() == "secret"

@@ -201,6 +201,7 @@ class PrCleanupTool:
                 archive_session=flags[0],
                 remove_worktree=flags[1],
                 current_session=self._api.session_path,
+                configure_worktree=context.wrap_argv is None,
             )
         except (OSError, ValueError) as error:
             return make_result(str(error), is_error=True)

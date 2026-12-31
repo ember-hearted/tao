@@ -129,7 +129,12 @@ from ..settings import (
     worktree_config,
     worktree_mode,
 )
-from ..worktrees import branch_status, create_worktree, rollback_worktree
+from ..worktrees import (
+    branch_status,
+    cleanup_session_worktree,
+    create_worktree,
+    rollback_worktree,
+)
 from .attachments import Attachment, manifest, restore, store
 from .formats import DEFAULT_FORMAT, WireFormat, create_format, format_names
 from .inputs import FileUpload as FileUpload
@@ -2197,7 +2202,7 @@ class WebApp:
     def archive_session(
         self, payload: dict[str, JsonValue], *, archived: bool
     ) -> dict[str, JsonValue]:
-        return self._submit(self._archive_session(payload, archived=archived))
+        return self._submit(self._archive_session(payload, archived=archived), timeout=100)
 
     async def _archive_session(
         self, payload: dict[str, JsonValue], *, archived: bool
@@ -2213,6 +2218,16 @@ class WebApp:
             raise WebRequestError(409, "运行中不能归档会话; 等这一轮结束再试")
         if archived and _session_is_empty(source, backend, self.cwd):
             raise WebRequestError(400, "空会话无需归档; 切换到其他会话时会自动关闭")
+        if archived and not self._sandbox and self.runtime.approval_mode != "read-only":
+            if self._switching:
+                raise WebRequestError(409, "会话正在切换")
+            self._switching = True
+            try:
+                await asyncio.to_thread(cleanup_session_worktree, self.cwd, source, backend)
+            except (OSError, ValueError) as error:
+                raise WebRequestError(400, f"归档前清理失败: {error}") from error
+            finally:
+                self._switching = False
         replacement = None
         cached = None
         if archived and is_current:
@@ -2722,7 +2737,7 @@ class WebApp:
         request = self._chat(
             text, images, interactive, files, worktree_session, edit_entry_id, display
         )
-        return self._submit(request, timeout=80 if worktree_session else None)
+        return self._submit(request, timeout=150 if worktree_session else None)
 
     async def _chat(
         self,
@@ -2871,7 +2886,7 @@ class WebApp:
             raise WebRequestError(400, "未绑定会话文件")
         self._switching = True
         try:
-            cwd = await asyncio.to_thread(create_worktree, self.cwd)
+            cwd = await asyncio.to_thread(create_worktree, self.cwd, configure=not self._sandbox)
             try:
                 target = await self._bind_worktree(path, cwd)
             except Exception:

@@ -27,7 +27,7 @@ from ai.message import (
 from ai.process import spawn, tool_environment
 
 from .changeset import is_pr_create_command, pr_url_from_output
-from .worktrees import _git, branch_status
+from .worktrees import _git, branch_status, cleanup_worktree
 
 MAIN_BRANCHES = ("main", "master")
 _CLI_TIMEOUT = 30
@@ -362,6 +362,7 @@ def cleanup_pr(
     archive_session: bool = False,
     remove_worktree: bool = False,
     current_session: str | None = None,
+    configure_worktree: bool = True,
 ) -> str:
     """归档开发对话, 清理本地与远端分支和 Worktree; 不强制删除有改动的 Worktree。"""
     if not is_main_branch(cwd):
@@ -389,20 +390,17 @@ def cleanup_pr(
     tree = trees.get(branch)
     refs = sessions(backend)
     linked = _sessions_for(url, tree, refs)
+    current = Path(current_session).resolve() if current_session else None
+    targets = [ref for ref in linked if ref.path.resolve() != current]
+    if configure_worktree and tree is not None and (remove_worktree or targets):
+        cleanup_worktree(cwd, tree, removing=remove_worktree)
     lines: list[str] = []
     if archive_session:
         if backend is None:
             lines.append("- 当前宿主不支持会话归档")
         else:
             archived: list[str] = []
-            skipped = False
-            for ref in linked:
-                if (
-                    current_session is not None
-                    and ref.path.resolve() == Path(current_session).resolve()
-                ):
-                    skipped = True
-                    continue
+            for ref in targets:
                 try:
                     if backend.is_archived(ref.path):
                         continue
@@ -415,7 +413,7 @@ def cleanup_pr(
                 lines.append("- 已归档对话 " + "、".join(f"`{title}`" for title in archived))
             elif not linked:
                 lines.append("- 没有找到对应的开发对话")
-            elif skipped:
+            elif not targets:
                 lines.append("- 当前会话不归档")
             else:
                 lines.append("- 对应对话已经归档")

@@ -418,12 +418,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return self.app.new_session()
         if path == "/api/sessions/rename":
             return self.app.rename_session(payload)
-        if path in ("/api/sessions/archive", "/api/sessions/delete"):
-            return self.app.archive_session(payload, archived=True)
         if path == "/api/sessions/restore":
             return self.app.archive_session(payload, archived=False)
         worktree_chat = path == "/api/chat" and payload.get("worktree") is True
         if worktree_chat or path in (
+            "/api/sessions/archive",
+            "/api/sessions/delete",
             "/api/files/open",
             "/api/files/preview",
             "/api/files/settings",
@@ -440,6 +440,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             host = self.headers.get("Host")
             if self.headers.get_content_type() != "application/json" or not self._same_origin():
                 raise WebRequestError(403, "只能通过同源 JSON 请求操作")
+            if path in ("/api/sessions/archive", "/api/sessions/delete"):
+                return self.app.archive_session(payload, archived=True)
             if path.startswith("/api/files/") or path == "/api/sessions/open-dir":
                 if not self._local_host(host):
                     label = "文件预览" if path == "/api/files/preview" else "系统打开"
