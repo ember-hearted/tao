@@ -119,7 +119,13 @@
 #lead-canvas:has(.is-list) {width:100%;margin:0;align-self:flex-start}
 #lead-tasks {position:relative;transform-origin:top left;width:max-content;padding:16px;display:flex;align-items:center;justify-content:center;gap:30px}
 #lead-tasks svg {pointer-events:none;position:absolute;inset:0;width:100%;height:100%;fill:none;stroke:var(--line-strong);stroke-width:1.5}
-#lead-tasks path.is-running {stroke:var(--accent);stroke-linecap:round;stroke-width:2.5;stroke-dasharray:6 12}
+#lead-tasks path {opacity:.55}
+#lead-tasks path.is-running {opacity:.4;stroke:var(--accent);stroke-linecap:round;stroke-width:2;stroke-dasharray:6 12}
+#lead-tasks:has(.is-related) path:not(.is-related) {opacity:.14}
+#lead-tasks path.is-related {opacity:1;stroke:var(--accent);stroke-width:2.5}
+#lead-tasks:has(.is-related) :is(.lead-task,.lead-failures,.lead-root):not(.is-related) {opacity:.5}
+.lead-task.is-related,.lead-failures.is-related {box-shadow:inset 0 0 0 1px var(--accent-border)}
+.lead-task.is-related:hover,.lead-failures.is-related:hover {box-shadow:inset 0 0 0 2px var(--accent)}
 @media (prefers-reduced-motion:no-preference) {
   #lead-tasks path.is-running {animation:lead-dash 1.4s linear infinite}
 }
