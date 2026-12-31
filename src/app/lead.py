@@ -7,10 +7,12 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from filelock import FileLock, Timeout
 
+from agent.entry import MessageEntry
 from agent.lead import Delivery, LeadStore, TurnBusy, reserve_turn
 from agent.runtime import Runtime
 from agent.session import SessionBackend, SessionStore
@@ -20,12 +22,28 @@ from ai.message import AssistantMessage, TextContent
 _log = logging.getLogger(__name__)
 
 
-def result_text(runtime: Runtime) -> str:
+@dataclass(frozen=True)
+class LeadResult:
+    text: str
+    entry_id: str | None
+
+
+def result_text(runtime: Runtime) -> LeadResult:
     if runtime.aborted or runtime.error_message:
         raise ValueError(runtime.error_message or "本次执行已终止")
     for msg in reversed(runtime.messages):
         if isinstance(msg, AssistantMessage):
-            return "".join(b.text for b in msg.content if isinstance(b, TextContent))
+            text = "".join(b.text for b in msg.content if isinstance(b, TextContent))
+            entries = runtime.session.entries() if runtime.session else []
+            entry_id = next(
+                (
+                    e.id
+                    for e in reversed(entries)
+                    if isinstance(e, MessageEntry) and e.message == msg
+                ),
+                None,
+            )
+            return LeadResult(text, entry_id)
     raise ValueError("执行会话没有返回结果")
 
 
@@ -33,7 +51,7 @@ class LeadService:
     def __init__(
         self,
         backend: SessionBackend,
-        deliver: Callable[[Delivery], Awaitable[str]],
+        deliver: Callable[[Delivery], Awaitable[LeadResult | str]],
         *,
         busy: Callable[[Path], bool] = lambda _: False,
         changed: Callable[[], None] = lambda: None,
@@ -195,7 +213,10 @@ class LeadService:
                     delay = 30 * item.attempt if limited and item.attempt < 3 else 0
                     self.store.finish(item, reason, error=True, cooldown=delay)
                 else:
-                    self.store.finish(item, result)
+                    if isinstance(result, LeadResult):
+                        self.store.finish(item, result.text, entry_id=result.entry_id)
+                    else:
+                        self.store.finish(item, result)
         except TurnBusy:
             self._soon(1)
             await asyncio.sleep(0.5)

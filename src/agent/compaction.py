@@ -153,7 +153,12 @@ def _is_summary(message: Message) -> bool:
 
 
 def user_turn(message: Message) -> bool:
-    if not isinstance(message, UserMessage) or message.settings_notice or _is_summary(message):
+    if (
+        not isinstance(message, UserMessage)
+        or message.settings_notice
+        or message.lead_mail
+        or _is_summary(message)
+    ):
         return False
     return not isinstance(message.content, str) or not message.content.startswith(
         ("<system-reminder", "source=subagent ", "[Background task ", "[后台任务 ")
@@ -212,7 +217,8 @@ def default_summarizer(messages: list[Message]) -> str:
             if _is_summary(message):
                 lines.append(str(message.content).partition("\n")[2])
             else:
-                lines.append(f"User: {_first_line(message.source_text or message.content)}")
+                role = "Worker report" if message.lead_mail else "User"
+                lines.append(f"{role}: {_first_line(message.source_text or message.content)}")
         elif isinstance(message, AssistantMessage):
             first = _first_line(message.content)
             calls = ", ".join(
@@ -283,6 +289,8 @@ def _transcript(messages: list[Message], limit: int) -> str:
                 continue
             if _is_summary(message):
                 role = "prior checkpoint"
+            elif message.lead_mail:
+                role = "worker report"
             if message.source_text:
                 rows.append(f"{role}: {_excerpt(message.source_text, limit)}")
                 continue

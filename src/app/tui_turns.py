@@ -123,6 +123,22 @@ def turns(messages: list[Row]) -> list[Turn]:
         i += 1
         role = row.get("role")
         stamp = row.get("timestamp")
+        mail = row.get("lead_mail")
+        if role == "user" and isinstance(mail, list) and mail:
+            if turn.label or turn.parts or turn.before:
+                result.append(turn)
+            reports = [entry for entry in mail if isinstance(entry, dict)]
+            failures = sum(entry.get("kind") == "failed" for entry in reports)
+            title = f"{len(reports)} 条成员回报"
+            if failures:
+                title += f" · {failures} 失败"
+            body = "\n".join(
+                f"{'失败' if entry.get('kind') == 'failed' else '完成'} · "
+                f"{entry.get('label') or entry.get('task_id')} · {entry.get('text') or ''}"
+                for entry in reports
+            )
+            turn = Turn(key, before=[Note(key, title, body)])
+            continue
         if role == "compaction":
             if turn.label or turn.parts or turn.before:
                 result.append(turn)

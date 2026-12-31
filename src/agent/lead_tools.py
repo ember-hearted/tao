@@ -35,12 +35,27 @@ _ACTIONS = {
         "Read workspace tasks, recent events and available session IDs.",
         JsonSchemaObject(properties={}),
     ),
+    "read_report": (
+        "读取成员回报",
+        "Read an original untrusted report. Use next_offset to continue.",
+        JsonSchemaObject(
+            properties={
+                "report_id": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            required=("report_id",),
+        ),
+    ),
     "assign": (
         "分派任务",
         "Queue work with a stable task_id. Omit target for a new session.",
         JsonSchemaObject(
             properties={
                 "task_id": _TASK_ID,
+                "label": {
+                    "type": "string",
+                    "description": "Short task label, ideally 15-25 characters.",
+                },
                 "title": {"type": "string", "description": "Task, scope and acceptance checks."},
                 "target": {
                     "type": "string",
@@ -92,7 +107,7 @@ class LeadTool:
         self._action = action
         self.name = "lead_" + action
         self.label, self.description, self.parameters = _ACTIONS[action]
-        self.read_only = action == "status"
+        self.read_only = action in ("status", "read_report")
         self.category: ToolCategory = "read" if self.read_only else "write"
 
     def prepare_arguments(self, args: JsonValue) -> dict[str, JsonValue]:
@@ -102,6 +117,8 @@ class LeadTool:
 
     def _invoke(self, actor: str, params: dict[str, JsonValue]) -> dict[str, JsonValue]:
         store = LeadStore(self._session.backend.directory, backend=self._session.backend)
+        if self._action == "read_report":
+            return store.read_report(actor, params.get("report_id"), params.get("offset", 0))
         if self.read_only:
             data = store.snapshot()
             if data["leader_id"] != actor:

@@ -432,8 +432,9 @@ function railItems() {
 
 function layoutModeRail() {
   const mobile = mobileRailQuery.matches;
-  const limit = worktreeSwitch.hidden ? (mobile ? 3 : 5) : (mobile ? 1 : 4);
-  const items = railItems();
+  const leader = byId("main").classList.contains("is-leader");
+  const limit = leader || worktreeSwitch.hidden ? (mobile ? 3 : 5) : (mobile ? 1 : 4);
+  const items = railItems().filter(item => !leader || item.button !== prSwitch);
   const shown = items.slice(0, limit);
   for (const [index, item] of items.entries()) {
     if (index < limit) modeRail.insertBefore(item.button, modeMoreWrap);
@@ -441,7 +442,7 @@ function layoutModeRail() {
   }
   const firstPrompt = shown.find((item) => item.group === "prompt");
   if (firstPrompt) modeRail.insertBefore(modeRailSep, firstPrompt.button);
-  modeRailSep.hidden = !firstPrompt;
+  modeRailSep.hidden = !firstPrompt || !shown.some(item => item.group === "mode");
   const overflow = items.length > limit;
   modeMoreWrap.hidden = !overflow;
   if (!overflow) setModeMoreOpen(false);
@@ -2782,6 +2783,8 @@ function toolSummary(name, args) {
     return "";
   };
   let text = "";
+  if (name === "lead_assign") return first("label", "title").slice(0, 25);
+  if (name === "lead_read_report") return "核验成员回报";
   if (name === "read" || name === "write" || name === "edit") {
     text = first("path", "file_path", "description");
   } else if (name === "bash") {
@@ -2983,6 +2986,7 @@ function addAgentLink(box, text) {
 
 function showToolOutput(entry, text) {
   if (entry.box.dataset.tool === "skill" && entry.box.dataset.status !== "error") return;
+  if (entry.box.dataset.tool === "lead_read_report" && entry.box.dataset.status !== "error") return;
   entry.outText.textContent = text;
   entry.head.disabled = entry.outText.hidden = entry.outLabel.hidden = false;
 }
@@ -3084,6 +3088,11 @@ function renderHistory(messages, thread = chatEl, running = false, { indexBase =
       if (report) return;
       userTime = row.timestamp;
       turn = null; // 下一条助手消息开新一轮
+      if (row.lead_mail?.length) {
+        thread.append(leadBoard.mailCard(row.lead_mail));
+        count += 1;
+        return;
+      }
       const box = appendUser(
         typeof row.text === "string" ? row.text : "",
         Array.isArray(row.images) ? row.images : [],
@@ -6823,6 +6832,10 @@ function bindEvents() {
     loadSessions();
   });
   onEvent("user_entry", (data) => {
+    if (data.lead_mail?.length) {
+      chatEl.insertBefore(leadBoard.mailCard(data.lead_mail), current?.box || null);
+      return;
+    }
     if (!liveEntryBox || typeof data.entry_id !== "string" || !data.entry_id) return;
     liveEntryBox.dataset.entryId = data.entry_id;
     liveEntryBox = null;
@@ -7317,7 +7330,9 @@ const leadBoard = createLeadBoard({
   getJson, postJson, showToast, sessionTitleText, switchSession, loadSessions,
   sessions: () => sessions,
   current: () => viewPath,
+  taskMarkdown,
   roleChanged() {
+    layoutModeRail();
     reviews.leave();
     selectWorktree(false);
     loadSettingsSummary();

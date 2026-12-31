@@ -34,7 +34,7 @@ from agent.skills import SkillCatalog
 from ai.stream import StreamFn
 
 from .agents import build_general_agent
-from .lead import LeadService, result_text
+from .lead import LeadResult, LeadService, result_text
 from .settings import auto_title_config
 
 type StreamFactory = Callable[[str, str], StreamFn]
@@ -90,10 +90,10 @@ class AgentHost:
         self.last_error: str | None = None
         self.lead_service = LeadService(self.session_backend, self._deliver_lead)
 
-    async def _deliver_lead(self, item: Delivery) -> str:
+    async def _deliver_lead(self, item: Delivery) -> LeadResult:
         runtime = self._build_runtime(item.path)
         try:
-            async for _ in runtime.run(item.text, trusted_input=False):
+            async for _ in runtime.run(item.prompt(), trusted_input=False):
                 pass
             return result_text(runtime)
         finally:

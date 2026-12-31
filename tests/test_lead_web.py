@@ -1,4 +1,5 @@
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
@@ -6,9 +7,10 @@ import pytest
 
 from agent.general import GeneralAgent
 from agent.session import JsonlBackend, SessionStore
-from ai.message import JsonValue, ToolCall
+from ai.message import JsonValue, ToolCall, UserMessage
 from ai.providers.faux import FauxStep, FauxStream
-from app.web import ServeOptions, WebApp
+from ai.stream import StreamChunk, StreamDone, StreamRequest, TextDelta
+from app.web import ServeOptions, WebApp, WebRequestError
 from app.web.server import build_app
 
 
@@ -40,6 +42,7 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         wait_for_turns(app, stream, 2)
         assert {t.name for t in stream.requests[0].tools} == {
             "lead_status",
+            "lead_read_report",
             "lead_assign",
             "lead_message",
             "lead_retry",
@@ -50,7 +53,24 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         assert app.lead_command({"action": "assign", "path": path, **args})["tasks"] == tasks
     finally:
         app.close()
-    stream = FauxStream([FauxStep(text="配置正确"), FauxStep(text="已核验")])
+
+    class ChunkedResponse(FauxStream):
+        def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+            for chunk in super().__call__(request):
+                if isinstance(chunk, StreamDone):
+                    for i in range(0, len(chunk.content), 512):
+                        yield TextDelta(text=chunk.content[i : i + 512])
+                    yield chunk
+
+    result = "**配置正确**\n" + "验证" * 10000 + "完整证据"
+    stream = ChunkedResponse(
+        [
+            FauxStep(text=result),
+            FauxStep(text="已核验"),
+            FauxStep(text="已检查证据"),
+            FauxStep(text="复核完成"),
+        ]
+    )
     app = build_app(replace(options, session_path=path), stream=stream)
     try:
         assert app.lead_status()["paused"]
@@ -58,12 +78,57 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         wait_for_turns(app, stream, 2)
         assert "bash" in {t.name for t in stream.requests[0].tools}
         assert "配置正确" in str(stream.requests[1].messages)
+        assert "完整证据" not in str(stream.requests[1].messages)
+        assert "Report only new conclusions" in str(stream.requests[1].messages)
         assert "bash" not in {t.name for t in stream.requests[1].tools}
         tasks = app.lead_status()["tasks"]
         assert isinstance(tasks, list) and isinstance(tasks[0], dict)
         assert tasks[0]["status"] == "completed"
+        assert "title" not in tasks[0]
+        spec = app.lead_command({"path": path, "action": "read_task", "task_id": "verify"})
+        assert spec["text"] == args["title"]
         member = SessionStore(str(tasks[0]["session_path"]), cwd=str(tmp_path), backend=backend)
         assert member.ensure_id() == tasks[0]["session_id"]
+        assert tasks[0]["result"] == "配置正确"
+        report_id = tasks[0]["report_id"]
+        command: dict[str, JsonValue] = {
+            "action": "read_report",
+            "report_id": report_id,
+            "path": path,
+        }
+        page = app.lead_command(command)
+        tail = app.lead_command({**command, "offset": page["next_offset"]})
+        assert str(page["text"]) + str(tail["text"]) == result
+        assert tail["next_offset"] is None
+        history = app.history()["messages"]
+        assert isinstance(history, list)
+        cards = [m for m in history if isinstance(m, dict) and m.get("lead_mail")]
+        assert len(cards) == 1 and str(report_id) in str(cards[0])
+        assert "完整证据" not in str(history)
+
+        app.lead_command(
+            {
+                "action": "assign",
+                "path": path,
+                "task_id": "followup",
+                "title": "复核证据",
+                "deps": ["verify"],
+            }
+        )
+        wait_for_turns(app, stream, 4)
+        assert any(
+            isinstance(m, UserMessage) and isinstance(m.content, str) and result in m.content
+            for m in stream.requests[2].messages
+        )
+        assert "完整证据" not in str(stream.requests[3].messages)
+        state = app.lead_status()["tasks"]
+        assert isinstance(state, list) and isinstance(state[1], dict)
+        worker = app.history(str(state[1]["session_path"]))["messages"]
+        assert "已附带 1 项前置回报" in str(worker)
+        assert "完整证据" not in str(worker)
+        app.archive_session({"path": str(member.path)}, archived=True)
+        with pytest.raises(WebRequestError, match="原会话不可用"):
+            app.lead_command(command)
         app.lead_command({"action": "demote", "path": path})
         assert isinstance(app.runtime, GeneralAgent)
         assert "bash" in app.runtime.tool_names
@@ -75,8 +140,6 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 def test_assign_existing_session_preserves_foreground_and_latest_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ai.message import UserMessage
-    from app.web import WebRequestError
 
     monkeypatch.setenv("HOME", str(tmp_path))
     opts = ServeOptions(

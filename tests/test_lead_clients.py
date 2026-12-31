@@ -84,3 +84,58 @@ def test_repl_switch_and_demote_do_not_consume_turns(tmp_path: Path) -> None:
     assert lead.snapshot()["paused"] is True
     assert "降格" in run("/lead enter", "/lead resume", "/lead demote")
     assert lead.leader_id is None
+
+
+def test_lead_reports_are_not_editable_or_rewindable(tmp_path: Path) -> None:
+    import pytest
+
+    from agent.compaction import default_summarizer, user_turn
+    from agent.session import SessionError, SessionStore
+    from ai.message import UserMessage
+
+    session = SessionStore(cwd=str(tmp_path), backend=JsonlBackend(tmp_path))
+    human = UserMessage(content="验证配置", timestamp=1)
+    request = session.append_message(human)
+    mail = UserMessage(content="配置正确", timestamp=2, lead_mail=[{"text": "配置正确"}])
+    report = session.append_message(mail)
+    assert user_turn(human)
+    assert not user_turn(mail)
+    assert "User: 配置正确" not in default_summarizer([human, mail])
+    with pytest.raises(SessionError):
+        session.edit_user_message(report.id, "新的用户要求")
+    with pytest.raises(SessionError):
+        session.rewind_user_message(report.id)
+    assert session.history_messages() == [human, mail]
+    session.rewind_user_message(request.id)
+    assert session.history_messages() == []
+
+
+def test_lead_reports_render_as_notes_between_answers() -> None:
+    from app.client import Row, Snapshot
+    from app.tui_menu import rewind_choices
+
+    rows: list[Row] = [
+        {"role": "user", "entry_id": "request", "text": "验证配置"},
+        {"role": "assistant", "text": "任务已分派"},
+        {
+            "role": "user",
+            "entry_id": "notice",
+            "text": "",
+            "lead_mail": [
+                {"task_id": "check", "text": "配置正确", "kind": "completed"},
+                {"task_id": "build", "text": "缺少依赖", "kind": "failed"},
+            ],
+        },
+        {"role": "assistant", "text": "等待处理"},
+        {"role": "user", "entry_id": "next", "text": "继续"},
+    ]
+    screen = _Screen(Snapshot("session", ".", "demo", False, "", rows, "", None, [], ""))
+    frame = screen.frame(100, 24)
+    assert "[图片]" not in frame
+    assert "2 条成员回报" in frame and "1 失败" in frame
+    assert frame.index("任务已分派") < frame.index("成员回报") < frame.index("等待处理")
+    assert "配置正确" not in frame
+    assert [c.value for c in rewind_choices(rows)] == ["next", "request"]
+    screen.expand_tools = True
+    expanded = screen.frame(100, 24)
+    assert "配置正确" in expanded and "缺少依赖" in expanded
