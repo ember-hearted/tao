@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
@@ -10,7 +11,7 @@ from ai.message import JsonValue
 
 from ..intake import ImInboundEvent
 from ..model import ChatRef, ChatType, ImMentions, ImQuote, ImUser, im_message_key
-from .events import LarkRawEvent, array_of, decode_timestamp, non_empty
+from .events import BOT_MENU_EVENT, LarkRawEvent, array_of, decode_timestamp, non_empty
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +217,41 @@ def _content_text(
     return f"[{message_type}]"
 
 
+_MENU_COMMANDS = {"compact": "/compact", "stop": "/stop", "steer": "/steer"}
+
+
+def decode_menu_event(
+    raw: LarkRawEvent,
+    *,
+    bot_id: str,
+    self_id: str,
+    now: int,
+    direct_chat: Callable[[str], ChatRef | None],
+) -> ImInboundEvent | None:
+    if raw.header.event_type != BOT_MENU_EVENT:
+        return None
+    key = non_empty(raw.event.get("event_key"))
+    operator = _object(raw.event.get("operator")) or {}
+    ids = _object(operator.get("operator_id")) or {}
+    user = non_empty(ids.get("open_id"))
+    if not user or not user.strip() or user == self_id or key not in _MENU_COMMANDS:
+        return None
+    chat = direct_chat(user)
+    if chat is None or chat.type != "direct":
+        return None
+    return ImInboundEvent(
+        bot=bot_id,
+        self_id=self_id,
+        event_id=raw.header.event_id,
+        message_id=f"menu:{raw.header.event_id}",
+        chat=chat,
+        sender=ImUser(id=user),
+        text=_MENU_COMMANDS[key],
+        time=decode_timestamp(raw.event.get("timestamp"), now),
+        content={"kind": BOT_MENU_EVENT, "event_key": key},
+    )
+
+
 def decode_message_event(
     raw: LarkRawEvent,
     *,
@@ -356,6 +392,7 @@ def parse_card_action(raw: LarkRawEvent) -> LarkCardAction:
 __all__ = (
     "LarkCardAction",
     "chat_kind_of",
+    "decode_menu_event",
     "decode_message_event",
     "parse_card_action",
 )

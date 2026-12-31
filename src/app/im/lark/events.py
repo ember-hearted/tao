@@ -8,8 +8,11 @@ from typing import cast
 
 from ai.message import JsonValue
 
+BOT_MENU_EVENT = "application.bot.menu_v6"
+
 ADMITTED_EVENT_TYPES: frozenset[str] = frozenset(
     {
+        BOT_MENU_EVENT,
         "im.message.receive_v1",
         "im.message.recalled_v1",
         "im.message.reaction.created_v1",
@@ -111,6 +114,7 @@ def decode_timestamp(value: JsonValue, fallback: int) -> int:
 
 __all__ = (
     "ADMITTED_EVENT_TYPES",
+    "BOT_MENU_EVENT",
     "CARD_ACTION_EVENT",
     "LarkEventHeader",
     "LarkRawEvent",

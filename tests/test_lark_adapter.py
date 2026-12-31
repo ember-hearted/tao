@@ -13,6 +13,7 @@ import pytest
 
 from ai.message import JsonValue
 from app.im import (
+    ChatRef,
     ImConfig,
     ImHandled,
     ImInboundEvent,
@@ -29,6 +30,7 @@ from app.im.lark.config import LarkConfig
 from app.im.lark.decode import (
     LarkCardAction,
     chat_kind_of,
+    decode_menu_event,
     decode_message_event,
     parse_card_action,
 )
@@ -359,6 +361,39 @@ def test_decode_rejects_missing_identity_or_wrong_event() -> None:
     assert chat_kind_of("p2p") == "direct"
     assert chat_kind_of("topic") == "topic"
     assert chat_kind_of(None) == "group"
+
+
+def test_menu_only_resolves_known_actions_for_the_operators_direct_chat() -> None:
+    def decode(key: JsonValue, operator: JsonValue, chat: ChatRef | None) -> ImInboundEvent | None:
+        raw = raw_event(
+            {
+                "event_key": key,
+                "operator": operator,
+                "timestamp": 1700000000,
+                "chat_id": "oc_other",
+            },
+            event_type="application.bot.menu_v6",
+        )
+        return decode_menu_event(
+            raw,
+            bot_id="lark:cli_a",
+            self_id="ou_bot",
+            now=10,
+            direct_chat=lambda user: chat if user == "ou_user" else None,
+        )
+
+    direct = ChatRef(id="oc_1", type="direct")
+    operator: JsonValue = {"operator_id": {"open_id": "ou_user"}}
+    for key in ("compact", "stop", "steer"):
+        event = decode(key, operator, direct)
+        assert event is not None and event.text == f"/{key}"
+        assert event.chat == direct and event.sender.id == "ou_user"
+        assert event.event_id == "ev_1" and event.time == 1700000000000
+    assert decode("new", operator, direct) is None
+    assert decode(["stop"], operator, direct) is None
+    assert decode("stop", {"operator_id": "ou_user"}, direct) is None
+    assert decode("stop", operator, None) is None
+    assert decode("stop", operator, ChatRef(id="oc_group", type="group")) is None
 
 
 def test_parse_card_action() -> None:

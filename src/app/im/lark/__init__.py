@@ -20,6 +20,7 @@ from .config import (
 from .decode import (
     LarkCardAction,
     chat_kind_of,
+    decode_menu_event,
     decode_message_event,
     parse_card_action,
 )
@@ -36,6 +37,7 @@ from .errors import (
 )
 from .events import (
     ADMITTED_EVENT_TYPES,
+    BOT_MENU_EVENT,
     CARD_ACTION_EVENT,
     LarkEventHeader,
     LarkRawEvent,
@@ -72,6 +74,7 @@ from .ws import (
 
 __all__ = (
     "ADMITTED_EVENT_TYPES",
+    "BOT_MENU_EVENT",
     "CARD_ACTION_EVENT",
     "CARD_STREAM_INTERVAL_MS",
     "DEFAULT_BASE_URLS",
@@ -119,6 +122,7 @@ __all__ = (
     "chat_kind_of",
     "classify",
     "decode_frame",
+    "decode_menu_event",
     "decode_message_event",
     "decode_timestamp",
     "encode_frame",
