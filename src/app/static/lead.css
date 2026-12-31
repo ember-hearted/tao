@@ -67,8 +67,15 @@
 .session-children > li:not(:last-child)::after {top:17px;bottom:0}
 .session-others summary {margin:10px 0;padding:7px 8px;cursor:pointer;font-size:12px;color:var(--muted);border-radius:7px}
 .session-others summary:hover,#lead-usage:hover {color:var(--ink);background:var(--row-hover)}
-#lead-usage {align-self:start;font-size:12px;padding:4px 0;color:var(--accent-text);font-variant-numeric:tabular-nums;text-align:left}
-#lead-usage::after {content:"  ›"}
+#lead-usage {
+  display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;padding:5px 0;
+  font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;text-align:left;
+}
+#lead-usage span {white-space:nowrap}
+#lead-usage strong {font-size:16px;color:var(--ink);font-weight:600}
+#lead-usage span + span {border-left:1px solid var(--line);padding-left:10px}
+#lead-usage span:last-child {color:var(--accent-text)}
+#lead-usage span:last-child::after {content:"  ›"}
 .lead-mode {margin-left:auto;color:var(--muted);font-size:12px}
 .lead-mode select {padding:3px 5px;border-radius:6px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font:inherit;cursor:pointer}
 .lead-work {
@@ -83,9 +90,15 @@
 .turn[data-notice=decision] .msg__brand::after {content:"需要你决定";color:var(--accent-text)}
 .lead-breakdown {width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px;font-variant-numeric:tabular-nums}
 .lead-breakdown :is(td,th) {border-bottom:1px solid var(--line);text-align:right;padding:9px 2px;overflow-wrap:anywhere}
-.lead-breakdown :is(td,th):first-child {text-align:left;width:42%}
-.lead-breakdown :is(td,th):nth-child(2) {width:28%}
+.lead-breakdown :is(td,th):first-child {text-align:left;width:38%}
+.lead-breakdown :is(td,th):nth-child(2) {width:32%}
+.lead-breakdown tbody tr:first-child {font-weight:600}
 .lead-breakdown small {display:block;color:var(--muted)}
+.lead-breakdown .lead-share {display:flex;align-items:center;gap:6px;margin-top:4px;font-size:11px}
+.lead-share::before {
+  content:"";width:50%;height:4px;border-radius:4px;
+  background:linear-gradient(to right,var(--accent) var(--share),var(--line) var(--share));
+}
 #lead-zoom {
   position:absolute;right:10px;bottom:10px;z-index:1;
   display:flex;align-items:center;gap:2px;padding:3px;

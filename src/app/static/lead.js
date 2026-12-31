@@ -457,7 +457,13 @@ function createLeadBoard({
     const partial = rows.some(row => !row);
     const summary = $("lead-usage");
     summary.hidden = false;
-    summary.textContent = (partial ? "已统计 " : "合计 ") + usageText(total) + "　用量明细";
+    const label = partial ? "已统计" : "合计";
+    const tokens = element("span", label + " ");
+    tokens.append(element("strong", compactTokens(total.total)), " Token");
+    summary.replaceChildren(tokens, element("span", number(total.turns) + " 轮"),
+      element("span", number(total.steps) + " 步"), element("span", "用量明细"));
+    summary.dataset.tip = label + " " + usageText(total);
+    summary.setAttribute("aria-label", "用量明细，" + summary.dataset.tip);
     if (!showBreakdown) return;
     const table = element("table", null, "lead-breakdown");
     const heading = table.createTHead().insertRow();
@@ -468,9 +474,17 @@ function createLeadBoard({
       const name = tr.insertCell();
       name.textContent = label;
       if (task) name.append(element("small", short(task)));
+      if (usage && usage !== total && total.total > 0) {
+        const percent = 100 * usage.total / total.total;
+        const text = percent > 0 && percent < 0.1 ? "<0.1" :
+          percent < 100 && percent > 99.9 ? ">99.9" : Number(percent.toFixed(1));
+        const share = element("small", text + "%", "lead-share");
+        share.style.setProperty("--share", percent + "%");
+        name.append(share);
+      }
       for (const key of ["total", "turns", "steps"]) tr.insertCell().textContent = number(usage?.[key]);
     }
-    addRow(partial ? "已统计" : "合计", total);
+    addRow(label, total);
     addRow("领队", snapshot.leader_usage);
     for (const task of snapshot.tasks) addRow(member(task), task.usage, task);
     fields.replaceChildren(element("p", "领队从本次升格起统计，成员累计各次执行。每轮可包含多次模型调用，每次调用计一步。" +
@@ -547,7 +561,7 @@ function createLeadBoard({
       element("small", t.attempts ? member(t) + " · 第 " + t.attempts + " 次" : "待接单"));
     if (t.usage) {
       const stats = element("small", null, "lead-task-usage");
-      stats.append(element("span", number(t.usage.total) + " Token"),
+      stats.append(element("span", compactTokens(t.usage.total) + " Token"),
         element("span", number(t.usage.turns) + "轮 · " + number(t.usage.steps) + "步"));
       node.append(stats);
     }
