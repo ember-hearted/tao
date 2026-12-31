@@ -290,40 +290,37 @@ lightScheme.addEventListener("change", (event) => {
   if (!storedTheme()) applyTheme(event.matches ? "light" : "dark", false);
 });
 
-const prSwitch = byId("pr-mode");
-const briefSwitch = byId("brief-mode");
+const modeSwitches = [
+  {
+    field: "pr", group: "mode",
+    tip: "在主分支上获取、合并 PR，并管理对应的 Worktree 和会话归档",
+    unavailable: "PR 模式需要在主分支且非只读会话中使用",
+  },
+  { field: "brief", group: "prompt", unavailable: "当前代理不支持人话模式" },
+  { field: "align", group: "prompt", unavailable: "当前代理不支持需求对齐" },
+].map((mode) => {
+  const button = byId(mode.field + "-mode");
+  return { ...mode, button, tip: mode.tip || button.dataset.tip, saving: false, available: false };
+});
 const childDialog = byId("child-dialog");
-let prSaving = false;
-let prAvailable = false;
-let briefSaving = false;
-let briefAvailable = false;
 let modeDrag = null;
 
 function syncMode(data) {
-  prAvailable = data.pr_available === true;
-  prSwitch.disabled = prSaving || !prAvailable;
-  prSwitch.setAttribute("aria-checked", String(data.pr === true));
-  prSwitch.dataset.tip = prAvailable
-    ? "在主分支上获取、合并 PR，并管理对应的 Worktree 和会话归档"
-    : "PR 模式需要在主分支且非只读会话中使用";
-  briefAvailable = data.brief_available === true;
-  briefSwitch.disabled = briefSaving || !briefAvailable;
-  briefSwitch.setAttribute("aria-checked", String(data.brief === true));
-  briefSwitch.dataset.tip = briefAvailable
-    ? "只在主代理生成最终答复时生效，先给结论，多用短句，少用术语"
-    : "当前代理不支持人话模式";
+  for (const mode of modeSwitches) {
+    const { button, field } = mode;
+    mode.available = data[field + "_available"] === true;
+    button.disabled = mode.saving || !mode.available;
+    button.setAttribute("aria-checked", String(data[field] === true));
+    button.dataset.tip = mode.available ? mode.tip : mode.unavailable;
+  }
   syncQuickActions(data.quick_actions);
 }
 
-function setModeSaving(field, value) {
-  if (field === "brief") briefSaving = value;
-  else prSaving = value;
-}
-
-async function changeMode(button, field, enabled) {
+async function changeMode(mode, enabled) {
+  const { button, field } = mode;
   if (button.disabled || enabled === (button.getAttribute("aria-checked") === "true")) return;
   const seq = historySeq;
-  setModeSaving(field, true);
+  mode.saving = true;
   button.disabled = true;
   try {
     const data = await postJson("/api/settings", { [field]: enabled });
@@ -331,8 +328,8 @@ async function changeMode(button, field, enabled) {
   } catch (error) {
     showToast(error.message, true);
   } finally {
-    setModeSaving(field, false);
-    button.disabled = field === "brief" ? !briefAvailable : !prAvailable;
+    mode.saving = false;
+    button.disabled = !mode.available;
     if (!button.disabled && document.activeElement === document.body) {
       button.focus({ preventScroll: true });
     }
@@ -368,12 +365,9 @@ function bindSwitchGesture(button, commit) {
   });
 }
 
-function bindModeSwitch(button, field) {
-  bindSwitchGesture(button, (enabled) => changeMode(button, field, enabled));
+for (const mode of modeSwitches) {
+  bindSwitchGesture(mode.button, (enabled) => changeMode(mode, enabled));
 }
-
-bindModeSwitch(prSwitch, "pr");
-bindModeSwitch(briefSwitch, "brief");
 
 const modeRail = document.querySelector(".mode-rail");
 const modeRailSep = byId("mode-rail-sep");
@@ -424,8 +418,7 @@ function setModeMoreOpen(open) {
 
 function railItems() {
   return [
-    { button: prSwitch, group: "mode" },
-    { button: briefSwitch, group: "prompt" },
+    ...modeSwitches,
     ...[...quickButtons.values()].map((entry) => ({ button: entry.button, group: "prompt" })),
   ];
 }
@@ -434,7 +427,7 @@ function layoutModeRail() {
   const mobile = mobileRailQuery.matches;
   const leader = byId("main").classList.contains("is-leader");
   const limit = leader || worktreeSwitch.hidden ? (mobile ? 3 : 5) : (mobile ? 1 : 4);
-  const items = railItems().filter(item => !leader || item.button !== prSwitch);
+  const items = railItems().filter(item => !leader || item.group !== "mode");
   const shown = items.slice(0, limit);
   for (const [index, item] of items.entries()) {
     if (index < limit) modeRail.insertBefore(item.button, modeMoreWrap);
@@ -744,8 +737,7 @@ function setBusy(value) {
   busy = value;
   syncActivityPoll();
   if (!value) renderInteraction(null);
-  prSwitch.disabled = prSaving || !prAvailable;
-  briefSwitch.disabled = briefSaving || !briefAvailable;
+  for (const mode of modeSwitches) mode.button.disabled = mode.saving || !mode.available;
   syncQuickActionDisabled();
   approvalPicker.disabled = approvalSaving || approvalLocked;
   sendEl.classList.toggle("is-stop", value);
@@ -1586,8 +1578,10 @@ function showSession(path, { reloadCurrent = false } = {}) {
   childDialog.close();
   approvalLocked = true;
   approvalPicker.disabled = true;
-  prSwitch.disabled = true;
-  briefSwitch.disabled = true;
+  for (const mode of modeSwitches) {
+    mode.available = false;
+    mode.button.disabled = true;
+  }
   loadSettingsSummary();
   resetChat();
   renderStats(null);
@@ -2582,6 +2576,19 @@ function ensureTurn() {
   return current;
 }
 
+function pinAlignment(turn, text) {
+  if (turn.nextStep) archiveStep(turn);
+  for (const node of turn.body.querySelectorAll(":scope > .text")) node.remove();
+  const block = document.createElement("div");
+  block.className = "text text--alignment";
+  block.setAttribute("aria-label", "需求对齐");
+  block.innerHTML = markdown.render(text);
+  window.TaoFileLinks.decorate(block);
+  setupFolds(block);
+  turn.body.before(block);
+  turn.text = null;
+}
+
 function newTextBlock(turn) {
   const text = document.createElement("div");
   text.className = "text";
@@ -3035,7 +3042,7 @@ function finishTurn(failed = false) {
   current.box.dataset.streaming = "false";
   finishProcess(current);
   refreshLiveStatus(current);
-  if (!current.failed && !current.stopped && !current.body.childElementCount && current.thinking.hidden) {
+  if (!current.failed && !current.stopped && !current.body.childElementCount && current.thinking.hidden && !current.box.querySelector(".text--alignment")) {
     current.box.remove();
   }
   current = null;
@@ -3116,7 +3123,9 @@ function renderHistory(messages, thread = chatEl, running = false, { indexBase =
       if (row.failed) turn.failed = true;
       if (reason && !row.stopped) setRunIssue(turn, { phase: "failed", description: reason });
       if (thinking) appendThinking(turn, thinking);
-      if (text) {
+      if (text && row.alignment) {
+        pinAlignment(turn, text);
+      } else if (text) {
         const made = newTextBlock(turn);
         made.innerHTML = markdown.render(text);
         if (report) foldRepeatedReport(made);
@@ -3813,7 +3822,7 @@ function applyEntry(entry) {
 
 async function sendCurrent({ promote = false } = {}) {
   if (compacting) return showToast("正在生成历史摘要，请稍后发送");
-  if (creatingWorktree || agentView || prSaving || briefSaving || approvalSaving) return;
+  if (creatingWorktree || agentView || modeSwitches.some(mode => mode.saving) || approvalSaving) return;
   if (readingAttachments) return showToast("附件读取中，请稍后发送", true);
   const text = inputEl.value.trim();
   const display = draftDisplay && draftDisplay.value.trim() === text ? draftDisplay.display : "";
@@ -6902,7 +6911,9 @@ function bindEvents() {
         ?.filter(block => block.type === "text")
         .map(block => block.text)
         .join("");
-      if (text && data.message.stop_reason !== "toolUse") {
+      if (text && data.message.alignment) {
+        pinAlignment(current, text);
+      } else if (text && data.message.stop_reason !== "toolUse") {
         current.reply = { text, entryId: data.entry_id };
         if (current.text) current.text.classList.add("text--answer");
       }

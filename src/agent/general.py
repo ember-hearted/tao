@@ -82,6 +82,7 @@ type StreamFor = Callable[[str, str], StreamFn]
 
 _PR = "tao.pr"
 _BRIEF = "tao.brief"
+_ALIGN = "tao.align"
 _QUICK_PREFIX = "tao.quick."
 _PR_TOOLS = ("pr_list", "pr_merge", "pr_cleanup")
 _PLAN_PROMPT = """Plan only in this turn. First check existing tasks, then save goals, steps, \
@@ -136,6 +137,11 @@ comparisons. Use short bullets for unrelated points.
 Draw only supported relationships. Use text code blocks and short labels for diagrams by \
 default. Add only essential notes below. Never repeat what the visual already shows.
 Use diff for local edits. Keep commands and code meant for copying complete.""",
+)
+_ALIGN_PROMPT = (
+    "In one or two sentences in the user's language, restate the user's goal and the "
+    "underlying problem in your own words. Do not answer, take action, or ask for "
+    "confirmation. Stop after the restatement."
 )
 _FINAL_ANSWER = (
     "Answer the user's request now using the conversation and tool results. "
@@ -314,6 +320,7 @@ class GeneralAgent(Runtime):
             tool_runner=self.jobs.execute,
             get_steering_messages=self._notifications,
             prepare_request=self._prepare_request,
+            align_prompt=self._align_prompt,
             final_prompt=self._final_prompt,
             permissions=effective_permissions,
             sandbox=sandbox,
@@ -358,31 +365,22 @@ class GeneralAgent(Runtime):
 
         self._mode_changes: dict[str, str] = {}
         self._pr = False
-        if session is not None:
-            self._pr = next(
-                (
-                    entry.data is True
-                    for entry in reversed(session.branch())
-                    if isinstance(entry, CustomEntry) and entry.custom_kind == _PR
-                ),
-                False,
-            )
         self._brief = False
-        if session is not None:
-            self._brief = next(
-                (
-                    entry.data is True
-                    for entry in reversed(session.branch())
-                    if isinstance(entry, CustomEntry) and entry.custom_kind == _BRIEF
-                ),
-                False,
-            )
+        self._align = False
         # 未操作过的开关不入表, 区别于开启后关闭但保留提示的开关。
         self._quick_active: dict[str, bool] = {}
-        if session is not None and registry is not None:
-            actions = registry.quick_actions()
+        if session is not None:
+            actions = registry.quick_actions() if registry is not None else {}
             for entry in session.branch():
-                if isinstance(entry, CustomEntry) and entry.custom_kind.startswith(_QUICK_PREFIX):
+                if not isinstance(entry, CustomEntry):
+                    continue
+                if entry.custom_kind == _PR:
+                    self._pr = entry.data is True
+                elif entry.custom_kind == _BRIEF:
+                    self._brief = entry.data is True
+                elif entry.custom_kind == _ALIGN:
+                    self._align = entry.data is True
+                elif entry.custom_kind.startswith(_QUICK_PREFIX):
                     action_id = entry.custom_kind.removeprefix(_QUICK_PREFIX)
                     action = actions.get(action_id)
                     if action and action.kind == "switch":
@@ -471,6 +469,10 @@ class GeneralAgent(Runtime):
     def brief(self) -> bool:
         return self._brief
 
+    @property
+    def align(self) -> bool:
+        return self._align
+
     def quick_action_active(self, action_id: str) -> bool:
         """快捷开关在当前会话是否开启. 按钮或未知 id 返回 False."""
         return self._quick_active.get(action_id, False)
@@ -507,6 +509,9 @@ class GeneralAgent(Runtime):
             if action.at_loop_end == at_loop_end and action.prompt.strip()
         ]
 
+    def _align_prompt(self) -> str:
+        return _ALIGN_PROMPT if self._align else ""
+
     def _final_prompt(self) -> str:
         prompts = self._active_quick_prompts(at_loop_end=True)
         if not prompts:
@@ -538,6 +543,12 @@ class GeneralAgent(Runtime):
             self._brief = enabled
             if not enabled and _BRIEF_ACTION.clear_prompt_on_disable:
                 self.remove_prompt_text(_BRIEF_ACTION.prompt)
+
+    def set_align(self, enabled: bool) -> None:
+        if enabled != self._align:
+            self._ensure_session_prompt()
+            self._require_session().append_custom(_ALIGN, enabled)
+            self._align = enabled
 
     def _mode_changed(self, key: str, name: str, enabled: bool) -> None:
         state = "enabled" if enabled else "disabled"

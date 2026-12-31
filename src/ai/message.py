@@ -282,6 +282,7 @@ class AssistantMessage:
     duration_ms: int | None = None
     first_token_ms: int | None = None
     role: Literal["assistant"] = "assistant"
+    alignment: bool = False
 
     def to_dict(self) -> dict[str, JsonValue]:
         return {
@@ -289,6 +290,7 @@ class AssistantMessage:
             "content": [block.to_dict() for block in self.content],
             "provider": self.provider,
             "model": self.model,
+            **({"alignment": True} if self.alignment else {}),
             "usage": self.usage.to_dict(),
             "stop_reason": self.stop_reason,
             "timestamp": self.timestamp,
@@ -301,6 +303,7 @@ class AssistantMessage:
     @classmethod
     def from_dict(cls, data: dict[str, JsonValue], lineno: int = 0) -> Self:
         return cls(
+            alignment=_bool_or(data, "alignment", False, lineno),
             content=_assistant_content_from_dict(data.get("content"), lineno),
             provider=_expect_str(data, "provider", lineno),
             model=_expect_str(data, "model", lineno),

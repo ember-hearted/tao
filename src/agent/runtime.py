@@ -13,7 +13,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 from agent.agent import Agent, ManualAbort
 from agent.loop import (
@@ -87,6 +87,7 @@ from .projection import (
 )
 from .prompt import (
     FILE_TOOL_ORDER,
+    LEGACY_ALIGNMENT_RULE,
     OUTPUT_LANGUAGE_DEFAULT,
     PROJECT_CONTEXT_NONE_HASH,
     PromptSection,
@@ -253,7 +254,15 @@ def _surface_state(events: Sequence[Event], leaf: str | None) -> SurfaceState:
 
 def _project_messages(events: Sequence[Event], leaf: str | None = None) -> list[Message]:
     """事件序列到消息序列的唯一投影入口."""
-    return _SURFACE.messages(_surface_state(events, leaf))
+    messages = _SURFACE.messages(_surface_state(events, leaf))
+    if messages and isinstance(head := messages[0], SystemMessage) and head.sections:
+        rules = head.sections.get("rules")
+        if rules and LEGACY_ALIGNMENT_RULE in rules.splitlines():
+            cleaned = "\n".join(
+                line for line in rules.splitlines() if line != LEGACY_ALIGNMENT_RULE
+            )
+            messages[0] = replace(head, sections={**head.sections, "rules": cleaned})
+    return messages
 
 
 def _memory_compaction_span(
@@ -337,6 +346,7 @@ class Runtime:
         prepare_request: PrepareRequestHook | None = None,
         prepare_next_turn: PrepareNextTurnHook | None = None,
         finish_turn: FinishTurnHook | None = None,
+        align_prompt: Callable[[], str] | None = None,
         final_prompt: Callable[[], str] | None = None,
         before_tool_call: BeforeToolCallHook | None = None,
         after_tool_call: AfterToolCallHook | None = None,
@@ -414,6 +424,7 @@ class Runtime:
         self._tool_execution: ToolExecutionMode = tool_execution
         self._max_parallel_tool_calls = max_parallel_tool_calls
         self._queue_mode: QueueMode = queue_mode
+        self._alignment_prompt = align_prompt
         self._get_steering_messages = get_steering_messages
         self._get_follow_up_messages = get_follow_up_messages
         self._get_api_key = get_api_key
@@ -819,14 +830,15 @@ class Runtime:
         *,
         route: tuple[str, str] | None = None,
         system_message: SystemMessage | None = None,
+        phase: Literal["alignment", "final_answer"] | None = None,
     ) -> None:
-        """请求头只进日志. 收尾指令不能作为 system/message 参与后续回放."""
         provider, model = route or (self._provider, self._model)
         header = RequestHeader(
             provider=provider,
             model=model,
             tools=() if system_message is not None else tuple(sorted(self._available_tools)),
             system_message=system_message,
+            phase=phase,
             reason=reason,
             temperature=self._temperature,
             max_tokens=self._max_tokens,
@@ -1119,8 +1131,24 @@ class Runtime:
         # 传投影后的 list 快照: Agent 内部追加只改快照, 不改 Runtime 的权威状态.
         self._agent.messages = snapshot
         self._sync_session_id()
+
+        def align_request(turn: int, injected: list[Message]) -> SystemMessage | None:
+            initial = turn == 1 and trusted_input and human_turn
+            if not self._alignment_prompt or not (initial or any(map(user_turn, injected))):
+                return None
+            prompt = self._alignment_prompt().strip()
+            if not prompt:
+                return None
+            system = SystemMessage(
+                content=prompt, timestamp=self._now_ms(), sections={"tools": None}
+            )
+            self._persist_header("series", system_message=system, phase="alignment")
+            return system
+
         async for event in self._agent.run(
-            thinking_level=self._thinking_level, review_input=review_input
+            thinking_level=self._thinking_level,
+            review_input=review_input,
+            align_request=align_request if self._alignment_prompt else None,
         ):
             if isinstance(event, RunIssue):
                 self._log_event("run/issue", event.to_dict())
