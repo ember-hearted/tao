@@ -384,12 +384,23 @@ def test_menu_only_resolves_known_actions_for_the_operators_direct_chat() -> Non
 
     direct = ChatRef(id="oc_1", type="direct")
     operator: JsonValue = {"operator_id": {"open_id": "ou_user"}}
-    for key in ("compact", "stop", "steer"):
+    commands = {
+        "compact": "/compact",
+        "stop": "/stop",
+        "steer": "/steer",
+        "lead_status": "/lead status",
+        "lead_pause": "/lead pause",
+        "lead_resume": "/lead resume",
+        "lead_demote": "/lead demote",
+    }
+    for key, text in commands.items():
         event = decode(key, operator, direct)
-        assert event is not None and event.text == f"/{key}"
+        assert event is not None and event.text == text
         assert event.chat == direct and event.sender.id == "ou_user"
         assert event.event_id == "ev_1" and event.time == 1700000000000
+        assert event.content == {"kind": "application.bot.menu_v6", "event_key": key}
     assert decode("new", operator, direct) is None
+    assert decode("lead_promote", operator, direct) is None
     assert decode(["stop"], operator, direct) is None
     assert decode("stop", {"operator_id": "ou_user"}, direct) is None
     assert decode("stop", operator, None) is None
