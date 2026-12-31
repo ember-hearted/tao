@@ -238,6 +238,11 @@ class LeadStore:
                     "SELECT 1 FROM pragma_table_info('report') WHERE name='legacy'"
                 ).fetchone():
                     _migrate_reports(db)
+                if not db.execute(
+                    "SELECT 1 FROM pragma_table_info('task') WHERE name='gate_id'"
+                ).fetchone():
+                    db.execute("ALTER TABLE task ADD COLUMN gate_id TEXT")
+                    db.execute("ALTER TABLE task ADD COLUMN question TEXT")
                 yield db
 
     @property
@@ -327,7 +332,7 @@ class LeadStore:
             tasks: list[JsonValue] = []
             for row in db.execute(
                 "SELECT t.id,title,label,status,session_id,session_path,"
-                "result,attempts,deps,due,r.id report_id,r.legacy "
+                "result,attempts,deps,due,gate_id,question,r.id report_id,r.legacy "
                 "FROM task t LEFT JOIN report r ON r.task_id=t.id AND "
                 "r.attempt=t.attempts AND t.status IN ('completed','failed') ORDER BY t.rowid"
             ):
@@ -361,7 +366,7 @@ class LeadStore:
                         raise ValueError("请先将领队降格, 再归档会话")
                     if db.execute(
                         "SELECT 1 FROM task WHERE session_path=? "
-                        "AND status IN ('queued','running')",
+                        "AND status IN ('queued','running','waiting')",
                         (str(path.resolve()),),
                     ).fetchone():
                         raise ValueError("任务尚未结束, 不能归档执行会话")
@@ -396,7 +401,8 @@ class LeadStore:
                 if old and old != actor_id:
                     raise ValueError("工作区已有领队, 请先降格原领队")
                 if db.execute(
-                    "SELECT 1 FROM task WHERE session_id=? AND status IN ('queued','running')",
+                    "SELECT 1 FROM task WHERE session_id=? "
+                    "AND status IN ('queued','running','waiting')",
                     (actor_id,),
                 ).fetchone():
                     raise ValueError("请先结束此会话的团队任务")
@@ -431,13 +437,63 @@ class LeadStore:
                     self._task(db, actor_id, payload)
         return self.snapshot()
 
+    def ask(self, item: Delivery, question: JsonValue) -> dict[str, JsonValue]:
+        text = _text(question, "text")
+        with self._db() as db:
+            gate = self._block(db, item.key, text, attempt=item.attempt)
+            lead_mail.exchange(
+                db,
+                item.session_id,
+                {
+                    "to": "@leader",
+                    "kind": "question",
+                    "priority": "high",
+                    "text": f"{item.key} [{gate}] " + text[:3900],
+                },
+                item.attempt,
+            )
+            return {"gate_id": gate, "status": "waiting"}
+
+    @staticmethod
+    def _block(db: sqlite3.Connection, key: str, text: str, *, attempt: int | None = None) -> str:
+        gate = uuid4().hex
+        if not db.execute(
+            "UPDATE task SET gate_id=?,question=?,status=CASE WHEN status='running' THEN "
+            "'running' ELSE 'waiting' END WHERE id=? AND status IN ('queued','running') "
+            "AND gate_id IS NULL AND (? IS NULL OR attempts=?)",
+            (gate, text, key, attempt, attempt),
+        ).rowcount:
+            raise ValueError("任务已结束或等待其他决定")
+        _event(db, "question", _preview(text), key)
+        return gate
+
     def mail(
         self, actor: str, payload: dict[str, JsonValue], *, attempt: int | None = None
     ) -> dict[str, JsonValue]:
         if not self.database.exists():
             raise ValueError("没有正在运行的团队")
         with self._db() as db:
-            result = lead_mail.exchange(db, actor, payload, attempt)
+            scope: set[str] | None = None
+            if payload.get("to") == "@worktree":
+                from .session import SessionStore
+
+                if not self.backend:
+                    raise ValueError("缺少工作树信息")
+                paths = db.execute(
+                    "SELECT session_id,session_path FROM task UNION ALL "
+                    "SELECT leader,path FROM role"
+                ).fetchall()
+                roots: dict[str, Path] = {}
+                for sid, path in paths:
+                    if not path or not self.backend.exists(Path(path)):
+                        continue
+                    header = SessionStore(path, cwd="", backend=self.backend).header
+                    if header and header.id == sid:
+                        roots[sid] = Path(header.cwd).resolve()
+                if actor not in roots:
+                    raise ValueError("当前会话没有工作目录")
+                scope = {sid for sid, root in roots.items() if root == roots[actor]}
+            result = lead_mail.exchange(db, actor, payload, attempt, scope=scope)
             if "to" in payload:
                 _event(db, "mail", "成员消息已送达")
             return result
@@ -499,8 +555,24 @@ class LeadStore:
             raise ValueError("任务状态已变化, 请核对后再操作")
         if action in ("message", "retry") and row["session_id"] == leader:
             raise ValueError("当前会话已经升格, 不能给自己派工")
-        if action == "cancel" and row["status"] in ("running", "queued"):
-            db.execute("UPDATE task SET status='cancelled',pending='' WHERE id=?", (key,))
+        if action == "gate":
+            self._block(db, key, _text(p.get("text"), "text"))
+        elif action == "decide":
+            if not row["gate_id"] or row["gate_id"] != p.get("gate_id"):
+                raise ValueError("决定已过期")
+            text = _text(p.get("text"), "text")
+            db.execute(
+                "UPDATE task SET gate_id=NULL,question=NULL,pending=pending||char(10)||?,"
+                "status=CASE WHEN status='running' THEN 'running' ELSE 'queued' END WHERE id=?",
+                ("领队答复(不授予权限): " + text, key),
+            )
+            _event(db, "decide", _preview(text), key)
+        elif action == "cancel" and row["status"] in ("running", "queued", "waiting"):
+            db.execute(
+                "UPDATE task SET status='cancelled',gate_id=NULL,question=NULL,pending='' "
+                "WHERE id=?",
+                (key,),
+            )
             _event(db, "cancel", "已请求停止任务", key)
         elif action == "retry" and row["status"] in ("failed", "cancelled"):
             db.execute("UPDATE task SET status='queued',due=0 WHERE id=?", (key,))
@@ -535,7 +607,7 @@ class LeadStore:
                         incoming,
                         0,
                         True,
-                        display="团队收件箱 · lead_mailbox",
+                        mail=[{"kind": "mail", "text": incoming, "label": "团队收件箱"}],
                     )
                 messages = db.execute(
                     "SELECT i.id,i.text,r.task_id,r.attempt,r.legacy,e.kind,"
@@ -603,7 +675,7 @@ class LeadStore:
                 "WHERE id=?",
                 (str(path), key),
             )
-            incoming = lead_mail.take(db, row["session_id"])
+            incoming = lead_mail.take(db, row["session_id"], claim=-row["attempts"] - 1)
             _event(db, "start", "执行会话已接单", key)
             db.execute("UPDATE task SET pending='' WHERE id=?", (key,))
         from .session import SessionError
@@ -632,6 +704,7 @@ class LeadStore:
             prompt,
             row["attempts"] + 1,
             pending=row["pending"],
+            mail=[{"kind": "mail", "text": incoming, "label": key}] if incoming else None,
             display="\n".join([title, f"已附带 {len(parents)} 项前置回报", row["pending"]]).strip()
             if parents
             else None,
@@ -659,11 +732,21 @@ class LeadStore:
                 )
                 return
             row = db.execute(
-                "SELECT pending FROM task WHERE id=? AND attempts=? AND status='running'",
+                "SELECT pending,gate_id FROM task WHERE id=? AND attempts=? AND status='running'",
                 (item.key, item.attempt),
             ).fetchone()
             if not row:
                 return
+            db.execute(
+                "UPDATE letter SET delivered=? WHERE recipient=? AND delivered=? AND seen=0",
+                (0 if error else 1, item.session_id, -item.attempt),
+            )
+            if row["gate_id"] and not error:
+                db.execute("UPDATE task SET status='waiting' WHERE id=?", (item.key,))
+                _event(db, "waiting", "等待决定", item.key)
+                return
+            if row["gate_id"]:
+                db.execute("UPDATE task SET gate_id=NULL,question=NULL WHERE id=?", (item.key,))
             status = "failed" if error else "completed"
             if cooldown or (not error and (row[0] or lead_mail.waiting(db, item.session_id))):
                 status = "queued"
@@ -703,9 +786,11 @@ class LeadStore:
         if not self.database.exists():
             return
         with self._db() as db:
+            db.execute("UPDATE letter SET delivered=0 WHERE delivered<0 AND seen=0")
             for row in db.execute("SELECT id FROM task WHERE status='running'").fetchall():
                 db.execute(
-                    "UPDATE task SET status='failed',result='执行中断, 核对结果再重试' WHERE id=?",
+                    "UPDATE task SET status='failed',gate_id=NULL,question=NULL,"
+                    "result='执行中断, 核对结果再重试' WHERE id=?",
                     row,
                 )
                 _event(db, "failed", "执行中断, 核对结果再重试", row[0])
@@ -722,7 +807,7 @@ class LeadStore:
             return bool(
                 db.execute(
                     "SELECT 1 FROM role WHERE EXISTS (SELECT 1 FROM task WHERE "
-                    "status IN ('queued','running') AND (session_path=? OR role.path=?)) "
+                    "status IN ('queued','running','waiting') AND (session_path=? OR role.path=?)) "
                     "OR (path=? AND EXISTS(SELECT 1 FROM inbox WHERE leader=role.leader "
                     "AND state='queued'))",
                     (str(path), str(path), str(path)),

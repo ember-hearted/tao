@@ -17,6 +17,7 @@ _RESULT = {
     "resume": "已恢复派工",
 }
 _STATUS = {
+    "waiting": "等待决定",
     "queued": "排队中",
     "running": "执行中",
     "completed": "已完成",

@@ -41,6 +41,8 @@ def test_leader_dispatch_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         app.chat("验证配置")
         wait_for_turns(app, stream, 2)
         assert {t.name for t in stream.requests[0].tools} == {
+            "lead_gate",
+            "lead_decide",
             "lead_send",
             "lead_ack",
             "lead_mailbox",

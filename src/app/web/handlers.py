@@ -1208,6 +1208,7 @@ class WebApp:
         action = payload.get("action")
         path = self._session_path_from(payload)
         if path.parent != self._sessions_dir or action not in (
+            "decide",
             "read_task",
             "read_report",
             "promote",
@@ -1226,7 +1227,7 @@ class WebApp:
             raise WebRequestError(400, "只能选择主会话")
         runtime = session.runtime if session else None
         candidate = runtime or self.runtime
-        if action in ("promote", "assign", "message", "retry", "resume") and (
+        if action in ("promote", "assign", "message", "retry", "resume", "decide") and (
             not isinstance(candidate, GeneralAgent) or not candidate.lead_available
         ):
             raise WebRequestError(403, "当前配置不允许领队派工")

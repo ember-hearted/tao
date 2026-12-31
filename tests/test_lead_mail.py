@@ -78,3 +78,49 @@ def test_wake_running_idle_and_leader(tmp_path: Path) -> None:
     store.mail(a.session_id, {"to": "@leader", "text": "urgent"}, attempt=1)
     item = store.claim("", Path(str(store.snapshot()["leader_path"])))
     assert item and item.session_id == leader and "urgent" in item.text
+
+
+def test_question_waits_for_matching_decision(tmp_path: Path) -> None:
+    store, leader, a, b = team(tmp_path)
+    gate = store.ask(a, "用哪种格式?")["gate_id"]
+    store.finish(a, "等待答复")
+    assert store.has_work(a.path)
+    assert store.claim("one", a.path) is None
+    question = store.claim("", Path(str(store.snapshot()["leader_path"])))
+    assert question and "用哪种格式" in question.text
+    store.finish(question, "收到")
+    store.mail(b.session_id, {"to": "one", "text": "另一条消息"}, attempt=1)
+    assert store.claim("one", a.path) is None
+    answer = {"action": "decide", "task_id": "one", "text": "JSON", "gate_id": gate}
+    with pytest.raises(ValueError):
+        store.command(leader, {**answer, "gate_id": "old"})
+    with pytest.raises(ValueError):
+        store.command(b.session_id, answer)
+    store.command(leader, answer)
+    resumed = store.claim("one", a.path)
+    assert resumed and "JSON" in resumed.text and "另一条消息" in resumed.text
+    with pytest.raises(ValueError):
+        store.command(leader, answer)
+    store.finish(resumed, "done")
+    store.command(leader, {"action": "gate", "task_id": "two", "text": "等待确认"})
+    store.finish(b, "not done")
+    assert not store.claim("two", b.path)
+    store.command(leader, {"action": "cancel", "task_id": "two"})
+    assert not store.has_work(b.path)
+
+
+def test_retry_mail_and_worktree_isolation(tmp_path: Path) -> None:
+    store, leader, a, b = team(tmp_path)
+    for item in (a, b):
+        session = SessionStore(item.path, cwd=str(tmp_path / item.key), backend=store.backend)
+        assert session.ensure_id() == item.session_id
+    with pytest.raises(ValueError):
+        store.mail(a.session_id, {"to": "@worktree", "text": "private"}, attempt=1)
+    store.finish(b, "ready")
+    store.mail(a.session_id, {"to": "two", "text": "must survive"}, attempt=1)
+    turn = store.claim("two", b.path)
+    assert turn and "must survive" in turn.text and turn.mail
+    store.finish(turn, "network error", error=True)
+    store.command(leader, {"action": "retry", "task_id": "two"})
+    retry = store.claim("two", b.path)
+    assert retry and "must survive" in retry.text

@@ -12,7 +12,7 @@ function createLeadBoard({
   const form = dialog.querySelector("form");
   const pause = $("lead-pause");
   const add = $("lead-add");
-  const labels = { queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消" };
+  const labels = { mail: "消息", waiting: "等待决定", queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消" };
   let snapshot = null;
   let activePath = "";
   let list = false;
@@ -78,7 +78,7 @@ function createLeadBoard({
       const previous = panelTask.task;
       const next = data.tasks.find(t => t.id === previous.id);
       if (!next || data.leader_path !== activePath) dialog.close();
-      else if (next.status !== previous.status || next.attempts !== previous.attempts ||
+      else if (next.gate_id !== previous.gate_id || next.status !== previous.status || next.attempts !== previous.attempts ||
                next.report_id !== previous.report_id || next.result !== previous.result) {
         const goal = panelTask.goal;
         const typing = goal && document.activeElement === goal;
@@ -234,7 +234,7 @@ function createLeadBoard({
   }
 
   const collapsed = new Set(["completed", "cancelled"]);
-  const marks = { completed: "✓", failed: "!", cancelled: "−", running: "●", queued: "○", assign: "→" };
+  const marks = { mail: "✉", waiting: "?", completed: "✓", failed: "!", cancelled: "−", running: "●", queued: "○", assign: "→" };
   const short = t => t.label || Array.from(t.title || t.id).slice(0, 25).join("");
   const member = t => {
     const row = sessions().find(s => (t.session_id && s.id === t.session_id) || (t.session_path && s.path === t.session_path));
@@ -324,7 +324,7 @@ function createLeadBoard({
     avatars.setAttribute("aria-hidden", "true");
     for (const name of names.slice(0, 5)) avatars.append(element("i", Array.from(name.replace(/^成员 /, ""))[0]));
     if (names.length > 5) avatars.append(element("i", "+" + (names.length - 5)));
-    head.append(avatars, element("b", mail.length + " 条成员回报" + (failures.length ? " · " + failures.length + " 失败" : "")),
+    head.append(avatars, element("b", mail.length + (first.kind === "mail" ? " 条团队消息" : " 条成员回报") + (failures.length ? " · " + failures.length + " 失败" : "")),
       element("span", [first.label, first.text].filter(Boolean).join(" · "), "lead-preview"));
     card.append(head);
     card.ontoggle = () => {
@@ -347,11 +347,12 @@ function createLeadBoard({
   function detail(t) {
     const target = { path: activePath, task_id: t.id, expected_status: t.status, expected_attempts: t.attempts };
     const key = draftKey(activePath, t.id);
-    const active = ["queued", "running"].includes(t.status);
+    const active = ["queued", "running", "waiting"].includes(t.status);
     const canSend = active || t.status === "completed";
-    openForm("任务详情", canSend ? "发送补充" : "", canSend ? () => ({ ...target, action: "message", text: goal.value.trim() }) : null);
+    openForm("任务详情", t.gate_id ? "答复成员" : canSend ? "发送补充" : "", canSend ? () => ({ ...target, action: t.gate_id ? "decide" : "message", gate_id: t.gate_id, text: goal.value.trim() }) : null);
     dialog.classList.add("lead-panel");
     fields.append(element("strong", short(t)), element("p", labels[t.status] + " · 尝试 " + t.attempts + " 次 · " + t.id));
+    if (t.question) fields.append(element("p", "待决定 · " + t.question));
     if (t.session_id) fields.append(element("p", member(t)));
     if (t.result && !active && !t.legacy) fields.append(element("div", t.result, "lead-summary"));
     loadText("完整任务描述", { action: "read_task", task_id: t.id });
@@ -391,7 +392,7 @@ function createLeadBoard({
   }
 
   function taskList(rows) {
-    for (const state of ["failed", "running", "queued", "completed", "cancelled"]) {
+    for (const state of ["failed", "waiting", "running", "queued", "completed", "cancelled"]) {
       const group = rows.filter(t => t.status === state);
       if (!group.length) continue;
       const section = element("details");
@@ -450,6 +451,7 @@ function createLeadBoard({
     $("lead-progress").textContent = [
       snapshot.paused ? "派工已暂停" : count("running") + " 执行中",
       count("queued") + " 排队",
+      ...(count("waiting") ? [count("waiting") + " 待决定"] : []),
       count("failed") + " 失败",
       count("completed") + " / " + rows.length + " 完成",
     ].join(" · ");
