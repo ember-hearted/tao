@@ -362,6 +362,7 @@ _WORKSPACE_TASK_WRITES = frozenset(
         "lead_decide",
         "lead_gate",
         "lead_message",
+        "lead_notify",
         "lead_retry",
         "lead_review",
         "lead_send",

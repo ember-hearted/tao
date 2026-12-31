@@ -1220,7 +1220,7 @@ class WebApp:
         return self._lead.store.event_page(cursor, category, _LEAD_PAGE_SIZE)
 
     def lead_status(self) -> dict[str, JsonValue]:
-        state = self._lead.store.snapshot(event_limit=_LEAD_PAGE_SIZE)
+        state = self._lead.store.snapshot(event_limit=_LEAD_PAGE_SIZE, notices=True)
         revision = state["revision"]
         if state["leader_id"] and isinstance(revision, int):
             self._lead_stats.populate(state, self._lead.store.execution_periods(revision))

@@ -560,3 +560,59 @@ def test_leader_reuses_completed_task_for_menu_change(
         assert "菜单已配置" in context and change in context
     finally:
         app.close()
+
+
+def test_background_notice_matches_history_after_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    options = ServeOptions(
+        provider="faux",
+        model="faux-1",
+        cwd=str(tmp_path),
+        session_backend=JsonlBackend(tmp_path / "sessions"),
+    )
+    marker = ToolCall(
+        id="mark",
+        name="lead_notify",
+        arguments={"goal": "check", "kind": "decision", "key": "choice"},
+    )
+    stream = FauxStream(
+        [
+            FauxStep(text="有两个待选方案"),
+            FauxStep(tool_calls=(marker,), stop_reason="toolUse"),
+            FauxStep(text="请选择方案"),
+            FauxStep(text="直接答复"),
+        ]
+    )
+    app = build_app(options, stream=stream)
+    path = app.session_path
+    assert path
+    try:
+        app.lead_command({"action": "promote", "path": path})
+        app.lead_command({"action": "assign", "task_id": "check", "title": "检查", "path": path})
+        wait_for_turns(app, stream, 3)
+        assert "lead_notify" not in {tool.name for tool in stream.requests[0].tools}
+        assert "lead_notify" in {tool.name for tool in stream.requests[1].tools}
+        deadline = time.monotonic() + 3
+        while not app.lead_status()["notices"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        app.chat("选择A")
+        wait_for_turns(app, stream, 4)
+        assert "lead_notify" not in {tool.name for tool in stream.requests[3].tools}
+    finally:
+        app.close()
+    app = build_app(replace(options, session_path=path), stream=stream)
+    try:
+        history = app.history()["messages"]
+        assert isinstance(history, list) and "直接答复" in str(history)
+        batch = next(m["lead_mail"] for m in history if isinstance(m, dict) and m.get("lead_mail"))
+        assert isinstance(batch, list) and isinstance(batch[0], dict)
+        turn = batch[0]["turn_id"]
+        assert isinstance(turn, str)
+        assert app.lead_status()["notices"] == {
+            turn: {"kind": "decision", "goal": "check", "show": True}
+        }
+    finally:
+        app.close()
