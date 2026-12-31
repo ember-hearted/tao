@@ -59,7 +59,7 @@ def lead_text(action: str, state: dict[str, JsonValue]) -> str:
     if isinstance(tasks, list):
         for item in tasks:
             if isinstance(item, dict):
-                status = str(item.get("status"))
+                status = "待核验" if item.get("verification") else str(item.get("status"))
                 label = item.get("label") or item.get("title")
                 lines.append(f"{_STATUS.get(status, status)} · {label}  [{item.get('id')}]")
     if len(lines) == 1:

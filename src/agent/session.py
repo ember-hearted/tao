@@ -1322,6 +1322,42 @@ class SessionStore:
         context.extend(branch[compaction_index + 1 :])
         return context
 
+    def context_usage(self) -> tuple[int, int] | None:
+        """当前分支最近一次会话输入的 token 数和请求窗口, 缺少可靠读数时返回 None。"""
+        branch = self.branch()
+        ids = {entry.id for entry in branch}
+        for event in reversed(self.events()):
+            if event.type == "request/header" and (
+                event.parent_id is None or event.parent_id in ids
+            ):
+                header = event.payload
+                break
+        else:
+            return None
+        window = header.get("context_window")
+        adapter = header.get("adapter")
+        if window is None and isinstance(adapter, dict):
+            window = adapter.get("context_window")
+        if type(window) is not int or window <= 0:
+            return None
+
+        route = header.get("provider"), header.get("model")
+        used = None
+        follows_assistant = False
+        for entry in branch:
+            if isinstance(entry, (CompactionEntry, ContextEditEntry, ModelChangeEntry)):
+                used = entry.tokens_after if isinstance(entry, CompactionEntry) else None
+                follows_assistant = False
+            elif isinstance(entry, MessageEntry):
+                message = entry.message
+                if isinstance(message, AssistantMessage) and not follows_assistant:
+                    if (message.provider, message.model) == route:
+                        used = message.usage.context_tokens or used
+                    else:
+                        used = None
+                follows_assistant = isinstance(message, AssistantMessage)
+        return (used, window) if used is not None and used > 0 else None
+
     def context(self, leaf_id: str | None = None) -> ContextView:
         """沿叶子到根的链回放, 得到下一次请求的消息序列。"""
         branch = self.branch(leaf_id)

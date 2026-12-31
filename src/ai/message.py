@@ -132,6 +132,13 @@ class Usage:
     cost_total: float | None = None
     reasoning: int | None = None
 
+    @property
+    def context_tokens(self) -> int:
+        """本次请求的输入用量含缓存, 上游只报总量时扣掉输出。"""
+        return self.input + self.cache_read + self.cache_write or max(
+            0, self.total_tokens - self.output
+        )
+
     def to_dict(self) -> dict[str, JsonValue]:
         return {
             "input": self.input,

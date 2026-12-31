@@ -22,11 +22,7 @@ def session_stats(
         if isinstance(message, AssistantMessage):
             steps += 1
             usage = message.usage
-            used = (
-                usage.input + usage.cache_read + usage.cache_write
-                or max(0, usage.total_tokens - usage.output)
-                or None
-            )
+            used = usage.context_tokens or None
             # 旧会话的改写紧跟在上一条助手答复之后, 请求里没有会话上下文.
             # 空用量也不能把已经读到的上下文占用清掉.
             if used is not None and not follows_assistant:

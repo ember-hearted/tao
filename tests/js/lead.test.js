@@ -301,7 +301,16 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await wait('!byId("lead-dialog").open');
     assert.deepEqual(calls.at(-1), { path: "/a.jsonl", task_id: task.id, action: "decide",
       text: "JSON", gate_id: "ask1", expected_status: "waiting", expected_attempts: 4 });
-    await updateTask({ status: "completed", gate_id: null, question: null });
+    await updateTask({ status: "waiting", gate_id: "check1", verification: true, question: "工具执行后断流" });
+    await click('.is-list .lead-task[data-state=waiting]');
+    assert.match(await run('byId("lead-fields").innerText'), /待核验/);
+    await action("核验完成");
+    await run('byId("lead-goal").value = "版本已发布"');
+    await action("确认完成");
+    await wait('!byId("lead-dialog").open');
+    assert.deepEqual(calls.at(-1), { path: "/a.jsonl", task_id: task.id, action: "decide",
+      text: "版本已发布", gate_id: "check1", verified: true, expected_status: "waiting", expected_attempts: 4 });
+    await updateTask({ status: "completed", gate_id: null, verification: false, question: null });
     await click('#lead-filter [data-filter="errors"]');
     assert.equal(await run('byId("lead-events").children.length'), 1);
     await click('.lead-event[data-state=failed]');
@@ -455,7 +464,7 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 4');
     assert.equal(await run('collapsed || !!document.querySelector(".session-others, .session-children")'), false);
     assert.equal(await run('sessionList.querySelectorAll(".session-group > .conv").length'), 4);
-    assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "ungroup", "group", "demote"]);
+    assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "decide", "ungroup", "group", "demote"]);
   } finally {
     if (page) await page.dispose();
     server.closeAllConnections();
