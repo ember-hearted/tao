@@ -212,7 +212,7 @@ class RequestHeader:
     context_window: int | None = None
     adapter: AdapterDefaults | None = None
     system_message: SystemMessage | None = None
-    phase: Literal["final_answer", "final_rewrite"] | None = None
+    phase: Literal["alignment", "final_answer", "final_rewrite"] | None = None
 
     def to_dict(self) -> dict[str, JsonValue]:
         return {
@@ -253,7 +253,7 @@ class RequestHeader:
                 raise ValueError(f"字段 reason 非法: {raw_reason!r}")
         system_message = None
         match data.get("phase"):
-            case "final_answer" | "final_rewrite" as phase:
+            case "alignment" | "final_answer" | "final_rewrite" as phase:
                 raw_system = data.get("system_message")
                 if not isinstance(raw_system, dict):
                     raise ValueError("收尾请求缺少 system_message 对象")

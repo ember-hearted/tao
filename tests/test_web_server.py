@@ -2461,6 +2461,11 @@ class SettingsTest(ServerTest):
         status, error = self.post_json(server, "/api/settings", {"brief": True})
         self.assertEqual(status, 400)
         self.assertIn("不支持人话模式", cast(str, error["error"]))
+        self.assertIs(payload["align"], False)
+        self.assertIs(payload["align_available"], False)
+        status, error = self.post_json(server, "/api/settings", {"align": True})
+        self.assertEqual(status, 400)
+        self.assertIn("不支持需求对齐", cast(str, error["error"]))
 
 
 class ModelsConfigTest(ServerTest):
@@ -6231,6 +6236,25 @@ class HistoryTest(SessionTestCase):
         self.assertEqual(snapshot["messages"], expected)
         self.assertEqual(server.app.runtime.history().messages[-1], message)
 
+    def test_alignment_precedes_work_and_survives_history_reload(self) -> None:
+        stream = FauxStream([FauxStep(text="你要检查目录"), FauxStep(text="检查结果")])
+        server = self.start_with_sessions(stream=stream)
+        self.assertEqual(self.post_json(server, "/api/settings", {"align": True})[0], 200)
+        events = EventStream(server)
+        self.addCleanup(events.close)
+        status, _ = self.post_json(server, "/api/chat", {"text": "查目录", "interactive": True})
+        self.assertEqual(status, 200)
+        events.wait("agent_end")
+        message = event_data(events.wait("message_end"))["message"]
+        assert isinstance(message, dict)
+        self.assertIs(message["alignment"], True)
+        self.assertEqual([r.tool_choice for r in stream.requests], ["none", None])
+        history = self.get_json(server, "/api/history")[1]["messages"]
+        rows = cast(list[dict[str, JsonValue]], history)
+        self.assertEqual([row["text"] for row in rows], ["查目录", "你要检查目录", "检查结果"])
+        self.assertIs(rows[1]["alignment"], True)
+        self.assertNotIn("alignment", rows[2])
+
     def test_history_projects_mixed_messages_in_order(self) -> None:
         store = SessionStore(str(self.initial), cwd=str(self.root))
         store.append_message(SystemMessage(content="提示", timestamp=0))
@@ -7346,6 +7370,32 @@ class RunWebTest(ServerTest):
         self.assertIs(self.post_json(server, settings, {})[1]["brief"], False)
         self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
         self.assertIs(self.post_json(server, settings, {})[1]["brief"], True)
+
+    def test_align_is_per_session_and_independent_of_brief(self) -> None:
+        server = self.start_without_credentials(env={})
+        settings = "/api/settings"
+        initial = self.post_json(server, settings, {})[1]
+        self.assertIs(initial["align"], False)
+        self.assertIs(initial["align_available"], True)
+        for invalid in ("true", None, 1):
+            self.assertEqual(self.post_json(server, settings, {"align": invalid})[0], 400)
+        self.assertEqual(self.post_json(server, settings, {"align": True, "brief": True})[0], 400)
+        enabled = self.post_json(server, settings, {"align": True})[1]
+        self.assertIs(enabled["align"], True)
+        self.assertIs(enabled["brief"], False)
+        path = self.get_json(server, "/api/sessions")[1]["current"]
+        self.assertEqual(self.post_json(server, settings, {"approval": "read-only"})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["align"], True)
+        SessionStore(str(path), cwd=str(self.root)).append_message(
+            UserMessage(content="旧问题", timestamp=0)
+        )
+        self.assertEqual(self.post_json(server, "/api/sessions/new", {})[0], 200)
+        self.assertIs(self.post_json(server, settings, {})[1]["align"], False)
+        self.assertEqual(self.post_json(server, "/api/sessions/open", {"path": path})[0], 200)
+        self.assertIs(self.post_json(server, settings, {"brief": True})[1]["align"], True)
+        disabled = self.post_json(server, settings, {"align": False})[1]
+        self.assertIs(disabled["align"], False)
+        self.assertIs(disabled["brief"], True)
 
     def test_web_defaults_to_high_and_respects_saved_and_explicit_thinking(self) -> None:
         path = self.root / "thinking.jsonl"

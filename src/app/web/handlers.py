@@ -331,6 +331,7 @@ def _session_model(store: SessionStore, origin: _Session) -> tuple[str, str, str
     if route is None or thinking is None:
         for event in reversed(store.events()):
             if event.type == "request/header" and event.payload.get("phase") not in (
+                "alignment",
                 "final_answer",
                 "final_rewrite",
             ):
@@ -496,6 +497,7 @@ def _history_message(
                     if isinstance(block, ThinkingContent)
                 ),
                 "tool_calls": _tool_calls(message),
+                **({"alignment": True} if message.alignment else {}),
                 **({"stopped": True} if message.stop_reason == "aborted" else {}),
                 **({"failed": True} if message.stop_reason == "error" else {}),
                 **({"issue": message.issue.to_dict()} if message.issue else {}),
@@ -3415,6 +3417,8 @@ class WebApp:
             "pr_available": self._pr_available(),
             "brief": isinstance(self.runtime, GeneralAgent) and self.runtime.brief,
             "brief_available": isinstance(self.runtime, GeneralAgent),
+            "align": isinstance(self.runtime, GeneralAgent) and self.runtime.align,
+            "align_available": isinstance(self.runtime, GeneralAgent),
             "quick_actions": self._quick_actions_payload(),
             "extension_errors": self._extension_errors_payload(),
         }
@@ -3659,14 +3663,19 @@ class WebApp:
             except ValueError as error:
                 raise WebRequestError(400, str(error)) from error
             return self.settings()
-        if "brief" in payload:
-            enabled = payload["brief"]
+        for mode_key, label in (("brief", "人话模式"), ("align", "需求对齐")):
+            if mode_key not in payload:
+                continue
+            enabled = payload[mode_key]
             if not isinstance(enabled, bool) or len(payload) != 1:
-                raise WebRequestError(400, "brief 需要单独提交布尔值")
+                raise WebRequestError(400, f"{mode_key} 需要单独提交布尔值")
             if not isinstance(self.runtime, GeneralAgent):
-                raise WebRequestError(400, "当前代理不支持人话模式")
+                raise WebRequestError(400, f"当前代理不支持{label}")
             try:
-                self.runtime.set_brief(enabled)
+                if mode_key == "brief":
+                    self.runtime.set_brief(enabled)
+                else:
+                    self.runtime.set_align(enabled)
             except ValueError as error:
                 raise WebRequestError(400, str(error)) from error
             return self.settings()

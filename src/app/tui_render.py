@@ -283,6 +283,10 @@ class _Page:
             if turn.skill:
                 self.note(Note("skill", "技能", turn.skill))
             self.rows.append("")
+        if turn.alignment:
+            lines = markdown(turn.alignment, self.layout.width - 2, self.layout.color)
+            self.add("alignment", ("  " + line for line in lines))
+            self.rows.append("")
         answer = None if stream.drafting and turn.label else turn.answer
         self.process(answer, stream)
         if answer:

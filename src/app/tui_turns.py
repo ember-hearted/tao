@@ -68,6 +68,7 @@ class Turn:
     skill: str = ""
     before: list[Note] = field(default_factory=list[Note])
     parts: list[Step | Note] = field(default_factory=list[Step | Note])
+    alignment: str = ""
     start: int | None = None
     end: int | None = None
 
@@ -182,6 +183,11 @@ def turns(messages: list[Row]) -> list[Turn]:
             continue
         if role != "assistant":
             continue
+        if row.get("alignment"):
+            turn.alignment = str(row.get("text") or "")
+            if not row.get("thinking"):
+                continue
+            row = {**row, "text": ""}
         step = Step(key, row)
         turn.parts.append(step)
         calls = row.get("tool_calls")

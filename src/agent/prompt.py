@@ -76,8 +76,10 @@ def _repo_docs_section(cwd: str) -> str:
 _FIXED_RULES = (
     "Keep answers concise",
     "State paths clearly when handling files",
-    "Before acting on a user request, restate the user's goal and the problem it solves in your "
-    "own words, then proceed",
+)
+LEGACY_ALIGNMENT_RULE = (
+    "- Before acting on a user request, restate the user's goal and the problem it solves in your "
+    "own words, then proceed"
 )
 # 有 bash 或 PowerShell 但没有专门的文件工具时, 让它兼做文件操作.
 _BASH_FILE_RULE = "Use bash for file operations such as ls, rg, and find"
