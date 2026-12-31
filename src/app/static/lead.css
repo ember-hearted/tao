@@ -58,6 +58,25 @@
 .lead-bar button,#lead-zoom button,.lead-root,.lead-failures {padding:5px 10px;border-radius:7px;font-size:12px;color:var(--muted)}
 .lead-bar button:is(:hover,[aria-pressed=true]),#lead-zoom button:is(:hover,[aria-pressed=true]) {background:var(--surface-2);color:var(--ink)}
 #lead-group[aria-pressed=true] {color:var(--ok);background:var(--ok-soft)}
+#lead-schedule {
+  display:flex;align-items:center;gap:12px;flex:none;margin-bottom:8px;padding:5px 10px;
+  border:1px solid var(--line);border-radius:10px;background:var(--surface);font-size:12px;
+}
+#lead-board:has(#lead-list[aria-pressed=true]) #lead-schedule {display:none}
+#lead-schedule button {display:flex;align-items:center;gap:4px;color:var(--accent-text);font-weight:550;white-space:nowrap}
+#lead-schedule button::after {content:"›";font-size:16px}
+#lead-schedule button:hover {text-decoration:underline}
+#lead-schedule ul {
+  flex:1;min-width:0;max-height:48px;overflow:auto;overscroll-behavior:contain;
+  margin:0;padding:0 5px 0 12px;list-style:none;border-left:1px solid var(--line);
+}
+#lead-schedule li {display:flex;align-items:center;gap:8px;line-height:24px;white-space:nowrap}
+#lead-schedule li span:first-child {overflow:hidden;text-overflow:ellipsis}
+#lead-schedule li span:last-child {margin-left:auto;color:var(--muted);font-variant-numeric:tabular-nums}
+@media(max-width:640px) {
+  #lead-schedule {display:block}
+  #lead-schedule ul {padding-left:0;border:0}
+}
 .session-children {margin:0;padding:0 0 0 18px;list-style:none}
 .session-children > li {position:relative}
 .session-children > li::before,.session-children > li::after {

@@ -103,6 +103,7 @@ const themeMeta = document.querySelector('meta[name="theme-color"]');
 const lightScheme = window.matchMedia("(prefers-color-scheme: light)");
 
 const activityButton = byId("activity-button");
+const leadSchedule = byId("lead-schedule");
 const activityDot = byId("activity-dot");
 const activityPanel = byId("activity-panel");
 const activityPin = byId("activity-pin");
@@ -1609,6 +1610,7 @@ function showSession(path, { reloadCurrent = false } = {}) {
   reviews.reset();
   if (agentView) switchAgent("lead");
   activityData = null;
+  leadSchedule.hidden = true;
   window.clearTimeout(taskCooldownTimer);
   subagentStates = "";
   hideMenu();
@@ -5997,6 +5999,7 @@ function normalizeActivity(raw, previous = null) {
 function applyActivity(raw) {
   const previous = activityData;
   activityData = normalizeActivity(raw, previous);
+  renderLeadSchedule();
   if (activityData.tasks === previous?.tasks) return;
   renderPlanDock(activityData.plan);
   window.clearTimeout(taskCooldownTimer);
@@ -6109,6 +6112,26 @@ function renderSubagents(data) {
     list.append(row);
   });
   pane.append(list);
+}
+
+function renderLeadSchedule() {
+  if (!leadBoard.active || !activityData) return;
+  const rows = activityData.schedule.filter(t => t.status === "active" || t.status === "paused");
+  leadSchedule.hidden = !rows.length;
+  if (!rows.length) return;
+  leadSchedule.querySelector("button span").textContent = "定时任务 · " + rows.length;
+  const list = leadSchedule.querySelector("ul");
+  list.replaceChildren(...rows.map(task => {
+    const row = document.createElement("li");
+    const title = document.createElement("span");
+    title.textContent = activityText(task.title, "未命名任务");
+    const scope = task.targets_current ? "当前会话" : "工作区共享";
+    title.dataset.tip = scope + " · " + title.textContent;
+    const when = document.createElement("span");
+    when.textContent = task.status === "paused" ? "已暂停" : "下次 " + activityDateTime(task.scheduled_at);
+    row.append(title, when);
+    return row;
+  }));
 }
 
 function renderSchedule(data) {
@@ -7256,6 +7279,11 @@ sidebarClose.addEventListener("click", () => closeDrawer());
 scrim.addEventListener("click", () => closeDrawer());
 themeToggle.addEventListener("click", toggleTheme);
 themeToggleTop.addEventListener("click", toggleTheme);
+byId("lead-refresh").addEventListener("click", () => scheduleActivityRefresh(0));
+leadSchedule.querySelector("button").onclick = () => {
+  selectActivityTab("schedule");
+  openActivity();
+};
 activityButton.addEventListener("click", () => {
   if (activityPanel.open) closeActivity(true);
   else openActivity();
@@ -7478,6 +7506,7 @@ const leadBoard = createLeadBoard({
   current: () => viewPath,
   taskMarkdown,
   roleChanged() {
+    renderLeadSchedule();
     otherSessionsOpen = false;
     collapsed = leadBoard.active || readCollapsed();
     closeDrawer(false);

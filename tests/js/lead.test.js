@@ -18,9 +18,11 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
   ];
   const older = [];
   let stream;
+  let schedule = [];
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const json = data => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(data));
+    if (url.pathname === "/api/overview") return json({ session_id: "a", schedule });
     if (url.pathname === "/api/history") return json({ path: rows[1].path, messages: [] });
     if (url.pathname === "/api/sessions") return json({
       current: rows[1].path,
@@ -110,6 +112,34 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click('#lead-dialog .btn--primary');
     await wait('!byId("lead-board").hidden && !byId("lead-add").disabled');
     assert.equal(await run('byId("lead-note").checkVisibility()'), false);
+    const scheduled = 'byId("lead-schedule").checkVisibility()';
+    assert.equal(await run(scheduled), false);
+    schedule = [
+      { title: "每日汇总", status: "active", scheduled_at: "2031-03-04T10:30:00", targets_current: true },
+      { title: "同步文档", status: "paused" },
+      { title: "每周巡检", status: "paused" },
+      { title: "昨日回顾", status: "ended" },
+    ];
+    await click("#lead-refresh");
+    await wait(scheduled);
+    assert.match(await run('byId("lead-schedule").innerText'), /定时任务 · 3.*每日汇总.*下次 .*03-04 10:30.*同步文档.*已暂停/s);
+    assert.equal(await run('byId("lead-schedule").innerText.includes("昨日回顾")'), false);
+    assert.ok(await run('byId("lead-tasks").innerText.includes("还没有团队任务")'));
+    await click("#lead-list");
+    assert.equal(await run(scheduled), false);
+    await click("#lead-flow");
+    await click("#lead-schedule button");
+    await wait('byId("activity-pane-schedule").checkVisibility()');
+    assert.ok(await run('byId("activity-pane-schedule").innerText.includes("昨日回顾")'));
+    await click("#activity-close");
+    await wait('!activityBusy');
+    schedule = schedule.slice(1);
+    await run('refreshActivity({poll: true})');
+    await wait('byId("lead-schedule").innerText.includes("定时任务 · 2")');
+    assert.equal(await run('byId("lead-schedule").innerText.includes("下次")'), false);
+    schedule = schedule.slice(2);
+    await run('refreshActivity({poll: true})');
+    await wait('!' + scheduled);
     state.note = { status: "待评审", text: "已验证 <b>登录</b>，等待确认" };
     stream.write('event: tool_end\ndata: {"name":"workspace_note_update","status":"ok"}\n\n');
     await wait('byId("lead-note").checkVisibility()');
