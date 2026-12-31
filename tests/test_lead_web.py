@@ -493,3 +493,70 @@ def test_worker_disconnect_after_tools(
         assert all("lead_status" in {t.name for t in r.tools} for r in stream.requests[2:])
     finally:
         app.close()
+
+
+def test_leader_reuses_completed_task_for_menu_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai.message import ToolResultMessage
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    change = "把压缩按钮改成中文"
+    rename: dict[str, JsonValue] = {"task_id": "rename", "title": change}
+    target = rename.copy()
+    actions = [
+        ToolCall(id="bound", name="lead_assign", arguments=target),
+        ToolCall(id="duplicate", name="lead_assign", arguments=rename),
+        ToolCall(id="continue", name="lead_message", arguments={"task_id": "menu", "text": change}),
+    ]
+    stream = FauxStream(
+        [
+            FauxStep(text="菜单已配置"),
+            FauxStep(text="收到"),
+            *(FauxStep(tool_calls=(call,), stop_reason="toolUse") for call in actions),
+            FauxStep(text="已转交"),
+            FauxStep(text="按钮已改名"),
+            FauxStep(text="已核实"),
+        ]
+    )
+    app = build_app(
+        ServeOptions(
+            provider="faux",
+            model="faux-1",
+            cwd=str(tmp_path),
+            session_backend=JsonlBackend(tmp_path / "sessions"),
+        ),
+        stream=stream,
+    )
+    try:
+        path = app.session_path
+        assert path
+        app.lead_command({"action": "promote", "path": path})
+        state = app.lead_command(
+            {"action": "assign", "path": path, "task_id": "menu", "title": "飞书菜单配置"}
+        )
+        rows = state["tasks"]
+        assert isinstance(rows, list) and isinstance(rows[0], dict)
+        owner = rows[0]["session_id"]
+        wait_for_turns(app, stream, 2)
+        target["target"] = owner
+        app.lead_command({"action": "pause", "path": path})
+        app.chat(change)
+        wait_for_turns(app, stream, 6)
+        replies = [r.messages[-1] for r in stream.requests[3:6]]
+        conflict, duplicate, sent = replies
+        assert isinstance(conflict, ToolResultMessage) and conflict.is_error
+        assert "menu" in str(conflict.content) and "lead_message" in str(conflict.content)
+        assert isinstance(duplicate, ToolResultMessage) and duplicate.is_error
+        assert "new_reason" in str(duplicate.content)
+        assert isinstance(sent, ToolResultMessage) and not sent.is_error
+        app.lead_command({"action": "resume", "path": path})
+        wait_for_turns(app, stream, 8)
+        tasks = app.lead_status()["tasks"]
+        assert isinstance(tasks, list) and len(tasks) == 1 and isinstance(tasks[0], dict)
+        assert tasks[0]["session_id"] == owner and tasks[0]["attempts"] == 2
+        assert tasks[0]["result"] == "按钮已改名"
+        context = str(stream.requests[6].messages)
+        assert "菜单已配置" in context and change in context
+    finally:
+        app.close()

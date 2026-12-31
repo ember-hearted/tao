@@ -548,3 +548,82 @@ def test_verification_preserves_pending_and_skips_stale_delivery(
     store.command(leader, {"action": "cancel", "task_id": worker.key})
     store.request_verification(last, "迟到")
     assert not store.has_work(worker.path)
+
+
+def test_bound_session_directs_followups_to_owner(tmp_path: Path) -> None:
+    from tests.test_lead_mail import team
+
+    store, leader, worker, _ = team(tmp_path)
+    target = worker.session_id
+    bind: dict[str, JsonValue] = {
+        "action": "assign",
+        "task_id": "rename",
+        "title": "改成中文",
+        "target": target,
+    }
+    with pytest.raises(ValueError, match=r"one.*lead_message"):
+        store.command(leader, bind)
+    store.finish(worker, "已发布")
+    with pytest.raises(ValueError, match=r"one.*lead_message"):
+        store.command(leader, bind)
+    with pytest.raises(ValueError, match=r"one.*lead_message"):
+        store.command(leader, {**bind, "task_id": "one", "target": None})
+    state = store.command(leader, {"action": "message", "task_id": "one", "text": "改成中文"})
+    pending = state["tasks"]
+    assert isinstance(pending, list) and len(pending) == 2 and isinstance(pending[0], dict)
+    assert pending[0]["has_pending"] is True and "pending" not in pending[0]
+    resumed = store.claim("one", worker.path)
+    assert resumed and resumed.session_id == target and "改成中文" in resumed.text
+    tasks = store.snapshot()["tasks"]
+    assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+    assert tasks[0]["has_pending"] is False
+    gate = store.ask(resumed, "选择语言")["gate_id"]
+    with pytest.raises(ValueError, match=r"one.*lead_decide"):
+        store.command(leader, bind)
+    store.finish(resumed, "")
+    store.command(leader, {"action": "decide", "task_id": "one", "gate_id": gate, "text": "中文"})
+    final = store.claim("one", worker.path)
+    assert final
+    store.finish(final, "断流", error=True)
+    with pytest.raises(ValueError, match=r"one.*lead_retry"):
+        store.command(leader, bind)
+
+
+def test_ai_new_session_requires_reason_only_with_visible_work(tmp_path: Path) -> None:
+    backend = JsonlBackend(tmp_path)
+    store = LeadStore(tmp_path, backend=backend)
+    leader = SessionStore(cwd=str(tmp_path), backend=backend)
+    actor = leader.ensure_id()
+    store.command(actor, {"action": "promote", "path": str(leader.path)})
+
+    def assign(key: str, **params: JsonValue) -> dict[str, JsonValue]:
+        return store.command(
+            actor,
+            {"action": "assign", "task_id": key, "title": key, **params},
+            require_new_reason=True,
+        )
+
+    first = assign("menu")
+    assert first == assign("menu")
+    for reason in (None, "  ", 5):
+        with pytest.raises(ValueError, match="new_reason"):
+            assign("rename", new_reason=reason)
+    assert first == store.snapshot()
+    tasks = first["tasks"]
+    assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+    path = Path(str(tasks[0]["session_path"]))
+    backend.touch(path)
+    worker = store.claim("menu", path)
+    assert worker
+    store.finish(worker, "已完成")
+    with pytest.raises(ValueError, match="50%"):
+        assign("rename", continue_from="menu", new_reason="无窗口记录")
+    backend.set_archived(path, True)
+    with pytest.raises(ValueError, match="已归档"):
+        assign("menu", target=worker.session_id)
+    assign("another")
+    free = SessionStore(cwd=str(tmp_path), backend=backend).ensure_id()
+    assign("bound", target=free)
+    independent = assign("docs", new_reason="单独编写文档")
+    assert "单独编写文档" not in str(independent)
+    assert independent == assign("docs")

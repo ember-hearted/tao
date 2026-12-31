@@ -6,6 +6,8 @@ import asyncio
 from io import StringIO
 from pathlib import Path
 
+import pytest
+
 from agent.lead import LeadStore
 from agent.session import JsonlBackend
 from ai.providers.faux import FauxStream
@@ -146,3 +148,115 @@ def test_lead_reports_render_as_notes_between_answers() -> None:
     screen.expand_tools = True
     expanded = screen.frame(100, 24)
     assert "配置正确" in expanded and "缺少依赖" in expanded
+
+
+def test_leader_tools_return_only_relevant_task_details(tmp_path: Path) -> None:
+    from agent.agent import ManualAbort
+    from agent.lead_tools import lead_tools
+    from agent.session import SessionStore
+    from ai.message import JsonValue
+    from ai.tool import ToolContext
+
+    backend = JsonlBackend(tmp_path)
+    session = SessionStore(cwd=str(tmp_path), backend=backend)
+    actor = session.ensure_id()
+    store = LeadStore(tmp_path, backend=backend)
+    store.command(actor, {"action": "promote", "path": str(session.path)})
+    tools = lead_tools(session)
+    context = ToolContext(cwd=str(tmp_path), signal=ManualAbort(), session_id=actor)
+
+    def invoke(name: str, **params: JsonValue) -> dict[str, JsonValue]:
+        result = asyncio.run(tools[name].execute("call", params, context))
+        assert not result.is_error and isinstance(result.structured_content, dict)
+        return result.structured_content
+
+    title = "原始菜单需求" * 300
+    first = invoke("lead_assign", task_id="menu", label="菜单配置", title=title)
+    assert title not in str(first) and "events" not in first
+    other = invoke("lead_assign", task_id="lint", title="检查代码", new_reason="与菜单配置无关")
+    assert "menu" not in str(other)
+    status = invoke("lead_status")
+    assert title not in str(status) and "session_path" not in str(status)
+    tasks = status["tasks"]
+    assert isinstance(tasks, list) and len(tasks) == 2 and isinstance(tasks[0], dict)
+    assert tasks[0]["label"] == "菜单配置" and tasks[0]["followup"] == "lead_message"
+    detail = invoke("lead_status", task_id="menu")
+    assert title in str(detail) and "lint" not in str(detail)
+    update = invoke("lead_message", task_id="menu", text="换成中文")
+    assert "lint" not in str(update) and title not in str(update)
+    updated = update["tasks"]
+    assert isinstance(updated, list) and isinstance(updated[0], dict) and updated[0]["has_pending"]
+
+
+@pytest.mark.parametrize("used", [500, 501])
+def test_context_handoff_uses_latest_prompt_and_waits_for_predecessor(
+    tmp_path: Path, used: int
+) -> None:
+    from agent.agent import ManualAbort
+    from agent.lead_tools import lead_tools
+    from agent.session import SessionStore
+    from ai.message import JsonValue, Usage, UserMessage
+    from ai.tool import ToolContext
+    from tests.test_session_stats import assistant, record_header
+
+    backend = JsonlBackend(tmp_path)
+    store = LeadStore(tmp_path, backend=backend)
+    leader = SessionStore(cwd=str(tmp_path), backend=backend)
+    actor = leader.ensure_id()
+    store.command(actor, {"action": "promote", "path": str(leader.path)})
+    tasks = store.command(actor, {"action": "assign", "task_id": "menu", "title": "配置菜单"})[
+        "tasks"
+    ]
+    assert isinstance(tasks, list) and isinstance(tasks[0], dict)
+    path = Path(str(tasks[0]["session_path"]))
+    item = store.claim("menu", path)
+    assert item
+    worker = SessionStore(path, cwd=str(tmp_path), backend=backend)
+    worker.append_message(UserMessage(content="之前的操作记录", timestamp=1))
+    record_header(worker, 1000)
+    worker.append_message(
+        assistant(Usage(input=used - 400, cache_read=400, output=100, total_tokens=used + 100))
+    )
+    tools = lead_tools(leader)
+    ctx = ToolContext(cwd=str(tmp_path), signal=ManualAbort(), session_id=actor)
+    status = asyncio.run(tools["lead_status"].execute("status", {}, ctx)).structured_content
+    assert isinstance(status, dict) and isinstance(status["tasks"], list)
+    current = status["tasks"][0]
+    assert isinstance(current, dict) and current["context_tokens"] == used
+    assert current["context_window"] == 1000 and bool(current.get("can_handoff")) == (used > 500)
+    args: dict[str, JsonValue] = {"task_id": "rename", "title": "改中文名", "continue_from": "menu"}
+    result = asyncio.run(tools["lead_assign"].execute("next", args, ctx))
+    rows = store.snapshot()["tasks"]
+    assert isinstance(rows, list)
+    if used == 500:
+        assert result.is_error and len(rows) == 1
+        return
+    assert not result.is_error, result
+    assert len(rows) == 2 and isinstance(rows[1], dict)
+    assert rows[1]["deps"] == ["menu"] and rows[1]["session_id"] != item.session_id
+    assert not asyncio.run(tools["lead_assign"].execute("again", args, ctx)).is_error
+    duplicate = asyncio.run(
+        tools["lead_assign"].execute("duplicate", {**args, "task_id": "other"}, ctx)
+    )
+    assert duplicate.is_error and "rename" in str(duplicate.content)
+    detail = asyncio.run(
+        tools["lead_status"].execute("detail", {"task_id": "menu"}, ctx)
+    ).structured_content
+    assert isinstance(detail, dict) and isinstance(detail["tasks"], list)
+    source = detail["tasks"][0]
+    assert isinstance(source, dict) and source["continued_by"] == "rename"
+    assert not source.get("can_handoff")
+    new_path = Path(str(rows[1]["session_path"]))
+    assert not store.claim("rename", new_path)
+    store.finish(item, "已发布 v1")
+    next_item = store.claim("rename", new_path)
+    assert next_item and "已发布 v1" in next_item.text and "改中文名" in next_item.text
+    assert "之前的操作记录" not in next_item.text
+    store.finish(next_item, "已改中文")
+    backend.touch(new_path)
+    backend.set_archived(new_path, True)
+    replacement = asyncio.run(tools["lead_assign"].execute("replacement", args, ctx))
+    assert not replacement.is_error
+    visible = store.snapshot()["tasks"]
+    assert isinstance(visible, list) and len(visible) == 2 and isinstance(visible[1], dict)
+    assert visible[1]["session_id"] != next_item.session_id
