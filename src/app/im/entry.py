@@ -152,7 +152,7 @@ class ImEntry:
             return None
         return chat_id
 
-    def _lead_text(self, leader: str, entry_id: str) -> str:
+    def _lead_text(self, leader: str, entry_id: str, notice: str | None) -> str:
         backend = self.agent_host.session_backend
         path = backend.directory / f"im-{leader}.jsonl"
         if path.is_symlink() or backend.is_archived(path) or not backend.exists(path):
@@ -160,6 +160,8 @@ class ImEntry:
         session = SessionStore(path, cwd=self.agent_host.cwd, backend=backend)
         if not session.header or session.header.id != leader:
             return ""
+        if notice is not None:
+            return notice
         entry = session.get_entry(entry_id)
         if isinstance(entry, MessageEntry) and isinstance(entry.message, AssistantMessage):
             return assistant_text(entry.message)
@@ -168,14 +170,15 @@ class ImEntry:
     async def _drain_lead_replies(self) -> None:
         store = self.agent_host.lead_service.store
         while pending := store.pending_im_reply():
-            leader, origin, entry_id = pending
+            leader, origin, entry_id, notice = pending
             chat_id = self._lead_chat(leader, origin)
             if not chat_id:
                 return
-            text = self._lead_text(leader, entry_id)
+            text = self._lead_text(leader, entry_id, notice)
             if text:
                 try:
-                    await self.adapter.send_markdown(chat_id, text, uuid=f"{leader}-{entry_id}")
+                    uuid = entry_id if notice is not None else f"{leader}-{entry_id}"
+                    await self.adapter.send_markdown(chat_id, text, uuid=uuid)
                 except Exception as error:
                     failure = classify(error)
                     if failure.retryable:

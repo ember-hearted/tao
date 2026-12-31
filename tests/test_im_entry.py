@@ -437,13 +437,14 @@ def test_im_leader_receives_background_reply(tmp_path: Path, owner: str, disconn
             def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
                 if disconnect and len(self.requests) >= 3:
                     self.requests.append(request)
-                    yield TextDelta(text="未完成的草稿")
+                    if owner != "im":
+                        yield TextDelta(text="未完成的草稿")
                     raise ProviderError(
                         "供应商内部错误",
                         issue=RunIssue(
                             phase="failed",
                             code="TRANSPORT",
-                            message="模型服务连接中断",
+                            message="模型服务连接中断: 供应商内部错误",
                             attempt=3,
                             max_retries=3,
                         ),
@@ -525,9 +526,11 @@ def test_im_leader_receives_background_reply(tmp_path: Path, owner: str, disconn
             assert len(http.attempts) == (2 if owner == "retry" else 1)
             assert http.attempts[0]["receive_id"] == "oc_1"
             assert http.attempts[0]["uuid"] == http.attempts[-1]["uuid"]
+            assert 0 < len(str(http.attempts[0]["uuid"])) <= 50
             assert http.sent_text().count(expected) == 1
             if disconnect:
                 assert "已重试 3 次" in http.sent_text()
+                assert "继续" in http.sent_text()
                 assert "未完成的草稿" not in http.sent_text()
                 assert "供应商内部错误" not in http.sent_text()
             assert "成员内部记录" not in http.sent_text()
