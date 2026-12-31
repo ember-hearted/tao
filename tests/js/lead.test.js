@@ -51,6 +51,9 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
         if (cmd.action === "demote") Object.assign(state, { leader_id: null, leader_path: null });
         if (cmd.action === "pause" || cmd.action === "resume") state.paused = cmd.action === "pause";
         if (cmd.action === "group" || cmd.action === "ungroup") state.group_completed = cmd.action === "group";
+        if (cmd.action === "cancel" || cmd.action === "retry") {
+          state.tasks.find(t => t.id === cmd.task_id).status = cmd.action === "cancel" ? "cancelled" : "queued";
+        }
         if (cmd.action === "assign") {
           state.tasks.push({
             id: cmd.task_id, title: cmd.title, session_path: cmd.target, status: "running", deps: cmd.deps || [], attempts: 1,
@@ -354,11 +357,75 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await click(".lead-completed .lead-task");
     assert.ok(await run('byId("lead-fields").innerText.includes("最终结果") && !!byId("lead-goal")'));
     await click("#lead-dialog .icon-btn");
+    const failed = { id: "build", label: "构建", status: "failed", attempts: 1, deps: [], result: "构建失败" };
+    state.tasks.push(failed, { ...failed, id: "check", label: "检查" });
+    await updateTask({});
+    await run("leadBoard.refresh()");
+    assert.equal(await run('document.querySelectorAll("#lead-tasks .lead-task[data-state=failed]").length'), 0);
+    assert.equal(await run('document.querySelector(".lead-failures").innerText'), "失败 · 2");
+    state.tasks.push(
+      { id: "blocked", label: "核对", status: "queued", deps: [failed.id] },
+      { id: "confirm", label: "确认", status: "waiting", deps: [] },
+      { id: "sync", label: "同步", status: "running", deps: [] },
+      { id: "notify", label: "通知", status: "queued", deps: [release.id] },
+      { id: "verify", label: "验证", status: "queued", deps: ["blocked"] },
+      { id: "end", label: "收尾", status: "queued", deps: ["notify", release.id] },
+    );
+    await updateTask({});
+    const layout = await run(`(() => {
+      const cards = [...document.querySelectorAll("#lead-tasks .lead-task:not(.lead-completed .lead-task)")];
+      const top = title => cards.find(c => c.querySelector("b").textContent === title).offsetTop;
+      const paths = [...document.querySelectorAll("#lead-tasks path")];
+      const hitsCard = paths.some(path => {
+        const length = path.getTotalLength();
+        for (let i = 1; i < length; i += 4) {
+          const { x, y } = path.getPointAtLength(i);
+          if (cards.some(c => x > c.offsetLeft + 1 && x < c.offsetLeft + c.offsetWidth - 1 &&
+            y > c.offsetTop + 1 && y < c.offsetTop + c.offsetHeight - 1)) return true;
+        }
+        return false;
+      });
+      return {
+        aligned: top("核对") < top("发布") && top("验证") < top("通知"),
+        grouped: cards.filter(c => c.dataset.state === "running").every(c => c.parentElement ===
+          document.querySelector('[role="group"][aria-label="执行中 · 2"]')),
+        edges: paths.length, hitsCard,
+      };
+    })()`);
+    assert.deepEqual(layout, { aligned: true, grouped: true, edges: 8, hitsCard: false });
+    state.tasks.splice(-6);
+    await updateTask({});
+    const failures = await bounds(".lead-failures");
+    const point = { x: failures.left + failures.width / 2, y: failures.top + failures.height / 2 };
+    await mouse("mousePressed", point, { button: "left", buttons: 1, clickCount: 1 });
+    await mouse("mouseReleased", point, { button: "left", clickCount: 1 });
+    await wait('byId("lead-list").ariaPressed === "true"');
+    assert.equal(await run('document.querySelectorAll(".is-list .lead-task[data-state=failed]").length'), 2);
+    await click(".is-list .lead-task[data-state=failed]");
+    assert.ok(await run('byId("lead-fields").innerText.includes("构建失败") && byId("lead-dialog").innerText.includes("重试原任务")'));
+    await action("取消任务");
+    await action("确认取消");
+    await wait('!byId("lead-dialog").open');
+    assert.deepEqual(calls.at(-1), { action: "cancel", task_id: "build", path: "/a.jsonl",
+      expected_status: "failed", expected_attempts: 1 });
+    await click("#lead-flow");
+    assert.equal(await run('document.querySelector(".lead-failures").innerText'), "失败 · 1");
+    assert.equal(await run('document.querySelectorAll("#lead-tasks [data-state=cancelled]").length'), 0);
     await click("#lead-group");
     await wait('byId("lead-group").ariaPressed === "false" && !document.querySelector(".lead-completed")');
+    assert.equal(await run('document.querySelectorAll("#lead-tasks .lead-task[data-state=failed]").length'), 1);
+    assert.equal(await run('document.querySelectorAll("#lead-tasks .lead-task[data-state=cancelled]").length'), 1);
     assert.equal(await run('document.querySelectorAll("#lead-tasks path.is-running").length'), 2);
     await click("#lead-group");
     await wait('byId("lead-group").ariaPressed === "true" && !!document.querySelector(".lead-completed")');
+    await click(".lead-failures");
+    await click(".is-list .lead-task[data-state=failed]");
+    await action("重试原任务");
+    await wait('!byId("lead-dialog").open');
+    await click("#lead-flow");
+    assert.equal(await run('document.querySelector(".lead-failures")'), null);
+    assert.ok(await run('document.querySelector("#lead-tasks [data-state=queued]").innerText.includes("检查")'));
+    state.tasks.splice(-2);
     review.status = "queued";
     await updateTask({});
     assert.equal(await run('document.querySelectorAll(".lead-completed .lead-task").length'), 1);
@@ -532,7 +599,8 @@ test("workspace leader owns a live board, retains chat and relinquishes its role
     await wait('sessionList.querySelectorAll("[aria-label=归档会话]").length === 4');
     assert.equal(await run('collapsed || !!document.querySelector(".session-others, .session-children")'), false);
     assert.equal(await run('sessionList.querySelectorAll(".session-group > .conv").length'), 4);
-    assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "decide", "ungroup", "group", "demote"]);
+    assert.deepEqual(calls.map(c => c.action), ["promote", "assign", "pause", "message", "decide", "decide",
+      "cancel", "ungroup", "group", "retry", "demote"]);
   } finally {
     if (page) await page.dispose();
     server.closeAllConnections();
