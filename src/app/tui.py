@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import codecs
 import os
 import re
@@ -36,6 +37,7 @@ _BORDER = {"low": "36", "medium": "34", "high": "35"}
 _HELP = """输入   / 命令   Tab 补全   ↑↓ 选项、移动或历史   Ctrl+U 清空
 发送   Enter 发送或排队   Ctrl+J / Shift+Enter 换行   /queue 管理队列
 浏览   PgUp/PgDn 翻页   Esc 返回   Ctrl+O 工具详情   Ctrl+T 思考内容
+复制   /copy 复制上一条助手回复, 需终端支持 OSC 52
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
 审批   /approval 选择模式   /settings approval <模式>   运行中审批和沙箱等本轮结束后生效
@@ -64,6 +66,17 @@ _NAV = {
 _CSI = re.compile(r"\x1b(?:\[|O)([0-9;]*[~A-Za-z])")
 # 运行中不当作插话发给模型, 由 _submit 直接走命令分派.
 _UNSTEERED_COMMANDS = frozenset({"/settings", "/compact", "/cmd", "/plan", "/commands", "/reload"})
+
+
+def _copy_reply(messages: list[Row]) -> str:
+    for message in reversed(messages):
+        text = message.get("text")
+        if message.get("role") == "assistant" and isinstance(text, str) and text.strip():
+            payload = base64.b64encode(text.encode()).decode("ascii")
+            sys.stdout.write(f"\x1b]52;c;{payload}\x07")
+            sys.stdout.flush()
+            return "已请求终端复制助手回复, 需支持 OSC 52"
+    return "暂无可复制的助手回复"
 
 
 def _reply(client: Client, session: str, pending: Row, text: str) -> None:
@@ -253,6 +266,8 @@ class _Screen:
             return "已修改排队消息"
         if text in ("/help", "/hotkeys"):
             return _HELP
+        if command == "/copy":
+            return _copy_reply(s.messages) if text == "/copy" else "用法 /copy"
         if text == "/cancel":
             if not s.running:
                 return "当前没有正在运行的轮次"

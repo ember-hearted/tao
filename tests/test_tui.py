@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -117,6 +118,37 @@ def run(service: Service | list[str], *chunks: str) -> str:
     assert output.startswith("\x1b[?1049h")
     assert output.endswith("\x1b[?1049l")
     return output
+
+
+def test_copy_last_reply_from_history_without_answering_pending_question() -> None:
+    reply = "中文回复\n    code\n"
+    service = Service(
+        replace(
+            IDLE,
+            messages=[
+                {"role": "assistant", "text": "旧回复"},
+                {"role": "assistant", "text": reply},
+                {"role": "user", "text": "追问"},
+                {"role": "assistant", "text": " ", "thinking": "分析中"},
+                {"role": "tool", "text": "工具结果"},
+            ],
+            running=True,
+            draft="未完成",
+            pending={"request_id": "q", "kind": "question", "question": "颜色"},
+        )
+    )
+    output = run(service, "/copy\r", "\x04")
+    assert not service.actions
+    (payload,) = re.findall(r"\x1b\]52;c;([^\x07]+)\x07", output)
+    assert base64.b64decode(payload, validate=True).decode() == reply
+
+
+def test_copy_completion_and_empty_session() -> None:
+    service = Service()
+    output = run(service, "/cop\t\r", "\x04")
+    assert not service.actions
+    assert "暂无可复制的助手回复" in output
+    assert "\x1b]52;" not in output
 
 
 def test_standalone_tui_uses_launch_directory(
