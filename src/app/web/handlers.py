@@ -1332,7 +1332,7 @@ class WebApp:
         self._publish(WireEvent(type="sessions_updated", data={}))
         try:
             await self._drive(session, item.prompt(), delegated=True)
-            if run.error or run.cancelled:
+            if run.cancelled or (run.error and not session.runtime.error_message):
                 raise ValueError(run.error or "执行已停止")
             return result_text(session.runtime)
         finally:

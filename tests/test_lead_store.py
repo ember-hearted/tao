@@ -52,14 +52,32 @@ def test_im_replies_belong_to_one_promotion(tmp_path: Path) -> None:
     reply("first")
     store.command(leader, promote, im_origin="other")
     reply("second")
-    assert store.pending_im_reply() == (leader, "original", "first")
+    assert store.pending_im_reply() == (leader, "original", "first", None)
     store.ack_im_reply("first")
-    assert store.pending_im_reply() == (leader, "original", "second")
+    assert store.pending_im_reply() == (leader, "original", "second", None)
     store.command(leader, {"action": "demote"})
     store.command(leader, promote, im_origin="next")
     assert not store.pending_im_reply()
     reply("third")
-    assert store.pending_im_reply() == (leader, "next", "third")
+    assert store.pending_im_reply() == (leader, "next", "third", None)
+
+
+def test_leader_failure_without_assistant_message_has_safe_im_notice(tmp_path: Path) -> None:
+    store = LeadStore(tmp_path)
+    leader = "b" * 32
+    path = tmp_path / f"im-{leader}.jsonl"
+    promote: dict[str, JsonValue] = {"action": "promote", "path": str(path)}
+    store.command(leader, promote, im_origin="original")
+    store.command(leader, {"action": "inbox", "message_id": "one", "text": "内部消息"})
+    item = store.claim("", path)
+    assert item
+    store.finish(item, "内部异常详情", error=True)
+    pending = LeadStore(tmp_path).pending_im_reply()
+    assert pending and pending[:3] == (leader, "original", item.key)
+    assert pending[3] and "失败" in pending[3] and "内部" not in pending[3]
+    store.command(leader, {"action": "demote"})
+    store.command(leader, promote, im_origin="next")
+    assert not store.pending_im_reply()
 
 
 def test_archived_id_reuse_keeps_handover_dependencies_and_reports(tmp_path: Path) -> None:

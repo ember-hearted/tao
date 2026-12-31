@@ -10,14 +10,14 @@ import time
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
 from filelock import FileLock, Timeout
 
-from ai.message import AssistantMessage, JsonValue, TextContent, UserMessage
+from ai.message import AssistantMessage, JsonValue, RunIssue, TextContent, UserMessage
 
 from . import lead_mail
 from .entry import MessageEntry
@@ -140,6 +140,24 @@ def _text(value: JsonValue, name: str, limit: int = 4000) -> str:
     return value.strip()
 
 
+def _failure_notice(issue: RunIssue | None) -> str:
+    reasons = {
+        "AUTH": "模型服务鉴权失败",
+        "CONFIG": "模型配置有误",
+        "REQUEST": "模型请求失败",
+        "SERVER": "模型服务暂时不可用",
+        "TIMEOUT": "模型请求超时",
+        "TRANSPORT": "模型服务连接中断",
+        "RATE_LIMIT": "模型服务限流",
+        "EMPTY_RESPONSE": "模型返回空响应",
+        "PROTOCOL": "模型响应格式异常",
+    }
+    if issue and issue.phase == "failed" and issue.code in reasons:
+        description = replace(issue, message=reasons[issue.code]).description
+        return f"领队处理消息失败。{description}"
+    return "领队处理消息失败。请在领队会话中核对进度后重试。"
+
+
 def _event(db: sqlite3.Connection, kind: str, text: str, key: str = "") -> None:
     db.execute(
         "INSERT INTO event(at,kind,text,task_id) VALUES(?,?,?,?)", (time.time(), kind, text, key)
@@ -259,6 +277,10 @@ class LeadStore:
                 ).fetchone():
                     db.execute("ALTER TABLE role ADD COLUMN im_origin TEXT")
                     db.execute("CREATE TABLE im_reply(entry_id TEXT PRIMARY KEY)")
+                if not db.execute(
+                    "SELECT 1 FROM pragma_table_info('im_reply') WHERE name='notice'"
+                ).fetchone():
+                    db.execute("ALTER TABLE im_reply ADD COLUMN notice TEXT")
                 if not db.execute(
                     "SELECT 1 FROM pragma_table_info('role') WHERE name='group_completed'"
                 ).fetchone():
@@ -597,15 +619,15 @@ class LeadStore:
                     self._task(db, actor_id, payload)
         return self.snapshot()
 
-    def pending_im_reply(self) -> tuple[str, str, str] | None:
+    def pending_im_reply(self) -> tuple[str, str, str, str | None] | None:
         if not self.database.exists():
             return None
         with self._db() as db:
             row = db.execute(
-                "SELECT leader,im_origin,entry_id FROM role CROSS JOIN im_reply "
+                "SELECT leader,im_origin,entry_id,notice FROM role CROSS JOIN im_reply "
                 "WHERE im_origin IS NOT NULL ORDER BY im_reply.rowid LIMIT 1"
             ).fetchone()
-            return (row[0], row[1], row[2]) if row else None
+            return (row[0], row[1], row[2], row[3]) if row else None
 
     def ack_im_reply(self, entry_id: str) -> None:
         with self._db() as db:
@@ -991,6 +1013,7 @@ class LeadStore:
         error: bool = False,
         cooldown: float = 0,
         entry_id: str | None = None,
+        issue: RunIssue | None = None,
     ) -> None:
         with self._db() as db:
             if item.report:
@@ -998,11 +1021,12 @@ class LeadStore:
                     "UPDATE inbox SET state=? WHERE state=?",
                     ("failed" if error else "done", item.key),
                 )
-                if not error and entry_id and result.strip():
+                if error or (entry_id and result.strip()):
+                    notice = _failure_notice(issue) if error else None
                     db.execute(
-                        "INSERT OR IGNORE INTO im_reply(entry_id) SELECT ? FROM role "
+                        "INSERT OR IGNORE INTO im_reply(entry_id,notice) SELECT ?,? FROM role "
                         "WHERE leader=? AND path=? AND im_origin IS NOT NULL",
-                        (entry_id, item.session_id, str(item.path)),
+                        (item.key if error else entry_id, notice, item.session_id, str(item.path)),
                     )
                 _event(
                     db,

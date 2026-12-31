@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -25,8 +25,8 @@ from ai.message import (
     ToolResultMessage,
     UserMessage,
 )
-from ai.providers.faux import FauxStep, FauxStream
-from ai.stream import StreamFn
+from ai.providers import FauxStep, FauxStream, ProviderError
+from ai.stream import RunIssue, StreamChunk, StreamFn, StreamRequest, TextDelta
 from ai.tool import ToolResult, make_result
 from app.host import AgentHost
 from app.im.dispatcher import dispatcher_session_key
@@ -399,9 +399,12 @@ def decode_frame_safe(data: bytes) -> Frame | None:
 
 
 @pytest.mark.parametrize("owner", ["im", "web", "web_live", "revoked", "retry"])
-def test_im_leader_receives_background_reply(tmp_path: Path, owner: str) -> None:
+@pytest.mark.parametrize("disconnect", [False, True], ids=["reply", "disconnect"])
+def test_im_leader_receives_background_reply(tmp_path: Path, owner: str, disconnect: bool) -> None:
     from app.web import ServeOptions
     from app.web.server import build_app
+
+    expected = "模型服务连接中断" if disconnect else "领队最终答复"
 
     class LeaderHttp(EntryHttp):
         attempts: list[dict[str, JsonValue]]
@@ -411,7 +414,7 @@ def test_im_leader_receives_background_reply(tmp_path: Path, owner: str) -> None
             self.attempts = []
 
         async def send(self, request: HttpRequest) -> HttpResponse:
-            if "领队最终答复".encode() in (request.body or b""):
+            if expected.encode() in (request.body or b""):
                 self.attempts.append(json.loads(request.body or b"{}"))
                 if owner == "retry" and len(self.attempts) == 1:
                     return json_response({"code": 230020, "msg": "rate limited"})
@@ -429,7 +432,26 @@ def test_im_leader_receives_background_reply(tmp_path: Path, owner: str) -> None
         assign = ToolCall(
             id="job", name="lead_assign", arguments={"task_id": "check", "title": "检查配置"}
         )
-        stream = FauxStream(
+
+        class LeaderStream(FauxStream):
+            def __call__(self, request: StreamRequest) -> Iterator[StreamChunk]:
+                if disconnect and len(self.requests) >= 3:
+                    self.requests.append(request)
+                    if owner != "im":
+                        yield TextDelta(text="未完成的草稿")
+                    raise ProviderError(
+                        "供应商内部错误",
+                        issue=RunIssue(
+                            phase="failed",
+                            code="TRANSPORT",
+                            message="模型服务连接中断: 供应商内部错误",
+                            attempt=3,
+                            max_retries=3,
+                        ),
+                    )
+                yield from super().__call__(request)
+
+        stream = LeaderStream(
             [
                 FauxStep(text="已就绪"),
                 FauxStep(tool_calls=(assign,), stop_reason="toolUse"),
@@ -479,10 +501,11 @@ def test_im_leader_receives_background_reply(tmp_path: Path, owner: str) -> None
                     entry = build()
                     await entry.start()
             store.command(leader, {"action": "resume"})
-            await wait_until(lambda: "领队已处理消息" in str(store.snapshot()["events"]), timeout=5)
+            event = "领队处理消息失败" if disconnect else "领队已处理消息"
+            await wait_until(lambda: event in str(store.snapshot()["events"]), timeout=5)
             path = Path(str(store.snapshot()["leader_path"]))
             log = SessionStore(path, cwd=str(tmp_path), backend=entry.agent_host.session_backend)
-            assert "领队最终答复" in str(log.history_messages())
+            assert expected in str(log.history_messages())
             if owner in ("web", "revoked"):
                 assert store.pending_im_reply()
                 if owner == "revoked":
@@ -498,12 +521,18 @@ def test_im_leader_receives_background_reply(tmp_path: Path, owner: str) -> None
                 await wait_until(lambda: "没有领队权限" in http.sent_text())
                 assert not http.attempts
                 return
-            await wait_until(lambda: "领队最终答复" in http.sent_text(), timeout=3)
+            await wait_until(lambda: expected in http.sent_text(), timeout=3)
             await wait_until(lambda: store.pending_im_reply() is None)
             assert len(http.attempts) == (2 if owner == "retry" else 1)
             assert http.attempts[0]["receive_id"] == "oc_1"
             assert http.attempts[0]["uuid"] == http.attempts[-1]["uuid"]
-            assert http.sent_text().count("领队最终答复") == 1
+            assert 0 < len(str(http.attempts[0]["uuid"])) <= 50
+            assert http.sent_text().count(expected) == 1
+            if disconnect:
+                assert "已重试 3 次" in http.sent_text()
+                assert "继续" in http.sent_text()
+                assert "未完成的草稿" not in http.sent_text()
+                assert "供应商内部错误" not in http.sent_text()
             assert "成员内部记录" not in http.sent_text()
             if owner == "web_live":
                 assert web

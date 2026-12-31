@@ -17,6 +17,7 @@ from agent.lead import Delivery, LeadStore, TurnBusy, dispatch, reserve_turn
 from agent.runtime import Runtime
 from agent.session import SessionBackend, SessionStore
 from ai.message import AssistantMessage, TextContent
+from ai.providers import ProviderError
 
 from .event_bus import event_bus_factory, watch_events
 from .settings import load_settings
@@ -31,8 +32,14 @@ class LeadResult:
 
 
 def result_text(runtime: Runtime) -> LeadResult:
-    if runtime.aborted or runtime.error_message:
+    if runtime.aborted:
         raise ValueError(runtime.error_message or "本次执行已终止")
+    if runtime.error_message:
+        messages = runtime.messages
+        last = messages[-1] if messages else None
+        if isinstance(last, AssistantMessage) and last.issue and last.stop_reason == "error":
+            raise ProviderError(runtime.error_message, issue=last.issue)
+        raise ValueError(runtime.error_message)
     for msg in reversed(runtime.messages):
         if isinstance(msg, AssistantMessage):
             text = "".join(b.text for b in msg.content if isinstance(b, TextContent))
@@ -218,7 +225,8 @@ class LeadService:
                     reason = str(exc) or type(exc).__name__
                     limited = re.search(r"\b429\b|\bTPM\b|rate.limit|限流", reason, re.I)
                     delay = 30 * item.attempt if limited and item.attempt < 3 else 0
-                    self.store.finish(item, reason, error=True, cooldown=delay)
+                    issue = exc.issue if isinstance(exc, ProviderError) else None
+                    self.store.finish(item, reason, error=True, cooldown=delay, issue=issue)
                 else:
                     if isinstance(result, LeadResult):
                         self.store.finish(item, result.text, entry_id=result.entry_id)
