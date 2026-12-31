@@ -19,6 +19,7 @@ from ai.message import JsonValue
 from ai.providers.config import ProviderError
 
 from .client import Client, ClientError, Row, Snapshot
+from .commands_lead import LEAD_HELP, lead_action, lead_text
 from .repl import THINKING_LEVELS
 from .tui_cells import cells, clean, clip, paint, wrap
 from .tui_editor import Editor
@@ -44,7 +45,7 @@ from .web.server import build_app
 from .worktrees import branch_status
 
 _BORDER = {"low": "36", "medium": "34", "high": "35"}
-_HELP = """/resume 继续会话 · /model 选择模型 · /help 查看快捷键
+_HELP = f"""/resume 继续会话 · /model 选择模型 · /help 查看快捷键
 输入   / 命令   Tab 或空格补全   ↑↓ 选项、移动或历史
 附件   Alt+V 或 Ctrl+V 粘贴图片   @file 选择文件   Ctrl+X 移除最后一个附件
 详情   Ctrl+G 选择折叠项   Ctrl+T 全部思考   Ctrl+O 全部工具与注入   Ctrl+/ 帮助
@@ -57,6 +58,7 @@ _HELP = """/resume 继续会话 · /model 选择模型 · /help 查看快捷键
 浏览   PgUp/PgDn 翻页   Ctrl+Home 回到提问   Ctrl+End 回底
 鼠标   滚轮翻阅对话   点击预览展开或收起   F2 切换文本拖选
 会话   /new 新建   /resume 切换   /fork 分支   /session 用量   /compact 压缩
+领队   {LEAD_HELP}
 模型   Ctrl+L 选择模型   Shift+Tab 切换思考档位   /settings 当前配置与沙箱
 审批   /approval 选择模式   /settings approval <模式>   运行中审批和沙箱等本轮结束后生效
 扩展   /actions 快捷动作   /cmd 名字   /skill:名字   /commands 查看目录
@@ -165,7 +167,7 @@ def _welcome(width: int, cwd: str, started: str) -> list[str]:
 
 
 def _footer(s: Snapshot, width: int, branch: str = "") -> list[str]:
-    mode = clip(s.approval, width)
+    mode = clip(("领队 · " if s.leader else "") + s.approval, width)
     path_width = max(0, width - cells(mode) - (2 if mode else 0))
     suffix = clip(f"  ▸ ⎇ {branch}", path_width - 8) if branch and path_width >= 18 else ""
     path_width -= cells(suffix)
@@ -426,6 +428,23 @@ class _Screen:
                 return "当前没有正在运行的轮次"
             client.cancel(s.session_id, s.turn_id)
             return "已请求中止"
+        if command == "/lead":
+            try:
+                action = lead_action(text[5:])
+            except ValueError as error:
+                raise ClientError(str(error)) from error
+            if action == "enter":
+                leader = next((row for row in client.sessions() if row.get("leader")), None)
+                if leader is None:
+                    return "工作区暂无领队, 输入 /lead promote 将当前会话升格"
+                self.update(client.load(str(leader["id"])))
+                return "已进入工作区领队会话"
+            result = client.lead(s.session_id, action)
+            if action == "status":
+                self.panel = Panel(text, lead_text(action, result))
+                return ""
+            self.update(client.snapshot())
+            return lead_text(action, result)
         if command == "/compact":
             if text != "/compact":
                 raise ClientError("用法: /compact")
@@ -1118,6 +1137,12 @@ def _run_screen(client: Client) -> int:
                             )
                             last_second = second
                             screen.update(snapshot)
+                            if screen.panel and screen.panel.title == "/lead status":
+                                state = client.lead(snapshot.session_id, "status")
+                                summary = lead_text("status", state)
+                                if summary != screen.panel.text:
+                                    screen.panel.text = summary
+                                    dirty = True
                         except ClientError as error:
                             disconnected = screen.notice = str(error)
                             dirty = True

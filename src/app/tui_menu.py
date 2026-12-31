@@ -30,6 +30,7 @@ _LOCAL = {
     "/queue": "编辑、插队或移除排队消息  Ctrl+↑ 取回队尾",
     "/session": "当前会话和用量",
     "/tasks": "查看任务",
+    "/lead": "进入领队 · status / promote / demote / pause / resume",
     "/sessions": "列出会话编号",
     "/load": "切换到指定编号或 ID",
     "/settings": "查看或修改模型、审批、沙箱、输出语言、自动标题与自动审批",
@@ -197,7 +198,7 @@ def session_label(row: Row) -> str:
     verdict = row.get("review_verdict")
     if isinstance(verdict, str) and verdict in _REVIEW_LABELS:
         title = f"{title} [评审 {_REVIEW_LABELS[verdict]}]"
-    return title
+    return "[领队] " + title if row.get("leader") else title
 
 
 def settings_choices(output: str) -> list[Choice]:

@@ -25,7 +25,7 @@ def test_worker_reservation_survives_competing_claim(
 ) -> None:
     def view() -> GeneralAgent:
         backend = SQLiteBackend(tmp_path / "tasks.db", directory=tmp_path) if sqlite else None
-        return GeneralAgent(
+        agent = GeneralAgent(
             profile=build_profile(),
             provider="faux",
             model="faux-1",
@@ -35,9 +35,10 @@ def test_worker_reservation_survives_competing_claim(
             session=SessionStore(tmp_path / "lead.jsonl", cwd=str(tmp_path), backend=backend),
         )
 
+        return agent
+
     async def scenario() -> None:
         first = view()
-        first.set_management(True)
         first.team_board.plan(
             [{"id": "one", "subject": "first"}, {"id": "two", "subject": "second"}]
         )

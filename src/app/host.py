@@ -18,6 +18,7 @@ from typing import Literal
 from agent.ask_user import Interaction
 from agent.general import GeneralAgent
 from agent.im import FileImAdapter, ImMessage, ImService
+from agent.lead import Delivery
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
 from agent.schedule import ScheduledTask, ScheduleService
@@ -33,6 +34,7 @@ from agent.skills import SkillCatalog
 from ai.stream import StreamFn
 
 from .agents import build_general_agent
+from .lead import LeadService, result_text
 from .settings import auto_title_config
 
 type StreamFactory = Callable[[str, str], StreamFn]
@@ -86,6 +88,16 @@ class AgentHost:
         self._schedule_task: asyncio.Task[None] | None = None
         self._started = False
         self.last_error: str | None = None
+        self.lead_service = LeadService(self.session_backend, self._deliver_lead)
+
+    async def _deliver_lead(self, item: Delivery) -> str:
+        runtime = self._build_runtime(item.path)
+        try:
+            async for _ in runtime.run(item.text, trusted_input=False):
+                pass
+            return result_text(runtime)
+        finally:
+            await runtime.close()
 
     @property
     def started(self) -> bool:
@@ -115,6 +127,7 @@ class AgentHost:
         if not self._started:
             return
         self._started = False
+        await self.lead_service.stop()
         task = self._schedule_task
         self._schedule_task = None
         if task is not None and not task.done():

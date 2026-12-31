@@ -285,7 +285,7 @@ def activate(api: ExtensionAPI) -> None:
 
 ## 快捷动作
 
-快捷动作通过 `api.register_quick_action` 注册, 显示在 Web 输入框上方的快捷槽里, 排在超管模式、PR 模式与人话模式之后. 每个快捷动作要么是点击触发一次的按钮, 要么是按会话保存状态的开关. TUI 通过 `/actions` 选择并执行动作，开关旁显示当前状态。`print` 与 `run` 不显示快捷槽。
+快捷动作通过 `api.register_quick_action` 注册, 显示在 Web 输入框上方的快捷槽里, 排在PR 模式与人话模式之后. 每个快捷动作要么是点击触发一次的按钮, 要么是按会话保存状态的开关. TUI 通过 `/actions` 选择并执行动作，开关旁显示当前状态。`print` 与 `run` 不显示快捷槽。
 
 | 字段 | 说明 |
 | --- | --- |
@@ -365,7 +365,7 @@ def activate(api: ExtensionAPI) -> None:
 
 ## 钩子
 
-`api.on(hook, handler)` 把处理器挂到七个循环钩子之一. 处理器可以同步也可以异步, 返回 awaitable 时循环会 await. 扩展处理器排在调用方自带的钩子之后: 先跑 `GeneralAgent` 的 `prepare_request` (超管模式与常规快捷开关提示) 和 `transform_context` (旧工具结果裁剪), 再按扩展加载顺序跑各扩展的处理器. 同一扩展内按 `api.on` 调用顺序执行.
+`api.on(hook, handler)` 把处理器挂到七个循环钩子之一. 处理器可以同步也可以异步, 返回 awaitable 时循环会 await. 扩展处理器排在调用方自带的钩子之后: 先跑 `GeneralAgent` 的 `prepare_request` (普通会话的快捷开关提示) 和 `transform_context` (旧工具结果裁剪), 再按扩展加载顺序跑各扩展的处理器. 领队会话单独生成协调工具清单，不经过扩展的 `prepare_request`。同一扩展内按 `api.on` 调用顺序执行.
 
 七个钩子的签名定义在 `src/agent/loop.py`:
 

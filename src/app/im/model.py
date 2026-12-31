@@ -462,6 +462,7 @@ class ImSourceConfig:
     writable: bool = False
     store: ImStoreMode = "all"
     dispatch: ImSourceDispatch | None = None
+    lead_users: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

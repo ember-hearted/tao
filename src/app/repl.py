@@ -28,6 +28,7 @@ from agent.ask_user import Interaction, Question
 from agent.compaction import CompactionResult
 from agent.general import GeneralAgent
 from agent.im import ImService
+from agent.lead import LeadStore
 from agent.loop import ThreadedStream
 from agent.permissions import ApprovalMode
 from agent.profile import AgentProfile
@@ -54,6 +55,7 @@ from .agents import (
     resolve_profile,
     write_extension_errors,
 )
+from .commands_lead import LEAD_HELP, change_lead, lead_action, lead_text
 from .credentials import credentials_env
 from .host import AgentHost
 from .print_mode import _TurnStderr, _write_event
@@ -124,6 +126,7 @@ def _write_banner(out: TextIO) -> None:
 _COMPACT_HELP = "用当前模型生成历史摘要, 保留原始记录"
 _HELP = (
     "命令:\n"
+    f"  {LEAD_HELP}\n"
     f"  /compact            {_COMPACT_HELP}\n"
     "  /reload             重新加载扩展与技能\n"
     "  /help               显示这段帮助\n"
@@ -198,6 +201,7 @@ class _Settings:
     skills: SkillCatalog | None = None
     gate: Interaction | None = None
     pending_sandbox: bool | None = None
+    pending_lead: str | None = None
     pending_approval: ApprovalMode | None = None
     auto_title: bool = False
     auto_title_rounds: int = DEFAULT_AUTO_TITLE_ROUNDS
@@ -713,6 +717,51 @@ async def _handle_settings(
     return runtime
 
 
+async def _lead_command(
+    raw: str, runtime: GeneralAgent, settings: _Settings, *, running: bool
+) -> tuple[GeneralAgent, str]:
+    action = lead_action(raw)
+    options = settings.options
+    if options is None or settings.session_path is None:
+        raise ValueError("当前环境不支持领队")
+    backend = options.session_backend
+    store = LeadStore(backend.directory)
+    if action == "status":
+        return runtime, lead_text(action, store.snapshot())
+    if action == "enter":
+        if running:
+            raise ValueError("请在本轮结束后切换至领队会话")
+        state = store.snapshot()
+        target = state.get("leader_path")
+        if not isinstance(target, str):
+            return runtime, lead_text("status", state)
+        path = Path(target)
+        if (
+            path.parent.resolve() != backend.directory.resolve()
+            or path.is_symlink()
+            or backend.is_archived(path)
+            or not backend.exists(path)
+        ):
+            raise ValueError("工作区领队会话不可用")
+        header = SessionStore(path, cwd=options.cwd, backend=backend).header
+        if header is None or header.id != state.get("leader_id"):
+            raise ValueError("领队会话已变化, 请重新进入")
+        if path != Path(settings.session_path):
+            settings.session_path = str(path)
+            runtime = await _rebuild_runtime(runtime, settings)
+        return runtime, f"已进入工作区领队会话 {header.id}"
+    if running and action in ("promote", "demote"):
+        settings.pending_lead = action
+        return runtime, "已记录, 本轮结束后切换领队身份"
+    session = runtime.session
+    if not session or (action == "promote" and not runtime.lead_available):
+        raise ValueError("当前会话不支持升格")
+    result = change_lead(session, action)
+    if action in ("promote", "demote"):
+        runtime.sync_lead()
+    return runtime, result
+
+
 async def _dispatch(
     text: str,
     runtime: Runtime,
@@ -744,6 +793,16 @@ async def _dispatch(
         out.write("已重新加载扩展与技能\n")
         out.flush()
         return "handled", rebuilt
+    if text.split(maxsplit=1)[:1] == ["/lead"]:
+        try:
+            runtime, result = await _lead_command(text[5:], runtime, settings, running=running)
+        except (ValueError, SessionError, OSError) as error:
+            err.write(f"{error}\n")
+            err.flush()
+        else:
+            out.write(result + "\n")
+            out.flush()
+        return "handled", runtime
     if text.split(maxsplit=1)[:1] == ["/compact"]:
         if text != "/compact":
             err.write("用法: /compact\n")
@@ -864,7 +923,11 @@ async def _supervise(
             await run_task
             return _finished(False, interrupted=interrupted, err=err)
         text = event.text.strip()
-        if gate.pending and text not in _QUIT and text.split(maxsplit=1)[:1] != ["/settings"]:
+        if (
+            gate.pending
+            and text not in _QUIT
+            and text.split(maxsplit=1)[:1] not in (["/settings"], ["/lead"])
+        ):
             gate.answer(text)
             continue
         if not text:
@@ -916,7 +979,10 @@ def _session_is_empty(path: Path, backend: SessionBackend, cwd: str = "") -> boo
     if not backend.exists(path):
         return True
     try:
-        return SessionStore(path, cwd=cwd, backend=backend).is_empty()
+        session = SessionStore(path, cwd=cwd, backend=backend)
+        if not session.is_empty():
+            return False
+        return session.header is None or session.header.id != LeadStore(backend.directory).leader_id
     except (SessionError, OSError, ValueError):
         return False
 
@@ -1104,6 +1170,7 @@ async def run_repl(
     started_host = False
     if host.can_start:
         await host.start()
+        host.lead_service.start()
         started_host = True
     try:
         _write_banner(out)
@@ -1152,6 +1219,9 @@ async def run_repl(
             if not isinstance(pending, GeneralAgent):
                 raise RuntimeError("REPL 需要 GeneralAgent")
             runtime = pending
+            if settings.pending_lead is not None:
+                action_name, settings.pending_lead = settings.pending_lead, None
+                _, runtime = await _dispatch(f"/lead {action_name}", runtime, settings, out, err)
             if outcome.exit:
                 break
     finally:

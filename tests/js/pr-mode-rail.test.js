@@ -44,7 +44,7 @@ function startServer() {
   });
 }
 
-test("PR mode sits after management and before the prompt group separator", { timeout: 60000 }, async () => {
+test("PR mode starts the mode rail before the prompt group separator", { timeout: 60000 }, async () => {
   const { launchPage, evaluate } = await import("../../scripts/lib/browser.mjs");
   const server = await startServer();
   let page;
@@ -59,21 +59,18 @@ test("PR mode sits after management and before the prompt group separator", { ti
       const sep = byId("mode-rail-sep");
       const pr = byId("pr-mode");
       syncMode({
-        management: false, management_available: true,
         pr: true, pr_available: true,
         brief: false, brief_available: true,
         quick_actions: [],
       });
       const ready = [pr.disabled, pr.ariaChecked, pr.dataset.tip, order, sep.hidden];
       syncMode({
-        management: false, management_available: true,
         pr: false, pr_available: false,
         brief: false, brief_available: true,
         quick_actions: [],
       });
       const blocked = [pr.disabled, pr.dataset.tip];
       syncMode({
-        management: false, management_available: true,
         pr: false, pr_available: true,
         brief: false, brief_available: true,
         quick_actions: [],
@@ -82,7 +79,6 @@ test("PR mode sits after management and before the prompt group separator", { ti
       postJson = async (url, body) => {
         calls.push([url, body]);
         return {
-          management: false, management_available: true,
           pr: true, pr_available: true,
           brief: false, brief_available: true,
           quick_actions: [],
@@ -96,7 +92,6 @@ test("PR mode sits after management and before the prompt group separator", { ti
     assert.equal(result.ready[1], "true");
     assert.match(result.ready[2], /主分支/);
     assert.deepEqual(result.ready[3], [
-      "management-mode",
       "pr-mode",
       "mode-rail-sep",
       "brief-mode",
@@ -114,18 +109,15 @@ test("PR mode sits after management and before the prompt group separator", { ti
       worktreeSwitch.hidden = false;
       layoutModeRail();
       const menu = byId("mode-more-menu");
-      const sep = byId("mode-more-sep");
       return {
         rail: [...document.querySelector(".mode-rail").children]
           .filter((node) => !node.hidden)
           .map((node) => node.id),
         menu: [...menu.children].map((node) => node.id || node.dataset.quickId),
-        sepHidden: sep.hidden,
       };
     })()`);
-    assert.deepEqual(overflow.rail, ["management-mode", "mode-more-wrap", "worktree-mode"]);
-    assert.deepEqual(overflow.menu, ["pr-mode", "mode-more-sep", "brief-mode"]);
-    assert.equal(overflow.sepHidden, false);
+    assert.deepEqual(overflow.rail, ["pr-mode", "mode-more-wrap", "worktree-mode"]);
+    assert.deepEqual(overflow.menu, ["brief-mode"]);
   } finally {
     if (page) await page.dispose();
     await new Promise((resolve) => server.close(resolve));

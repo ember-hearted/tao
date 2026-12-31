@@ -37,14 +37,14 @@ def watch_tasks(
     if isinstance(backend, JsonlBackend | SQLiteBackend):
         try:
             if isinstance(backend, SQLiteBackend):
-                return _watch(backend.database, changed, sqlite=True)
-            return _watch(path.resolve(), changed, sqlite=False)
+                return watch_file(backend.database, changed, sqlite=True)
+            return watch_file(path.resolve(), changed, sqlite=False)
         except (ImportError, OSError, RuntimeError) as exc:
             _log.warning("无法监听任务变更, 重新打开任务面板时同步。%s", exc)
     return lambda: None
 
 
-def _watch(path: Path, changed: Callable[[], None], *, sqlite: bool) -> Callable[[], None]:
+def watch_file(path: Path, changed: Callable[[], None], *, sqlite: bool) -> Callable[[], None]:
     from watchdog.events import FileSystemEvent, FileSystemEventHandler
     from watchdog.observers import Observer
     from watchdog.observers.polling import PollingObserver

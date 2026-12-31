@@ -29,6 +29,7 @@
     <link rel="stylesheet" href="/style.css" />
     <link rel="stylesheet" href="/layout.css" />
     <link rel="stylesheet" href="/review.css" />
+    <link rel="stylesheet" href="/lead.css" />
     <link rel="stylesheet" href="/file-viewer.css" />
   </head>
   <body spellcheck="false">
@@ -358,6 +359,7 @@
             </button>
             <nav class="review-tabs" aria-label="工作视图">
               <button id="chat-tab" type="button" aria-pressed="true" aria-controls="thread-scroll">会话</button>
+              <button id="lead-tab" type="button" aria-pressed="false" aria-controls="lead-board" hidden>领队</button>
               <button id="review-tab" type="button" aria-pressed="false" aria-controls="review-board">评审</button>
             </nav>
             <button type="button" id="back-to-lead" hidden aria-label="返回主会话" data-tip="返回主会话 (Esc)">
@@ -401,6 +403,29 @@
           </div>
         </header>
 
+        <section id="lead-board" aria-labelledby="lead-heading" hidden>
+          <div class="lead-heading">
+            <div>
+              <h2 id="lead-heading">领队工作台</h2>
+              <p id="lead-progress" role="status"></p>
+            </div>
+            <button id="lead-pause" type="button" class="btn" disabled>暂停派工</button>
+            <button id="lead-add" type="button" class="btn btn--primary" disabled>分派任务</button>
+          </div>
+          <p id="lead-error" role="alert" hidden></p>
+          <div class="lead-bar">
+            <div role="group" aria-label="任务视图">
+              <button id="lead-flow" type="button" aria-pressed="true">流转图</button>
+              <button id="lead-list" type="button" aria-pressed="false">任务列表</button>
+            </div>
+            <button type="button" id="lead-refresh">刷新</button>
+          </div>
+          <div class="lead-space">
+            <div id="lead-tasks"></div>
+          </div>
+          <h3>消息流</h3>
+          <div id="lead-events"></div>
+        </section>
         <section id="review-board" aria-label="评审工作台" hidden>
           <div class="rv-wrap">
             <div class="rv-bar">
@@ -465,10 +490,6 @@
               </div>
             </form>
             <div class="mode-rail" role="group" aria-label="快捷模式">
-              <button class="mode-switch" id="management-mode" type="button" role="switch" aria-checked="false" disabled
-                data-tip="超管模式：主代理对齐需求、拆分任务，子代理执行并回报">
-                <span class="mode-switch__track" aria-hidden="true"></span>超管模式
-              </button>
               <button class="mode-switch" id="pr-mode" type="button" role="switch" aria-checked="false" disabled
                 data-tip="PR 模式需要在主分支上使用">
                 <span class="mode-switch__track" aria-hidden="true"></span>PR 模式
@@ -481,7 +502,6 @@
               <div class="mode-more-wrap" id="mode-more-wrap" hidden>
                 <button class="mode-more" id="mode-more" type="button" aria-expanded="false" aria-controls="mode-more-menu" data-tip="更多快捷模式">…</button>
                 <div class="mode-more__menu" id="mode-more-menu" hidden>
-                  <span class="mode-more__sep" id="mode-more-sep" role="separator" aria-orientation="horizontal" hidden></span>
                 </div>
               </div>
               <button class="mode-switch" id="worktree-mode" type="button" role="switch" aria-checked="false" hidden
@@ -560,6 +580,19 @@
       </main>
     </div>
 
+    <dialog class="settings" id="lead-dialog" aria-labelledby="lead-question">
+      <form>
+        <div class="settings__head">
+          <h2 id="lead-question"></h2>
+          <button class="icon-btn" type="button" aria-label="关闭">
+            <svg class="icon" aria-hidden="true"><use href="#i-close" /></svg>
+          </button>
+        </div>
+        <div id="lead-fields"></div>
+        <p id="lead-dialog-error" class="settings__error" role="alert" hidden></p>
+        <div class="lead-actions"></div>
+      </form>
+    </dialog>
     <dialog class="settings" id="workspace-dialog" aria-labelledby="workspace-title">
       <form method="dialog" class="settings__head">
         <h2 id="workspace-title">工作区</h2>
@@ -962,6 +995,7 @@
     <script src="/file-links.js" defer></script>
     <script src="/file-viewer.js" defer></script>
     <script src="/workspaces.js" defer></script>
+    <script src="/lead.js" defer></script>
     <script src="/app.js" defer></script>
     <script src="/layout.js" defer></script>
   </body>

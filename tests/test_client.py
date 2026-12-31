@@ -583,12 +583,12 @@ def test_background_turn_keeps_its_own_approval_events_and_configuration(tmp_pat
         request = next(e.data for e in first_events if e.type == "interaction")
         settings = web(server, "settings", {"approval": "read-only"})
         assert settings["approval"] == "ask" and settings["pending_approval"] == "read-only"
-        assert web(server, "settings", {"management": True})["management"]
+        assert "management" not in web(server, "settings", {})
         assert web(server, "settings", {"thinking": "low"})["thinking"] == "low"
         assert client.snapshot().pending == request
         second = client.new().session_id
         assert not client.snapshot().pending and not client.snapshot().running
-        assert not web(server, "settings", {})["management"]
+        assert not client.snapshot().leader
         two = client.start(second, "second prompt")
         second_events = client.events(two)
         other = next(e.data for e in second_events if e.type == "interaction")
@@ -611,7 +611,7 @@ def test_background_turn_keeps_its_own_approval_events_and_configuration(tmp_pat
         assert client.snapshot().pending == other
         assert (tmp_path / "first.txt").read_text() == "first.txt"
         assert stream.requests[2].thinking_level == "low"
-        assert "bash" not in {tool.name for tool in stream.requests[2].tools}
+        assert "bash" in {tool.name for tool in stream.requests[2].tools}
         client.respond(second, str(other["request_id"]), "deny")
         assert list(second_events)[-1].type == "done"
         assert not (tmp_path / "second.txt").exists()

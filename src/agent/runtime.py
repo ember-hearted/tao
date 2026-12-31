@@ -532,7 +532,7 @@ class Runtime:
             transform_context=self._windowed_transform
             if window_size
             else self._hooks.transform_context,
-            prepare_request=self._hooks.prepare_request,
+            prepare_request=self._request_hook(),
             prepare_next_turn=self._hooks.prepare_next_turn,
             finish_turn=self._hooks.finish_turn,
             before_tool_call=self._hooks.before_tool_call,
@@ -567,9 +567,22 @@ class Runtime:
         """最近一次失败或中止的助手轮次的错误文本; 没有则为 None."""
         return self._agent.error_message
 
+    def _request_hook(self) -> PrepareRequestHook | None:
+        return self._hooks.prepare_request
+
+    @property
+    def session(self) -> SessionStore | None:
+        return self._session
+
+    @property
+    def _available_tools(self) -> Mapping[str, Tool]:
+        return self._tools
+
     @property
     def tool_labels(self) -> dict[str, str]:
-        return {name: tool.label for name, tool in self._tools.items() if tool.label != name}
+        return {
+            name: tool.label for name, tool in self._available_tools.items() if tool.label != name
+        }
 
     @property
     def cwd(self) -> str:
@@ -812,7 +825,7 @@ class Runtime:
         header = RequestHeader(
             provider=provider,
             model=model,
-            tools=() if system_message is not None else tuple(sorted(self._tools)),
+            tools=() if system_message is not None else tuple(sorted(self._available_tools)),
             system_message=system_message,
             reason=reason,
             temperature=self._temperature,

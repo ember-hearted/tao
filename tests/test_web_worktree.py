@@ -142,7 +142,7 @@ def test_worktree_subdirectory_and_modes(options: ServeOptions, tmp_path: Path) 
         with pytest.raises(WebRequestError):
             app.chat("test", worktree_session=str(info["session"]))
         app.update_settings({"approval": "workspace-write"})
-        app.update_settings({"management": True})
+        app.update_settings({"brief": True})
         session = str(status(app)["session"])
         with pytest.raises(WebRequestError):
             app.chat("/skill:missing", worktree_session=session)
@@ -154,7 +154,7 @@ def test_worktree_subdirectory_and_modes(options: ServeOptions, tmp_path: Path) 
         assert cwd.name == subdir.name and cwd != subdir
         assert cwd.parent.parent == repo / ".worktree"
         assert (cwd / "file").read_text() == "base"
-        assert app.settings()["management"] is True
+        assert app.settings()["brief"] is True
         assert cwd.as_posix() in app.runtime.prompt_text
     finally:
         app.close()

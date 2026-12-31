@@ -67,7 +67,7 @@ uv run tao web --port 8001
 
 ### 启动
 
-日常使用已安装的 `tao`：在项目目录运行 `tao tui` 进入独立全屏终端，或用 `tao run` 进入行式对话；用 `/resume` 查看这个目录的会话。要用网页，运行 `tao serve`（别名 `tao web`）后打开 <http://127.0.0.1:8000>。
+日常使用已安装的 `tao`：在项目目录运行 `tao tui` 进入独立全屏终端，或用 `tao run` 进入行式对话；用 `/resume` 查看这个目录的会话。要用网页，运行 `tao serve`（别名 `tao web`）后打开 <http://127.0.0.1:8000>。在会话菜单选择「升格为领队」，或在终端输入 `/lead promote`，即可让当前会话[协调工作区里的其他会话](docs/deployment.md#工作区领队)。
 
 ## 使用
 

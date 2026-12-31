@@ -290,12 +290,9 @@ lightScheme.addEventListener("change", (event) => {
   if (!storedTheme()) applyTheme(event.matches ? "light" : "dark", false);
 });
 
-const modeSwitch = byId("management-mode");
 const prSwitch = byId("pr-mode");
 const briefSwitch = byId("brief-mode");
 const childDialog = byId("child-dialog");
-let modeSaving = false;
-let modeAvailable = false;
 let prSaving = false;
 let prAvailable = false;
 let briefSaving = false;
@@ -303,12 +300,6 @@ let briefAvailable = false;
 let modeDrag = null;
 
 function syncMode(data) {
-  modeAvailable = data.management_available === true;
-  modeSwitch.disabled = modeSaving || !modeAvailable;
-  modeSwitch.setAttribute("aria-checked", String(data.management === true));
-  modeSwitch.dataset.tip = modeAvailable
-    ? "主代理对齐需求、拆分任务，子代理执行并回报"
-    : "当前代理未启用子代理、任务板或派单权限";
   prAvailable = data.pr_available === true;
   prSwitch.disabled = prSaving || !prAvailable;
   prSwitch.setAttribute("aria-checked", String(data.pr === true));
@@ -324,22 +315,9 @@ function syncMode(data) {
   syncQuickActions(data.quick_actions);
 }
 
-function modeSavingFlag(field) {
-  if (field === "brief") return briefSaving;
-  if (field === "pr") return prSaving;
-  return modeSaving;
-}
-
-function modeAvailableFlag(field) {
-  if (field === "brief") return briefAvailable;
-  if (field === "pr") return prAvailable;
-  return modeAvailable;
-}
-
 function setModeSaving(field, value) {
   if (field === "brief") briefSaving = value;
-  else if (field === "pr") prSaving = value;
-  else modeSaving = value;
+  else prSaving = value;
 }
 
 async function changeMode(button, field, enabled) {
@@ -354,7 +332,7 @@ async function changeMode(button, field, enabled) {
     showToast(error.message, true);
   } finally {
     setModeSaving(field, false);
-    button.disabled = modeSavingFlag(field) || !modeAvailableFlag(field);
+    button.disabled = field === "brief" ? !briefAvailable : !prAvailable;
     if (!button.disabled && document.activeElement === document.body) {
       button.focus({ preventScroll: true });
     }
@@ -394,7 +372,6 @@ function bindModeSwitch(button, field) {
   bindSwitchGesture(button, (enabled) => changeMode(button, field, enabled));
 }
 
-bindModeSwitch(modeSwitch, "management");
 bindModeSwitch(prSwitch, "pr");
 bindModeSwitch(briefSwitch, "brief");
 
@@ -403,7 +380,6 @@ const modeRailSep = byId("mode-rail-sep");
 const modeMoreWrap = byId("mode-more-wrap");
 const modeMore = byId("mode-more");
 const modeMoreMenu = byId("mode-more-menu");
-const modeMoreSep = byId("mode-more-sep");
 const mobileRailQuery = window.matchMedia("(max-width: 640px)");
 let modeMoreOpen = false;
 const branchLabel = byId("git-branch");
@@ -448,7 +424,6 @@ function setModeMoreOpen(open) {
 
 function railItems() {
   return [
-    { button: modeSwitch, group: "mode" },
     { button: prSwitch, group: "mode" },
     { button: briefSwitch, group: "prompt" },
     ...[...quickButtons.values()].map((entry) => ({ button: entry.button, group: "prompt" })),
@@ -467,15 +442,6 @@ function layoutModeRail() {
   const firstPrompt = shown.find((item) => item.group === "prompt");
   if (firstPrompt) modeRail.insertBefore(modeRailSep, firstPrompt.button);
   modeRailSep.hidden = !firstPrompt;
-  const hiddenItems = items.slice(limit);
-  const firstPromptInMenu = hiddenItems.find((item) => item.group === "prompt");
-  const hasModeInMenu = hiddenItems.some((item) => item.group === "mode");
-  if (firstPromptInMenu && hasModeInMenu) {
-    modeMoreMenu.insertBefore(modeMoreSep, firstPromptInMenu.button);
-    modeMoreSep.hidden = false;
-  } else {
-    modeMoreSep.hidden = true;
-  }
   const overflow = items.length > limit;
   modeMoreWrap.hidden = !overflow;
   if (!overflow) setModeMoreOpen(false);
@@ -777,7 +743,6 @@ function setBusy(value) {
   busy = value;
   syncActivityPoll();
   if (!value) renderInteraction(null);
-  modeSwitch.disabled = modeSaving || !modeAvailable;
   prSwitch.disabled = prSaving || !prAvailable;
   briefSwitch.disabled = briefSaving || !briefAvailable;
   syncQuickActionDisabled();
@@ -1193,6 +1158,7 @@ function sizeLabel(bytes) {
 
 function sessionTitleText(row) {
   const title = typeof row.title === "string" ? row.title.trim() : "";
+  if (row.leader && (!title || title.startsWith("执行会话回报("))) return "工作区领队";
   if (title) return title;
   const stamp = parseStamp(row.name);
   if (stamp) return `${stamp.hour}:${stamp.minute}`;
@@ -1216,6 +1182,7 @@ function matchesSession(row, query) {
     row.id,
     row.path,
     sessionTitleText(row),
+    row.leader ? "领队" : "",
     sessionMetaText(row, date),
     groupLabel(date),
     sizeLabel(row.bytes),
@@ -1357,8 +1324,12 @@ function sessionRow(row) {
       actionButton("edit", "重命名会话", () => startRename(item, row)),
       actionButton("folder", "打开会话文件", () => openSessionDir(row)),
     );
+    if (row.leader || (leadBoard.available && !sessions.some(item => item.leader))) {
+      const label = row.leader ? "降格为普通会话" : "升格为领队";
+      menu.append(actionButton("tree", label, () => leadBoard.changeRole(row)));
+    }
     // 空会话是临时草稿: 不能归档, 切换会话时后端会自动关闭它.
-    if (row.empty !== true && Number(row.bytes) > 0) {
+    if (!row.leader && row.empty !== true && Number(row.bytes) > 0) {
       acts.append(
         actionButton("archive", "归档会话", () => setArchived(row, true), { iconOnly: true }),
       );
@@ -1512,7 +1483,7 @@ function renderSessions() {
   sessionsEmpty.hidden = true;
   const groups = new Map();
   rows.forEach((row) => {
-    const label = groupLabel(rowDate(row));
+    const label = row.leader ? "工作区领队" : groupLabel(rowDate(row));
     if (!groups.has(label)) groups.set(label, []);
     groups.get(label).push(row);
   });
@@ -1541,8 +1512,10 @@ function renderSessions() {
 function applySessions(data) {
   const list = Array.isArray(data.sessions) ? data.sessions : [];
   sessions = list.filter((row) => row && typeof row.path === "string");
+  sessions.sort((a, b) => Number(!!b.leader) - Number(!!a.leader));
   currentPath = typeof data.current === "string" ? data.current : "";
 
+  leadBoard.sync();
   renderSessions();
 }
 
@@ -1605,13 +1578,13 @@ function showSession(path, { reloadCurrent = false } = {}) {
   if (next !== viewPath) clearAttachments();
   viewPath = next;
   currentPath = next;
+  leadBoard.sync();
   historySeq += 1;
   setCreatingWorktree(false);
   renderGit(null);
   childDialog.close();
   approvalLocked = true;
   approvalPicker.disabled = true;
-  modeSwitch.disabled = true;
   prSwitch.disabled = true;
   briefSwitch.disabled = true;
   loadSettingsSummary();
@@ -2722,7 +2695,7 @@ function ensureTailEl(turn, stream) {
   return stream.tailEl;
 }
 
-// 只折叠超管同一条回复中重起一遍的汇报。保留完整原文，不跨工具或轮次合并。
+// 只折叠领队同一条回复中重起一遍的汇报。保留完整原文，不跨工具或轮次合并。
 function foldRepeatedReport(body) {
   const parts = [...body.children];
   if (parts.length < 2 || parts.some(node => node.tagName !== "P")) return;
@@ -2769,7 +2742,7 @@ function finishStream(turn) {
   const done = stream.splitter.finish();
   if (turn.text && done.text.trim()) {
     turn.text.innerHTML = done.html;
-    if (modeSwitch.getAttribute("aria-checked") === "true") foldRepeatedReport(turn.text);
+    if (leadBoard.active) foldRepeatedReport(turn.text);
     window.TaoFileLinks.decorate(turn.text);
     setupFolds(turn.text);
   }
@@ -3298,6 +3271,7 @@ async function loadHistory(path, seq) {
     const resolved = typeof data.path === "string" ? data.path : target;
     viewPath = resolved;
     currentPath = resolved;
+    leadBoard.sync();
     fileSession = data.file_session || null;
     composerEl.hidden = Boolean(agentView) || (!resolved && data.file_session === null);
     toolLabels = data.tool_labels || {};
@@ -3356,7 +3330,7 @@ function onEvent(name, handler) {
     lastFrameAt = Date.now();
     if (id) streamCursor = id;
     // 历史消息的游标不覆盖任务树快照。
-    if (name === "tasks_changed") return handler(data);
+    if (name === "tasks_changed" || name === "lead") return handler(data);
     if (id && id <= historyCutoff) return;
     if (loadingEvents && name !== "session_changed") {
       loadingEvents.push({ id, apply: () => handler(data) });
@@ -3830,7 +3804,7 @@ function applyEntry(entry) {
 
 async function sendCurrent({ promote = false } = {}) {
   if (compacting) return showToast("正在生成历史摘要，请稍后发送");
-  if (creatingWorktree || agentView || modeSaving || prSaving || briefSaving || approvalSaving) return;
+  if (creatingWorktree || agentView || prSaving || briefSaving || approvalSaving) return;
   if (readingAttachments) return showToast("附件读取中，请稍后发送", true);
   const text = inputEl.value.trim();
   const display = draftDisplay && draftDisplay.value.trim() === text ? draftDisplay.display : "";
@@ -6813,6 +6787,7 @@ function connectEvents(since) {
   source.onopen = () => {
     lastFrameAt = Date.now();
     connected = true;
+    leadBoard.refresh();
     syncActivityPoll();
     scheduleActivityRefresh(0);
     setConnection(busy ? "busy" : "idle");
@@ -6955,6 +6930,7 @@ function bindEvents() {
     loadSessions();
   });
   onEvent("sessions_updated", loadSessions);
+  onEvent("lead", leadBoard.refresh);
   onEvent("history_changed", () => {
     // 回退、重新编辑或压缩改了历史视图; 正在流式输出的页面自己管, 其余页面重拉。
     if (current || (busy && !compacting) || compactionPending) return;
@@ -7336,6 +7312,18 @@ async function start() {
     if (!document.hidden) refreshActivity();
   });
 }
+
+const leadBoard = createLeadBoard({
+  getJson, postJson, showToast, sessionTitleText, switchSession, loadSessions,
+  sessions: () => sessions,
+  current: () => viewPath,
+  roleChanged() {
+    reviews.leave();
+    selectWorktree(false);
+    loadSettingsSummary();
+    commandsPromise = null;
+  },
+});
 
 const reviews = createReviewBoard({
   getJson,
