@@ -314,7 +314,7 @@ class ImMessage(ImMessageDraft):
         ).to_payload()
 
     def to_payload(self) -> dict[str, JsonValue]:
-        payload = super().to_payload()
+        payload = ImMessageDraft.to_payload(self)
         payload["seq"] = self.seq
         return payload
 
@@ -557,7 +557,7 @@ class ImSessionRecord(ImSessionSpec):
     last_active_at: int
 
     def to_payload(self) -> dict[str, JsonValue]:
-        payload = super().to_payload()
+        payload = ImSessionSpec.to_payload(self)
         payload.update(
             {
                 "session_id": self.session_id,
